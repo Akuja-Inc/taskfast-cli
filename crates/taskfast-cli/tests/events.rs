@@ -369,3 +369,42 @@ async fn poll_with_explicit_cursor_prints_seen_events() {
     let env = run(&ctx, Command::Poll(args(None))).await.unwrap();
     assert_eq!(count(&env), 0);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn poll_on_symlinked_taskfast_fails_before_get() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [],
+            "meta": { "next_cursor": null, "has_more": false, "total_count": 0 },
+        })))
+        .mount(&server)
+        .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let link = tmp.path().join(".taskfast");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    let mut ctx = ctx_for(&server, Some("test-key"));
+    ctx.config_path = link.join("config.json");
+
+    let err = run(
+        &ctx,
+        Command::Poll(PollArgs {
+            cursor: None,
+            limit: 25,
+        }),
+    )
+    .await
+    .expect_err("a symlinked .taskfast must be refused");
+
+    let msg = err.to_string();
+    assert!(matches!(err, CmdError::Usage(_)), "{msg}");
+    assert!(msg.contains(link.to_str().unwrap()), "{msg}");
+    assert!(msg.contains("--cursor -"), "{msg}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 0);
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+}

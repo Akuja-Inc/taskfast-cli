@@ -4439,6 +4439,7 @@ dependencies = [
  "rand 0.8.8",
  "reqwest",
  "rust_decimal",
+ "rustix",
  "serde",
  "serde_json",
  "taskfast-agent",
