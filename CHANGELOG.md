@@ -50,6 +50,11 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
+- **`events stream` pre-connect error envelopes carry `security_warnings`.** A
+  missing API key or an unsupported base URL now reports the same
+  `security_warnings` as every other command (for example
+  `custom_endpoints_allowed`); the array was always empty before.
+
 - **`events stream` reconnects promptly after a healthy connection.** The
   reconnect wait (1 s, doubling to 30 s) now resets to 1 s once a join
   succeeds, instead of staying at 30 s from the sixth drop of a process on.

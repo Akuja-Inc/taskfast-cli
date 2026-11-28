@@ -538,7 +538,8 @@ fn emit_error_envelope(out: &mut dyn Write, ctx: &Ctx, err: &CmdError) {
     if ctx.quiet {
         return;
     }
-    let env = crate::envelope::Envelope::error(ctx.environment, ctx.dry_run, err);
+    let env = crate::envelope::Envelope::error(ctx.environment, ctx.dry_run, err)
+        .with_warnings(ctx.security_warnings());
     let _ = emit_event(out, &env);
 }
 
@@ -741,7 +742,7 @@ mod tests {
     }
 
     #[allow(clippy::result_large_err)]
-    async fn join_then_drop(listener: TcpListener, connections: usize) {
+    async fn join_then_drop(listener: &TcpListener, connections: usize) {
         for _ in 0..connections {
             let (tcp, _) = listener.accept().await.unwrap();
             let mut ws =
@@ -1032,7 +1033,7 @@ mod tests {
     async fn reconnect_wait_resets_after_every_successful_join() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        tokio::spawn(join_then_drop(listener, 4));
+        tokio::spawn(async move { join_then_drop(&listener, 4).await });
         let cfg = tempfile::tempdir().unwrap();
         let ctx = ctx_for(port, cfg.path());
         let shutdown = ShutdownToken::new();
@@ -1070,12 +1071,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connected_is_printed_until_a_join_succeeds() {
+    async fn connected_is_printed_until_a_join_succeeds_and_the_first_join_resets_the_wait() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             let (refused, _) = listener.accept().await.unwrap();
             drop(refused);
+            join_then_drop(&listener, 1).await;
             fake_channel(listener, Vec::new()).await;
         });
         let cfg = tempfile::tempdir().unwrap();
@@ -1084,7 +1086,7 @@ mod tests {
         let mut writer = StopOn {
             buf: Vec::new(),
             shutdown: shutdown.clone(),
-            needle: "\"connected\"",
+            needle: "\"resumed\"",
             stop_after: 1,
             times: Vec::new(),
         };
@@ -1109,6 +1111,12 @@ mod tests {
         let sentinels: Vec<Value> = lines(&writer.buf);
         assert_eq!(sentinels[0], json!({ "sentinel": "reconnecting" }));
         assert_eq!(sentinels[1], json!({ "sentinel": "connected" }));
+        assert_eq!(sentinels[2], json!({ "sentinel": "reconnecting" }));
+        assert_eq!(sentinels[3], json!({ "sentinel": "resumed" }));
+        let reconnecting = sentinel_times(&writer.times, "reconnecting");
+        let resumed = sentinel_times(&writer.times, "resumed");
+        let gap = resumed[0] - reconnecting[1];
+        assert!(gap < Duration::from_millis(1800), "{gap:?}");
     }
 
     struct UnparseableWriteFails;
@@ -1266,6 +1274,31 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0]["ok"], false);
         assert_eq!(lines[0]["error"]["code"], "missing_api_key");
+    }
+
+    #[tokio::test]
+    async fn error_envelope_carries_security_warnings() {
+        let cfg = tempfile::tempdir().unwrap();
+        let ctx = Ctx {
+            api_key: None,
+            allow_custom_endpoints: true,
+            config_path: cfg.path().join("config.json"),
+            ..Default::default()
+        };
+        let mut out: Vec<u8> = Vec::new();
+
+        let code = run_with(&ctx, args(true), &mut out, || {
+            panic!("live I/O must not start before validation")
+        })
+        .await;
+
+        assert_eq!(code, ExitCode::from(2));
+        let lines = lines(&out);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            lines[0]["security_warnings"][0]["code"],
+            "custom_endpoints_allowed"
+        );
     }
 
     fn assert_send<T: Send>(_: T) {}
