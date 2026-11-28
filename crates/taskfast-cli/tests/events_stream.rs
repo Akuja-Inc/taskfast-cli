@@ -375,9 +375,14 @@ async fn verbose_logs_never_contain_the_api_key_over_http() {
 #[tokio::test]
 async fn transport_errors_do_not_echo_the_request_url() {
     let _serial = BINARY_TESTS.lock().await;
-    let socket = tokio::net::TcpSocket::new_v4().unwrap();
-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let port = socket.local_addr().unwrap().port();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let acceptor = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            drop(stream);
+        }
+    });
     let all = run_logged(&[
         "--env",
         "local",
@@ -391,5 +396,5 @@ async fn transport_errors_do_not_echo_the_request_url() {
     let envelope: Value = serde_json::from_str(all.lines().next().unwrap()).unwrap();
     assert_eq!(envelope["error"]["code"], "network", "{all}");
     assert!(!all.contains("dummy-route-token"), "{all}");
-    drop(socket);
+    acceptor.abort();
 }
