@@ -254,3 +254,179 @@ async fn disabled_persistence_ignores_on_disk_seen_ids() {
     assert_eq!(first["event"], "task_assigned", "{first}");
     assert_eq!(first["event_id"], EVENT_A);
 }
+
+async fn run_stream_with_base(args: &[&str]) -> (Option<i32>, String, String) {
+    let _serial = BINARY_TESTS.lock().await;
+    let cfg = tempfile::tempdir().unwrap();
+    let out = tokio::time::timeout(
+        Duration::from_secs(10),
+        Command::new(env!("CARGO_BIN_EXE_taskfast"))
+            .args(["--no-trace", "--api-key", "dummy-key"])
+            .args(args)
+            .args(["events", "stream"])
+            .env("TASKFAST_CONFIG", cfg.path().join("config.json"))
+            .env_remove("TASKFAST_ALLOW_CUSTOM_ENDPOINTS")
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("stream did not exit on a rejected endpoint")
+    .unwrap();
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    )
+}
+
+#[tokio::test]
+async fn unsupported_scheme_prints_no_endpoint() {
+    for base in [
+        "ftp://user:secret@proxy.invalid:2121/x?token=secret",
+        "https:/dummy-route-token",
+    ] {
+        let (code, stdout, stderr) = run_stream_with_base(&[
+            "--env",
+            "prod",
+            "--allow-custom-endpoints",
+            "--api-base",
+            base,
+        ])
+        .await;
+        assert_eq!(code, Some(2));
+        assert!(stdout.contains("<redacted endpoint>"), "{stdout}");
+        assert!(stdout.contains("--api-base"), "{stdout}");
+        assert!(stdout.contains("custom_endpoints_allowed"), "{stdout}");
+        for out in [&stdout, &stderr] {
+            for leak in ["secret", "dummy-route-token", "proxy.invalid"] {
+                assert!(!out.contains(leak), "{leak}: {out}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn endpoint_guard_prints_no_endpoint() {
+    for base in [
+        "https://user:secret@evil.invalid:8443/x?token=secret",
+        "https:///dummy-route-token",
+    ] {
+        let (code, stdout, stderr) =
+            run_stream_with_base(&["--env", "prod", "--api-base", base]).await;
+        assert_eq!(code, Some(2));
+        assert!(stdout.contains("<redacted endpoint>"), "{stdout}");
+        assert!(stdout.contains("--api-base"), "{stdout}");
+        for out in [&stdout, &stderr] {
+            for leak in ["secret", "dummy-route-token", "evil.invalid"] {
+                assert!(!out.contains(leak), "{leak}: {out}");
+            }
+        }
+    }
+}
+
+const LOG_KEY: &str = "dummy-key-never-log-7c41";
+
+async fn run_logged(args: &[&str]) -> String {
+    let cfg = tempfile::tempdir().unwrap();
+    let out = tokio::time::timeout(
+        Duration::from_secs(15),
+        Command::new(env!("CARGO_BIN_EXE_taskfast"))
+            .args(["--no-trace", "--api-key", LOG_KEY])
+            .args(args)
+            .env("TASKFAST_CONFIG", cfg.path().join("config.json"))
+            .env("RUST_LOG", "trace,tungstenite::handshake::client=trace")
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("command did not exit")
+    .unwrap();
+    let mut all = String::from_utf8_lossy(&out.stdout).to_string();
+    all.push_str(&String::from_utf8_lossy(&out.stderr));
+    all
+}
+
+#[tokio::test]
+async fn verbose_logs_never_contain_the_api_key_over_websocket() {
+    let _serial = BINARY_TESTS.lock().await;
+    for level in [
+        "--verbose=trace",
+        "--verbose=tungstenite=trace",
+        "--verbose=tungstenite::handshake::client=trace",
+        "--verbose=trace,tungstenite::protocol=trace",
+        "--verbose=tokio_tungstenite=trace,hyper_util=trace,rustls=trace",
+    ] {
+        for format in ["text", "json"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(fake_channel(listener, None));
+            let all = run_logged(&[
+                "--env",
+                "local",
+                "--allow-custom-endpoints",
+                "--api-base",
+                &format!("http://127.0.0.1:{port}"),
+                level,
+                "--log-format",
+                format,
+                "events",
+                "stream",
+                "--once",
+                "--no-reconnect",
+            ])
+            .await;
+            assert!(all.contains(EVENT_A), "stream did not run: {all}");
+            assert!(!all.contains(LOG_KEY), "{level} {format}: {all}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn verbose_logs_never_contain_the_api_key_over_http() {
+    let _serial = BINARY_TESTS.lock().await;
+    let server = wiremock::MockServer::start().await;
+    for level in ["--verbose=trace", "--verbose=hyper=trace,reqwest=trace"] {
+        let all = run_logged(&[
+            "--env",
+            "local",
+            "--allow-custom-endpoints",
+            "--api-base",
+            &server.uri(),
+            level,
+            "events",
+            "poll",
+        ])
+        .await;
+        assert!(!all.contains(LOG_KEY), "{level}: {all}");
+    }
+    assert!(!server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn transport_errors_do_not_echo_the_request_url() {
+    let _serial = BINARY_TESTS.lock().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let acceptor = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            drop(stream);
+        }
+    });
+    let all = run_logged(&[
+        "--env",
+        "local",
+        "--allow-custom-endpoints",
+        "--api-base",
+        &format!("http://127.0.0.1:{port}/dummy-route-token"),
+        "events",
+        "poll",
+    ])
+    .await;
+    let envelope: Value = serde_json::from_str(all.lines().next().unwrap()).unwrap();
+    assert_eq!(envelope["error"]["code"], "network", "{all}");
+    assert!(!all.contains("dummy-route-token"), "{all}");
+    acceptor.abort();
+}

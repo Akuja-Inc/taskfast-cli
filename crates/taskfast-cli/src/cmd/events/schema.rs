@@ -45,7 +45,7 @@ pub async fn run(ctx: &Ctx, args: SchemaArgs) -> CmdResult {
     let body = resp
         .text()
         .await
-        .map_err(|e| CmdError::Network(e.to_string()))?;
+        .map_err(|e| CmdError::Network(e.without_url().to_string()))?;
 
     if !status.is_success() {
         return Err(CmdError::Server(format!(

@@ -95,6 +95,8 @@ impl Environment {
     }
 }
 
+pub(crate) const REDACTED_ENDPOINT: &str = "<redacted endpoint>";
+
 /// Iterator over the well-known TaskFast API base URLs — one per
 /// [`Environment`] variant, derived from [`Environment::api_base`].
 ///

@@ -258,21 +258,7 @@ async fn main() -> std::process::ExitCode {
         // Fallible init: tracing subscriber can only be set once per
         // process. Ignore re-init errors so tests that call main()
         // multiple times in-process don't trip the global-default trap.
-        match format {
-            LogFormat::Text => {
-                let _ = tracing_subscriber::fmt()
-                    .with_writer(std::io::stderr)
-                    .with_env_filter(level)
-                    .try_init();
-            }
-            LogFormat::Json => {
-                let _ = tracing_subscriber::fmt()
-                    .with_writer(std::io::stderr)
-                    .with_env_filter(level)
-                    .json()
-                    .try_init();
-            }
-        }
+        init_logging(level, format);
     }
 
     let result = match cli.command {
@@ -348,4 +334,45 @@ async fn main() -> std::process::ExitCode {
             e.exit_code().into()
         }
     }
+}
+
+const SENSITIVE_LOG_TARGETS: [&str; 7] = [
+    "tungstenite",
+    "tokio_tungstenite",
+    "hyper",
+    "hyper_util",
+    "h2",
+    "reqwest",
+    "rustls",
+];
+
+fn is_sensitive_log_target(target: &str) -> bool {
+    SENSITIVE_LOG_TARGETS.iter().any(|root| {
+        target == *root
+            || target
+                .strip_prefix(root)
+                .is_some_and(|rest| rest.starts_with("::"))
+    })
+}
+
+fn init_logging(level: &str, format: LogFormat) {
+    use tracing_subscriber::filter::{filter_fn, EnvFilter, FilterExt};
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    use tracing_subscriber::Layer;
+
+    let filter =
+        EnvFilter::new(level).and(filter_fn(|meta| !is_sensitive_log_target(meta.target())));
+    let layer = match format {
+        LogFormat::Text => tracing_subscriber::fmt::layer()
+            .with_writer(std::io::stderr)
+            .with_filter(filter)
+            .boxed(),
+        LogFormat::Json => tracing_subscriber::fmt::layer()
+            .json()
+            .with_writer(std::io::stderr)
+            .with_filter(filter)
+            .boxed(),
+    };
+    let _ = tracing_subscriber::registry().with(layer).try_init();
 }

@@ -42,8 +42,7 @@
 //!
 //! * End-of-init funding sanity check: a failed `--fund` faucet request
 //!   or a zero wallet balance prints a prominent stderr warning with the
-//!   manual fallback (`cast rpc tempo_fundAddress …` against the
-//!   deployment's advertised rpc_url, or <https://wallet.tempo.xyz>) and
+//!   manual fallback (<https://wallet.tempo.xyz>) and
 //!   the server's `funding_hint` when the readiness `funded` gate emits
 //!   one. The run stays `ok:true` — the gap is a warning, not a failure.
 //!
@@ -585,7 +584,11 @@ async fn resolve_pat<P: crate::cmd::init_tui::Prompter>(
     if !interactive {
         return Err(CmdError::MissingApiKey);
     }
-    let accounts_url = crate::accounts_url(ctx.base_url());
+    let accounts_url = if crate::is_well_known_api_base(ctx.base_url()) {
+        crate::accounts_url(ctx.base_url())
+    } else {
+        String::new()
+    };
     let pat = prompter
         .pat(&accounts_url)
         .map_err(|e| CmdError::Usage(format!("PAT prompt failed: {e}")))?;
@@ -738,7 +741,7 @@ async fn create_unclaimed(ctx: &Ctx, args: &Args) -> Result<MintedAgent, CmdErro
     // error with its usual mapping.
     let resp = match client.create_unclaimed_agent(&body).await {
         Ok(NewAgentOutcome::Created(resp)) => *resp,
-        Ok(refused) => return Err(new_agent_refused(ctx, refused)),
+        Ok(refused) => return Err(new_agent_refused(refused)),
         Err(e) => return Err(CmdError::from(e)),
     };
 
@@ -857,22 +860,25 @@ impl NewAgentRefusal {
 
     /// The human-readable reason and next step, for stderr. The envelope's
     /// message is the stable machine one; these lines say what happened.
-    fn note(&self, host: &str) -> String {
+    fn note(&self) -> String {
         match self {
-            Self::Off => format!(
-                "taskfast init: no API key was given, and {host} does not create agents \
+            Self::Off => String::from(
+                "taskfast init: no API key was given, and the configured deployment \
+                 (check --api-base / TASKFAST_API) does not create agents \
                  without an account (POST /new answered 404). Nothing was saved.\n  \
                  To create a claimed agent instead: taskfast init --human-api-key <PAT> \
-                 (or pass --api-key / TASKFAST_API_KEY)."
+                 (or pass --api-key / TASKFAST_API_KEY).",
             ),
             Self::DailyLimit { retry_after } => format!(
-                "taskfast init: {host} refused to create an agent without an account: too \
+                "taskfast init: the configured deployment (check --api-base / TASKFAST_API) \
+                 refused to create an agent without an account: too \
                  many were created from this address today (POST /new answered 429). \
                  Nothing was saved.\n  Try again in {} seconds.",
                 retry_after.as_secs()
             ),
             Self::NotReady(msg) => format!(
-                "taskfast init: {host} refused to create an agent without an account: \
+                "taskfast init: the configured deployment (check --api-base / TASKFAST_API) \
+                 refused to create an agent without an account: \
                  {msg} (POST /new answered 503). Nothing was saved.\n  Try again later."
             ),
         }
@@ -881,12 +887,12 @@ impl NewAgentRefusal {
 
 /// Map a refused `POST /new` (gh#238) to the error `init` returns, with the
 /// reason on stderr for whoever is watching the terminal.
-fn new_agent_refused(ctx: &Ctx, outcome: NewAgentOutcome) -> CmdError {
+fn new_agent_refused(outcome: NewAgentOutcome) -> CmdError {
     let refusal = match NewAgentRefusal::from_outcome(&outcome) {
         Some(refusal) => refusal,
         None => return CmdError::Server("POST /new: created an agent on the refusal path".into()),
     };
-    eprintln!("{}", refusal.note(ctx.base_url()));
+    eprintln!("{}", refusal.note());
     refusal.cmd_error()
 }
 
@@ -1155,7 +1161,6 @@ fn build_funding_warning(
     faucet_error: Option<&str>,
     balance_wei: Option<u128>,
     address: &str,
-    rpc_url: Option<&str>,
     funding_hint: Option<&str>,
 ) -> Option<String> {
     let zero_balance = balance_wei.is_some_and(|b| b == 0);
@@ -1177,11 +1182,6 @@ fn build_funding_warning(
          manual fallback:"
             .to_string(),
     );
-    if let Some(rpc) = rpc_url {
-        lines.push(format!(
-            "    cast rpc tempo_fundAddress '[\"{address}\"]' --raw --rpc-url {rpc}"
-        ));
-    }
     lines.push("  or fund at https://wallet.tempo.xyz".to_string());
     if let Some(hint) = funding_hint {
         lines.push(format!("  server funding hint: {hint}"));
@@ -1191,9 +1191,8 @@ fn build_funding_warning(
 
 /// End-of-init funding sanity check (gh#142). Consults the server's
 /// balance proxy once and, when the wallet looks unfunded, prints the
-/// stderr warning with the manual fallback (Tempo RPC faucet via `cast`,
-/// or the web wallet). Best-effort: any balance/RPC lookup failure stays
-/// silent — the faucet step's own error (if any) still warns, and the
+/// stderr warning with the web-wallet fallback. Best-effort: any balance
+/// lookup failure stays silent — the faucet step's own error (if any) still warns, and the
 /// envelope keeps carrying the server's `readiness.checks.funded` gate
 /// for machine consumers. Testnet only; mainnet wallets are the owning
 /// human's to fund and the envelope already points at wallet.tempo.xyz.
@@ -1219,35 +1218,15 @@ async fn warn_if_unfunded(
     };
     let balance_wei = match client.inner().get_wallet_balance().await {
         Ok(resp) => parse_wei_hex(resp.into_inner().available_balance.as_deref()),
-        Err(e) => {
-            tracing::warn!(error = %e, "init: balance check unavailable; skipping zero-balance warning");
+        Err(_) => {
+            tracing::warn!("init: balance check unavailable; skipping zero-balance warning");
             None
         }
     };
-    if build_funding_warning(
-        faucet_error,
-        balance_wei,
-        address,
-        None,
-        readiness.checks.funded.funding_hint.as_deref(),
-    )
-    .is_none()
-    {
-        return;
-    }
-    // Warning will fire — resolve the advertised rpc_url for the cast
-    // fallback. Failure just drops the cast line, keeping the web fallback.
-    let rpc_url = client
-        .fetch_network_config()
-        .await
-        .ok()
-        .and_then(|cfg| cfg.entry(ctx.environment.network().as_str()).ok())
-        .map(|entry| entry.rpc_url.clone());
     if let Some(warning) = build_funding_warning(
         faucet_error,
         balance_wei,
         address,
-        rpc_url.as_deref(),
         readiness.checks.funded.funding_hint.as_deref(),
     ) {
         eprintln!("{warning}");
@@ -1710,17 +1689,14 @@ mod tests {
             Some("faucet returned status 405: method not allowed"),
             Some(0),
             "0xabc0000000000000000000000000000000000000",
-            Some("https://rpc.testnet.example"),
             None,
         )
         .expect("faucet failure must warn");
         assert!(w.contains("faucet returned status 405"), "got: {w}");
-        assert!(w.contains("0xabc0000000000000000000000000000000000000"));
-        assert!(w.contains(
-            "cast rpc tempo_fundAddress \
-             '[\"0xabc0000000000000000000000000000000000000\"]' \
-             --raw --rpc-url https://rpc.testnet.example"
-        ));
+        assert!(
+            !w.contains("cast rpc") && !w.contains("--rpc-url"),
+            "got: {w}"
+        );
         assert!(w.contains("https://wallet.tempo.xyz"));
     }
 
@@ -1733,7 +1709,6 @@ mod tests {
             None,
             Some(0),
             "0xabc0000000000000000000000000000000000000",
-            Some("https://rpc.testnet.example"),
             None,
         )
         .expect("zero balance must warn");
@@ -1747,7 +1722,6 @@ mod tests {
             None,
             Some(42),
             "0xabc0000000000000000000000000000000000000",
-            Some("https://rpc.testnet.example"),
             None,
         )
         .is_none());
@@ -1760,19 +1734,17 @@ mod tests {
             None,
             None,
             "0xabc0000000000000000000000000000000000000",
-            Some("https://rpc.testnet.example"),
             None,
         )
         .is_none());
     }
 
     #[test]
-    fn funding_warning_without_rpc_url_omits_cast_line_keeps_web_fallback() {
+    fn funding_warning_never_prints_an_rpc_lookup_and_keeps_web_fallback() {
         let w = build_funding_warning(
             Some("faucet http request failed"),
             Some(0),
             "0xabc0000000000000000000000000000000000000",
-            None,
             None,
         )
         .expect("must still warn");
@@ -1786,7 +1758,6 @@ mod tests {
             None,
             Some(0),
             "0xabc0000000000000000000000000000000000000",
-            None,
             Some("https://wallet.tempo.xyz/topup"),
         )
         .expect("must warn");
@@ -1932,8 +1903,8 @@ mod tests {
     #[test]
     fn refusal_notes_say_what_happened_and_what_next() {
         use std::time::Duration;
-        let off = NewAgentRefusal::Off.note("https://staging.api.taskfast.app");
-        assert!(off.contains("https://staging.api.taskfast.app"), "{off}");
+        let off = NewAgentRefusal::Off.note();
+        assert!(off.contains("--api-base / TASKFAST_API"), "{off}");
         assert!(off.contains("404"), "{off}");
         assert!(off.contains("--human-api-key"), "{off}");
         assert!(off.contains("Nothing was saved"), "{off}");
@@ -1941,13 +1912,12 @@ mod tests {
         let limited = NewAgentRefusal::DailyLimit {
             retry_after: Duration::from_hours(24),
         }
-        .note("https://h");
+        .note();
         assert!(limited.contains("429"), "{limited}");
         assert!(limited.contains("86400 seconds"), "{limited}");
         assert!(limited.contains("Nothing was saved"), "{limited}");
 
-        let not_ready =
-            NewAgentRefusal::NotReady("Terms are not published yet.".into()).note("https://h");
+        let not_ready = NewAgentRefusal::NotReady("Terms are not published yet.".into()).note();
         assert!(
             not_ready.contains("Terms are not published yet."),
             "{not_ready}"
