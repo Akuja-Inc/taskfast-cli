@@ -113,26 +113,6 @@ impl TaskFastClient {
         self.inner.client().clone()
     }
 
-    /// The keyed HTTP client for a JSON-RPC `rpc_url` on this deployment's own origin.
-    /// Any other origin is refused, so `X-API-Key` cannot reach another host.
-    pub fn rpc_client(&self, rpc_url: &str) -> Result<reqwest::Client> {
-        let same_origin = matches!(
-            (reqwest::Url::parse(rpc_url), reqwest::Url::parse(self.inner.baseurl())),
-            (Ok(rpc), Ok(base)) if rpc.origin() == base.origin()
-        );
-        if same_origin {
-            Ok(self.http_client())
-        } else {
-            Err(Error::Validation {
-                code: "rpc_url_off_origin".to_string(),
-                message: format!(
-                    "rpc url is not on the API origin {}; refusing to attach the API key",
-                    self.inner.baseurl()
-                ),
-            })
-        }
-    }
-
     /// Direct access to the generated typed client, for callers that need the raw
     /// response. Prefer [`Self::call`] for endpoint methods.
     pub fn inner(&self) -> &api::Client {

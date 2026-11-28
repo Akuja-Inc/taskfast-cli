@@ -170,11 +170,11 @@ pub(crate) fn rpc_http_client(
     ctx: &Ctx,
     client: &TaskFastClient,
     rpc_url: &str,
-) -> Result<reqwest::Client, CmdError> {
+) -> reqwest::Client {
     if is_proxy_rpc_url(rpc_url, ctx.base_url()) {
-        Ok(client.rpc_client(rpc_url)?)
+        client.http_client()
     } else {
-        Ok(reqwest::Client::new())
+        reqwest::Client::new()
     }
 }
 
@@ -474,7 +474,7 @@ impl ChainConnection {
                 ));
             }
         };
-        let backend = TempoRpcBackend::for_url(ctx, client, &rpc_url)?;
+        let backend = TempoRpcBackend::for_url(ctx, client, &rpc_url);
         Ok(Self {
             backend,
             rpc_url,
@@ -928,15 +928,15 @@ pub(crate) enum TempoRpcBackend {
 impl TempoRpcBackend {
     /// A registered in-memory node (test support), else a live client with
     /// the client the URL's origin calls for.
-    fn for_url(ctx: &Ctx, client: &TaskFastClient, rpc_url: &str) -> Result<Self, CmdError> {
+    fn for_url(ctx: &Ctx, client: &TaskFastClient, rpc_url: &str) -> Self {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(mock) = registered_mock(rpc_url) {
-            return Ok(Self::Mock(mock));
+            return Self::Mock(mock);
         }
-        Ok(Self::Client(TempoRpcClient::new(
-            rpc_http_client(ctx, client, rpc_url)?,
+        Self::Client(TempoRpcClient::new(
+            rpc_http_client(ctx, client, rpc_url),
             rpc_url,
-        )))
+        ))
     }
 
     /// [`Self::for_url`] for an explicit `--rpc-url` with no deployment
@@ -948,7 +948,7 @@ impl TempoRpcBackend {
             return Ok(Self::Mock(mock));
         }
         let http = if is_proxy_rpc_url(url, ctx.base_url()) {
-            ctx.client()?.rpc_client(url)?
+            ctx.client()?.http_client()
         } else {
             reqwest::Client::new()
         };

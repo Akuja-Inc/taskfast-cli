@@ -17,11 +17,6 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 - Internal: `task`, `escrow`, `escalate`, `bond`, `post` and `settle` call the API
   through `TaskFastClient::call`. Output, errors and exit codes are unchanged.
-- Added `TaskFastClient::rpc_client(rpc_url)`: the JSON-RPC proxy gets the API-key
-  client only when the RPC URL is on the API's own origin, and `TempoSession` uses it.
-  An off-origin URL that reached it would now fail with `rpc_url_off_origin` instead
-  of receiving the key; the existing same-origin check already routes such URLs to a
-  keyless client, so no command's behavior changes.
 - Internal: the `agent`, `backer`, `bid`, `discover`, `dispute`, `message`, `payment`,
   `platform`, `review`, `wallet` and `artifact` commands call the API through
   `TaskFastClient::call`. Output, errors and exit codes are unchanged.
