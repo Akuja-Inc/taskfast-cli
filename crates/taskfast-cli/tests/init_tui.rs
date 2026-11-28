@@ -30,6 +30,7 @@ const MINTED_KEY: &str = "am_live_minted_tui_abcdef";
 /// prompt to fire and panics with a clear message when it does.
 struct MockPrompter {
     pat: Mutex<Option<String>>,
+    pat_urls: Mutex<Vec<Option<String>>>,
     wallet_mode: Mutex<Option<WalletMode>>,
     wallet_address: Mutex<Option<String>>,
     wallet_password: Mutex<Option<String>>,
@@ -39,6 +40,7 @@ impl MockPrompter {
     fn new() -> Self {
         Self {
             pat: Mutex::new(None),
+            pat_urls: Mutex::new(Vec::new()),
             wallet_mode: Mutex::new(None),
             wallet_address: Mutex::new(None),
             wallet_password: Mutex::new(None),
@@ -74,7 +76,11 @@ impl MockPrompter {
 }
 
 impl Prompter for MockPrompter {
-    fn pat(&self, _accounts_url: &str) -> io::Result<String> {
+    fn pat(&self, accounts_url: Option<&str>) -> io::Result<String> {
+        self.pat_urls
+            .lock()
+            .unwrap()
+            .push(accounts_url.map(String::from));
         Self::take(&self.pat, "PAT")
     }
 
@@ -375,6 +381,10 @@ async fn non_interactive_no_key_falls_through_to_post_new() {
         "expected MissingApiKey, got {err:?}"
     );
     assert!(!cfg_path.exists(), "nothing may be saved on a refusal");
+    assert!(
+        prompter.pat_urls.lock().unwrap().is_empty(),
+        "no PAT prompt and no link on the non-interactive path"
+    );
 }
 
 #[tokio::test]
@@ -447,4 +457,56 @@ async fn interactive_skipped_when_api_key_already_in_ctx() {
     // would normally prompt; but the guard only prompts on FRESH key
     // resolution, not when ctx supplied one. Confirm status.
     assert_eq!(v["data"]["wallet"]["status"], "already_configured");
+}
+
+#[tokio::test]
+async fn interactive_custom_api_base_prints_no_pat_link() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = config_path_in(tmp.path());
+    let ctx = Ctx {
+        api_key: None,
+        environment: Environment::Local,
+        api_base: Some("http://user:secret@127.0.0.1:1/dummy-route-token".into()),
+        config_path: cfg_path,
+        allow_custom_endpoints: true,
+        quiet: true,
+        ..Default::default()
+    };
+    let prompter = MockPrompter::new();
+
+    let err = run_with_prompter(&ctx, base_args(), &prompter, true)
+        .await
+        .expect_err("the scripted prompter has no PAT queued");
+
+    assert_eq!(*prompter.pat_urls.lock().unwrap(), vec![None]);
+    let msg = format!("{err:?}");
+    assert!(
+        !msg.contains("secret") && !msg.contains("dummy-route-token"),
+        "{msg}"
+    );
+}
+
+#[tokio::test]
+async fn interactive_fixed_environment_keeps_its_pat_link() {
+    let tmp = TempDir::new().unwrap();
+    let ctx = Ctx {
+        api_key: None,
+        environment: Environment::Prod,
+        api_base: None,
+        config_path: config_path_in(tmp.path()),
+        quiet: true,
+        ..Default::default()
+    };
+    let prompter = MockPrompter::new();
+
+    run_with_prompter(&ctx, base_args(), &prompter, true)
+        .await
+        .expect_err("the scripted prompter has no PAT queued");
+
+    assert_eq!(
+        *prompter.pat_urls.lock().unwrap(),
+        vec![Some(
+            "https://taskfast.app/accounts#personal-api-key".to_string()
+        )]
+    );
 }

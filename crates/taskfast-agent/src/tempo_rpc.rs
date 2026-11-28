@@ -40,7 +40,7 @@ const GAS_ESTIMATE_BUFFER_DEN: u64 = 10;
 #[derive(Debug, ThisError)]
 pub enum RpcError {
     #[error("rpc transport: {0}")]
-    Transport(reqwest::Error),
+    Transport(#[source] reqwest::Error),
     #[error("rpc returned non-2xx {status}: {body}")]
     Http { status: u16, body: String },
     #[error("rpc error {code}: {message}")]
@@ -577,6 +577,7 @@ mod tests {
         let err = client.chain_id().await.expect_err("nothing is listening");
 
         assert!(matches!(err, RpcError::Transport(_)), "{err:?}");
+        assert!(std::error::Error::source(&err).is_some());
         assert!(!err.to_string().contains("dummy-route-token"), "{err}");
         assert!(!format!("{err:?}").contains("dummy-route-token"), "{err:?}");
     }

@@ -19,7 +19,7 @@ pub const TEMPO_TESTNET_FAUCET_URL: &str = "https://docs.tempo.xyz/api/faucet";
 #[derive(Debug, thiserror::Error)]
 pub enum FaucetError {
     #[error("faucet http request failed: {0}")]
-    Http(reqwest::Error),
+    Http(#[source] reqwest::Error),
     #[error("faucet returned status {status}: {body}")]
     Status { status: u16, body: String },
     #[error("faucet response missing data array")]
@@ -88,4 +88,21 @@ pub async fn request_testnet_funds(
             tx_hash: e.hash,
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_error_keeps_its_source() {
+        let e = reqwest::Client::new()
+            .get("not a url")
+            .build()
+            .expect_err("invalid url");
+
+        let err = FaucetError::from(e);
+
+        assert!(std::error::Error::source(&err).is_some());
+    }
 }

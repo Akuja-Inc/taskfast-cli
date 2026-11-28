@@ -231,7 +231,8 @@ async fn run_once(
     mut ack_lines: Option<&mut UnboundedReceiver<String>>,
     intake: &mut super::intake::EventIntake,
 ) -> ConnectOutcome {
-    let (ws, resp) = match tokio_tungstenite::connect_async(request.clone()).await {
+    let (ws, resp) = match tokio_tungstenite::connect_async(fresh_handshake_request(request)).await
+    {
         Ok(v) => v,
         Err(e) => {
             if is_auth_error(&e) {
@@ -459,25 +460,49 @@ fn phx_frame_null_join(msg_ref: &str, topic: &str, event: &str, payload: Value) 
         .expect("phoenix frame must serialize")
 }
 
-fn build_request(
-    ws_url: &str,
-    api_key: &str,
-) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, CmdError> {
-    let uri: Uri =
-        ws_url
-            .parse()
-            .map_err(|e: tokio_tungstenite::tungstenite::http::uri::InvalidUri| {
-                CmdError::Usage(format!(
-                    "invalid ws url {} (check --api-base / TASKFAST_API): {e}",
-                    crate::REDACTED_ENDPOINT
-                ))
-            })?;
-    let builder = ClientRequestBuilder::new(uri)
+fn build_request(ws_url: &str, api_key: &str) -> Result<WsRequest, CmdError> {
+    let invalid = || {
+        CmdError::Usage(format!(
+            "invalid ws url {} (check --api-base / TASKFAST_API)",
+            crate::REDACTED_ENDPOINT
+        ))
+    };
+    let uri: Uri = ws_url.parse().map_err(|_| invalid())?;
+    let valid_port = uri
+        .authority()
+        .is_some_and(|a| authority_port_is_valid(a.as_str()));
+    if !valid_port {
+        return Err(invalid());
+    }
+    ClientRequestBuilder::new(uri)
         .with_sub_protocol("taskfast.v1")
-        .with_sub_protocol(format!("bearer.{api_key}"));
-    builder
+        .with_sub_protocol(format!("bearer.{api_key}"))
         .into_client_request()
         .map_err(|e| CmdError::Usage(format!("ws request build failed: {e}")))
+}
+
+fn authority_port_is_valid(authority: &str) -> bool {
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let port = match host_port.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((_, "")) => return true,
+            Some((_, tail)) => tail.strip_prefix(':'),
+            None => return false,
+        },
+        None => host_port.rsplit_once(':').map(|(_, port)| port),
+    };
+    match port {
+        None => true,
+        Some(port) => port.parse::<u16>().is_ok_and(|p| p != 0),
+    }
+}
+
+fn fresh_handshake_request(request: &WsRequest) -> WsRequest {
+    let mut fresh = request.clone();
+    if let Ok(key) = tokio_tungstenite::tungstenite::handshake::client::generate_key().parse() {
+        fresh.headers_mut().insert("Sec-WebSocket-Key", key);
+    }
+    fresh
 }
 
 fn has_taskfast_subprotocol(
@@ -742,11 +767,19 @@ mod tests {
     }
 
     #[allow(clippy::result_large_err)]
-    async fn join_then_drop(listener: TcpListener, connections: usize) {
+    async fn join_then_drop(listener: TcpListener, connections: usize) -> Vec<String> {
+        let mut keys = Vec::new();
         for _ in 0..connections {
             let (tcp, _) = listener.accept().await.unwrap();
+            let mut key = String::new();
             let mut ws =
-                tokio_tungstenite::accept_hdr_async(tcp, |_: &Request, mut resp: Response| {
+                tokio_tungstenite::accept_hdr_async(tcp, |req: &Request, mut resp: Response| {
+                    key = req
+                        .headers()
+                        .get("sec-websocket-key")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
                     resp.headers_mut().insert(
                         "sec-websocket-protocol",
                         HeaderValue::from_static("taskfast.v1"),
@@ -755,6 +788,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
+            keys.push(key);
             while let Some(Ok(msg)) = ws.next().await {
                 let Message::Text(raw) = msg else { continue };
                 let frame: Value = serde_json::from_str(&raw).unwrap();
@@ -766,6 +800,7 @@ mod tests {
                 }
             }
         }
+        keys
     }
 
     fn ctx_for(port: u16, cfg: &std::path::Path) -> Ctx {
@@ -1033,7 +1068,7 @@ mod tests {
     async fn reconnect_wait_resets_after_every_successful_join() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        tokio::spawn(join_then_drop(listener, 4));
+        let server = tokio::spawn(join_then_drop(listener, 4));
         let cfg = tempfile::tempdir().unwrap();
         let ctx = ctx_for(port, cfg.path());
         let shutdown = ShutdownToken::new();
@@ -1066,6 +1101,13 @@ mod tests {
         let resumed = sentinel_times(&writer.times, "resumed");
         assert!(reconnecting.len() >= 3);
         assert_eq!(resumed.len(), 3);
+        let keys = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server did not see every handshake")
+            .unwrap();
+        let distinct: std::collections::HashSet<_> = keys.iter().collect();
+        assert_eq!(keys.len(), 4);
+        assert_eq!(distinct.len(), keys.len(), "{keys:?}");
         let gap = resumed[2] - reconnecting[2];
         assert!(gap < Duration::from_secs(3), "{gap:?}");
     }
@@ -1360,26 +1402,53 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_websocket_authority_is_a_preflight_usage_error() {
-        let cfg = tempfile::tempdir().unwrap();
-        let ctx = Ctx {
-            api_key: Some("dummy-key".into()),
-            allow_custom_endpoints: true,
-            api_base: Some("http://bad host/dummy-route-token".into()),
-            config_path: cfg.path().join("config.json"),
-            ..Default::default()
-        };
-        let mut out: Vec<u8> = Vec::new();
+        for base in [
+            "http://bad host/dummy-route-token",
+            "http://localhost:99999/dummy-route-token",
+            "http://localhost:0/dummy-route-token",
+            "http://localhost:abc/dummy-route-token",
+            "http://localhost:/dummy-route-token",
+            "ws://[::1]:70000/dummy-route-token",
+        ] {
+            let cfg = tempfile::tempdir().unwrap();
+            let ctx = Ctx {
+                api_key: Some("dummy-key".into()),
+                allow_custom_endpoints: true,
+                api_base: Some(base.into()),
+                config_path: cfg.path().join("config.json"),
+                ..Default::default()
+            };
+            let mut out: Vec<u8> = Vec::new();
 
-        let code = run_with(&ctx, args(false), &mut out, || {
-            panic!("live I/O must not start before validation")
-        })
-        .await;
+            let code = run_with(&ctx, args(false), &mut out, || {
+                panic!("live I/O must not start before validation")
+            })
+            .await;
 
-        assert_eq!(code, ExitCode::from(2));
-        let raw = String::from_utf8(out).unwrap();
-        assert!(!raw.contains("dummy-route-token"), "{raw}");
-        assert!(raw.contains("<redacted endpoint>"), "{raw}");
-        assert!(raw.contains("custom_endpoints_allowed"), "{raw}");
+            assert_eq!(code, ExitCode::from(2), "{base}");
+            let raw = String::from_utf8(out).unwrap();
+            assert!(!raw.contains("dummy-route-token"), "{raw}");
+            assert!(raw.contains("<redacted endpoint>"), "{raw}");
+            assert!(raw.contains("custom_endpoints_allowed"), "{raw}");
+        }
+    }
+
+    #[test]
+    fn explicit_ports_are_validated_and_ipv6_hosts_are_kept() {
+        assert!(authority_port_is_valid("localhost"));
+        assert!(authority_port_is_valid("localhost:4000"));
+        assert!(authority_port_is_valid("user@localhost:65535"));
+        assert!(authority_port_is_valid("[::1]"));
+        assert!(authority_port_is_valid("[::1]:4000"));
+        for bad in [
+            "localhost:0",
+            "localhost:99999",
+            "localhost:abc",
+            "localhost:",
+            "[::1]:x",
+        ] {
+            assert!(!authority_port_is_valid(bad), "{bad}");
+        }
     }
 
     fn assert_send<T: Send>(_: T) {}

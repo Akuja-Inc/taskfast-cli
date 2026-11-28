@@ -584,9 +584,11 @@ async fn resolve_pat<P: crate::cmd::init_tui::Prompter>(
     if !interactive {
         return Err(CmdError::MissingApiKey);
     }
-    let accounts_url = crate::accounts_url(ctx.base_url());
+    let accounts_url = crate::is_well_known_api_base(ctx.base_url())
+        .then(|| crate::accounts_url(ctx.base_url()))
+        .flatten();
     let pat = prompter
-        .pat(&accounts_url)
+        .pat(accounts_url.as_deref())
         .map_err(|e| CmdError::Usage(format!("PAT prompt failed: {e}")))?;
     // Greet via /users/me when available. 404 (endpoint not yet deployed)
     // falls back to a neutral confirmation — we never block the flow on
@@ -1184,9 +1186,8 @@ fn build_funding_warning(
 
 /// End-of-init funding sanity check (gh#142). Consults the server's
 /// balance proxy once and, when the wallet looks unfunded, prints the
-/// stderr warning with the manual fallback (Tempo RPC faucet via `cast`,
-/// or the web wallet). Best-effort: any balance/RPC lookup failure stays
-/// silent — the faucet step's own error (if any) still warns, and the
+/// stderr warning with the web-wallet fallback. Best-effort: any balance
+/// lookup failure stays silent — the faucet step's own error (if any) still warns, and the
 /// envelope keeps carrying the server's `readiness.checks.funded` gate
 /// for machine consumers. Testnet only; mainnet wallets are the owning
 /// human's to fund and the envelope already points at wallet.tempo.xyz.

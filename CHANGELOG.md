@@ -27,9 +27,13 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   key: log events from `tungstenite`, `tokio_tungstenite`, `hyper`,
   `hyper_util`, `h2`, `reqwest` and `rustls` are always dropped, in both log
   formats and for every directive.
-- `events stream` checks the WebSocket URL and request before connecting; a
-  malformed authority is a usage error (exit 2) instead of an endless
-  reconnect loop.
+- `events stream` checks the WebSocket URL, its explicit port (1-65535) and the
+  request before connecting; a malformed authority or invalid port is a usage
+  error (exit 2) instead of an endless reconnect loop or a connection to the
+  scheme's default port. Every reconnect now sends a fresh `Sec-WebSocket-Key`.
+- Interactive `init` prints no PAT link for a custom API base (it could carry
+  credentials); it asks for the deployment's Accounts page instead. The fixed
+  environments keep their link.
   See `docs/adr/0003-never-print-endpoints.md`.
 
 ### Changed

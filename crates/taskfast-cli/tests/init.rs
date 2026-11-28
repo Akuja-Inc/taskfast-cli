@@ -1227,7 +1227,7 @@ async fn unfunded_wallet_at_init_end_surfaces_machine_signals_and_stays_ok() {
     // the run stays ok:true (a warning, not a failure) while the envelope
     // carries the server's `funded` gate + `funding_hint`, and the
     // end-of-init balance check actually consulted the balance endpoint
-    // (zero) and the advertised rpc_url for the fallback hint.
+    // (zero) and never looked up the network config.
     let server = MockServer::start().await;
     mount_profile_active(&server).await;
 
@@ -1279,16 +1279,8 @@ async fn unfunded_wallet_at_init_end_surfaces_machine_signals_and_stays_ok() {
 
     Mock::given(method("GET"))
         .and(path("/config/network"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "networks": {
-                "testnet": {
-                    "chain_id": 42431,
-                    "rpc_url": format!("{}/rpc", server.uri()),
-                    "wss_url": null,
-                    "explorer_url": null,
-                },
-            },
-        })))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
         .mount(&server)
         .await;
 

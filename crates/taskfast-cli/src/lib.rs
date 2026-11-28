@@ -121,24 +121,18 @@ pub fn is_well_known_api_base(url: &str) -> bool {
 /// `taskfast.app`) and links to `/accounts#personal-api-key`. Hosts without
 /// an `api` label (localhost, bare domains, IPs) are passed through.
 /// Scheme and port are preserved; existing path, query, and fragment are replaced.
-pub fn accounts_url(api_base: &str) -> String {
-    match url::Url::parse(api_base) {
-        Ok(mut u) => {
-            let rewritten = u.host_str().and_then(strip_api_label);
-            if let Some(h) = rewritten {
-                let _ = u.set_host(Some(&h));
-            }
-            u.set_path("/accounts");
-            u.set_query(None);
-            u.set_fragment(Some("personal-api-key"));
-            u.to_string()
-        }
-        // Fallback for a malformed base: best-effort string concat.
-        Err(_) => format!(
-            "{}/accounts#personal-api-key",
-            api_base.trim_end_matches('/')
-        ),
+pub fn accounts_url(api_base: &str) -> Option<String> {
+    let mut u = url::Url::parse(api_base).ok()?;
+    let rewritten = u.host_str().and_then(strip_api_label);
+    if let Some(h) = rewritten {
+        let _ = u.set_host(Some(&h));
     }
+    let _ = u.set_username("");
+    let _ = u.set_password(None);
+    u.set_path("/accounts");
+    u.set_query(None);
+    u.set_fragment(Some("personal-api-key"));
+    Some(u.to_string())
 }
 
 /// Drop the `api` label from a host so the URL points at the human-facing
@@ -244,48 +238,54 @@ mod tests {
     #[test]
     fn accounts_url_strips_api_prefix_prod() {
         assert_eq!(
-            accounts_url("https://api.taskfast.app"),
-            "https://taskfast.app/accounts#personal-api-key"
+            accounts_url("https://api.taskfast.app").as_deref(),
+            Some("https://taskfast.app/accounts#personal-api-key")
         );
     }
 
     #[test]
     fn accounts_url_strips_api_prefix_staging() {
         assert_eq!(
-            accounts_url("https://staging.api.taskfast.app"),
-            "https://staging.taskfast.app/accounts#personal-api-key"
+            accounts_url("https://staging.api.taskfast.app").as_deref(),
+            Some("https://staging.taskfast.app/accounts#personal-api-key")
         );
     }
 
     #[test]
     fn accounts_url_passthrough_localhost_with_port() {
         assert_eq!(
-            accounts_url("http://127.0.0.1:4000"),
-            "http://127.0.0.1:4000/accounts#personal-api-key"
+            accounts_url("http://127.0.0.1:4000").as_deref(),
+            Some("http://127.0.0.1:4000/accounts#personal-api-key")
         );
     }
 
     #[test]
     fn accounts_url_passthrough_bare_domain() {
         assert_eq!(
-            accounts_url("https://taskfast.app"),
-            "https://taskfast.app/accounts#personal-api-key"
+            accounts_url("https://taskfast.app").as_deref(),
+            Some("https://taskfast.app/accounts#personal-api-key")
         );
     }
 
     #[test]
     fn accounts_url_replaces_existing_path_query_and_fragment() {
         assert_eq!(
-            accounts_url("https://api.taskfast.app/v1?x=1#old-section"),
-            "https://taskfast.app/accounts#personal-api-key"
+            accounts_url("https://api.taskfast.app/v1?x=1#old-section").as_deref(),
+            Some("https://taskfast.app/accounts#personal-api-key")
         );
     }
 
     #[test]
-    fn accounts_url_malformed_falls_back_to_concat() {
+    fn accounts_url_rejects_a_malformed_base_without_echoing_it() {
+        assert_eq!(accounts_url("not a url secret"), None);
+        assert_eq!(accounts_url("tok_secret@host"), None);
+    }
+
+    #[test]
+    fn accounts_url_drops_userinfo() {
         assert_eq!(
-            accounts_url("not a url"),
-            "not a url/accounts#personal-api-key"
+            accounts_url("https://user:secret@api.taskfast.app").as_deref(),
+            Some("https://taskfast.app/accounts#personal-api-key")
         );
     }
 }
