@@ -15,7 +15,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Changed
 
-- `taskfast-codegen`: the normalizer now treats `trace` operations like every other verb. A `trace` operation's non-2xx responses are dropped (one is kept when nothing else is declared), so a typed error on a `trace` operation now generates as `UnexpectedResponse`. Multipart and multi-media request bodies on `trace` operations are also handled. The checked-in spec has no `trace` operations, so its generated client is unchanged.
+- `taskfast-codegen`: the normalizer now applies its multipart strip, media-type collapse and non-2xx response drop to `trace` operations as it does to other verbs. When a `trace` operation declares only non-2xx responses, it keeps its first status response. The checked-in spec has no `trace` operations, so its normalized output is unchanged.
 - Internal: `task`, `escrow`, `escalate`, `bond`, `post` and `settle` call the API
   through `TaskFastClient::call`. Output, errors and exit codes are unchanged.
 - Internal: the `agent`, `backer`, `bid`, `discover`, `dispute`, `message`, `payment`,

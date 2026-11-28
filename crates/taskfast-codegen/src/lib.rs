@@ -748,17 +748,14 @@ fn strip_non_success_responses(doc: &mut Value) -> usize {
             let keeps_success = responses
                 .keys()
                 .any(|k| k.as_str().is_some_and(is_success_or_default));
+            let skip = usize::from(*verb == "trace" && !keeps_success);
             let to_remove: Vec<Value> = responses
                 .iter()
                 .filter_map(|(k, _)| {
                     let key = k.as_str()?;
-                    if is_success_or_default(key) {
-                        None
-                    } else {
-                        Some(k.clone())
-                    }
+                    (is_status_key(key) && !is_success_or_default(key)).then(|| k.clone())
                 })
-                .skip(usize::from(!keeps_success))
+                .skip(skip)
                 .collect();
             for k in to_remove {
                 if responses.remove(&k).is_some() {
@@ -768,6 +765,13 @@ fn strip_non_success_responses(doc: &mut Value) -> usize {
         }
     }
     removed
+}
+
+fn is_status_key(code: &str) -> bool {
+    let b = code.as_bytes();
+    b.len() == 3
+        && (b'1'..=b'5').contains(&b[0])
+        && (b[1..].iter().all(u8::is_ascii_digit) || &b[1..] == b"XX")
 }
 
 fn is_success_or_default(code: &str) -> bool {
@@ -1636,11 +1640,23 @@ components:
     #[test]
     fn trace_only_error_response_keeps_one() {
         let spec = trace_spec(
-            "      operationId: traceOnly405\n      responses:\n        '405': { description: nope }",
+            "      operationId: traceOnly405\n      responses:\n        x-note: ignored\n        '405': { description: nope }",
         );
         let (out, report) = normalize_spec_with_report(&spec).unwrap();
         assert_eq!(report.error_responses_stripped, 0);
         assert!(out.contains("'405'"), "405 dropped:\n{out}");
+        assert!(out.contains("x-note"), "extension dropped:\n{out}");
+    }
+
+    #[test]
+    fn get_only_error_response_is_still_dropped() {
+        let spec = trace_spec("      operationId: x").replace(
+            "    trace:\n      operationId: x",
+            "    get:\n      operationId: getOnly404\n      responses:\n        '404': { description: missing }",
+        );
+        let (out, report) = normalize_spec_with_report(&spec).unwrap();
+        assert_eq!(report.error_responses_stripped, 1);
+        assert!(!out.contains("'404'"), "404 survived:\n{out}");
     }
 
     #[test]
