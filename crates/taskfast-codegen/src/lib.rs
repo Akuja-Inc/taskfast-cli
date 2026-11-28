@@ -106,9 +106,7 @@ use serde_yaml::{Mapping, Value};
 /// schema is a byte-for-byte structural clone of `Error`.
 pub const ERROR_ALIASES: &[&str] = &[];
 
-const HTTP_VERBS: &[&str] = &[
-    "get", "put", "post", "delete", "patch", "options", "head", "trace",
-];
+const HTTP_VERBS: &[&str] = &["get", "put", "post", "delete", "patch", "options", "head"];
 
 const NULL_VARIANT_SCHEMA_KEYS: &[&str] = &["oneOf", "anyOf"];
 
@@ -745,17 +743,16 @@ fn strip_non_success_responses(doc: &mut Value) -> usize {
                 continue;
             };
 
-            let keeps_success = responses
-                .keys()
-                .any(|k| k.as_str().is_some_and(is_success_or_default));
-            let skip = usize::from(*verb == "trace" && !keeps_success);
             let to_remove: Vec<Value> = responses
                 .iter()
                 .filter_map(|(k, _)| {
                     let key = k.as_str()?;
-                    (is_status_key(key) && !is_success_or_default(key)).then(|| k.clone())
+                    if is_success_or_default(key) {
+                        None
+                    } else {
+                        Some(k.clone())
+                    }
                 })
-                .skip(skip)
                 .collect();
             for k in to_remove {
                 if responses.remove(&k).is_some() {
@@ -765,13 +762,6 @@ fn strip_non_success_responses(doc: &mut Value) -> usize {
         }
     }
     removed
-}
-
-fn is_status_key(code: &str) -> bool {
-    let b = code.as_bytes();
-    b.len() == 3
-        && (b'1'..=b'5').contains(&b[0])
-        && (b[1..].iter().all(u8::is_ascii_digit) || &b[1..] == b"XX")
 }
 
 fn is_success_or_default(code: &str) -> bool {
@@ -1412,6 +1402,13 @@ components:
             .collect();
         assert!(response_components.difference(&request_components).count() > 0);
         assert!(request_components.difference(&response_components).count() > 0);
+        assert_eq!(
+            response_components
+                .intersection(&request_components)
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["CompletionCriterionInput"]
+        );
         assert!(inline_response_ops > 0);
         assert!(inline_request_ops > 0);
         let expected = inline_response_enums
@@ -1598,65 +1595,15 @@ components:
         );
     }
 
-    fn trace_spec(operation: &str) -> String {
-        format!(
-            "openapi: 3.0.0\ninfo: {{ title: test, version: 0.0.0 }}\npaths:\n  /probe:\n    trace:\n{operation}\ncomponents:\n  schemas:\n    Error: {{ type: object }}\n    Body: {{ type: object }}\n"
-        )
-    }
-
     #[test]
-    fn trace_multipart_only_operation_is_stripped() {
-        let spec = trace_spec(
-            "      operationId: traceUpload\n      requestBody:\n        content:\n          multipart/form-data:\n            schema: { $ref: '#/components/schemas/Body' }\n      responses:\n        '200': { description: ok }",
-        );
-        let (out, report) = normalize_spec_with_report(&spec).unwrap();
-        assert_eq!(report.stripped_operations, ["traceUpload"]);
-        assert!(!out.contains("traceUpload"), "trace op survived:\n{out}");
-    }
-
-    #[test]
-    fn trace_multi_media_request_body_collapses() {
-        let spec = trace_spec(
-            "      operationId: traceForm\n      requestBody:\n        content:\n          application/json:\n            schema: { $ref: '#/components/schemas/Body' }\n          application/x-www-form-urlencoded:\n            schema: { $ref: '#/components/schemas/Body' }\n      responses:\n        '200': { description: ok }",
-        );
-        let (out, report) = normalize_spec_with_report(&spec).unwrap();
-        assert_eq!(report.request_media_collapsed, 1);
+    fn get_error_ranges_are_stripped_case_insensitively() {
+        let spec = "openapi: 3.0.0\ninfo: { title: test, version: 0.0.0 }\npaths:\n  /probe:\n    get:\n      operationId: rangeProbe\n      responses:\n        '200': { description: ok }\n        '4xx': { description: bodyless }\n        '5xx':\n          description: json\n          content:\n            application/json:\n              schema: { type: object }\ncomponents:\n  schemas:\n    Error: { type: object }\n";
+        let (out, report) = normalize_spec_with_report(spec).unwrap();
+        assert_eq!(report.error_responses_stripped, 2);
         assert!(
-            !out.contains("x-www-form-urlencoded"),
-            "second media type survived:\n{out}"
+            !out.contains("'4xx'") && !out.contains("'5xx'"),
+            "range survived:\n{out}"
         );
-    }
-
-    #[test]
-    fn trace_error_response_is_dropped() {
-        let spec = trace_spec(
-            "      operationId: traceErr\n      responses:\n        '200': { description: ok }\n        '404': { description: missing }",
-        );
-        let (out, report) = normalize_spec_with_report(&spec).unwrap();
-        assert_eq!(report.error_responses_stripped, 1);
-        assert!(!out.contains("'404'"), "404 survived:\n{out}");
-    }
-
-    #[test]
-    fn trace_only_error_response_keeps_one() {
-        let spec = trace_spec(
-            "      operationId: traceOnly405\n      responses:\n        x-note: ignored\n        '405': { description: nope }",
-        );
-        let (out, report) = normalize_spec_with_report(&spec).unwrap();
-        assert_eq!(report.error_responses_stripped, 0);
-        assert!(out.contains("'405'"), "405 dropped:\n{out}");
-        assert!(out.contains("x-note"), "extension dropped:\n{out}");
-    }
-
-    #[test]
-    fn get_only_error_response_is_still_dropped() {
-        let spec = trace_spec("      operationId: x").replace(
-            "    trace:\n      operationId: x",
-            "    get:\n      operationId: getOnly404\n      responses:\n        '404': { description: missing }",
-        );
-        let (out, report) = normalize_spec_with_report(&spec).unwrap();
-        assert_eq!(report.error_responses_stripped, 1);
-        assert!(!out.contains("'404'"), "404 survived:\n{out}");
     }
 
     #[test]
