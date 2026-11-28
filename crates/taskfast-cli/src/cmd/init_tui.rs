@@ -35,8 +35,8 @@ pub enum WalletMode {
 /// terminal; tests inject a scripted double.
 pub trait Prompter {
     /// Prompt for a user PAT (`tf_user_*`). `accounts_url` is the page
-    /// where the human can mint/copy one, or `None` for a custom API base.
-    fn pat(&self, accounts_url: Option<&str>) -> io::Result<String>;
+    /// where the human can mint/copy one.
+    fn pat(&self, accounts_url: &str) -> io::Result<String>;
     /// Prompt for a wallet-mode choice (BYOW / generate / skip).
     fn wallet_mode(&self) -> io::Result<WalletMode>;
     /// Prompt for a `0x…`-prefixed wallet address (BYOW path).
@@ -51,12 +51,13 @@ pub trait Prompter {
 pub struct DialoguerPrompter;
 
 impl Prompter for DialoguerPrompter {
-    fn pat(&self, accounts_url: Option<&str>) -> io::Result<String> {
+    fn pat(&self, accounts_url: &str) -> io::Result<String> {
         // Printed to stderr so the envelope on stdout stays machine-parseable
         // in pipelines that happen to be TTY-attached.
-        match accounts_url {
-            Some(url) => eprintln!("Get a PAT at: {url}"),
-            None => eprintln!("Open your deployment's Accounts page to get a PAT."),
+        if accounts_url.is_empty() {
+            eprintln!("Open your deployment's Accounts page to get a PAT.");
+        } else {
+            eprintln!("Get a PAT at: {accounts_url}");
         }
         read_masked("Paste your PAT")
     }

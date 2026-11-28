@@ -94,15 +94,25 @@ pub async fn request_testnet_funds(
 mod tests {
     use super::*;
 
-    #[test]
-    fn http_error_keeps_its_source() {
+    #[tokio::test]
+    async fn http_error_keeps_its_source_without_the_url() {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = held.local_addr().unwrap().port();
+        drop(held);
         let e = reqwest::Client::new()
-            .get("not a url")
-            .build()
-            .expect_err("invalid url");
+            .get(format!("http://127.0.0.1:{port}/dummy-route-token"))
+            .send()
+            .await
+            .expect_err("nothing is listening");
+        assert!(e.url().is_some(), "fixture must carry a url");
 
         let err = FaucetError::from(e);
 
-        assert!(std::error::Error::source(&err).is_some());
+        let source = std::error::Error::source(&err).expect("source kept");
+        let kept = source
+            .downcast_ref::<reqwest::Error>()
+            .expect("reqwest error");
+        assert!(kept.url().is_none());
+        assert!(!err.to_string().contains("dummy-route-token"), "{err}");
     }
 }

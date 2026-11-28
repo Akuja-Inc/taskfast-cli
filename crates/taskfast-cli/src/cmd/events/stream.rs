@@ -486,7 +486,10 @@ fn authority_port_is_valid(authority: &str) -> bool {
     let port = match host_port.strip_prefix('[') {
         Some(rest) => match rest.split_once(']') {
             Some((_, "")) => return true,
-            Some((_, tail)) => tail.strip_prefix(':'),
+            Some((_, tail)) => match tail.strip_prefix(':') {
+                Some(port) => Some(port),
+                None => return false,
+            },
             None => return false,
         },
         None => host_port.rsplit_once(':').map(|(_, port)| port),
@@ -1409,6 +1412,9 @@ mod tests {
             "http://localhost:abc/dummy-route-token",
             "http://localhost:/dummy-route-token",
             "ws://[::1]:70000/dummy-route-token",
+            "ws://[::1]x/dummy-route-token",
+            "ws://[::1]80/dummy-route-token",
+            "ws://[::1]:/dummy-route-token",
         ] {
             let cfg = tempfile::tempdir().unwrap();
             let ctx = Ctx {
@@ -1441,6 +1447,9 @@ mod tests {
         assert!(authority_port_is_valid("[::1]"));
         assert!(authority_port_is_valid("[::1]:4000"));
         for bad in [
+            "[::1]x",
+            "[::1]80",
+            "[::1]:",
             "localhost:0",
             "localhost:99999",
             "localhost:abc",

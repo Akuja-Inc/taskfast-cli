@@ -533,14 +533,16 @@ impl ChainConnection {
     pub async fn verify_node(self) -> Result<Self, CmdError> {
         let node_chain = self.backend.chain_id().await.map_err(|e| {
             CmdError::Server(format!(
-                "eth_chainId from {}: {e}",
+                "eth_chainId from {} (check --rpc-url / TEMPO_RPC_URL, or --api-base / \
+                 TASKFAST_API): {e}",
                 crate::REDACTED_ENDPOINT
             ))
         })?;
         if let Some(expected) = self.expected {
             if node_chain != expected {
                 return Err(chain_id_mismatch(format!(
-                    "RPC node {} reports chain_id={node_chain} but this operation targets \
+                    "RPC node {} (check --rpc-url / TEMPO_RPC_URL, or --api-base / \
+                     TASKFAST_API) reports chain_id={node_chain} but this operation targets \
                      chain_id={expected}; refusing to sign or send",
                     crate::REDACTED_ENDPOINT
                 )));

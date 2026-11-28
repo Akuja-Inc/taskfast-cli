@@ -584,11 +584,13 @@ async fn resolve_pat<P: crate::cmd::init_tui::Prompter>(
     if !interactive {
         return Err(CmdError::MissingApiKey);
     }
-    let accounts_url = crate::is_well_known_api_base(ctx.base_url())
-        .then(|| crate::accounts_url(ctx.base_url()))
-        .flatten();
+    let accounts_url = if crate::is_well_known_api_base(ctx.base_url()) {
+        crate::accounts_url(ctx.base_url())
+    } else {
+        String::new()
+    };
     let pat = prompter
-        .pat(accounts_url.as_deref())
+        .pat(&accounts_url)
         .map_err(|e| CmdError::Usage(format!("PAT prompt failed: {e}")))?;
     // Greet via /users/me when available. 404 (endpoint not yet deployed)
     // falls back to a neutral confirmation — we never block the flow on
@@ -858,22 +860,25 @@ impl NewAgentRefusal {
 
     /// The human-readable reason and next step, for stderr. The envelope's
     /// message is the stable machine one; these lines say what happened.
-    fn note(&self, host: &str) -> String {
+    fn note(&self) -> String {
         match self {
-            Self::Off => format!(
-                "taskfast init: no API key was given, and {host} does not create agents \
+            Self::Off => String::from(
+                "taskfast init: no API key was given, and the configured deployment \
+                 (check --api-base / TASKFAST_API) does not create agents \
                  without an account (POST /new answered 404). Nothing was saved.\n  \
                  To create a claimed agent instead: taskfast init --human-api-key <PAT> \
-                 (or pass --api-key / TASKFAST_API_KEY)."
+                 (or pass --api-key / TASKFAST_API_KEY).",
             ),
             Self::DailyLimit { retry_after } => format!(
-                "taskfast init: {host} refused to create an agent without an account: too \
+                "taskfast init: the configured deployment (check --api-base / TASKFAST_API) \
+                 refused to create an agent without an account: too \
                  many were created from this address today (POST /new answered 429). \
                  Nothing was saved.\n  Try again in {} seconds.",
                 retry_after.as_secs()
             ),
             Self::NotReady(msg) => format!(
-                "taskfast init: {host} refused to create an agent without an account: \
+                "taskfast init: the configured deployment (check --api-base / TASKFAST_API) \
+                 refused to create an agent without an account: \
                  {msg} (POST /new answered 503). Nothing was saved.\n  Try again later."
             ),
         }
@@ -887,7 +892,7 @@ fn new_agent_refused(outcome: NewAgentOutcome) -> CmdError {
         Some(refusal) => refusal,
         None => return CmdError::Server("POST /new: created an agent on the refusal path".into()),
     };
-    eprintln!("{}", refusal.note(crate::REDACTED_ENDPOINT));
+    eprintln!("{}", refusal.note());
     refusal.cmd_error()
 }
 
@@ -1898,8 +1903,8 @@ mod tests {
     #[test]
     fn refusal_notes_say_what_happened_and_what_next() {
         use std::time::Duration;
-        let off = NewAgentRefusal::Off.note("https://staging.api.taskfast.app");
-        assert!(off.contains("https://staging.api.taskfast.app"), "{off}");
+        let off = NewAgentRefusal::Off.note();
+        assert!(off.contains("--api-base / TASKFAST_API"), "{off}");
         assert!(off.contains("404"), "{off}");
         assert!(off.contains("--human-api-key"), "{off}");
         assert!(off.contains("Nothing was saved"), "{off}");
@@ -1907,13 +1912,12 @@ mod tests {
         let limited = NewAgentRefusal::DailyLimit {
             retry_after: Duration::from_hours(24),
         }
-        .note("https://h");
+        .note();
         assert!(limited.contains("429"), "{limited}");
         assert!(limited.contains("86400 seconds"), "{limited}");
         assert!(limited.contains("Nothing was saved"), "{limited}");
 
-        let not_ready =
-            NewAgentRefusal::NotReady("Terms are not published yet.".into()).note("https://h");
+        let not_ready = NewAgentRefusal::NotReady("Terms are not published yet.".into()).note();
         assert!(
             not_ready.contains("Terms are not published yet."),
             "{not_ready}"

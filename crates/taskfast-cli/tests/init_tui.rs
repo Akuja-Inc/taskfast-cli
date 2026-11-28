@@ -30,7 +30,7 @@ const MINTED_KEY: &str = "am_live_minted_tui_abcdef";
 /// prompt to fire and panics with a clear message when it does.
 struct MockPrompter {
     pat: Mutex<Option<String>>,
-    pat_urls: Mutex<Vec<Option<String>>>,
+    pat_urls: Mutex<Vec<String>>,
     wallet_mode: Mutex<Option<WalletMode>>,
     wallet_address: Mutex<Option<String>>,
     wallet_password: Mutex<Option<String>>,
@@ -76,11 +76,8 @@ impl MockPrompter {
 }
 
 impl Prompter for MockPrompter {
-    fn pat(&self, accounts_url: Option<&str>) -> io::Result<String> {
-        self.pat_urls
-            .lock()
-            .unwrap()
-            .push(accounts_url.map(String::from));
+    fn pat(&self, accounts_url: &str) -> io::Result<String> {
+        self.pat_urls.lock().unwrap().push(accounts_url.to_string());
         Self::take(&self.pat, "PAT")
     }
 
@@ -478,7 +475,7 @@ async fn interactive_custom_api_base_prints_no_pat_link() {
         .await
         .expect_err("the scripted prompter has no PAT queued");
 
-    assert_eq!(*prompter.pat_urls.lock().unwrap(), vec![None]);
+    assert_eq!(*prompter.pat_urls.lock().unwrap(), vec![String::new()]);
     let msg = format!("{err:?}");
     assert!(
         !msg.contains("secret") && !msg.contains("dummy-route-token"),
@@ -505,8 +502,6 @@ async fn interactive_fixed_environment_keeps_its_pat_link() {
 
     assert_eq!(
         *prompter.pat_urls.lock().unwrap(),
-        vec![Some(
-            "https://taskfast.app/accounts#personal-api-key".to_string()
-        )]
+        vec!["https://taskfast.app/accounts#personal-api-key".to_string()]
     );
 }
