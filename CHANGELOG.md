@@ -13,6 +13,12 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Added
+
+- `StateStore::stage_asset`, `StateStore::stage_path` and `StagedWrite`: reserve a
+  state or secret file (0600, atomic rename, handle-relative on Unix) before the
+  action that produces its contents.
+
 ### Changed
 
 - Internal: `task`, `escrow`, `escalate`, `bond`, `post` and `settle` call the API
@@ -58,8 +64,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   `.taskfast` is 0700 with a `.gitignore` from creation, an existing `events.seen` is
   tightened to 0600, and a FIFO in either file no longer blocks. `events poll` now
   fails with a usage error before the `GET` when its state directory is refused; pass
-  `--cursor -` to run without persistence. Adds `StateStore::stage_asset`,
-  `StateStore::stage_path` and `StagedWrite`.
+  `--cursor -` to run without persistence.
 
 - JSON-RPC calls (through the deployment proxy or a direct RPC URL) clear the trace
   request id before sending and never record one from the response. A chain failure

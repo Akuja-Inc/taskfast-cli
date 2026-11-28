@@ -722,13 +722,16 @@ mod tests {
         }
 
         #[test]
-        fn gitignore_that_is_a_directory_or_symlink_is_refused() {
+        fn gitignore_that_is_a_directory_is_refused() {
             let tmp = TempDir::new().unwrap();
             let dir = tmp.path().join(".taskfast");
             fs::create_dir_all(dir.join(".gitignore")).unwrap();
             let store = StateStore::from_config_path(&dir.join("config.json"));
             assert!(store.write_cursor(Some("c")).is_err());
+        }
 
+        #[test]
+        fn gitignore_that_is_a_symlink_is_refused() {
             let tmp = TempDir::new().unwrap();
             let dir = tmp.path().join(".taskfast");
             fs::create_dir(&dir).unwrap();

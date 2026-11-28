@@ -107,12 +107,17 @@ pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDi
                 }
                 openat(&fd, seg, dir_flags(), Mode::empty()).map_err(|e| os_err(dir, e))?
             }
-            Err(_) => {
+            Err(e @ (Errno::LOOP | Errno::NOTDIR)) => {
                 return Err(refuse(
                     dir,
-                    &format!("{} is not a real directory", seg.to_string_lossy()),
+                    &format!(
+                        "{} is a symlink or not a directory ({})",
+                        seg.to_string_lossy(),
+                        io::Error::from(e)
+                    ),
                 ))
             }
+            Err(e) => return Err(os_err(dir, e)),
         };
         if create && seg == TASKFAST_DIR {
             fchmod(&next, Mode::RWXU).map_err(|e| os_err(dir, e))?;
