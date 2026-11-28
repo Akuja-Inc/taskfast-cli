@@ -145,7 +145,8 @@ pub(crate) fn validate_override_rpc_url(
              --allow-custom-endpoints (or set \
              TASKFAST_ALLOW_CUSTOM_ENDPOINTS=1) to override. The default \
              path routes RPC through `{{api_base}}/rpc/{{network}}` \
-             which inherits the api_base endpoint guard."
+             which inherits the api_base endpoint guard.",
+            url = crate::redact_endpoint(url)
         )));
     }
 
@@ -155,7 +156,8 @@ pub(crate) fn validate_override_rpc_url(
         return Err(CmdError::Usage(format!(
             "refusing plain-HTTP mainnet tempo_rpc_url {url:?}: MITM on a \
              mainnet RPC can observe the poster wallet and inflate gas \
-             price. Use HTTPS or point at loopback for local testing."
+             price. Use HTTPS or point at loopback for local testing.",
+            url = crate::redact_endpoint(url)
         )));
     }
 
@@ -256,14 +258,15 @@ fn check_network_invariant(
     }
     if strict {
         return Err(CmdError::Server(format!(
-            "deployment at {api_base} advertises networks {advertised:?}; env {} requires \
+            "deployment at {} advertises networks {advertised:?}; env {} requires \
              exactly [{expected}]. Server-side fix tracked in issue #62. Unset \
              TASKFAST_STRICT_ENV_NETWORK or pass --allow-custom-endpoints to bypass.",
+            crate::redact_endpoint(api_base),
             env.as_str(),
         )));
     }
     tracing::warn!(
-        api_base = %api_base,
+        api_base = %crate::redact_endpoint(api_base),
         env = env.as_str(),
         expected = expected,
         advertised = ?advertised,

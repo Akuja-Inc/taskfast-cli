@@ -95,6 +95,19 @@ impl Environment {
     }
 }
 
+pub(crate) fn redact_endpoint(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(u) => match u.host_str() {
+            Some(host) => {
+                let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+                format!("{}://{host}{port}", u.scheme())
+            }
+            None => format!("{}:", u.scheme()),
+        },
+        Err(_) => "<unparseable url>".to_string(),
+    }
+}
+
 /// Iterator over the well-known TaskFast API base URLs — one per
 /// [`Environment`] variant, derived from [`Environment::api_base`].
 ///
@@ -156,6 +169,19 @@ fn strip_api_label(host: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn redact_endpoint_keeps_only_scheme_host_and_port() {
+        assert_eq!(
+            super::redact_endpoint("https://user:secret@proxy.invalid:8443/v1?token=secret"),
+            "https://proxy.invalid:8443"
+        );
+        assert_eq!(super::redact_endpoint("ftp://h/x"), "ftp://h");
+        assert_eq!(
+            super::redact_endpoint("not a url secret"),
+            "<unparseable url>"
+        );
+    }
+
     use super::{accounts_url, is_well_known_api_base, well_known_api_bases, Environment, Network};
     use std::collections::HashSet;
 

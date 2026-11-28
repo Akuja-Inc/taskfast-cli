@@ -183,9 +183,9 @@ impl Ctx {
         if self.allow_custom_endpoints {
             out.push(SecurityWarning {
                 code: "custom_endpoints_allowed",
-                message: "--allow-custom-endpoints is in effect. \
-                          Traffic will go to a non-well-known host."
-                    .into(),
+                message:
+                    "--allow-custom-endpoints is in effect: custom API endpoints are permitted."
+                        .into(),
             });
         }
         if std::env::var("TASKFAST_WALLET_PASSWORD").is_ok_and(|v| !v.is_empty()) {
@@ -303,6 +303,7 @@ fn enforce_endpoint_guard(
          pass --allow-custom-endpoints (or set TASKFAST_ALLOW_CUSTOM_ENDPOINTS=1) \
          to override. This guard blocks a malicious .taskfast/config.json in \
          a cloned repo from silently redirecting API traffic.",
+        url = crate::redact_endpoint(url),
         env = environment.as_str()
     )))
 }
@@ -495,6 +496,19 @@ impl From<SigningError> for CmdError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn endpoint_guard_error_does_not_echo_url_credentials() {
+        let err = enforce_endpoint_guard(
+            Environment::Prod,
+            Some("https://user:secret@evil.invalid:8443/x?token=secret"),
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!err.contains("secret"), "{err}");
+        assert!(err.contains("evil.invalid:8443"), "{err}");
+    }
+
     #[test]
     fn custom_endpoint_warning_never_carries_the_endpoint() {
         let ctx = Ctx {

@@ -222,3 +222,47 @@ async fn full_stdout_exits_6() {
         .unwrap();
     assert_eq!(status.code(), Some(6));
 }
+
+async fn run_stream_with_base(args: &[&str]) -> (Option<i32>, String) {
+    let _serial = BINARY_TESTS.lock().await;
+    let cfg = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_taskfast"))
+        .args(["--no-trace", "--api-key", "dummy-key"])
+        .args(args)
+        .args(["events", "stream"])
+        .env("TASKFAST_CONFIG", cfg.path().join("config.json"))
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    let mut all = String::from_utf8_lossy(&out.stdout).to_string();
+    all.push_str(&String::from_utf8_lossy(&out.stderr));
+    (out.status.code(), all)
+}
+
+#[tokio::test]
+async fn unsupported_scheme_prints_no_url_credentials() {
+    let (code, all) = run_stream_with_base(&[
+        "--env",
+        "prod",
+        "--allow-custom-endpoints",
+        "--api-base",
+        "ftp://user:secret@proxy.invalid:2121/x?token=secret",
+    ])
+    .await;
+    assert_eq!(code, Some(2));
+    assert!(!all.contains("secret"), "{all}");
+}
+
+#[tokio::test]
+async fn endpoint_guard_prints_no_url_credentials() {
+    let (code, all) = run_stream_with_base(&[
+        "--env",
+        "prod",
+        "--api-base",
+        "https://user:secret@evil.invalid:8443/x?token=secret",
+    ])
+    .await;
+    assert_eq!(code, Some(2));
+    assert!(!all.contains("secret"), "{all}");
+}

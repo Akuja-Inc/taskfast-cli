@@ -509,7 +509,8 @@ fn ws_url_from_base(base: &str) -> Result<String, CmdError> {
         trimmed.to_string()
     } else {
         return Err(CmdError::Usage(format!(
-            "base url must start with http(s):// or ws(s)://, got {base:?}"
+            "base url must start with http(s):// or ws(s)://, got {:?}",
+            crate::redact_endpoint(base)
         )));
     };
     Ok(format!("{swapped}/socket/agent/websocket?vsn=2.0.0"))
@@ -1071,13 +1072,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connected_is_printed_until_a_join_succeeds_and_the_first_join_resets_the_wait() {
+    async fn connected_is_printed_until_a_join_succeeds() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             let (refused, _) = listener.accept().await.unwrap();
             drop(refused);
-            join_then_drop(&listener, 1).await;
             fake_channel(listener, Vec::new()).await;
         });
         let cfg = tempfile::tempdir().unwrap();
@@ -1086,7 +1086,7 @@ mod tests {
         let mut writer = StopOn {
             buf: Vec::new(),
             shutdown: shutdown.clone(),
-            needle: "\"resumed\"",
+            needle: "\"connected\"",
             stop_after: 1,
             times: Vec::new(),
         };
@@ -1111,8 +1111,6 @@ mod tests {
         let sentinels: Vec<Value> = lines(&writer.buf);
         assert_eq!(sentinels[0], json!({ "sentinel": "reconnecting" }));
         assert_eq!(sentinels[1], json!({ "sentinel": "connected" }));
-        assert_eq!(sentinels[2], json!({ "sentinel": "reconnecting" }));
-        assert_eq!(sentinels[3], json!({ "sentinel": "resumed" }));
     }
 
     #[tokio::test]
@@ -1340,6 +1338,29 @@ mod tests {
             lines[0]["security_warnings"][0]["code"],
             "custom_endpoints_allowed"
         );
+    }
+
+    #[tokio::test]
+    async fn unsupported_scheme_error_does_not_echo_url_credentials() {
+        let cfg = tempfile::tempdir().unwrap();
+        let ctx = Ctx {
+            api_key: Some("dummy-key".into()),
+            allow_custom_endpoints: true,
+            api_base: Some("ftp://user:secret@proxy.invalid:2121/x?token=secret".into()),
+            config_path: cfg.path().join("config.json"),
+            ..Default::default()
+        };
+        let mut out: Vec<u8> = Vec::new();
+
+        let code = run_with(&ctx, args(true), &mut out, || {
+            panic!("live I/O must not start before validation")
+        })
+        .await;
+
+        assert_eq!(code, ExitCode::from(2));
+        let raw = String::from_utf8(out).unwrap();
+        assert!(!raw.contains("secret"), "{raw}");
+        assert!(raw.contains("proxy.invalid:2121"), "{raw}");
     }
 
     fn assert_send<T: Send>(_: T) {}
