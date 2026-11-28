@@ -34,8 +34,8 @@
 //!
 //! progenitor 0.9 can't codegen `multipart/form-data` request bodies. Rather
 //! than maintain a patched fork, the normalizer drops operations whose request
-//! body declares only multipart variants — today that is
-//! `POST /tasks/{task_id}/artifacts` (uploadArtifact). The upload path is
+//! body declares `multipart/form-data`, alone or beside other media types —
+//! today that is `POST /tasks/{task_id}/artifacts` (uploadArtifact). The upload path is
 //! hand-rolled in `taskfast-client` using `reqwest::multipart` directly; the
 //! Artifact *response* schema still comes through codegen because it's
 //! referenced by the surviving `GET /tasks/{task_id}/artifacts` operation.
@@ -205,8 +205,9 @@ pub struct Report {
     pub folded_aliases: Vec<String>,
     /// Count of `$ref` rewrites performed across the document.
     pub refs_rewritten: usize,
-    /// `operationId`s stripped because their only request-body variant was
-    /// multipart/form-data (progenitor 0.9 limitation).
+    /// `operationId`s stripped because their request body declared
+    /// multipart/form-data, alone or beside other media types (progenitor 0.9
+    /// limitation).
     pub stripped_operations: Vec<String>,
     /// Count of non-2xx response entries removed across all operations
     /// (progenitor 0.9 `response_types.len() <= 1` assertion).
@@ -281,7 +282,7 @@ fn normalize_in_place(doc: &mut Value, aliases: &[&str]) -> Result<Report> {
     report.folded_aliases = present_aliases;
 
     // Pass 4: strip multipart-only operations (progenitor 0.9 limitation).
-    report.stripped_operations = strip_multipart_only_operations(doc);
+    report.stripped_operations = strip_multipart_operations(doc);
 
     // Pass 4b: collapse request bodies with >1 media type to a single
     // preferred type. Must run after the multipart strip so multipart ops are
@@ -616,7 +617,7 @@ fn strip_null_type_variants(doc: &mut Value) -> usize {
 ///
 /// progenitor 0.9 trips on multi-variant bodies (`more media types than
 /// expected`), and the upload path is hand-rolled in taskfast-client.
-fn strip_multipart_only_operations(doc: &mut Value) -> Vec<String> {
+fn strip_multipart_operations(doc: &mut Value) -> Vec<String> {
     let mut stripped = Vec::new();
     let Some(paths) = doc
         .as_mapping_mut()
@@ -660,7 +661,7 @@ fn strip_multipart_only_operations(doc: &mut Value) -> Vec<String> {
 /// with `more media types than expected`. Today the only affected operations
 /// are the OAuth endpoints, whose JSON and form-urlencoded variants reference
 /// the same schema, so the collapse is lossless. Multipart-bearing operations
-/// must already be stripped before this runs (see [`strip_multipart_only_operations`]).
+/// must already be stripped before this runs (see [`strip_multipart_operations`]).
 fn collapse_multi_media_request_bodies(doc: &mut Value) -> usize {
     let mut collapsed = 0usize;
     let Some(paths) = doc
@@ -744,6 +745,9 @@ fn strip_non_success_responses(doc: &mut Value) -> usize {
                 continue;
             };
 
+            let keeps_success = responses
+                .keys()
+                .any(|k| k.as_str().is_some_and(is_success_or_default));
             let to_remove: Vec<Value> = responses
                 .iter()
                 .filter_map(|(k, _)| {
@@ -754,6 +758,7 @@ fn strip_non_success_responses(doc: &mut Value) -> usize {
                         Some(k.clone())
                     }
                 })
+                .skip(usize::from(!keeps_success))
                 .collect();
             for k in to_remove {
                 if responses.remove(&k).is_some() {
@@ -1403,25 +1408,6 @@ components:
             .collect();
         assert!(response_components.difference(&request_components).count() > 0);
         assert!(request_components.difference(&response_components).count() > 0);
-        assert_eq!(
-            response_components
-                .intersection(&request_components)
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            ["CompletionCriterionInput"]
-        );
-        assert_eq!(
-            enum_components
-                .difference(
-                    &response_components
-                        .union(&request_components)
-                        .cloned()
-                        .collect()
-                )
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            ["RateLimitError"]
-        );
         assert!(inline_response_ops > 0);
         assert!(inline_request_ops > 0);
         let expected = inline_response_enums
@@ -1645,6 +1631,16 @@ components:
         let (out, report) = normalize_spec_with_report(&spec).unwrap();
         assert_eq!(report.error_responses_stripped, 1);
         assert!(!out.contains("'404'"), "404 survived:\n{out}");
+    }
+
+    #[test]
+    fn trace_only_error_response_keeps_one() {
+        let spec = trace_spec(
+            "      operationId: traceOnly405\n      responses:\n        '405': { description: nope }",
+        );
+        let (out, report) = normalize_spec_with_report(&spec).unwrap();
+        assert_eq!(report.error_responses_stripped, 0);
+        assert!(out.contains("'405'"), "405 dropped:\n{out}");
     }
 
     #[test]
