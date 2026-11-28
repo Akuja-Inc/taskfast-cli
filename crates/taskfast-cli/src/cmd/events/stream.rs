@@ -1360,7 +1360,7 @@ mod tests {
         assert_eq!(code, ExitCode::from(2));
         let raw = String::from_utf8(out).unwrap();
         assert!(!raw.contains("secret"), "{raw}");
-        assert!(raw.contains("proxy.invalid:2121"), "{raw}");
+        assert!(raw.contains("<redacted endpoint>"), "{raw}");
     }
 
     fn assert_send<T: Send>(_: T) {}

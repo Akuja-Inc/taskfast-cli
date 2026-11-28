@@ -223,26 +223,34 @@ async fn full_stdout_exits_6() {
     assert_eq!(status.code(), Some(6));
 }
 
-async fn run_stream_with_base(args: &[&str]) -> (Option<i32>, String) {
+async fn run_stream_with_base(args: &[&str]) -> (Option<i32>, String, String) {
     let _serial = BINARY_TESTS.lock().await;
     let cfg = tempfile::tempdir().unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_taskfast"))
-        .args(["--no-trace", "--api-key", "dummy-key"])
-        .args(args)
-        .args(["events", "stream"])
-        .env("TASKFAST_CONFIG", cfg.path().join("config.json"))
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .unwrap();
-    let mut all = String::from_utf8_lossy(&out.stdout).to_string();
-    all.push_str(&String::from_utf8_lossy(&out.stderr));
-    (out.status.code(), all)
+    let out = tokio::time::timeout(
+        Duration::from_secs(10),
+        Command::new(env!("CARGO_BIN_EXE_taskfast"))
+            .args(["--no-trace", "--api-key", "dummy-key"])
+            .args(args)
+            .args(["events", "stream"])
+            .env("TASKFAST_CONFIG", cfg.path().join("config.json"))
+            .env_remove("TASKFAST_ALLOW_CUSTOM_ENDPOINTS")
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("stream did not exit on a rejected endpoint")
+    .unwrap();
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    )
 }
 
 #[tokio::test]
 async fn unsupported_scheme_prints_no_url_credentials() {
-    let (code, all) = run_stream_with_base(&[
+    let (code, stdout, stderr) = run_stream_with_base(&[
         "--env",
         "prod",
         "--allow-custom-endpoints",
@@ -251,12 +259,13 @@ async fn unsupported_scheme_prints_no_url_credentials() {
     ])
     .await;
     assert_eq!(code, Some(2));
-    assert!(!all.contains("secret"), "{all}");
+    assert!(stdout.contains("<redacted endpoint>"), "{stdout}");
+    assert!(!stdout.contains("secret") && !stderr.contains("secret"));
 }
 
 #[tokio::test]
 async fn endpoint_guard_prints_no_url_credentials() {
-    let (code, all) = run_stream_with_base(&[
+    let (code, stdout, stderr) = run_stream_with_base(&[
         "--env",
         "prod",
         "--api-base",
@@ -264,5 +273,6 @@ async fn endpoint_guard_prints_no_url_credentials() {
     ])
     .await;
     assert_eq!(code, Some(2));
-    assert!(!all.contains("secret"), "{all}");
+    assert!(stdout.contains("https://evil.invalid:8443"), "{stdout}");
+    assert!(!stdout.contains("secret") && !stderr.contains("secret"));
 }

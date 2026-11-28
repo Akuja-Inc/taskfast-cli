@@ -1634,13 +1634,14 @@ mod tests {
     fn network_invariant_strict_rejects_wrong_single_network() {
         let err = check_network_invariant(
             Environment::Prod,
-            "https://api.taskfast.app",
+            "https://user:secret@api.taskfast.app",
             &["testnet".into()],
             true,
         )
         .expect_err("strict mode must reject wrong network");
         match err {
             CmdError::Server(msg) => {
+                assert!(!msg.contains("secret"), "msg: {msg}");
                 assert!(msg.contains("testnet"), "msg: {msg}");
                 assert!(msg.contains("mainnet"), "msg: {msg}");
                 assert!(msg.contains("issue #62"), "remediation hint: {msg}");
@@ -1924,6 +1925,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn plain_http_mainnet_refusal_omits_url_credentials() {
+        let err = validate_override_rpc_url(
+            "http://user:secret@rpc.invalid:8545/path?token=secret",
+            Network::Mainnet,
+            true,
+        )
+        .expect_err("plain http on mainnet");
+        let msg = format!("{err:?}");
+        assert!(!msg.contains("secret"), "{msg}");
+        assert!(msg.contains("http://rpc.invalid:8545"), "{msg}");
+    }
+
     #[tokio::test]
     async fn resolve_refuses_an_override_without_the_opt_in() {
         let server = wiremock::MockServer::start().await;
@@ -1934,14 +1948,19 @@ mod tests {
             ..Default::default()
         };
         let client = ctx.client().unwrap();
-        let err =
-            ChainConnection::resolve(&ctx, &client, Some("http://rpc.invalid"), ChainTarget::Node)
-                .await
-                .expect_err("no opt-in");
+        let err = ChainConnection::resolve(
+            &ctx,
+            &client,
+            Some("http://user:secret@rpc.invalid"),
+            ChainTarget::Node,
+        )
+        .await
+        .expect_err("no opt-in");
         assert!(
             matches!(&err, CmdError::Usage(m) if m.contains("--allow-custom-endpoints")),
             "{err:?}"
         );
+        assert!(!format!("{err:?}").contains("secret"), "{err:?}");
         assert!(
             server.received_requests().await.unwrap().is_empty(),
             "guard fires before any lookup"
