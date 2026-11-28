@@ -75,6 +75,14 @@ impl progenitor_client::ClientHooks<()> for crate::api::Client {
     }
 }
 
+/// Clear the stored correlation id. JSON-RPC calls use it so a trace never
+/// carries the id of an earlier TaskFast API call.
+pub fn clear_last_corr() {
+    if let Ok(mut slot) = LAST_CORR.lock() {
+        *slot = None;
+    }
+}
+
 /// Take and clear the last captured correlation id.
 pub fn take_last_corr() -> Option<String> {
     LAST_CORR.lock().ok().and_then(|mut slot| slot.take())

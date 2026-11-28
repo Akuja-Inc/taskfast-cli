@@ -52,6 +52,11 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
+- JSON-RPC calls (through the deployment proxy or a direct RPC URL) clear the trace
+  request id before sending and never record one from the response. A chain failure
+  no longer carries the id of an earlier API call; it carries none. Added
+  `taskfast_client::clear_last_corr`. See `docs/adr/0002-rpc-calls-clear-the-trace-request-id.md`.
+
 - **`events stream` reconnects promptly after a healthy connection.** The
   reconnect wait (1 s, doubling to 30 s) now resets to 1 s once a join
   succeeds, instead of staying at 30 s from the sixth drop of a process on.

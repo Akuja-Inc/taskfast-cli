@@ -1076,47 +1076,45 @@ async fn record_payout_approval(
             data["action"] = json!("payout_approval_recorded");
             Ok(data)
         }
-        Err(e) => match e {
-            taskfast_client::Error::Validation { code, message }
-                if code == "payout_not_awaiting_approval" =>
-            {
-                let current = client
-                    .inner()
-                    .get_task(task_id)
-                    .await
-                    .ok()
-                    .map(|t| t.into_inner());
-                let payment = current
-                    .as_ref()
-                    .and_then(|t| t.settlement.as_ref())
-                    .and_then(|s| s.payment_status.as_deref());
-                if payment.is_some_and(|p| PAYOUT_FAILED_STATES.contains(&p)) {
-                    return Err(CmdError::Validation { code, message });
-                }
-                let paid = payment == Some("disbursed")
-                    || current.and_then(|t| t.status).as_deref() == Some("settled");
-                Ok(payout_not_needed(
-                    task_id,
-                    if paid {
-                        "already paid"
-                    } else {
-                        "the server needs no new approval now: one is stored or a payout is underway"
-                    },
-                ))
+        Err(taskfast_client::Error::Validation { code, message })
+            if code == "payout_not_awaiting_approval" =>
+        {
+            let current = client
+                .inner()
+                .get_task(task_id)
+                .await
+                .ok()
+                .map(|t| t.into_inner());
+            let payment = current
+                .as_ref()
+                .and_then(|t| t.settlement.as_ref())
+                .and_then(|s| s.payment_status.as_deref());
+            if payment.is_some_and(|p| PAYOUT_FAILED_STATES.contains(&p)) {
+                return Err(CmdError::Validation { code, message });
             }
-            taskfast_client::Error::Validation { code, message }
-                if code == "approval_lifetime_out_of_range" =>
-            {
-                Err(CmdError::Validation {
-                    code,
-                    message: format!(
-                        "{message}; the server measures from its own clock, so check this \
-                         machine's clock"
-                    ),
-                })
-            }
-            other => Err(other.into()),
-        },
+            let paid = payment == Some("disbursed")
+                || current.and_then(|t| t.status).as_deref() == Some("settled");
+            Ok(payout_not_needed(
+                task_id,
+                if paid {
+                    "already paid"
+                } else {
+                    "the server needs no new approval now: one is stored or a payout is underway"
+                },
+            ))
+        }
+        Err(taskfast_client::Error::Validation { code, message })
+            if code == "approval_lifetime_out_of_range" =>
+        {
+            Err(CmdError::Validation {
+                code,
+                message: format!(
+                    "{message}; the server measures from its own clock, so check this \
+                     machine's clock"
+                ),
+            })
+        }
+        Err(other) => Err(other.into()),
     }
 }
 
