@@ -19,11 +19,17 @@ pub const TEMPO_TESTNET_FAUCET_URL: &str = "https://docs.tempo.xyz/api/faucet";
 #[derive(Debug, thiserror::Error)]
 pub enum FaucetError {
     #[error("faucet http request failed: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(#[source] reqwest::Error),
     #[error("faucet returned status {status}: {body}")]
     Status { status: u16, body: String },
     #[error("faucet response missing data array")]
     MalformedResponse,
+}
+
+impl From<reqwest::Error> for FaucetError {
+    fn from(e: reqwest::Error) -> Self {
+        Self::Http(e.without_url())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -82,4 +88,31 @@ pub async fn request_testnet_funds(
             tx_hash: e.hash,
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn http_error_keeps_its_source_without_the_url() {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = held.local_addr().unwrap().port();
+        drop(held);
+        let e = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{port}/dummy-route-token"))
+            .send()
+            .await
+            .expect_err("nothing is listening");
+        assert!(e.url().is_some(), "fixture must carry a url");
+
+        let err = FaucetError::from(e);
+
+        let source = std::error::Error::source(&err).expect("source kept");
+        let kept = source
+            .downcast_ref::<reqwest::Error>()
+            .expect("reqwest error");
+        assert!(kept.url().is_none());
+        assert!(!err.to_string().contains("dummy-route-token"), "{err}");
+    }
 }

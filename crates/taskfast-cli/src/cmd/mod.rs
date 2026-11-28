@@ -181,13 +181,11 @@ impl Ctx {
         use crate::envelope::SecurityWarning;
         let mut out = Vec::new();
         if self.allow_custom_endpoints {
-            let detail = self.api_base.as_deref().unwrap_or("(env default)");
             out.push(SecurityWarning {
                 code: "custom_endpoints_allowed",
-                message: format!(
-                    "--allow-custom-endpoints is in effect; api_base={detail}. \
-                     Traffic will go to a non-well-known host."
-                ),
+                message:
+                    "--allow-custom-endpoints is in effect: custom API endpoints are permitted."
+                        .into(),
             });
         }
         if std::env::var("TASKFAST_WALLET_PASSWORD").is_ok_and(|v| !v.is_empty()) {
@@ -301,10 +299,11 @@ fn enforce_endpoint_guard(
         return Ok(());
     }
     Err(CmdError::Usage(format!(
-        "refusing to use custom api_base {url:?} for env {env}: \
+        "refusing to use custom api_base {url} for env {env} (check --api-base / TASKFAST_API): \
          pass --allow-custom-endpoints (or set TASKFAST_ALLOW_CUSTOM_ENDPOINTS=1) \
          to override. This guard blocks a malicious .taskfast/config.json in \
          a cloned repo from silently redirecting API traffic.",
+        url = crate::REDACTED_ENDPOINT,
         env = environment.as_str()
     )))
 }
@@ -477,7 +476,7 @@ impl From<ClientError> for CmdError {
             ClientError::Validation { code, message } => Self::Validation { code, message },
             ClientError::RateLimited { retry_after } => Self::RateLimited { retry_after },
             ClientError::Server(m) => Self::Server(m),
-            ClientError::Network(e) => Self::Network(e.to_string()),
+            ClientError::Network(e) => Self::Network(e.without_url().to_string()),
             ClientError::Decode(e) => Self::Decode(e.to_string()),
         }
     }
@@ -497,6 +496,40 @@ impl From<SigningError> for CmdError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn endpoint_guard_error_does_not_echo_url_credentials() {
+        for base in [
+            "https://user:secret@evil.invalid:8443/x?token=secret",
+            "https:///dummy-route-token",
+            "https:/dummy-route-token",
+        ] {
+            let err = enforce_endpoint_guard(Environment::Prod, Some(base), false)
+                .unwrap_err()
+                .to_string();
+            assert!(!err.contains("secret"), "{err}");
+            assert!(!err.contains("dummy-route-token"), "{err}");
+            assert!(!err.contains("evil.invalid"), "{err}");
+            assert!(err.contains("<redacted endpoint>"), "{err}");
+            assert!(err.contains("--api-base"), "{err}");
+        }
+    }
+
+    #[test]
+    fn custom_endpoint_warning_never_carries_the_endpoint() {
+        let ctx = Ctx {
+            allow_custom_endpoints: true,
+            api_base: Some("https://user:secret@proxy.invalid:8443/v1?token=secret".into()),
+            ..Default::default()
+        };
+        let warnings = ctx.security_warnings();
+        let w = warnings
+            .iter()
+            .find(|w| w.code == "custom_endpoints_allowed")
+            .unwrap();
+        assert!(!w.message.contains("secret"), "{}", w.message);
+        assert!(!w.message.contains("proxy.invalid"), "{}", w.message);
+    }
+
     use super::*;
     use std::collections::HashSet;
 
@@ -951,7 +984,8 @@ mod tests {
         .expect("custom api_base on prod must be refused");
         match err {
             CmdError::Usage(msg) => {
-                assert!(msg.contains("evil.example"), "msg: {msg}");
+                assert!(!msg.contains("evil.example"), "msg: {msg}");
+                assert!(msg.contains("<redacted endpoint>"), "msg: {msg}");
                 assert!(msg.contains("--allow-custom-endpoints"), "msg: {msg}");
             }
             other => panic!("expected Usage, got {other:?}"),

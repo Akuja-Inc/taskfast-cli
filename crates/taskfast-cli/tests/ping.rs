@@ -187,6 +187,8 @@ async fn ping_404_diagnoses_api_host_rewrite_trap() {
             assert!(message.contains("rewrite"), "msg: {message}");
             assert!(message.contains("api."), "msg: {message}");
             assert!(message.contains("127.0.0.1"), "msg: {message}");
+            assert!(message.contains("<redacted endpoint>"), "msg: {message}");
+            assert!(!message.contains(&server.uri()), "msg: {message}");
             assert!(
                 !message.contains("<html>"),
                 "raw HTML body must not leak into the diagnosis: {message}"

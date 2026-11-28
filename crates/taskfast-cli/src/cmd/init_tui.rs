@@ -54,7 +54,11 @@ impl Prompter for DialoguerPrompter {
     fn pat(&self, accounts_url: &str) -> io::Result<String> {
         // Printed to stderr so the envelope on stdout stays machine-parseable
         // in pipelines that happen to be TTY-attached.
-        eprintln!("Get a PAT at: {accounts_url}");
+        if accounts_url.is_empty() {
+            eprintln!("Open your deployment's Accounts page to get a PAT.");
+        } else {
+            eprintln!("Get a PAT at: {accounts_url}");
+        }
         read_masked("Paste your PAT")
     }
 

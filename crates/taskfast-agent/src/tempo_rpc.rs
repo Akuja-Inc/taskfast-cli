@@ -40,7 +40,7 @@ const GAS_ESTIMATE_BUFFER_DEN: u64 = 10;
 #[derive(Debug, ThisError)]
 pub enum RpcError {
     #[error("rpc transport: {0}")]
-    Transport(#[from] reqwest::Error),
+    Transport(#[source] reqwest::Error),
     #[error("rpc returned non-2xx {status}: {body}")]
     Http { status: u16, body: String },
     #[error("rpc error {code}: {message}")]
@@ -51,6 +51,12 @@ pub enum RpcError {
     Hex(String),
     #[error("signing failed: {0}")]
     Sign(String),
+}
+
+impl From<reqwest::Error> for RpcError {
+    fn from(e: reqwest::Error) -> Self {
+        Self::Transport(e.without_url())
+    }
 }
 
 /// Thin JSON-RPC client over reqwest. One instance = one RPC endpoint.
@@ -557,6 +563,24 @@ mod tests {
     use super::*;
     use wiremock::matchers::{body_partial_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn transport_errors_do_not_carry_the_rpc_url() {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = held.local_addr().unwrap().port();
+        drop(held);
+        let client = TempoRpcClient::new(
+            reqwest::Client::new(),
+            format!("http://127.0.0.1:{port}/dummy-route-token"),
+        );
+
+        let err = client.chain_id().await.expect_err("nothing is listening");
+
+        assert!(matches!(err, RpcError::Transport(_)), "{err:?}");
+        assert!(std::error::Error::source(&err).is_some());
+        assert!(!err.to_string().contains("dummy-route-token"), "{err}");
+        assert!(!format!("{err:?}").contains("dummy-route-token"), "{err:?}");
+    }
 
     fn rpc_ok(result: Value) -> ResponseTemplate {
         ResponseTemplate::new(200).set_body_json(json!({

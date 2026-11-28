@@ -13,6 +13,29 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Security
+
+- Endpoint values are no longer printed in the errors and warnings the CLI
+  formats itself (`custom_endpoints_allowed`, `events stream` URL errors, the
+  `--allow-custom-endpoints` guard, `tempo_rpc_url` refusals, network-config,
+  chain-id and off-host RPC errors, the `ping` 404 diagnosis, `init`
+  refusals, the funding warning and the fee-signing line): they show
+  `<redacted endpoint>` and name the flag or env var to check. The request URL
+  is stripped from transport errors of the API, RPC and faucet clients.
+  `init`'s funding warning no longer prints a `cast` command with an RPC URL.
+- `--verbose` can no longer print the WebSocket handshake, which carried the API
+  key: log events from `tungstenite`, `tokio_tungstenite`, `hyper`,
+  `hyper_util`, `h2`, `reqwest` and `rustls` are always dropped, in both log
+  formats and for every directive.
+- `events stream` checks the WebSocket URL, its explicit port (1-65535) and the
+  request before connecting; a malformed authority or invalid port is a usage
+  error (exit 2) instead of an endless reconnect loop or a connection to the
+  scheme's default port. Every reconnect now sends a fresh `Sec-WebSocket-Key`.
+- Interactive `init` prints no PAT link for a custom API base (it could carry
+  credentials); it asks for the deployment's Accounts page instead. The fixed
+  environments keep their link.
+  See `docs/adr/0003-never-print-endpoints.md`.
+
 ### Changed
 
 - Internal: `task`, `escrow`, `escalate`, `bond`, `post` and `settle` call the API
@@ -51,6 +74,11 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   chain id each tx was signed for.
 
 ### Fixed
+
+- **`events stream` pre-connect error envelopes carry `security_warnings`.** A
+  missing API key or an unsupported base URL now reports the same
+  `security_warnings` as every other command (for example
+  `custom_endpoints_allowed`); the array was always empty before.
 
 - JSON-RPC calls (through the deployment proxy or a direct RPC URL) clear the trace
   request id before sending and never record one from the response. A chain failure

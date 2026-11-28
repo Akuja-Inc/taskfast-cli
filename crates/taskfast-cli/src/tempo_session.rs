@@ -141,11 +141,12 @@ pub(crate) fn validate_override_rpc_url(
 ) -> Result<&str, CmdError> {
     if !allow_custom {
         return Err(CmdError::Usage(format!(
-            "refusing to use custom tempo_rpc_url {url:?}: pass \
+            "refusing to use custom tempo_rpc_url {url} (check --rpc-url / TEMPO_RPC_URL): pass \
              --allow-custom-endpoints (or set \
              TASKFAST_ALLOW_CUSTOM_ENDPOINTS=1) to override. The default \
              path routes RPC through `{{api_base}}/rpc/{{network}}` \
-             which inherits the api_base endpoint guard."
+             which inherits the api_base endpoint guard.",
+            url = crate::REDACTED_ENDPOINT
         )));
     }
 
@@ -153,9 +154,10 @@ pub(crate) fn validate_override_rpc_url(
         matches!(network, Network::Mainnet) && url.starts_with("http://") && !is_loopback_url(url);
     if is_plain_http_mainnet {
         return Err(CmdError::Usage(format!(
-            "refusing plain-HTTP mainnet tempo_rpc_url {url:?}: MITM on a \
+            "refusing plain-HTTP mainnet tempo_rpc_url {url} (check --rpc-url / TEMPO_RPC_URL): MITM on a \
              mainnet RPC can observe the poster wallet and inflate gas \
-             price. Use HTTPS or point at loopback for local testing."
+             price. Use HTTPS or point at loopback for local testing.",
+            url = crate::REDACTED_ENDPOINT
         )));
     }
 
@@ -201,16 +203,20 @@ pub(crate) fn chain_id_u64(chain_id: i64, what: &str) -> Result<u64, CmdError> {
 /// `fetch_network_config` failures keep their variant (`RateLimited`,
 /// `Network`, …) instead of being flattened into `Server`; only the
 /// deployment-fault cases gain the base URL for context.
-fn config_err(ctx: &Ctx, e: taskfast_client::Error) -> CmdError {
+fn config_err(e: taskfast_client::Error) -> CmdError {
     match e {
         // The endpoint is public infrastructure: an auth or validation refusal
         // there is a deployment fault, not a credential the operator can fix.
         taskfast_client::Error::Auth(_) | taskfast_client::Error::Validation { .. } => {
-            CmdError::Server(format!("fetch network config from {}: {e}", ctx.base_url()))
+            CmdError::Server(format!(
+                "fetch network config from {} (check --api-base / TASKFAST_API): {e}",
+                crate::REDACTED_ENDPOINT
+            ))
         }
-        taskfast_client::Error::Server(m) => {
-            CmdError::Server(format!("fetch network config from {}: {m}", ctx.base_url()))
-        }
+        taskfast_client::Error::Server(m) => CmdError::Server(format!(
+            "fetch network config from {} (check --api-base / TASKFAST_API): {m}",
+            crate::REDACTED_ENDPOINT
+        )),
         other => other.into(),
     }
 }
@@ -233,7 +239,7 @@ pub(crate) fn enforce_network_invariant(
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let mut advertised: Vec<String> = cfg.networks.keys().cloned().collect();
     advertised.sort();
-    check_network_invariant(ctx.environment, ctx.base_url(), &advertised, strict)
+    check_network_invariant(ctx.environment, &advertised, strict)
 }
 
 /// Whether the env→network invariant is bypassed for this run, in which case
@@ -246,7 +252,6 @@ pub(crate) fn network_invariant_bypassed(ctx: &Ctx) -> bool {
 /// warn branches are unit-testable without a wiremock server.
 fn check_network_invariant(
     env: Environment,
-    api_base: &str,
     advertised: &[String],
     strict: bool,
 ) -> Result<(), CmdError> {
@@ -256,14 +261,14 @@ fn check_network_invariant(
     }
     if strict {
         return Err(CmdError::Server(format!(
-            "deployment at {api_base} advertises networks {advertised:?}; env {} requires \
+            "deployment at {} (check --api-base / TASKFAST_API) advertises networks {advertised:?}; env {} requires \
              exactly [{expected}]. Server-side fix tracked in issue #62. Unset \
              TASKFAST_STRICT_ENV_NETWORK or pass --allow-custom-endpoints to bypass.",
+            crate::REDACTED_ENDPOINT,
             env.as_str(),
         )));
     }
     tracing::warn!(
-        api_base = %api_base,
         env = env.as_str(),
         expected = expected,
         advertised = ?advertised,
@@ -284,8 +289,9 @@ fn network_entry(
     let name = network.as_str();
     let entry = cfg.entry(name).map_err(|e| {
         CmdError::Server(format!(
-            "deployment at {} does not advertise network `{name}`: {e}",
-            ctx.base_url()
+            "deployment at {} (check --api-base / TASKFAST_API) does not advertise network \
+             `{name}`: {e}",
+            crate::REDACTED_ENDPOINT
         ))
     })?;
     Ok(Selected {
@@ -371,10 +377,7 @@ impl ChainConnection {
             // An explicit node is the whole answer: no deployment lookup.
             ChainTarget::Node if rpc_override.is_some() => None,
             _ => {
-                let cfg = client
-                    .fetch_network_config()
-                    .await
-                    .map_err(|e| config_err(ctx, e))?;
+                let cfg = client.fetch_network_config().await.map_err(config_err)?;
                 match target {
                     ChainTarget::ChainId(chain_id) => {
                         enforce_network_invariant(ctx, cfg)?;
@@ -409,16 +412,18 @@ impl ChainConnection {
                                     cfg.entry_by_chain_id(chain_id).map_err(|_| {
                                         chain_id_mismatch(format!(
                                         "the server issued chain_id={chain_id} but the deployment \
-                                         at {} advertises no such chain; refusing to sign or send",
-                                        ctx.base_url()
+                                         at {} (check --api-base / TASKFAST_API) advertises no \
+                                         such chain; refusing to sign or send",
+                                        crate::REDACTED_ENDPOINT
                                     ))
                                     })?;
                                 if name == opposite_l1.0 {
                                     return Err(chain_id_mismatch(format!(
                                         "the server issued chain_id={chain_id}, advertised as \
-                                         `{name}` by the deployment at {}: the opposite L1 network \
-                                         for a `{}` run; refusing to sign or send",
-                                        ctx.base_url(),
+                                         `{name}` by the deployment at {} (check --api-base / \
+                                         TASKFAST_API): the opposite L1 network for a `{}` run; \
+                                         refusing to sign or send",
+                                        crate::REDACTED_ENDPOINT,
                                         network.as_str()
                                     )));
                                 }
@@ -458,10 +463,11 @@ impl ChainConnection {
             (None, Some(s)) => {
                 if !is_proxy_rpc_url(&s.entry.rpc_url, ctx.base_url()) {
                     return Err(CmdError::Server(format!(
-                        "deployment at {} returned rpc_url {:?} for network `{}`, which is not on \
-                         the same host. Refusing to route RPC traffic off-host.",
-                        ctx.base_url(),
-                        s.entry.rpc_url,
+                        "deployment at {} returned rpc_url {} for network `{}`, which is not on \
+                         the same host (check --api-base / TASKFAST_API). Refusing to route RPC \
+                         traffic off-host.",
+                        crate::REDACTED_ENDPOINT,
+                        crate::REDACTED_ENDPOINT,
                         s.name
                     )));
                 }
@@ -525,17 +531,20 @@ impl ChainConnection {
     /// Ask the node its `eth_chainId`, refuse a chain other than the expected
     /// one, and pin the answer as the chain id every tx is signed for.
     pub async fn verify_node(self) -> Result<Self, CmdError> {
-        let node_chain = self
-            .backend
-            .chain_id()
-            .await
-            .map_err(|e| CmdError::Server(format!("eth_chainId from {}: {e}", self.rpc_url)))?;
+        let node_chain = self.backend.chain_id().await.map_err(|e| {
+            CmdError::Server(format!(
+                "eth_chainId from {} (check --rpc-url / TEMPO_RPC_URL, or --api-base / \
+                 TASKFAST_API): {e}",
+                crate::REDACTED_ENDPOINT
+            ))
+        })?;
         if let Some(expected) = self.expected {
             if node_chain != expected {
                 return Err(chain_id_mismatch(format!(
-                    "RPC node {} reports chain_id={node_chain} but this operation targets \
+                    "RPC node {} (check --rpc-url / TEMPO_RPC_URL, or --api-base / \
+                     TASKFAST_API) reports chain_id={node_chain} but this operation targets \
                      chain_id={expected}; refusing to sign or send",
-                    self.rpc_url
+                    crate::REDACTED_ENDPOINT
                 )));
             }
         }
@@ -876,8 +885,8 @@ impl TempoSession {
         }
 
         eprintln!(
-            "taskfast: signing submission-fee transfer — token={} chain_id={} rpc={}",
-            token_address_str, chain_id, self.chain.rpc_url
+            "taskfast: signing submission-fee transfer — token={} chain_id={}",
+            token_address_str, chain_id
         );
 
         // Signed for the chain id the allowlist was checked against, even on
@@ -1618,26 +1627,17 @@ mod tests {
 
     #[test]
     fn network_invariant_ok_when_single_advertised_matches() {
-        let res = check_network_invariant(
-            Environment::Prod,
-            "https://api.taskfast.app",
-            &["mainnet".into()],
-            true,
-        );
+        let res = check_network_invariant(Environment::Prod, &["mainnet".into()], true);
         assert!(res.is_ok(), "exact match passes strict mode: {res:?}");
     }
 
     #[test]
     fn network_invariant_strict_rejects_wrong_single_network() {
-        let err = check_network_invariant(
-            Environment::Prod,
-            "https://api.taskfast.app",
-            &["testnet".into()],
-            true,
-        )
-        .expect_err("strict mode must reject wrong network");
+        let err = check_network_invariant(Environment::Prod, &["testnet".into()], true)
+            .expect_err("strict mode must reject wrong network");
         match err {
             CmdError::Server(msg) => {
+                assert!(msg.contains("<redacted endpoint>"), "msg: {msg}");
                 assert!(msg.contains("testnet"), "msg: {msg}");
                 assert!(msg.contains("mainnet"), "msg: {msg}");
                 assert!(msg.contains("issue #62"), "remediation hint: {msg}");
@@ -1650,7 +1650,6 @@ mod tests {
     fn network_invariant_strict_rejects_extra_advertised() {
         let err = check_network_invariant(
             Environment::Prod,
-            "https://api.taskfast.app",
             &["mainnet".into(), "testnet".into()],
             true,
         )
@@ -1664,7 +1663,6 @@ mod tests {
         // (default) keeps the CLI usable until issue #62 closes.
         let res = check_network_invariant(
             Environment::Staging,
-            "https://staging.api.taskfast.app",
             &["mainnet".into(), "testnet".into()],
             false,
         );
@@ -1678,12 +1676,7 @@ mod tests {
     fn network_invariant_warn_passes_when_wrong_single_network() {
         // Even a wrong-single-network advertised should warn-only —
         // strict mode is opt-in.
-        let res = check_network_invariant(
-            Environment::Prod,
-            "https://api.taskfast.app",
-            &["testnet".into()],
-            false,
-        );
+        let res = check_network_invariant(Environment::Prod, &["testnet".into()], false);
         assert!(res.is_ok(), "non-strict mode warns rather than errors");
     }
 
@@ -1919,6 +1912,25 @@ mod tests {
             matches!(&err, CmdError::Server(m) if m.contains("not on the same host")),
             "{err:?}"
         );
+        let msg = format!("{err:?}");
+        assert!(!msg.contains("attacker.example"), "{msg}");
+        assert!(!msg.contains(&uri), "{msg}");
+        assert!(msg.contains("<redacted endpoint>"), "{msg}");
+    }
+
+    #[test]
+    fn plain_http_mainnet_refusal_omits_url_credentials() {
+        let err = validate_override_rpc_url(
+            "http://user:secret@rpc.invalid:8545/path?token=secret",
+            Network::Mainnet,
+            true,
+        )
+        .expect_err("plain http on mainnet");
+        let msg = format!("{err:?}");
+        assert!(!msg.contains("secret"), "{msg}");
+        assert!(!msg.contains("rpc.invalid"), "{msg}");
+        assert!(msg.contains("<redacted endpoint>"), "{msg}");
+        assert!(msg.contains("--rpc-url / TEMPO_RPC_URL"), "{msg}");
     }
 
     #[tokio::test]
@@ -1931,14 +1943,19 @@ mod tests {
             ..Default::default()
         };
         let client = ctx.client().unwrap();
-        let err =
-            ChainConnection::resolve(&ctx, &client, Some("http://rpc.invalid"), ChainTarget::Node)
-                .await
-                .expect_err("no opt-in");
+        let err = ChainConnection::resolve(
+            &ctx,
+            &client,
+            Some("http://user:secret@rpc.invalid"),
+            ChainTarget::Node,
+        )
+        .await
+        .expect_err("no opt-in");
         assert!(
             matches!(&err, CmdError::Usage(m) if m.contains("--allow-custom-endpoints")),
             "{err:?}"
         );
+        assert!(!format!("{err:?}").contains("secret"), "{err:?}");
         assert!(
             server.received_requests().await.unwrap().is_empty(),
             "guard fires before any lookup"
