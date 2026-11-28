@@ -279,7 +279,6 @@ fn normalize_in_place(doc: &mut Value, aliases: &[&str]) -> Result<Report> {
     }
     report.folded_aliases = present_aliases;
 
-    // Pass 4: strip multipart-only operations (progenitor 0.9 limitation).
     report.stripped_operations = strip_multipart_operations(doc);
 
     // Pass 4b: collapse request bodies with >1 media type to a single
@@ -416,7 +415,9 @@ fn response_schema_paths(doc: &Value) -> BTreeSet<Vec<String>> {
     if let Some(paths) = doc.get("paths").and_then(Value::as_mapping) {
         for (path, item) in paths {
             let Some(path) = path.as_str() else { continue };
-            for verb in HTTP_VERBS {
+            for verb in [
+                "get", "put", "post", "delete", "patch", "options", "head", "trace",
+            ] {
                 let Some(responses) = item
                     .get(verb)
                     .and_then(|op| op.get("responses"))
@@ -1369,8 +1370,12 @@ components:
         let mut inline_response_enums = 0;
         for item in doc["paths"].as_mapping().unwrap().values() {
             refs(&item["parameters"], schemas, &mut request_refs);
-            for verb in HTTP_VERBS {
-                let Some(op) = item.get(verb) else { continue };
+            for op in item
+                .as_mapping()
+                .unwrap()
+                .values()
+                .filter(|op| op.get("responses").is_some_and(Value::is_mapping))
+            {
                 refs(&op["requestBody"], schemas, &mut request_refs);
                 refs(&op["parameters"], schemas, &mut request_refs);
                 inline_request_ops +=
@@ -1600,10 +1605,25 @@ components:
         let spec = "openapi: 3.0.0\ninfo: { title: test, version: 0.0.0 }\npaths:\n  /probe:\n    get:\n      operationId: rangeProbe\n      responses:\n        '200': { description: ok }\n        '4xx': { description: bodyless }\n        '5xx':\n          description: json\n          content:\n            application/json:\n              schema: { type: object }\ncomponents:\n  schemas:\n    Error: { type: object }\n";
         let (out, report) = normalize_spec_with_report(spec).unwrap();
         assert_eq!(report.error_responses_stripped, 2);
-        assert!(
-            !out.contains("'4xx'") && !out.contains("'5xx'"),
-            "range survived:\n{out}"
-        );
+        let doc: Value = serde_yaml::from_str(&out).unwrap();
+        let keys: Vec<&str> = doc["paths"]["/probe"]["get"]["responses"]
+            .as_mapping()
+            .unwrap()
+            .keys()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(keys, ["200"]);
+    }
+
+    #[test]
+    fn trace_response_schemas_are_opened_and_relaxed() {
+        let spec = "openapi: 3.0.0\ninfo: { title: test, version: 0.0.0 }\npaths:\n  /probe:\n    trace:\n      operationId: traceProbe\n      responses:\n        '200':\n          description: ok\n          content:\n            application/json:\n              schema: { $ref: '#/components/schemas/Body' }\ncomponents:\n  schemas:\n    Error: { type: object }\n    Body:\n      type: object\n      required: [kind]\n      properties:\n        kind: { type: string, enum: [a, b] }\n";
+        let (out, report) = normalize_spec_with_report(spec).unwrap();
+        assert_eq!(report.response_enums_stripped, 1);
+        let doc: Value = serde_yaml::from_str(&out).unwrap();
+        let body = &doc["components"]["schemas"]["Body"];
+        assert!(body["properties"]["kind"].get("enum").is_none());
+        assert!(body.get("required").is_none());
     }
 
     #[test]
