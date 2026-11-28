@@ -291,6 +291,7 @@ impl TempoRpcClient {
     where
         R: for<'de> Deserialize<'de>,
     {
+        taskfast_client::clear_last_corr();
         let req = RpcRequest {
             jsonrpc: "2.0",
             id: 1,

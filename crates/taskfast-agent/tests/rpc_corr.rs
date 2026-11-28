@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: MIT
+//! JSON-RPC calls clear the trace request id and never record one.
+
+use taskfast_agent::tempo_rpc::TempoRpcClient;
+use taskfast_client::{take_last_corr, TaskFastClient};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+#[tokio::test]
+async fn rpc_calls_leave_no_stale_id_and_record_none() {
+    let api = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/platform/config"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("x-request-id", "api-1")
+                .set_body_json(serde_json::json!({})),
+        )
+        .mount(&api)
+        .await;
+    let rpc_node = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("x-request-id", "rpc-9")
+                .set_body_json(serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": "0x1"})),
+        )
+        .mount(&rpc_node)
+        .await;
+
+    let client = TaskFastClient::from_api_key(&api.uri(), "k").unwrap();
+    let rpc = TempoRpcClient::with_default_client(rpc_node.uri());
+    let _ = take_last_corr();
+
+    let _ = client.inner().get_platform_config().await;
+    assert_eq!(rpc.chain_id().await.unwrap(), 1);
+    assert_eq!(
+        take_last_corr(),
+        None,
+        "stale API id must be cleared by an RPC call"
+    );
+
+    assert_eq!(rpc.chain_id().await.unwrap(), 1);
+    assert_eq!(
+        take_last_corr(),
+        None,
+        "an RPC response header must not be recorded"
+    );
+
+    let _ = client.inner().get_platform_config().await;
+    assert_eq!(
+        take_last_corr().as_deref(),
+        Some("api-1"),
+        "non-RPC API calls keep recording"
+    );
+}
