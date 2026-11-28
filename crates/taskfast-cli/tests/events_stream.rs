@@ -222,3 +222,35 @@ async fn full_stdout_exits_6() {
         .unwrap();
     assert_eq!(status.code(), Some(6));
 }
+
+#[tokio::test]
+async fn disabled_persistence_ignores_on_disk_seen_ids() {
+    let _serial = BINARY_TESTS.lock().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(fake_channel(listener, None));
+    let cfg = tempfile::tempdir().unwrap();
+    std::fs::write(cfg.path().join("events.seen"), format!("{EVENT_A}\n")).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_taskfast"))
+        .args(["--env", "local", "--allow-custom-endpoints", "--no-trace"])
+        .args(["--api-base", &format!("http://127.0.0.1:{port}")])
+        .args(["--api-key", "test-key"])
+        .args(["events", "stream", "--no-reconnect"])
+        .env("TASKFAST_CONFIG", cfg.path().join("config.json"))
+        .env("TASKFAST_NO_CURSOR_STATE", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert_eq!(
+        next_json(&mut lines).await,
+        json!({ "sentinel": "connected" })
+    );
+    let first = next_json(&mut lines).await;
+    assert_eq!(first["event"], "task_assigned", "{first}");
+    assert_eq!(first["event_id"], EVENT_A);
+}

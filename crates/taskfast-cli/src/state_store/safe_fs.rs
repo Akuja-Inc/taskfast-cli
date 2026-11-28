@@ -24,8 +24,8 @@ pub(super) struct Staged {
     done: bool,
 }
 
-pub(super) fn sticky_blocks(sticky: bool, leaf_uid: u32, euid: u32) -> bool {
-    sticky && euid != 0 && leaf_uid != euid
+pub(super) fn sticky_blocks(sticky: bool, leaf_uid: u32, parent_uid: u32, euid: u32) -> bool {
+    sticky && euid != 0 && leaf_uid != euid && parent_uid != euid
 }
 
 fn dir_flags() -> OFlags {
@@ -57,6 +57,23 @@ fn require_regular(st: &Stat, what: &Path) -> io::Result<()> {
         Ok(())
     } else {
         Err(refuse(what, "not a regular file"))
+    }
+}
+
+fn require_unlinked_regular(st: &Stat, what: &Path) -> io::Result<()> {
+    require_regular(st, what)?;
+    if st.st_nlink > 1 {
+        return Err(refuse(what, "file has more than one hard link"));
+    }
+    Ok(())
+}
+
+fn verify_gitignore(dir: &OwnedFd, shown: &Path) -> io::Result<()> {
+    let gitignore = shown.join(".gitignore");
+    match statat(dir, ".gitignore", AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => require_regular(&st, &gitignore),
+        Err(Errno::NOENT) => Ok(()),
+        Err(e) => Err(os_err(&gitignore, e)),
     }
 }
 
@@ -119,9 +136,13 @@ pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDi
             }
             Err(e) => return Err(os_err(dir, e)),
         };
-        if create && seg == TASKFAST_DIR {
-            fchmod(&next, Mode::RWXU).map_err(|e| os_err(dir, e))?;
-            provision_gitignore(&next, dir)?;
+        if seg == TASKFAST_DIR {
+            if create {
+                fchmod(&next, Mode::RWXU).map_err(|e| os_err(dir, e))?;
+                provision_gitignore(&next, dir)?;
+            } else {
+                verify_gitignore(&next, dir)?;
+            }
         }
         fd = next;
     }
@@ -171,15 +192,19 @@ pub(super) fn stage(path: &Path) -> io::Result<Staged> {
     let dir = open_dir_creating(path.parent().unwrap_or(Path::new("")))?;
     match statat(&dir.0, leaf, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(st) => {
-            if !matches!(
-                FileType::from_raw_mode(st.st_mode),
-                FileType::RegularFile | FileType::Symlink
-            ) {
-                return Err(refuse(path, "destination is not a regular file"));
+            match FileType::from_raw_mode(st.st_mode) {
+                FileType::RegularFile => require_unlinked_regular(&st, path)?,
+                FileType::Symlink => {}
+                _ => return Err(refuse(path, "destination is not a regular file")),
             }
             let parent = fstat(&dir.0).map_err(|e| os_err(path, e))?;
             let sticky = Mode::from_raw_mode(parent.st_mode).contains(Mode::SVTX);
-            if sticky_blocks(sticky, st.st_uid, rustix::process::geteuid().as_raw()) {
+            if sticky_blocks(
+                sticky,
+                st.st_uid,
+                parent.st_uid,
+                rustix::process::geteuid().as_raw(),
+            ) {
                 return Err(refuse(
                     path,
                     "destination owned by another user in a sticky directory",
@@ -212,6 +237,15 @@ impl Staged {
         if let Some(mut f) = self.file.take() {
             f.write_all(contents)?;
             f.sync_all()?;
+            let mine = fstat(&f).map_err(io::Error::from)?;
+            let named = statat(&self.dir.0, &self.tmp, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(io::Error::from)?;
+            if (mine.st_dev, mine.st_ino) != (named.st_dev, named.st_ino) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "staged file was replaced before commit",
+                ));
+            }
         }
         renameat(&self.dir.0, &self.tmp, &self.dir.0, &self.dest).map_err(io::Error::from)?;
         self.done = true;
@@ -263,7 +297,7 @@ pub(super) fn append_line(dir: &Path, leaf: &str, line: &str) -> io::Result<()> 
         file_mode(),
     )
     .map_err(|e| os_err(&path, e))?;
-    require_regular(&fstat(&fd).map_err(|e| os_err(&path, e))?, &path)?;
+    require_unlinked_regular(&fstat(&fd).map_err(|e| os_err(&path, e))?, &path)?;
     fchmod(&fd, file_mode()).map_err(|e| os_err(&path, e))?;
     File::from(fd).write_all(format!("{line}\n").as_bytes())
 }

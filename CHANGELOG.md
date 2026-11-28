@@ -17,7 +17,8 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 - `StateStore::stage_asset`, `StateStore::stage_path` and `StagedWrite`: reserve a
   state or secret file (0600, atomic rename, handle-relative on Unix) before the
-  action that produces its contents.
+  action that produces its contents. On non-Unix targets `stage_path` returns
+  `Unsupported` and events keep their one-shot writes; every release target is Unix.
 
 ### Changed
 
@@ -63,8 +64,12 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   symlink, file or FIFO (at any depth) is refused instead of followed, a new
   `.taskfast` is 0700 with a `.gitignore` from creation, an existing `events.seen` is
   tightened to 0600, and a FIFO in either file no longer blocks. `events poll` now
-  fails with a usage error before the `GET` when its state directory is refused; pass
-  `--cursor -` to run without persistence.
+  fails with a usage error before the `GET` when its state directory is refused
+  (including a directory or symlink named `.gitignore`); `--cursor -` bypasses event
+  state only once the config has loaded, so if `.taskfast` is a file or FIFO, point
+  `--config` at a valid path instead. An `events.seen` with more than one hard link is
+  refused. With `TASKFAST_NO_CURSOR_STATE=1` the stream no longer loads `events.seen`
+  from disk.
 
 - JSON-RPC calls (through the deployment proxy or a direct RPC URL) clear the trace
   request id before sending and never record one from the response. A chain failure

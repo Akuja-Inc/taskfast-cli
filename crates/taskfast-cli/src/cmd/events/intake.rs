@@ -102,7 +102,12 @@ impl EventIntake {
             }
         };
 
-        let seen = SeenIds::new(store.clone(), quiet);
+        let seen_store = if persistence_enabled {
+            store.clone()
+        } else {
+            StateStore::ephemeral()
+        };
+        let seen = SeenIds::new(seen_store, quiet);
 
         Self {
             store,
