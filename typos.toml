@@ -10,6 +10,7 @@ extend-exclude = [
 "am-iit" = "am-iit"
 "unparseable" = "unparseable"
 "WRONLY" = "WRONLY"
+"WOTH" = "WOTH"
 
 [default.extend-words]
 iit = "iit"
