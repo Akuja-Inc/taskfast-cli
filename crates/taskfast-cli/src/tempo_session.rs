@@ -141,12 +141,12 @@ pub(crate) fn validate_override_rpc_url(
 ) -> Result<&str, CmdError> {
     if !allow_custom {
         return Err(CmdError::Usage(format!(
-            "refusing to use custom tempo_rpc_url {url:?}: pass \
+            "refusing to use custom tempo_rpc_url {url} (check --rpc-url / tempo_rpc_url): pass \
              --allow-custom-endpoints (or set \
              TASKFAST_ALLOW_CUSTOM_ENDPOINTS=1) to override. The default \
              path routes RPC through `{{api_base}}/rpc/{{network}}` \
              which inherits the api_base endpoint guard.",
-            url = crate::redact_endpoint(url)
+            url = crate::REDACTED_ENDPOINT
         )));
     }
 
@@ -154,10 +154,10 @@ pub(crate) fn validate_override_rpc_url(
         matches!(network, Network::Mainnet) && url.starts_with("http://") && !is_loopback_url(url);
     if is_plain_http_mainnet {
         return Err(CmdError::Usage(format!(
-            "refusing plain-HTTP mainnet tempo_rpc_url {url:?}: MITM on a \
+            "refusing plain-HTTP mainnet tempo_rpc_url {url} (check --rpc-url / tempo_rpc_url): MITM on a \
              mainnet RPC can observe the poster wallet and inflate gas \
              price. Use HTTPS or point at loopback for local testing.",
-            url = crate::redact_endpoint(url)
+            url = crate::REDACTED_ENDPOINT
         )));
     }
 
@@ -235,7 +235,7 @@ pub(crate) fn enforce_network_invariant(
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let mut advertised: Vec<String> = cfg.networks.keys().cloned().collect();
     advertised.sort();
-    check_network_invariant(ctx.environment, ctx.base_url(), &advertised, strict)
+    check_network_invariant(ctx.environment, &advertised, strict)
 }
 
 /// Whether the env→network invariant is bypassed for this run, in which case
@@ -248,7 +248,6 @@ pub(crate) fn network_invariant_bypassed(ctx: &Ctx) -> bool {
 /// warn branches are unit-testable without a wiremock server.
 fn check_network_invariant(
     env: Environment,
-    api_base: &str,
     advertised: &[String],
     strict: bool,
 ) -> Result<(), CmdError> {
@@ -258,15 +257,14 @@ fn check_network_invariant(
     }
     if strict {
         return Err(CmdError::Server(format!(
-            "deployment at {} advertises networks {advertised:?}; env {} requires \
+            "deployment at {} (check --api-base / TASKFAST_API) advertises networks {advertised:?}; env {} requires \
              exactly [{expected}]. Server-side fix tracked in issue #62. Unset \
              TASKFAST_STRICT_ENV_NETWORK or pass --allow-custom-endpoints to bypass.",
-            crate::redact_endpoint(api_base),
+            crate::REDACTED_ENDPOINT,
             env.as_str(),
         )));
     }
     tracing::warn!(
-        api_base = %crate::redact_endpoint(api_base),
         env = env.as_str(),
         expected = expected,
         advertised = ?advertised,
@@ -1621,27 +1619,17 @@ mod tests {
 
     #[test]
     fn network_invariant_ok_when_single_advertised_matches() {
-        let res = check_network_invariant(
-            Environment::Prod,
-            "https://api.taskfast.app",
-            &["mainnet".into()],
-            true,
-        );
+        let res = check_network_invariant(Environment::Prod, &["mainnet".into()], true);
         assert!(res.is_ok(), "exact match passes strict mode: {res:?}");
     }
 
     #[test]
     fn network_invariant_strict_rejects_wrong_single_network() {
-        let err = check_network_invariant(
-            Environment::Prod,
-            "https://user:secret@api.taskfast.app",
-            &["testnet".into()],
-            true,
-        )
-        .expect_err("strict mode must reject wrong network");
+        let err = check_network_invariant(Environment::Prod, &["testnet".into()], true)
+            .expect_err("strict mode must reject wrong network");
         match err {
             CmdError::Server(msg) => {
-                assert!(!msg.contains("secret"), "msg: {msg}");
+                assert!(msg.contains("<redacted endpoint>"), "msg: {msg}");
                 assert!(msg.contains("testnet"), "msg: {msg}");
                 assert!(msg.contains("mainnet"), "msg: {msg}");
                 assert!(msg.contains("issue #62"), "remediation hint: {msg}");
@@ -1654,7 +1642,6 @@ mod tests {
     fn network_invariant_strict_rejects_extra_advertised() {
         let err = check_network_invariant(
             Environment::Prod,
-            "https://api.taskfast.app",
             &["mainnet".into(), "testnet".into()],
             true,
         )
@@ -1668,7 +1655,6 @@ mod tests {
         // (default) keeps the CLI usable until issue #62 closes.
         let res = check_network_invariant(
             Environment::Staging,
-            "https://staging.api.taskfast.app",
             &["mainnet".into(), "testnet".into()],
             false,
         );
@@ -1682,12 +1668,7 @@ mod tests {
     fn network_invariant_warn_passes_when_wrong_single_network() {
         // Even a wrong-single-network advertised should warn-only —
         // strict mode is opt-in.
-        let res = check_network_invariant(
-            Environment::Prod,
-            "https://api.taskfast.app",
-            &["testnet".into()],
-            false,
-        );
+        let res = check_network_invariant(Environment::Prod, &["testnet".into()], false);
         assert!(res.is_ok(), "non-strict mode warns rather than errors");
     }
 
@@ -1935,7 +1916,9 @@ mod tests {
         .expect_err("plain http on mainnet");
         let msg = format!("{err:?}");
         assert!(!msg.contains("secret"), "{msg}");
-        assert!(msg.contains("http://rpc.invalid:8545"), "{msg}");
+        assert!(!msg.contains("rpc.invalid"), "{msg}");
+        assert!(msg.contains("<redacted endpoint>"), "{msg}");
+        assert!(msg.contains("--rpc-url"), "{msg}");
     }
 
     #[tokio::test]

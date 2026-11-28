@@ -299,11 +299,11 @@ fn enforce_endpoint_guard(
         return Ok(());
     }
     Err(CmdError::Usage(format!(
-        "refusing to use custom api_base {url:?} for env {env}: \
+        "refusing to use custom api_base {url} for env {env} (check --api-base / TASKFAST_API): \
          pass --allow-custom-endpoints (or set TASKFAST_ALLOW_CUSTOM_ENDPOINTS=1) \
          to override. This guard blocks a malicious .taskfast/config.json in \
          a cloned repo from silently redirecting API traffic.",
-        url = crate::redact_endpoint(url),
+        url = crate::REDACTED_ENDPOINT,
         env = environment.as_str()
     )))
 }
@@ -498,15 +498,20 @@ impl From<SigningError> for CmdError {
 mod tests {
     #[test]
     fn endpoint_guard_error_does_not_echo_url_credentials() {
-        let err = enforce_endpoint_guard(
-            Environment::Prod,
-            Some("https://user:secret@evil.invalid:8443/x?token=secret"),
-            false,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(!err.contains("secret"), "{err}");
-        assert!(err.contains("evil.invalid:8443"), "{err}");
+        for base in [
+            "https://user:secret@evil.invalid:8443/x?token=secret",
+            "https:///dummy-route-token",
+            "https:/dummy-route-token",
+        ] {
+            let err = enforce_endpoint_guard(Environment::Prod, Some(base), false)
+                .unwrap_err()
+                .to_string();
+            assert!(!err.contains("secret"), "{err}");
+            assert!(!err.contains("dummy-route-token"), "{err}");
+            assert!(!err.contains("evil.invalid"), "{err}");
+            assert!(err.contains("<redacted endpoint>"), "{err}");
+            assert!(err.contains("--api-base"), "{err}");
+        }
     }
 
     #[test]
@@ -979,7 +984,8 @@ mod tests {
         .expect("custom api_base on prod must be refused");
         match err {
             CmdError::Usage(msg) => {
-                assert!(msg.contains("evil.example"), "msg: {msg}");
+                assert!(!msg.contains("evil.example"), "msg: {msg}");
+                assert!(msg.contains("<redacted endpoint>"), "msg: {msg}");
                 assert!(msg.contains("--allow-custom-endpoints"), "msg: {msg}");
             }
             other => panic!("expected Usage, got {other:?}"),

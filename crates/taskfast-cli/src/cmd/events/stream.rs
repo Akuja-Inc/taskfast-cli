@@ -509,8 +509,9 @@ fn ws_url_from_base(base: &str) -> Result<String, CmdError> {
         trimmed.to_string()
     } else {
         return Err(CmdError::Usage(format!(
-            "base url must start with http(s):// or ws(s)://, got {:?}",
-            crate::redact_endpoint(base)
+            "base url must start with http(s):// or ws(s)://, got {} \
+             (check --api-base / TASKFAST_API)",
+            crate::REDACTED_ENDPOINT
         )));
     };
     Ok(format!("{swapped}/socket/agent/websocket?vsn=2.0.0"))
@@ -743,7 +744,7 @@ mod tests {
     }
 
     #[allow(clippy::result_large_err)]
-    async fn join_then_drop(listener: &TcpListener, connections: usize) {
+    async fn join_then_drop(listener: TcpListener, connections: usize) {
         for _ in 0..connections {
             let (tcp, _) = listener.accept().await.unwrap();
             let mut ws =
@@ -1034,7 +1035,7 @@ mod tests {
     async fn reconnect_wait_resets_after_every_successful_join() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move { join_then_drop(&listener, 4).await });
+        tokio::spawn(join_then_drop(listener, 4));
         let cfg = tempfile::tempdir().unwrap();
         let ctx = ctx_for(port, cfg.path());
         let shutdown = ShutdownToken::new();
@@ -1341,26 +1342,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unsupported_scheme_error_does_not_echo_url_credentials() {
-        let cfg = tempfile::tempdir().unwrap();
-        let ctx = Ctx {
-            api_key: Some("dummy-key".into()),
-            allow_custom_endpoints: true,
-            api_base: Some("ftp://user:secret@proxy.invalid:2121/x?token=secret".into()),
-            config_path: cfg.path().join("config.json"),
-            ..Default::default()
-        };
-        let mut out: Vec<u8> = Vec::new();
+    async fn unsupported_scheme_error_does_not_echo_the_endpoint() {
+        for base in [
+            "ftp://user:secret@proxy.invalid:2121/x?token=secret",
+            "https:/dummy-route-token",
+        ] {
+            let cfg = tempfile::tempdir().unwrap();
+            let ctx = Ctx {
+                api_key: Some("dummy-key".into()),
+                allow_custom_endpoints: true,
+                api_base: Some(base.into()),
+                config_path: cfg.path().join("config.json"),
+                ..Default::default()
+            };
+            let mut out: Vec<u8> = Vec::new();
 
-        let code = run_with(&ctx, args(true), &mut out, || {
-            panic!("live I/O must not start before validation")
-        })
-        .await;
+            let code = run_with(&ctx, args(true), &mut out, || {
+                panic!("live I/O must not start before validation")
+            })
+            .await;
 
-        assert_eq!(code, ExitCode::from(2));
-        let raw = String::from_utf8(out).unwrap();
-        assert!(!raw.contains("secret"), "{raw}");
-        assert!(raw.contains("<redacted endpoint>"), "{raw}");
+            assert_eq!(code, ExitCode::from(2));
+            let raw = String::from_utf8(out).unwrap();
+            assert!(!raw.contains("secret"), "{raw}");
+            assert!(!raw.contains("dummy-route-token"), "{raw}");
+            assert!(!raw.contains("proxy.invalid"), "{raw}");
+            assert!(raw.contains("<redacted endpoint>"), "{raw}");
+            assert!(raw.contains("--api-base"), "{raw}");
+        }
     }
 
     fn assert_send<T: Send>(_: T) {}

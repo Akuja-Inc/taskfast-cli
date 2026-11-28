@@ -95,21 +95,7 @@ impl Environment {
     }
 }
 
-const REDACTED_ENDPOINT: &str = "<redacted endpoint>";
-
-pub(crate) fn redact_endpoint(raw: &str) -> String {
-    let Ok(u) = url::Url::parse(raw) else {
-        return REDACTED_ENDPOINT.to_string();
-    };
-    if !matches!(u.scheme(), "http" | "https" | "ws" | "wss") {
-        return REDACTED_ENDPOINT.to_string();
-    }
-    let Some(host) = u.host_str() else {
-        return REDACTED_ENDPOINT.to_string();
-    };
-    let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
-    format!("{}://{host}{port}", u.scheme())
-}
+pub(crate) const REDACTED_ENDPOINT: &str = "<redacted endpoint>";
 
 /// Iterator over the well-known TaskFast API base URLs — one per
 /// [`Environment`] variant, derived from [`Environment::api_base`].
@@ -172,34 +158,6 @@ fn strip_api_label(host: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn redact_endpoint_keeps_only_scheme_host_and_port() {
-        assert_eq!(
-            super::redact_endpoint("https://user:secret@proxy.invalid:8443/v1?token=secret"),
-            "https://proxy.invalid:8443"
-        );
-        assert_eq!(
-            super::redact_endpoint("wss://h.invalid/socket"),
-            "wss://h.invalid"
-        );
-    }
-
-    #[test]
-    fn redact_endpoint_fails_closed() {
-        for raw in [
-            "tok_secret@api.example.com",
-            "secret:pw@host",
-            "user:secret@",
-            "ftp://user:secret@h/x",
-            "not a url secret",
-            "",
-        ] {
-            let out = super::redact_endpoint(raw);
-            assert_eq!(out, "<redacted endpoint>", "{raw:?}");
-            assert!(!out.contains("secret") && !out.contains("pw"), "{raw:?}");
-        }
-    }
-
     use super::{accounts_url, is_well_known_api_base, well_known_api_bases, Environment, Network};
     use std::collections::HashSet;
 

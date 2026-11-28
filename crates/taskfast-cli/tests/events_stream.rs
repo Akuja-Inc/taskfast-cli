@@ -249,30 +249,45 @@ async fn run_stream_with_base(args: &[&str]) -> (Option<i32>, String, String) {
 }
 
 #[tokio::test]
-async fn unsupported_scheme_prints_no_url_credentials() {
-    let (code, stdout, stderr) = run_stream_with_base(&[
-        "--env",
-        "prod",
-        "--allow-custom-endpoints",
-        "--api-base",
+async fn unsupported_scheme_prints_no_endpoint() {
+    for base in [
         "ftp://user:secret@proxy.invalid:2121/x?token=secret",
-    ])
-    .await;
-    assert_eq!(code, Some(2));
-    assert!(stdout.contains("<redacted endpoint>"), "{stdout}");
-    assert!(!stdout.contains("secret") && !stderr.contains("secret"));
+        "https:/dummy-route-token",
+    ] {
+        let (code, stdout, stderr) = run_stream_with_base(&[
+            "--env",
+            "prod",
+            "--allow-custom-endpoints",
+            "--api-base",
+            base,
+        ])
+        .await;
+        assert_eq!(code, Some(2));
+        assert!(stdout.contains("<redacted endpoint>"), "{stdout}");
+        assert!(stdout.contains("--api-base"), "{stdout}");
+        for out in [&stdout, &stderr] {
+            for leak in ["secret", "dummy-route-token", "proxy.invalid"] {
+                assert!(!out.contains(leak), "{leak}: {out}");
+            }
+        }
+    }
 }
 
 #[tokio::test]
-async fn endpoint_guard_prints_no_url_credentials() {
-    let (code, stdout, stderr) = run_stream_with_base(&[
-        "--env",
-        "prod",
-        "--api-base",
+async fn endpoint_guard_prints_no_endpoint() {
+    for base in [
         "https://user:secret@evil.invalid:8443/x?token=secret",
-    ])
-    .await;
-    assert_eq!(code, Some(2));
-    assert!(stdout.contains("https://evil.invalid:8443"), "{stdout}");
-    assert!(!stdout.contains("secret") && !stderr.contains("secret"));
+        "https:///dummy-route-token",
+    ] {
+        let (code, stdout, stderr) =
+            run_stream_with_base(&["--env", "prod", "--api-base", base]).await;
+        assert_eq!(code, Some(2));
+        assert!(stdout.contains("<redacted endpoint>"), "{stdout}");
+        assert!(stdout.contains("--api-base"), "{stdout}");
+        for out in [&stdout, &stderr] {
+            for leak in ["secret", "dummy-route-token", "evil.invalid"] {
+                assert!(!out.contains(leak), "{leak}: {out}");
+            }
+        }
+    }
 }

@@ -15,13 +15,13 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Security
 
-- `events stream`'s pre-connect errors and the `custom_endpoints_allowed`
-  warning no longer repeat the custom API base URL: a URL carrying credentials
-  (for example `https://user:secret@host/`) no longer reaches stdout through the
-  unsupported-scheme error, the `--allow-custom-endpoints` guard error or the
-  warning on any command's envelope. The `tempo_rpc_url` refusals and the
-  strict network-invariant error now show only scheme, host and port too. The
-  warning code is unchanged.
+- Endpoint values are no longer printed in errors or warnings. The
+  `custom_endpoints_allowed` warning, the unsupported-scheme error of
+  `events stream`, the `--allow-custom-endpoints` guard error, the
+  `tempo_rpc_url` refusals and the strict network-invariant error show
+  `<redacted endpoint>` and name the flag or env var to check, so a URL carrying
+  credentials or a route token cannot reach stdout or logs through them. The
+  warning code is unchanged. See `docs/adr/0002-never-print-endpoints.md`.
 
 ### Changed
 
