@@ -51,11 +51,13 @@ Each confirmed ack prints `{"sentinel":"acked","event_id":"…"}`. The server ig
 
 ### Exit codes
 
+The exit code is the contract. The `auth_failed` sentinel is best effort and is not written when stdout is closed.
+
 | Code | Meaning |
 |---|---|
 | `0` | Clean shutdown (SIGINT/SIGTERM) or `--once` done |
 | `2` | Usage error: missing or malformed base URL, host or port |
-| `3` | Auth: handshake 401/403, wrong `Sec-WebSocket-Protocol`, or join rejected (after the `auth_failed` sentinel) |
+| `3` | Auth: handshake 401/403, a missing, unoffered or non-`taskfast.v1` `Sec-WebSocket-Protocol`, or join rejected |
 | `6` | Server/network: connection dropped under `--no-reconnect`, or stdout closed |
 
 ## `events ack`

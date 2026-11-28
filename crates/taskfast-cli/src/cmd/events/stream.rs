@@ -11,6 +11,7 @@
 //! * `{"sentinel":"resumed"}`      — reconnect succeeded; backlog drains.
 //! * `{"sentinel":"closing"}`      — SIGINT/SIGTERM received; exiting 0.
 //! * `{"sentinel":"auth_failed"}`  — server rejected the API key; exits 3.
+//!   Best effort: if stdout is closed it is not written, so rely on the exit code.
 //! * `{"sentinel":"acked","event_id":"…"}` — server confirmed an ack sent
 //!   via `--ack-stdin`.
 //!
@@ -18,8 +19,8 @@
 //!
 //! Through [`crate::exit::ExitCode`]: `0` clean shutdown or `--once`
 //! done; `2` usage error (bad base URL, malformed WebSocket host or port);
-//! `3` auth (handshake 401/403, missing `taskfast.v1` subprotocol, or a join
-//! error), always after the `auth_failed` sentinel; `6` server/network (the
+//! `3` auth (handshake 401/403, a missing, unoffered or non-`taskfast.v1`
+//! subprotocol, or a join error; the `auth_failed` sentinel is best effort); `6` server/network (the
 //! connection dropped under `--no-reconnect`, or stdout closed).
 //!
 //! # Auth
@@ -63,6 +64,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use tokio::time::{sleep, Instant};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::error::{ProtocolError, SubProtocolError};
 use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_tungstenite::tungstenite::protocol::Message;
 use tokio_tungstenite::tungstenite::ClientRequestBuilder;
@@ -184,9 +186,7 @@ async fn run_with(
         {
             ConnectOutcome::AuthFailed => {
                 let _ = emit_sentinel(out, "auth_failed");
-                return CmdError::Auth("event stream rejected the API key".into())
-                    .exit_code()
-                    .into();
+                return crate::exit::ExitCode::Auth.into();
             }
             ConnectOutcome::Shutdown => {
                 let _ = emit_sentinel(out, "closing");
@@ -206,9 +206,7 @@ async fn run_with(
         if args.no_reconnect {
             // Surface the drop as a non-zero exit so supervisors (systemd,
             // k8s) see it as a failure and respawn under their own policy.
-            return CmdError::Network("event stream connection dropped".into())
-                .exit_code()
-                .into();
+            return crate::exit::ExitCode::Server.into();
         }
 
         if emit_sentinel(out, "reconnecting").is_err() {
@@ -499,10 +497,12 @@ fn authority_host_is_valid(authority: &str) -> bool {
         Some(rest) => rest
             .split_once(']')
             .is_some_and(|(host, _)| host.parse::<std::net::Ipv6Addr>().is_ok()),
-        None => !host_port
-            .rsplit_once(':')
-            .map_or(host_port, |(host, _)| host)
-            .is_empty(),
+        None => {
+            let host = host_port
+                .rsplit_once(':')
+                .map_or(host_port, |(host, _)| host);
+            !host.is_empty() && !host.contains(['[', ']'])
+        }
     }
 }
 
@@ -546,6 +546,9 @@ fn is_auth_error(e: &tokio_tungstenite::tungstenite::Error) -> bool {
     use tokio_tungstenite::tungstenite::Error as TE;
     match e {
         TE::Http(resp) => matches!(resp.status().as_u16(), 401 | 403),
+        TE::Protocol(ProtocolError::SecWebSocketSubProtocolError(
+            SubProtocolError::NoSubProtocol | SubProtocolError::InvalidSubProtocol,
+        )) => true,
         _ => false,
     }
 }
@@ -997,6 +1000,8 @@ mod tests {
     enum Rejection {
         Http401,
         WrongSubprotocol,
+        NoSubprotocol,
+        UnofferedSubprotocol,
         JoinError,
     }
 
@@ -1012,6 +1017,14 @@ mod tests {
                 resp.headers_mut().insert(
                     "sec-websocket-protocol",
                     HeaderValue::from_static("bearer.test-key"),
+                );
+                Ok(resp)
+            }
+            Rejection::NoSubprotocol => Ok(resp),
+            Rejection::UnofferedSubprotocol => {
+                resp.headers_mut().insert(
+                    "sec-websocket-protocol",
+                    HeaderValue::from_static("other.v9"),
                 );
                 Ok(resp)
             }
@@ -1042,6 +1055,8 @@ mod tests {
         for how in [
             Rejection::Http401,
             Rejection::WrongSubprotocol,
+            Rejection::NoSubprotocol,
+            Rejection::UnofferedSubprotocol,
             Rejection::JoinError,
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1535,6 +1550,7 @@ mod tests {
             "ws://[::1]:/dummy-route-token",
             "ws://:4000/dummy-route-token",
             "ws://[example.com]:4000/dummy-route-token",
+            "ws://node[example.com]:4000/dummy-route-token",
         ] {
             let cfg = tempfile::tempdir().unwrap();
             let ctx = Ctx {
@@ -1575,6 +1591,8 @@ mod tests {
             "[example.com]:4000",
             "[]",
             "[1.2.3.4]",
+            "node[example.com]:4000",
+            "node]:4000",
         ] {
             assert!(!authority_host_is_valid(bad_host), "{bad_host}");
         }
