@@ -13,6 +13,13 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Security
+
+- The `custom_endpoints_allowed` security warning no longer repeats the custom
+  API base URL in its message, so a URL carrying credentials (for example
+  `https://user:secret@host/`) cannot reach stdout through any command's
+  envelope. The warning code is unchanged.
+
 ### Changed
 
 - Internal: the `agent`, `backer`, `bid`, `discover`, `dispute`, `message`, `payment`,

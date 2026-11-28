@@ -1113,10 +1113,49 @@ mod tests {
         assert_eq!(sentinels[1], json!({ "sentinel": "connected" }));
         assert_eq!(sentinels[2], json!({ "sentinel": "reconnecting" }));
         assert_eq!(sentinels[3], json!({ "sentinel": "resumed" }));
-        let reconnecting = sentinel_times(&writer.times, "reconnecting");
-        let resumed = sentinel_times(&writer.times, "resumed");
-        let gap = resumed[0] - reconnecting[1];
-        assert!(gap < Duration::from_millis(1800), "{gap:?}");
+    }
+
+    #[tokio::test]
+    async fn the_first_successful_join_resets_the_backoff() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(fake_channel(listener, Vec::new()));
+        let cfg = tempfile::tempdir().unwrap();
+        let ctx = ctx_for(port, cfg.path());
+        let (api_key, ws_url) = connection_target(&ctx).unwrap();
+        let shutdown = ShutdownToken::new();
+        let mut writer = StopOn {
+            buf: Vec::new(),
+            shutdown: shutdown.clone(),
+            needle: "\"connected\"",
+            stop_after: 1,
+            times: Vec::new(),
+        };
+        let mut backoff = Backoff::new();
+        backoff.next_wait();
+        let mut ever_joined = false;
+        let mut intake = super::super::intake::EventIntake::from_ctx(&ctx, None);
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_once(
+                &mut writer,
+                &ws_url,
+                &api_key,
+                &mut ever_joined,
+                &mut backoff,
+                false,
+                &shutdown,
+                None,
+                &mut intake,
+            ),
+        )
+        .await
+        .expect("run_once did not finish");
+
+        assert!(matches!(outcome, ConnectOutcome::Shutdown));
+        assert!(ever_joined);
+        assert_eq!(backoff.next_wait(), Duration::from_secs(1));
     }
 
     struct UnparseableWriteFails;
@@ -1282,6 +1321,7 @@ mod tests {
         let ctx = Ctx {
             api_key: None,
             allow_custom_endpoints: true,
+            api_base: Some("https://user:secret@proxy.invalid/v1?token=secret".into()),
             config_path: cfg.path().join("config.json"),
             ..Default::default()
         };
@@ -1293,6 +1333,7 @@ mod tests {
         .await;
 
         assert_eq!(code, ExitCode::from(2));
+        assert!(!String::from_utf8(out.clone()).unwrap().contains("secret"));
         let lines = lines(&out);
         assert_eq!(lines.len(), 1);
         assert_eq!(

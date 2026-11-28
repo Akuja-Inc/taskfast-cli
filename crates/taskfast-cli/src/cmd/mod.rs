@@ -181,13 +181,11 @@ impl Ctx {
         use crate::envelope::SecurityWarning;
         let mut out = Vec::new();
         if self.allow_custom_endpoints {
-            let detail = self.api_base.as_deref().unwrap_or("(env default)");
             out.push(SecurityWarning {
                 code: "custom_endpoints_allowed",
-                message: format!(
-                    "--allow-custom-endpoints is in effect; api_base={detail}. \
-                     Traffic will go to a non-well-known host."
-                ),
+                message: "--allow-custom-endpoints is in effect. \
+                          Traffic will go to a non-well-known host."
+                    .into(),
             });
         }
         if std::env::var("TASKFAST_WALLET_PASSWORD").is_ok_and(|v| !v.is_empty()) {
@@ -497,6 +495,22 @@ impl From<SigningError> for CmdError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn custom_endpoint_warning_never_carries_the_endpoint() {
+        let ctx = Ctx {
+            allow_custom_endpoints: true,
+            api_base: Some("https://user:secret@proxy.invalid:8443/v1?token=secret".into()),
+            ..Default::default()
+        };
+        let warnings = ctx.security_warnings();
+        let w = warnings
+            .iter()
+            .find(|w| w.code == "custom_endpoints_allowed")
+            .unwrap();
+        assert!(!w.message.contains("secret"), "{}", w.message);
+        assert!(!w.message.contains("proxy.invalid"), "{}", w.message);
+    }
+
     use super::*;
     use std::collections::HashSet;
 
