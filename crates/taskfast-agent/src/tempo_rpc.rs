@@ -566,9 +566,9 @@ mod tests {
 
     #[tokio::test]
     async fn transport_errors_do_not_carry_the_rpc_url() {
-        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let held = tokio::net::TcpSocket::new_v4().unwrap();
+        held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let port = held.local_addr().unwrap().port();
-        drop(held);
         let client = TempoRpcClient::new(
             reqwest::Client::new(),
             format!("http://127.0.0.1:{port}/dummy-route-token"),

@@ -49,6 +49,15 @@ done
 
 Each confirmed ack prints `{"sentinel":"acked","event_id":"…"}`. The server ignores an ack for any event other than the one in flight. Acked events are not replayed when the stream reconnects. Without `--ack-stdin`, the server re-sends the unacked event after its ack timeout (default 300 s) and never delivers the events behind it.
 
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Clean shutdown (SIGINT/SIGTERM) or `--once` done |
+| `2` | Usage error: missing or malformed base URL, host or port |
+| `3` | Auth: handshake 401/403, wrong `Sec-WebSocket-Protocol`, or join rejected (after the `auth_failed` sentinel) |
+| `6` | Server/network: connection dropped under `--no-reconnect`, or stdout closed |
+
 ## `events ack`
 
 Retired. The server has no HTTP ack route, and a second socket would disconnect the stream (one socket per agent). The command exits with a usage error pointing to `events stream --ack-stdin`.

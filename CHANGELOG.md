@@ -38,6 +38,21 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Changed
 
+- **BREAKING (exit code):** `events stream` exits through the shared exit-code
+  table. An auth failure (handshake 401/403, a handshake that does not select
+  `taskfast.v1`, or a rejected join) exits `3` instead of `2`, and a dropped
+  connection under `--no-reconnect` exits `6` instead of `1`. The
+  `auth_failed` sentinel is unchanged. Update supervisors that branch on `2`
+  or `1`. Documented in `wiki/Commands-Events.md`.
+- `events stream` rejects an empty WebSocket host and a bracketed host that is
+  not an IPv6 literal before connecting (usage error, exit `2`).
+- `Prompter::pat` documents that an empty Accounts URL (a custom API base)
+  means "prompt without a link"; custom `Prompter`s must not parse it.
+- `events schema`, `cast`, the on-chain commands and the other CLI RPC calls
+  report a non-2xx response as its HTTP status only, never the raw body (a
+  proxy error page can echo a route token). `taskfast_agent::tempo_rpc::RpcError`
+  still carries the body for library callers.
+
 - Internal: `task`, `escrow`, `escalate`, `bond`, `post` and `settle` call the API
   through `TaskFastClient::call`. Output, errors and exit codes are unchanged.
 - Internal: the `agent`, `backer`, `bid`, `discover`, `dispute`, `message`, `payment`,

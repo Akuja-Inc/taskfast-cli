@@ -341,3 +341,33 @@ async fn rpc_rejects_malformed_params_json() {
         other => panic!("expected Usage, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn rpc_http_errors_report_the_status_without_the_body() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(502).set_body_string("bad gateway for /dummy-route-token"),
+        )
+        .mount(&server)
+        .await;
+
+    let err = run(
+        &ctx(false),
+        Command::Call(CallArgs {
+            to: TARGET.into(),
+            sig: "paused()(bool)".into(),
+            args: vec![],
+            rpc_url: Some(server.uri()),
+        }),
+    )
+    .await
+    .expect_err("502 is an error");
+
+    let msg = err.to_string();
+    assert!(msg.contains("502"), "{msg}");
+    assert!(!msg.contains("dummy-route-token"), "{msg}");
+}

@@ -369,3 +369,26 @@ async fn poll_with_explicit_cursor_prints_seen_events() {
     let env = run(&ctx, Command::Poll(args(None))).await.unwrap();
     assert_eq!(count(&env), 0);
 }
+
+#[tokio::test]
+async fn schema_http_error_reports_the_status_without_the_body() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/asyncapi.json"))
+        .respond_with(
+            ResponseTemplate::new(502).set_body_string("bad gateway for /dummy-route-token"),
+        )
+        .mount(&server)
+        .await;
+
+    let err = run(
+        &ctx_for(&server, Some("test-key")),
+        Command::Schema(SchemaArgs { event: None }),
+    )
+    .await
+    .expect_err("502 is an error");
+
+    let msg = err.to_string();
+    assert!(msg.contains("502"), "{msg}");
+    assert!(!msg.contains("dummy-route-token"), "{msg}");
+}

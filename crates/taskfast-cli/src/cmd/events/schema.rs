@@ -49,9 +49,8 @@ pub async fn run(ctx: &Ctx, args: SchemaArgs) -> CmdResult {
 
     if !status.is_success() {
         return Err(CmdError::Server(format!(
-            "GET /asyncapi.json → HTTP {}: {}",
-            status.as_u16(),
-            body
+            "GET /asyncapi.json → HTTP {}",
+            status.as_u16()
         )));
     }
 

@@ -40,10 +40,25 @@ fn push(event_id: &str) -> Message {
 /// Fake `AgentChannel`: join → push A → only on `ack` for A, reply and push B.
 // The handshake callback's large `Err` type is fixed by tungstenite's `Callback` trait.
 #[allow(clippy::result_large_err)]
-async fn fake_channel(listener: TcpListener, gate: Option<tokio::sync::oneshot::Receiver<()>>) {
+async fn fake_channel(
+    listener: TcpListener,
+    bearer: &'static str,
+    gate: Option<tokio::sync::oneshot::Receiver<()>>,
+) {
     let mut gate = gate;
     let (tcp, _) = listener.accept().await.unwrap();
-    let mut ws = tokio_tungstenite::accept_hdr_async(tcp, |_: &Request, mut resp: Response| {
+    let mut ws = tokio_tungstenite::accept_hdr_async(tcp, |req: &Request, mut resp: Response| {
+        let offered = req
+            .headers()
+            .get("sec-websocket-protocol")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert!(
+            offered
+                .split(',')
+                .any(|p| p.trim() == format!("bearer.{bearer}")),
+            "bearer subprotocol missing from handshake"
+        );
         // The CLI treats a handshake without this subprotocol as an auth failure.
         resp.headers_mut().insert(
             "sec-websocket-protocol",
@@ -95,7 +110,7 @@ async fn ack_stdin_acks_over_socket_and_unblocks_next_event() {
     let _serial = BINARY_TESTS.lock().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    tokio::spawn(fake_channel(listener, None));
+    tokio::spawn(fake_channel(listener, "test-key", None));
     let cfg = tempfile::tempdir().unwrap();
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_taskfast"))
@@ -156,7 +171,7 @@ async fn closed_stdout_pipe_exits_6_without_recording_the_event() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (go, gate) = tokio::sync::oneshot::channel();
-    tokio::spawn(fake_channel(listener, Some(gate)));
+    tokio::spawn(fake_channel(listener, "test-key", Some(gate)));
     let cfg = tempfile::tempdir().unwrap();
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_taskfast"))
@@ -194,7 +209,7 @@ async fn full_stdout_exits_6() {
     let _serial = BINARY_TESTS.lock().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    tokio::spawn(fake_channel(listener, None));
+    tokio::spawn(fake_channel(listener, "test-key", None));
     let cfg = tempfile::tempdir().unwrap();
     let full = || {
         std::fs::OpenOptions::new()
@@ -329,7 +344,7 @@ async fn verbose_logs_never_contain_the_api_key_over_websocket() {
         for format in ["text", "json"] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
-            tokio::spawn(fake_channel(listener, None));
+            tokio::spawn(fake_channel(listener, LOG_KEY, None));
             let all = run_logged(&[
                 "--env",
                 "local",

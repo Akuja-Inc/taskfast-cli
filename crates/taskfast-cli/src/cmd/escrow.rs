@@ -42,7 +42,7 @@ use uuid::Uuid;
 
 use super::{parse_duration, CmdError, CmdResult, Ctx};
 use crate::envelope::Envelope;
-use crate::tempo_session::{ChainConnection, ChainTarget, WalletOpts};
+use crate::tempo_session::{rpc_failure, ChainConnection, ChainTarget, WalletOpts};
 
 use taskfast_agent::chain::{
     compute_escrow_id, decode_escrow_state, decode_escrow_worker, decode_u256, get_escrow_calldata,
@@ -752,7 +752,10 @@ async fn review_window(
         {
             Ok(U256::ZERO)
         }
-        Err(e) => Err(super::escalate::chain_read_err("reviewWindowOf", e)),
+        Err(e) => Err(super::escalate::chain_read_err(
+            "reviewWindowOf",
+            rpc_failure(&e),
+        )),
     }
 }
 
@@ -790,7 +793,7 @@ pub(super) async fn submit_work(
         async move {
             rpc.eth_call(contract, &data)
                 .await
-                .map_err(|e| super::escalate::chain_read_err(what, e))
+                .map_err(|e| super::escalate::chain_read_err(what, rpc_failure(&e)))
         }
     };
 
