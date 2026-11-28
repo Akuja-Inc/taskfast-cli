@@ -17,7 +17,7 @@ pub use client::{
 };
 // `record_corr` is the generated client's post-hook body (via the
 // `ClientHooks` impl in corr.rs) and is re-exported for hand-rolled callers.
-pub use corr::{record_corr, record_corr_response, take_last_corr};
+pub use corr::{clear_last_corr, record_corr, record_corr_response, take_last_corr};
 pub use errors::{Error, Result};
 
 /// Re-exported so downstream crates can call the generated client's

@@ -21,7 +21,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   `tempo_rpc_url` refusals and the strict network-invariant error show
   `<redacted endpoint>` and name the flag or env var to check, so a URL carrying
   credentials or a route token cannot reach stdout or logs through them. The
-  warning code is unchanged. See `docs/adr/0002-never-print-endpoints.md`.
+  warning code is unchanged. See `docs/adr/0003-never-print-endpoints.md`.
 
 ### Changed
 
@@ -66,6 +66,11 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   missing API key or an unsupported base URL now reports the same
   `security_warnings` as every other command (for example
   `custom_endpoints_allowed`); the array was always empty before.
+
+- JSON-RPC calls (through the deployment proxy or a direct RPC URL) clear the trace
+  request id before sending and never record one from the response. A chain failure
+  no longer carries the id of an earlier API call; it carries none. Added
+  `taskfast_client::clear_last_corr`. See `docs/adr/0002-rpc-calls-clear-the-trace-request-id.md`.
 
 - **`events stream` reconnects promptly after a healthy connection.** The
   reconnect wait (1 s, doubling to 30 s) now resets to 1 s once a join
