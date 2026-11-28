@@ -14,7 +14,7 @@ use taskfast_agent::events::{decode_event_item, TolerantEventPage, UnparseableEv
 use taskfast_client::api::types::{AgentEvent, PaginatedMeta};
 
 use super::seen::SeenIds;
-use crate::cmd::Ctx;
+use crate::cmd::{CmdError, Ctx};
 use crate::state_store::StateStore;
 
 /// Sentinel passed via `--cursor -` to bypass the file completely.
@@ -116,6 +116,18 @@ impl EventIntake {
             quiet,
             warned: false,
         }
+    }
+
+    /// Refuse an unusable state directory before any request is sent.
+    pub fn verify_state_dir(&self) -> Result<(), CmdError> {
+        if !self.persistence_enabled {
+            return Ok(());
+        }
+        self.store.verify_dir().map_err(|e| {
+            CmdError::Usage(format!(
+                "events state directory is not usable: {e}; pass `--cursor -` to run without persistence"
+            ))
+        })
     }
 
     /// Effective cursor to use for request pagination.

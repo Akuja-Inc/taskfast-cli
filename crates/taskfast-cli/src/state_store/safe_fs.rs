@@ -1,4 +1,264 @@
 // SPDX-License-Identifier: MIT
-pub(super) fn sticky_blocks(_sticky: bool, _leaf_uid: u32, _euid: u32) -> bool {
-    false
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
+
+use rustix::fd::OwnedFd;
+use rustix::fs::{
+    fchmod, fstat, linkat, mkdirat, openat, renameat, statat, unlinkat, AtFlags, FileType, Mode,
+    OFlags, Stat,
+};
+use rustix::io::Errno;
+
+const TASKFAST_DIR: &str = ".taskfast";
+
+pub(super) struct VerifiedDir(OwnedFd);
+
+pub(super) struct Staged {
+    dir: VerifiedDir,
+    dest: OsString,
+    tmp: OsString,
+    file: Option<File>,
+    done: bool,
+}
+
+pub(super) fn sticky_blocks(sticky: bool, leaf_uid: u32, euid: u32) -> bool {
+    sticky && euid != 0 && leaf_uid != euid
+}
+
+fn dir_flags() -> OFlags {
+    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
+fn file_mode() -> Mode {
+    Mode::RUSR | Mode::WUSR
+}
+
+fn refuse(dir: &Path, what: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("refusing {}: {what}", dir.display()),
+    )
+}
+
+fn os_err(dir: &Path, e: Errno) -> io::Error {
+    let e = io::Error::from(e);
+    io::Error::new(e.kind(), format!("{}: {e}", dir.display()))
+}
+
+fn is_regular(st: &Stat) -> bool {
+    FileType::from_raw_mode(st.st_mode) == FileType::RegularFile
+}
+
+fn require_regular(st: &Stat, what: &Path) -> io::Result<()> {
+    if is_regular(st) {
+        Ok(())
+    } else {
+        Err(refuse(what, "not a regular file"))
+    }
+}
+
+pub(super) fn open_dir_creating(dir: &Path) -> io::Result<VerifiedDir> {
+    open_dir(dir, true)?.ok_or_else(|| refuse(dir, "directory vanished"))
+}
+
+pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDir>> {
+    let mut anchor = PathBuf::new();
+    let mut below: Vec<&OsStr> = Vec::new();
+    let mut in_state = false;
+    for comp in dir.components() {
+        match comp {
+            Component::Normal(seg) if in_state || seg == TASKFAST_DIR => {
+                in_state = true;
+                below.push(seg);
+            }
+            Component::ParentDir if in_state => {
+                return Err(refuse(dir, "`..` inside a .taskfast path"));
+            }
+            other => anchor.push(other.as_os_str()),
+        }
+    }
+    if anchor.as_os_str().is_empty() {
+        anchor.push(".");
+    }
+    if create {
+        fs::create_dir_all(&anchor)?;
+    }
+    let mut fd = match openat(
+        rustix::fs::CWD,
+        &anchor,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) if !create => return Ok(None),
+        Err(e) => return Err(os_err(dir, e)),
+    };
+    for seg in below {
+        let next = match openat(&fd, seg, dir_flags(), Mode::empty()) {
+            Ok(next) => next,
+            Err(Errno::NOENT) if !create => return Ok(None),
+            Err(Errno::NOENT) => {
+                match mkdirat(&fd, seg, Mode::RWXU) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(e) => return Err(os_err(dir, e)),
+                }
+                openat(&fd, seg, dir_flags(), Mode::empty()).map_err(|e| os_err(dir, e))?
+            }
+            Err(_) => {
+                return Err(refuse(
+                    dir,
+                    &format!("{} is not a real directory", seg.to_string_lossy()),
+                ))
+            }
+        };
+        if create && seg == TASKFAST_DIR {
+            fchmod(&next, Mode::RWXU).map_err(|e| os_err(dir, e))?;
+            provision_gitignore(&next, dir)?;
+        }
+        fd = next;
+    }
+    Ok(Some(VerifiedDir(fd)))
+}
+
+fn provision_gitignore(dir: &OwnedFd, shown: &Path) -> io::Result<()> {
+    let gitignore = shown.join(".gitignore");
+    match statat(dir, ".gitignore", AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => return require_regular(&st, &gitignore),
+        Err(Errno::NOENT) => {}
+        Err(e) => return Err(os_err(&gitignore, e)),
+    }
+    let tmp = format!(".gitignore.tmp.{}", uuid::Uuid::new_v4().simple());
+    let fd = openat(
+        dir,
+        &tmp,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        file_mode(),
+    )
+    .map_err(|e| os_err(&gitignore, e))?;
+    let mut f = File::from(fd);
+    let written = f.write_all(b"*\n").and_then(|()| {
+        match linkat(dir, &tmp, dir, ".gitignore", AtFlags::empty()) {
+            Ok(()) | Err(Errno::EXIST) => Ok(()),
+            Err(e) => Err(os_err(&gitignore, e)),
+        }
+    });
+    let _ = unlinkat(dir, &tmp, AtFlags::empty());
+    written?;
+    let st =
+        statat(dir, ".gitignore", AtFlags::SYMLINK_NOFOLLOW).map_err(|e| os_err(&gitignore, e))?;
+    require_regular(&st, &gitignore)
+}
+
+fn leaf_of(path: &Path) -> io::Result<&OsStr> {
+    let bytes = path.as_os_str().as_bytes();
+    let leaf = bytes.rsplit(|b| *b == b'/').next().unwrap_or(bytes);
+    if leaf.is_empty() || leaf == b"." || leaf == b".." {
+        return Err(refuse(path, "destination is not a file name"));
+    }
+    Ok(OsStr::from_bytes(leaf))
+}
+
+pub(super) fn stage(path: &Path) -> io::Result<Staged> {
+    let leaf = leaf_of(path)?;
+    let dir = open_dir_creating(path.parent().unwrap_or(Path::new("")))?;
+    match statat(&dir.0, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => {
+            if !matches!(
+                FileType::from_raw_mode(st.st_mode),
+                FileType::RegularFile | FileType::Symlink
+            ) {
+                return Err(refuse(path, "destination is not a regular file"));
+            }
+            let parent = fstat(&dir.0).map_err(|e| os_err(path, e))?;
+            let sticky = Mode::from_raw_mode(parent.st_mode).contains(Mode::SVTX);
+            if sticky_blocks(sticky, st.st_uid, rustix::process::geteuid().as_raw()) {
+                return Err(refuse(
+                    path,
+                    "destination owned by another user in a sticky directory",
+                ));
+            }
+        }
+        Err(Errno::NOENT) => {}
+        Err(e) => return Err(os_err(path, e)),
+    }
+    let mut tmp = leaf.to_os_string();
+    tmp.push(format!(".tmp.{}", uuid::Uuid::new_v4().simple()));
+    let fd = openat(
+        &dir.0,
+        &tmp,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        file_mode(),
+    )
+    .map_err(|e| os_err(path, e))?;
+    Ok(Staged {
+        dir,
+        dest: leaf.to_os_string(),
+        tmp,
+        file: Some(File::from(fd)),
+        done: false,
+    })
+}
+
+impl Staged {
+    pub(super) fn commit(mut self, contents: &[u8]) -> io::Result<()> {
+        if let Some(mut f) = self.file.take() {
+            f.write_all(contents)?;
+            f.sync_all()?;
+        }
+        renameat(&self.dir.0, &self.tmp, &self.dir.0, &self.dest).map_err(io::Error::from)?;
+        self.done = true;
+        Ok(())
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = unlinkat(&self.dir.0, &self.tmp, AtFlags::empty());
+        }
+    }
+}
+
+pub(super) fn read_regular(dir: &Path, leaf: &str) -> io::Result<Option<Vec<u8>>> {
+    let Some(dir_fd) = open_dir(dir, false)? else {
+        return Ok(None);
+    };
+    let path = dir.join(leaf);
+    let fd = match openat(
+        &dir_fd.0,
+        leaf,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(os_err(&path, e)),
+    };
+    require_regular(&fstat(&fd).map_err(|e| os_err(&path, e))?, &path)?;
+    let mut buf = Vec::new();
+    File::from(fd).read_to_end(&mut buf)?;
+    Ok(Some(buf))
+}
+
+pub(super) fn append_line(dir: &Path, leaf: &str, line: &str) -> io::Result<()> {
+    let dir_fd = open_dir_creating(dir)?;
+    let path = dir.join(leaf);
+    let fd = openat(
+        &dir_fd.0,
+        leaf,
+        OFlags::WRONLY
+            | OFlags::APPEND
+            | OFlags::CREATE
+            | OFlags::NOFOLLOW
+            | OFlags::NONBLOCK
+            | OFlags::CLOEXEC,
+        file_mode(),
+    )
+    .map_err(|e| os_err(&path, e))?;
+    require_regular(&fstat(&fd).map_err(|e| os_err(&path, e))?, &path)?;
+    fchmod(&fd, file_mode()).map_err(|e| os_err(&path, e))?;
+    File::from(fd).write_all(format!("{line}\n").as_bytes())
 }

@@ -17,18 +17,34 @@ mod safe_fs;
 
 /// A destination file reserved before the action that produces its contents.
 pub struct StagedWrite {
-    persistent: bool,
+    disk: Option<Disk>,
+}
+
+#[cfg(unix)]
+type Disk = safe_fs::Staged;
+
+#[cfg(not(unix))]
+struct Disk(PathBuf);
+
+#[cfg(not(unix))]
+impl Disk {
+    fn commit(self, contents: &[u8]) -> io::Result<()> {
+        StateStore::atomic_write_file(&self.0, contents)
+    }
 }
 
 impl StagedWrite {
     /// True when `commit` writes to disk.
     pub fn is_persistent(&self) -> bool {
-        self.persistent
+        self.disk.is_some()
     }
 
     /// Write `contents` to the reserved destination. `Ok(false)` when ephemeral.
-    pub fn commit(self, _contents: &[u8]) -> io::Result<bool> {
-        Err(io::Error::from(io::ErrorKind::Unsupported))
+    pub fn commit(self, contents: &[u8]) -> io::Result<bool> {
+        match self.disk {
+            Some(disk) => disk.commit(contents).map(|()| true),
+            None => Ok(false),
+        }
     }
 }
 
@@ -108,10 +124,16 @@ impl StateStore {
 
     /// Ensure the root directory exists with 0700 permissions and automatic `.gitignore`.
     pub fn ensure_dir(&self) -> io::Result<()> {
-        if let Some(dir) = &self.root_dir {
-            Self::ensure_dir_path(dir)?;
+        let Some(dir) = &self.root_dir else {
+            return Ok(());
+        };
+        #[cfg(unix)]
+        {
+            safe_fs::open_dir_creating(dir)?;
+            Ok(())
         }
-        Ok(())
+        #[cfg(not(unix))]
+        Self::ensure_dir_path(dir)
     }
 
     /// Ensure a directory exists. When the directory is named `.taskfast`, tightens
@@ -184,28 +206,67 @@ impl StateStore {
     }
 
     /// Stage a write to the path of `asset`; ephemeral stores stage nothing.
-    pub fn stage_asset(&self, _asset: StateAsset) -> io::Result<StagedWrite> {
-        Err(io::Error::from(io::ErrorKind::Unsupported))
+    pub fn stage_asset(&self, asset: StateAsset) -> io::Result<StagedWrite> {
+        match self.path_for(asset) {
+            Some(path) => Self::stage_path(&path),
+            None => Ok(StagedWrite { disk: None }),
+        }
     }
 
     /// Reserve `path` for a later atomic write, always on disk.
-    pub fn stage_path(_path: &Path) -> io::Result<StagedWrite> {
-        Err(io::Error::from(io::ErrorKind::Unsupported))
+    pub fn stage_path(path: &Path) -> io::Result<StagedWrite> {
+        #[cfg(unix)]
+        let disk = safe_fs::stage(path)?;
+        #[cfg(not(unix))]
+        let disk = Disk(path.to_path_buf());
+        Ok(StagedWrite { disk: Some(disk) })
     }
 
-    pub(crate) fn read_regular_optional(&self, _asset: StateAsset) -> io::Result<Option<Vec<u8>>> {
-        Err(io::Error::from(io::ErrorKind::Unsupported))
+    pub(crate) fn read_regular_optional(&self, asset: StateAsset) -> io::Result<Option<Vec<u8>>> {
+        let Some(dir) = self.root_dir() else {
+            return Ok(None);
+        };
+        #[cfg(unix)]
+        return safe_fs::read_regular(dir, asset.filename());
+        #[cfg(not(unix))]
+        match fs::read(dir.join(asset.filename())) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(crate) fn append_private_line(&self, asset: StateAsset, line: &str) -> io::Result<()> {
+        let Some(dir) = self.root_dir() else {
+            return Ok(());
+        };
+        #[cfg(unix)]
+        return safe_fs::append_line(dir, asset.filename(), line);
+        #[cfg(not(unix))]
+        {
+            fs::create_dir_all(dir)?;
+            let mut f = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join(asset.filename()))?;
+            writeln!(f, "{line}")
+        }
     }
 
     pub(crate) fn verify_dir(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        if let Some(dir) = self.root_dir() {
+            safe_fs::open_dir(dir, false)?;
+        }
         Ok(())
     }
 
     /// Read the pagination cursor if present and non-empty.
     pub fn read_cursor(&self) -> Option<String> {
-        let path = self.path_for(StateAsset::EventsCursor)?;
-        let raw = fs::read_to_string(path).ok()?;
-        let trimmed = raw.trim().to_string();
+        let raw = self
+            .read_regular_optional(StateAsset::EventsCursor)
+            .ok()??;
+        let trimmed = String::from_utf8(raw).ok()?.trim().to_string();
         if trimmed.is_empty() {
             None
         } else {
@@ -218,74 +279,40 @@ impl StateStore {
         let Some(payload) = next_cursor else {
             return Ok(());
         };
-        let Some(path) = self.path_for(StateAsset::EventsCursor) else {
-            return Ok(());
-        };
-        Self::atomic_write_file(&path, payload.as_bytes())
+        self.stage_asset(StateAsset::EventsCursor)?
+            .commit(payload.as_bytes())
+            .map(|_| ())
     }
 
     /// Load seen event IDs from `events.seen`.
     pub fn load_seen_lines(&self) -> io::Result<Vec<String>> {
-        let Some(path) = self.path_for(StateAsset::EventsSeen) else {
+        let Some(raw) = self.read_regular_optional(StateAsset::EventsSeen)? else {
             return Ok(Vec::new());
         };
-        match fs::read_to_string(path) {
-            Ok(raw) => Ok(raw
-                .lines()
-                .filter(|l| !l.is_empty())
-                .map(str::to_string)
-                .collect()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(e) => Err(e),
-        }
+        let raw =
+            String::from_utf8(raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok(raw
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect())
     }
 
     /// Append a single seen ID to `events.seen`.
     pub fn append_seen_line(&self, id: &str) -> io::Result<()> {
-        let Some(path) = self.path_for(StateAsset::EventsSeen) else {
-            return Ok(());
-        };
-
-        let open_append = || {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .mode(0o600)
-                    .open(&path)
-            }
-            #[cfg(not(unix))]
-            {
-                fs::OpenOptions::new().create(true).append(true).open(&path)
-            }
-        };
-
-        let mut f = match open_append() {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                self.ensure_dir()?;
-                open_append()?
-            }
-            Err(e) => return Err(e),
-        };
-
-        writeln!(f, "{id}")?;
-        Ok(())
+        self.append_private_line(StateAsset::EventsSeen, id)
     }
 
     /// Rewrite `events.seen` with the given IDs, separated by newlines.
     pub fn rewrite_seen_lines(&self, ids: &VecDeque<String>) -> io::Result<()> {
-        let Some(path) = self.path_for(StateAsset::EventsSeen) else {
-            return Ok(());
-        };
         let mut body = String::new();
         for id in ids {
             body.push_str(id);
             body.push('\n');
         }
-        Self::atomic_write_file(&path, body.as_bytes())
+        self.stage_asset(StateAsset::EventsSeen)?
+            .commit(body.as_bytes())
+            .map(|_| ())
     }
 
     /// Read any pending fee retry transaction hash for `task_id`.

@@ -52,6 +52,15 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
+- `events poll` and `events stream` write `events.cursor` and `events.seen` through a
+  directory handle checked from the first `.taskfast` down. A `.taskfast` that is a
+  symlink, file or FIFO (at any depth) is refused instead of followed, a new
+  `.taskfast` is 0700 with a `.gitignore` from creation, an existing `events.seen` is
+  tightened to 0600, and a FIFO in either file no longer blocks. `events poll` now
+  fails with a usage error before the `GET` when its state directory is refused; pass
+  `--cursor -` to run without persistence. Adds `StateStore::stage_asset`,
+  `StateStore::stage_path` and `StagedWrite`.
+
 - JSON-RPC calls (through the deployment proxy or a direct RPC URL) clear the trace
   request id before sending and never record one from the response. A chain failure
   no longer carries the id of an earlier API call; it carries none. Added
