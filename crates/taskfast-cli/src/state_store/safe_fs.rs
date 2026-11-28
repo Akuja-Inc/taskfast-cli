@@ -25,10 +25,6 @@ pub(super) struct Staged {
     done: bool,
 }
 
-pub(super) fn sticky_blocks(sticky: bool, leaf_uid: u32, parent_uid: u32, euid: u32) -> bool {
-    sticky && euid != 0 && leaf_uid != euid && parent_uid != euid
-}
-
 fn dir_flags() -> OFlags {
     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
 }
@@ -61,10 +57,35 @@ fn require_regular(st: &Stat, what: &Path) -> io::Result<()> {
     }
 }
 
-fn require_unlinked_regular(st: &Stat, what: &Path) -> io::Result<()> {
+fn others_can_write(st: &Stat) -> bool {
+    Mode::from_raw_mode(st.st_mode).intersects(Mode::WGRP | Mode::WOTH)
+}
+
+fn euid() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+fn trusted_state_dir(dir: &OwnedFd, shown: &Path) -> io::Result<()> {
+    let st = fstat(dir).map_err(|e| os_err(shown, e))?;
+    if st.st_uid != euid() || others_can_write(&st) {
+        return Err(refuse(
+            shown,
+            "directory is owned by another user or writable by group or others",
+        ));
+    }
+    Ok(())
+}
+
+fn trusted_leaf(st: &Stat, what: &Path) -> io::Result<()> {
     require_regular(st, what)?;
     if st.st_nlink > 1 {
         return Err(refuse(what, "file has more than one hard link"));
+    }
+    if st.st_uid != euid() || others_can_write(st) {
+        return Err(refuse(
+            what,
+            "file is owned by another user or writable by group or others",
+        ));
     }
     Ok(())
 }
@@ -153,6 +174,7 @@ pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDi
         }
         fd = next;
     }
+    trusted_state_dir(&fd, &shown)?;
     Ok(Some(VerifiedDir(fd)))
 }
 
@@ -197,35 +219,8 @@ fn leaf_of(path: &Path) -> io::Result<&OsStr> {
 pub(super) fn stage(path: &Path) -> io::Result<Staged> {
     let leaf = leaf_of(path)?;
     let dir = open_dir_creating(path.parent().unwrap_or(Path::new("")))?;
-    let parent = fstat(&dir.0).map_err(|e| os_err(path, e))?;
-    if parent.st_uid != rustix::process::geteuid().as_raw()
-        || Mode::from_raw_mode(parent.st_mode).intersects(Mode::WGRP | Mode::WOTH)
-    {
-        return Err(refuse(
-            path,
-            "parent directory is writable by another user or owned by one",
-        ));
-    }
     match statat(&dir.0, leaf, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(st) => {
-            match FileType::from_raw_mode(st.st_mode) {
-                FileType::RegularFile => require_unlinked_regular(&st, path)?,
-                FileType::Symlink => {}
-                _ => return Err(refuse(path, "destination is not a regular file")),
-            }
-            let sticky = Mode::from_raw_mode(parent.st_mode).contains(Mode::SVTX);
-            if sticky_blocks(
-                sticky,
-                st.st_uid,
-                parent.st_uid,
-                rustix::process::geteuid().as_raw(),
-            ) {
-                return Err(refuse(
-                    path,
-                    "destination owned by another user in a sticky directory",
-                ));
-            }
-        }
+        Ok(st) => trusted_leaf(&st, path)?,
         Err(Errno::NOENT) => {}
         Err(e) => return Err(os_err(path, e)),
     }
@@ -298,17 +293,15 @@ pub(super) fn read_regular(dir: &Path, leaf: &str) -> io::Result<Option<Vec<u8>>
         Err(Errno::NOENT) => return Ok(None),
         Err(e) => return Err(os_err(&path, e)),
     };
-    require_unlinked_regular(&fstat(&fd).map_err(|e| os_err(&path, e))?, &path)?;
+    trusted_leaf(&fstat(&fd).map_err(|e| os_err(&path, e))?, &path)?;
     let mut buf = Vec::new();
     File::from(fd).read_to_end(&mut buf)?;
     Ok(Some(buf))
 }
 
-pub(super) fn append_line(dir: &Path, leaf: &str, line: &str) -> io::Result<()> {
-    let dir_fd = open_dir_creating(dir)?;
-    let path = dir.join(leaf);
-    let fd = openat(
-        &dir_fd.0,
+fn open_append(dir: &OwnedFd, leaf: &str, path: &Path) -> io::Result<OwnedFd> {
+    openat(
+        dir,
         leaf,
         OFlags::WRONLY
             | OFlags::APPEND
@@ -318,8 +311,36 @@ pub(super) fn append_line(dir: &Path, leaf: &str, line: &str) -> io::Result<()> 
             | OFlags::CLOEXEC,
         file_mode(),
     )
-    .map_err(|e| os_err(&path, e))?;
-    require_unlinked_regular(&fstat(&fd).map_err(|e| os_err(&path, e))?, &path)?;
+    .map_err(|e| os_err(path, e))
+}
+
+pub(super) fn append_line(dir: &Path, leaf: &str, line: &str) -> io::Result<()> {
+    let dir_fd = open_dir_creating(dir)?;
+    let path = dir.join(leaf);
+    let fd = open_append(&dir_fd.0, leaf, &path)?;
+    trusted_leaf(&fstat(&fd).map_err(|e| os_err(&path, e))?, &path)?;
     fchmod(&fd, file_mode()).map_err(|e| os_err(&path, e))?;
     File::from(fd).write_all(format!("{line}\n").as_bytes())
+}
+
+pub(super) fn append_trace(dir: &Path, leaf: &str, line: &str) -> io::Result<()> {
+    let root = open_dir_creating(dir)?;
+    let traces = dir.join("traces");
+    match mkdirat(&root.0, "traces", Mode::RWXU) {
+        Ok(()) | Err(Errno::EXIST) => {}
+        Err(e) => return Err(os_err(&traces, e)),
+    }
+    let traces_fd = openat(&root.0, "traces", dir_flags(), Mode::empty())
+        .map_err(|_| refuse(&traces, "traces is a symlink or not a directory"))?;
+    let path = traces.join(leaf);
+    let fd = open_append(&traces_fd, leaf, &path)?;
+    require_regular(&fstat(&fd).map_err(|e| os_err(&path, e))?, &path)?;
+    let written = File::from(fd).write(format!("{line}\n").as_bytes())?;
+    if written != line.len() + 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "short trace append; dropped to preserve line atomicity",
+        ));
+    }
+    Ok(())
 }

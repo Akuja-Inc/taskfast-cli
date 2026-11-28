@@ -114,14 +114,6 @@ fn try_emit(
     result: &CmdResult,
     corr: Option<&str>,
 ) -> std::io::Result<()> {
-    let env_dir = std::env::var(TRACE_DIR_ENV).ok().filter(|d| !d.is_empty());
-    if env_dir.is_none()
-        && crate::state_store::StateStore::from_config_path(config_path)
-            .verify_dir()
-            .is_err()
-    {
-        return Ok(());
-    }
     let now = jiff::Timestamp::now();
     let agent = resolve_agent(std::env::var(AGENT_ENV).ok().as_deref(), agent_id);
     let record = build_record(
@@ -132,17 +124,24 @@ fn try_emit(
         result,
     );
 
-    let mut line = serde_json::to_string(&record)
+    let line = serde_json::to_string(&record)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    line.push('\n');
 
-    let dir = resolve_dir(config_path, std::env::var(TRACE_DIR_ENV).ok().as_deref());
-    std::fs::create_dir_all(&dir)?;
-    let file = dir.join(format!(
+    let file_name = format!(
         "trace-{}-{}.jsonl",
         sanitize(&agent),
         now.strftime("%Y-%m-%d")
-    ));
+    );
+    let env_dir = std::env::var(TRACE_DIR_ENV).ok().filter(|d| !d.is_empty());
+    let Some(env_dir) = env_dir else {
+        return crate::state_store::StateStore::from_config_path(config_path)
+            .append_trace_line(&file_name, &line);
+    };
+    let mut line = line;
+    line.push('\n');
+    let dir = resolve_dir(config_path, Some(&env_dir));
+    std::fs::create_dir_all(&dir)?;
+    let file = dir.join(file_name);
     // O_APPEND makes a single write(2) atomic across processes (the line is
     // ~200 B, well under PIPE_BUF = 4096). `write_all` could split into several
     // write(2)s on a short write and interleave with a concurrent agent, so we

@@ -68,6 +68,7 @@ pub struct EventIntake {
     request_cursor: Option<String>,
     persistence_enabled: bool,
     replay_mode: bool,
+    state_error: Option<String>,
     metrics: IntakeMetrics,
     pending_seen: Vec<String>,
     pending_cursor: PendingCursor,
@@ -90,12 +91,24 @@ impl EventIntake {
 
         let replay_mode = cursor_arg.is_some();
 
+        let mut state_error = None;
         let request_cursor = match cursor_arg {
             Some(s) if s == DISABLE_SENTINEL => None,
-            Some(s) => Some(s.to_string()),
+            Some(s) => {
+                if persistence_enabled {
+                    state_error = store.read_regular_optional(StateAsset::EventsCursor).err();
+                }
+                Some(s.to_string())
+            }
             None => {
                 if persistence_enabled {
-                    store.read_cursor()
+                    match store.read_cursor_strict() {
+                        Ok(cursor) => cursor,
+                        Err(e) => {
+                            state_error = Some(e);
+                            None
+                        }
+                    }
                 } else {
                     None
                 }
@@ -115,6 +128,7 @@ impl EventIntake {
             request_cursor,
             persistence_enabled,
             replay_mode,
+            state_error: state_error.map(|e| e.to_string()),
             metrics: IntakeMetrics::default(),
             pending_seen: Vec::new(),
             pending_cursor: PendingCursor::None,
@@ -128,18 +142,18 @@ impl EventIntake {
         if !self.persistence_enabled {
             return Ok(());
         }
-        let refused = |e: std::io::Error| {
+        let refused = |e: String| {
             CmdError::Usage(format!(
                 "events state directory is not usable: {e}; pass `--cursor -` to run without persistence"
             ))
         };
-        self.store.verify_dir().map_err(refused)?;
-        if !self.replay_mode {
-            self.store
-                .read_regular_optional(StateAsset::EventsCursor)
-                .map_err(refused)?;
+        self.store
+            .verify_dir()
+            .map_err(|e| refused(e.to_string()))?;
+        match &self.state_error {
+            Some(e) => Err(refused(e.clone())),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// Effective cursor to use for request pagination.

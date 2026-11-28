@@ -490,6 +490,85 @@ async fn poll_with_refused_cursor_fails_before_get_and_keeps_the_link() {
     )
     .await;
     assert!(bypass.is_ok());
+
+    let explicit = run(
+        &ctx,
+        Command::Poll(PollArgs {
+            cursor: Some("explicit".into()),
+            limit: 25,
+        }),
+    )
+    .await
+    .expect_err("explicit replay must not replace the link");
+    assert!(matches!(explicit, CmdError::Usage(_)));
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "saved-cursor");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn poll_in_group_writable_state_dir_fails_before_get() {
+    use std::os::unix::fs::PermissionsExt;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [],
+            "meta": { "next_cursor": "next", "has_more": false, "total_count": 0 },
+        })))
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o775)).unwrap();
+    let mut ctx = ctx_for(&server, Some("test-key"));
+    ctx.config_path = tmp.path().join("config.json");
+
+    let err = run(
+        &ctx,
+        Command::Poll(PollArgs {
+            cursor: None,
+            limit: 25,
+        }),
+    )
+    .await
+    .expect_err("a group-writable state dir must be refused");
+    assert!(matches!(err, CmdError::Usage(_)), "{err}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 0);
+
+    let bypass = run(
+        &ctx,
+        Command::Poll(PollArgs {
+            cursor: Some("-".into()),
+            limit: 25,
+        }),
+    )
+    .await;
+    assert!(bypass.is_ok());
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_trace_refuses_symlinked_traces_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let state = tmp.path().join(".taskfast");
+    std::fs::create_dir(&state).unwrap();
+    std::os::unix::fs::symlink(&outside, state.join("traces")).unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
+        .current_dir(tmp.path())
+        .env_clear()
+        .args(["--env", "local", "--allow-custom-endpoints"])
+        .args(["--api-base", "http://127.0.0.1:1", "--api-key", "k"])
+        .args(["--config", ".taskfast/config.json"])
+        .args(["events", "poll", "--cursor", "-"])
+        .output()
+        .unwrap();
+
+    assert!(!out.status.success());
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
 }
 
 #[cfg(unix)]

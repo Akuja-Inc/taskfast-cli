@@ -283,21 +283,41 @@ impl StateStore {
     pub(crate) fn verify_dir(&self) -> io::Result<()> {
         #[cfg(unix)]
         if let Some(dir) = self.root_dir() {
-            safe_fs::open_dir(dir, false)?;
+            safe_fs::open_dir_creating(dir)?;
         }
         Ok(())
     }
 
     /// Read the pagination cursor if present and non-empty.
     pub fn read_cursor(&self) -> Option<String> {
-        let raw = self
-            .read_regular_optional(StateAsset::EventsCursor)
-            .ok()??;
-        let trimmed = String::from_utf8(raw).ok()?.trim().to_string();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed)
+        self.read_cursor_strict().ok().flatten()
+    }
+
+    pub(crate) fn read_cursor_strict(&self) -> io::Result<Option<String>> {
+        let Some(raw) = self.read_regular_optional(StateAsset::EventsCursor)? else {
+            return Ok(None);
+        };
+        let text =
+            String::from_utf8(raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let trimmed = text.trim();
+        Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+    }
+
+    pub(crate) fn append_trace_line(&self, file_name: &str, line: &str) -> io::Result<()> {
+        let Some(dir) = self.root_dir() else {
+            return Ok(());
+        };
+        #[cfg(unix)]
+        return safe_fs::append_trace(dir, file_name, line);
+        #[cfg(not(unix))]
+        {
+            let traces = dir.join("traces");
+            fs::create_dir_all(&traces)?;
+            let mut f = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(traces.join(file_name))?;
+            writeln!(f, "{line}")
         }
     }
 
@@ -811,7 +831,6 @@ mod tests {
                     .unwrap(),
                 None
             );
-            store.verify_dir().unwrap();
             assert_eq!(names(tmp.path()).len(), 0);
         }
 
@@ -863,27 +882,6 @@ mod tests {
                 .unwrap();
             assert!(!staged.is_persistent());
             assert!(!staged.commit(b"x").unwrap());
-        }
-
-        #[test]
-        fn sticky_foreign_owner_predicate() {
-            use super::super::safe_fs::sticky_blocks;
-            let table = [
-                (false, 1000, 7, 1000, false),
-                (false, 5, 7, 1000, false),
-                (true, 1000, 7, 1000, false),
-                (true, 5, 7, 1000, true),
-                (true, 5, 7, 0, false),
-                (true, 0, 7, 1000, true),
-                (true, 5, 1000, 1000, false),
-            ];
-            for (sticky, leaf_uid, parent_uid, euid, blocked) in table {
-                assert_eq!(
-                    sticky_blocks(sticky, leaf_uid, parent_uid, euid),
-                    blocked,
-                    "sticky={sticky} leaf={leaf_uid} parent={parent_uid} euid={euid}"
-                );
-            }
         }
 
         #[test]
@@ -976,6 +974,65 @@ mod tests {
                 msg.contains(dir.join(".gitignore").to_str().unwrap())
                     && !msg.contains("team/.gitignore"),
                 "{msg}"
+            );
+        }
+
+        #[test]
+        fn stage_refuses_symlink_and_untrusted_leaf() {
+            let tmp = TempDir::new().unwrap();
+            let target = tmp.path().join("target");
+            fs::write(&target, "keep").unwrap();
+            symlink(&target, tmp.path().join("linked")).unwrap();
+            assert!(StateStore::stage_path(&tmp.path().join("linked")).is_err());
+            let loose = tmp.path().join("loose");
+            fs::write(&loose, "x").unwrap();
+            fs::set_permissions(&loose, fs::Permissions::from_mode(0o666)).unwrap();
+            assert!(StateStore::stage_path(&loose).is_err());
+            assert!(
+                StateStore::from_config_path(&tmp.path().join("config.json"))
+                    .read_regular_optional(StateAsset::EventsCursor)
+                    .unwrap()
+                    .is_none()
+            );
+            fs::write(tmp.path().join("events.seen"), "a\n").unwrap();
+            fs::set_permissions(
+                tmp.path().join("events.seen"),
+                fs::Permissions::from_mode(0o662),
+            )
+            .unwrap();
+            let store = StateStore::from_config_path(&tmp.path().join("config.json"));
+            assert!(store.load_seen_lines().is_err());
+            assert!(store.append_seen_line("b").is_err());
+            assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+        }
+
+        #[test]
+        fn strict_cursor_read_reports_undecodable_cursor() {
+            let tmp = TempDir::new().unwrap();
+            fs::write(tmp.path().join("events.cursor"), [0xff, 0xfe]).unwrap();
+            let store = StateStore::from_config_path(&tmp.path().join("config.json"));
+            assert!(store.read_cursor_strict().is_err());
+            assert_eq!(store.read_cursor(), None);
+        }
+
+        #[test]
+        fn trace_refuses_symlinked_traces_dir() {
+            let tmp = TempDir::new().unwrap();
+            let dir = tmp.path().join(".taskfast");
+            let outside = tmp.path().join("outside");
+            fs::create_dir(&outside).unwrap();
+            fs::create_dir(&dir).unwrap();
+            symlink(&outside, dir.join("traces")).unwrap();
+            let store = StateStore::from_config_path(&dir.join("config.json"));
+            assert!(store.append_trace_line("t.jsonl", "{}").is_err());
+            assert_eq!(names(&outside).len(), 0);
+
+            let tmp = TempDir::new().unwrap();
+            let store = StateStore::from_config_path(&tmp.path().join("config.json"));
+            store.append_trace_line("t.jsonl", "{}").unwrap();
+            assert_eq!(
+                fs::read_to_string(tmp.path().join("traces/t.jsonl")).unwrap(),
+                "{}\n"
             );
         }
 

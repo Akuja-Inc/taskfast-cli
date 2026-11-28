@@ -82,21 +82,21 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
-- `events poll` and `events stream` write `events.cursor` and `events.seen` through a
-  directory handle checked from the first `.taskfast` down. A `.taskfast` that is a
-  symlink, file or FIFO (at any depth) is refused instead of followed, a new
-  `.taskfast` is 0700 with a `.gitignore` from creation, an existing `events.seen` is
-  tightened to 0600, and a FIFO in either file no longer blocks. `events poll` now
-  fails with a usage error before the `GET` when its state directory is refused
-  (including a directory or symlink named `.gitignore`); `--cursor -` bypasses event
-  state only once the config has loaded, so if `.taskfast` is a file or FIFO, point
-  `--config` at a valid path instead. An `events.seen` with more than one hard link is
-  refused, as is a symlink, FIFO or hard-linked `events.cursor` (poll fails before the
-  `GET` instead of starting without a cursor). Staged writes are refused in a parent
-  directory that another user can write or that another user owns; the default
-  `.taskfast` is 0700. Config-relative traces are skipped when the state directory is
-  refused. With `TASKFAST_NO_CURSOR_STATE=1` the stream no longer loads `events.seen`
-  from disk.
+- `events poll` and `events stream` treat event state as belonging to the current
+  user: the state directory must be owned by you and not group- or world-writable
+  (a new `.taskfast` is 0700), and `events.cursor` / `events.seen` must be regular,
+  single-link files owned by you and not writable by others. Anything else, including
+  a symlink at either file, is refused instead of followed or replaced: `events poll`
+  fails with a usage error before the `GET` (also for `--cursor VALUE`, and for an
+  undecodable cursor) rather than starting without a cursor, and the stream no longer
+  loads seen IDs from such a file. `.taskfast` at any depth is checked from the first
+  `.taskfast` down, a directory or symlink named `.gitignore` is refused, and a FIFO
+  no longer blocks. `--cursor -` bypasses event state only once the config has
+  loaded, so if `.taskfast` is a file or FIFO, point `--config` at a valid path
+  instead. Default traces are opened relative to the verified directory and refuse a
+  symlinked `traces` directory or file. With `TASKFAST_NO_CURSOR_STATE=1` the stream
+  no longer loads `events.seen` from disk.
+
 - **`events stream` pre-connect error envelopes carry `security_warnings`.** A
   missing API key or an unsupported base URL now reports the same
   `security_warnings` as every other command (for example
