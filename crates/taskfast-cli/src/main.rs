@@ -262,13 +262,13 @@ async fn main() -> std::process::ExitCode {
             LogFormat::Text => {
                 let _ = tracing_subscriber::fmt()
                     .with_writer(std::io::stderr)
-                    .with_env_filter(level)
+                    .with_env_filter(log_filter(level))
                     .try_init();
             }
             LogFormat::Json => {
                 let _ = tracing_subscriber::fmt()
                     .with_writer(std::io::stderr)
-                    .with_env_filter(level)
+                    .with_env_filter(log_filter(level))
                     .json()
                     .try_init();
             }
@@ -348,4 +348,17 @@ async fn main() -> std::process::ExitCode {
             e.exit_code().into()
         }
     }
+}
+
+fn log_filter(level: &str) -> tracing_subscriber::EnvFilter {
+    ["tungstenite", "tokio_tungstenite"].into_iter().fold(
+        tracing_subscriber::EnvFilter::new(level),
+        |filter, target| {
+            filter.add_directive(
+                format!("{target}=off")
+                    .parse()
+                    .expect("static log directive"),
+            )
+        },
+    )
 }

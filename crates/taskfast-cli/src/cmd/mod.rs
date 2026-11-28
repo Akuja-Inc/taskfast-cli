@@ -476,7 +476,7 @@ impl From<ClientError> for CmdError {
             ClientError::Validation { code, message } => Self::Validation { code, message },
             ClientError::RateLimited { retry_after } => Self::RateLimited { retry_after },
             ClientError::Server(m) => Self::Server(m),
-            ClientError::Network(e) => Self::Network(e.to_string()),
+            ClientError::Network(e) => Self::Network(e.without_url().to_string()),
             ClientError::Decode(e) => Self::Decode(e.to_string()),
         }
     }

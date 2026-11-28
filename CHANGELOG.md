@@ -15,13 +15,16 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Security
 
-- Endpoint values are no longer printed in errors or warnings. The
-  `custom_endpoints_allowed` warning, the unsupported-scheme error of
-  `events stream`, the `--allow-custom-endpoints` guard error, the
-  `tempo_rpc_url` refusals and the strict network-invariant error show
-  `<redacted endpoint>` and name the flag or env var to check, so a URL carrying
-  credentials or a route token cannot reach stdout or logs through them. The
-  warning code is unchanged. See `docs/adr/0003-never-print-endpoints.md`.
+- Endpoint values are no longer printed in the errors and warnings the CLI
+  formats itself: the `custom_endpoints_allowed` warning, the unsupported-scheme
+  and invalid-URL errors of `events stream`, the `--allow-custom-endpoints`
+  guard, the `tempo_rpc_url` refusals, the network-config, chain-id and
+  off-host RPC errors, the `init` refusal note and the submission-fee signing
+  line show `<redacted endpoint>` and name the flag or env var to check. The
+  request URL is stripped from API transport errors. The WebSocket handshake
+  log, which carried the API key, is switched off in both log formats whatever
+  `--verbose` says. Error text raised inside dependencies for JSON-RPC calls is
+  not covered. See `docs/adr/0003-never-print-endpoints.md`.
 
 ### Changed
 

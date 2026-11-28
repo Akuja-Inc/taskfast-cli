@@ -738,7 +738,7 @@ async fn create_unclaimed(ctx: &Ctx, args: &Args) -> Result<MintedAgent, CmdErro
     // error with its usual mapping.
     let resp = match client.create_unclaimed_agent(&body).await {
         Ok(NewAgentOutcome::Created(resp)) => *resp,
-        Ok(refused) => return Err(new_agent_refused(ctx, refused)),
+        Ok(refused) => return Err(new_agent_refused(refused)),
         Err(e) => return Err(CmdError::from(e)),
     };
 
@@ -881,12 +881,12 @@ impl NewAgentRefusal {
 
 /// Map a refused `POST /new` (gh#238) to the error `init` returns, with the
 /// reason on stderr for whoever is watching the terminal.
-fn new_agent_refused(ctx: &Ctx, outcome: NewAgentOutcome) -> CmdError {
+fn new_agent_refused(outcome: NewAgentOutcome) -> CmdError {
     let refusal = match NewAgentRefusal::from_outcome(&outcome) {
         Some(refusal) => refusal,
         None => return CmdError::Server("POST /new: created an agent on the refusal path".into()),
     };
-    eprintln!("{}", refusal.note(ctx.base_url()));
+    eprintln!("{}", refusal.note(crate::REDACTED_ENDPOINT));
     refusal.cmd_error()
 }
 

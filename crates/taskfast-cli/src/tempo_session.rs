@@ -141,7 +141,7 @@ pub(crate) fn validate_override_rpc_url(
 ) -> Result<&str, CmdError> {
     if !allow_custom {
         return Err(CmdError::Usage(format!(
-            "refusing to use custom tempo_rpc_url {url} (check --rpc-url / tempo_rpc_url): pass \
+            "refusing to use custom tempo_rpc_url {url} (check --rpc-url / TEMPO_RPC_URL): pass \
              --allow-custom-endpoints (or set \
              TASKFAST_ALLOW_CUSTOM_ENDPOINTS=1) to override. The default \
              path routes RPC through `{{api_base}}/rpc/{{network}}` \
@@ -154,7 +154,7 @@ pub(crate) fn validate_override_rpc_url(
         matches!(network, Network::Mainnet) && url.starts_with("http://") && !is_loopback_url(url);
     if is_plain_http_mainnet {
         return Err(CmdError::Usage(format!(
-            "refusing plain-HTTP mainnet tempo_rpc_url {url} (check --rpc-url / tempo_rpc_url): MITM on a \
+            "refusing plain-HTTP mainnet tempo_rpc_url {url} (check --rpc-url / TEMPO_RPC_URL): MITM on a \
              mainnet RPC can observe the poster wallet and inflate gas \
              price. Use HTTPS or point at loopback for local testing.",
             url = crate::REDACTED_ENDPOINT
@@ -203,16 +203,20 @@ pub(crate) fn chain_id_u64(chain_id: i64, what: &str) -> Result<u64, CmdError> {
 /// `fetch_network_config` failures keep their variant (`RateLimited`,
 /// `Network`, …) instead of being flattened into `Server`; only the
 /// deployment-fault cases gain the base URL for context.
-fn config_err(ctx: &Ctx, e: taskfast_client::Error) -> CmdError {
+fn config_err(e: taskfast_client::Error) -> CmdError {
     match e {
         // The endpoint is public infrastructure: an auth or validation refusal
         // there is a deployment fault, not a credential the operator can fix.
         taskfast_client::Error::Auth(_) | taskfast_client::Error::Validation { .. } => {
-            CmdError::Server(format!("fetch network config from {}: {e}", ctx.base_url()))
+            CmdError::Server(format!(
+                "fetch network config from {} (check --api-base / TASKFAST_API): {e}",
+                crate::REDACTED_ENDPOINT
+            ))
         }
-        taskfast_client::Error::Server(m) => {
-            CmdError::Server(format!("fetch network config from {}: {m}", ctx.base_url()))
-        }
+        taskfast_client::Error::Server(m) => CmdError::Server(format!(
+            "fetch network config from {} (check --api-base / TASKFAST_API): {m}",
+            crate::REDACTED_ENDPOINT
+        )),
         other => other.into(),
     }
 }
@@ -372,10 +376,7 @@ impl ChainConnection {
             // An explicit node is the whole answer: no deployment lookup.
             ChainTarget::Node if rpc_override.is_some() => None,
             _ => {
-                let cfg = client
-                    .fetch_network_config()
-                    .await
-                    .map_err(|e| config_err(ctx, e))?;
+                let cfg = client.fetch_network_config().await.map_err(config_err)?;
                 match target {
                     ChainTarget::ChainId(chain_id) => {
                         enforce_network_invariant(ctx, cfg)?;
@@ -459,10 +460,11 @@ impl ChainConnection {
             (None, Some(s)) => {
                 if !is_proxy_rpc_url(&s.entry.rpc_url, ctx.base_url()) {
                     return Err(CmdError::Server(format!(
-                        "deployment at {} returned rpc_url {:?} for network `{}`, which is not on \
-                         the same host. Refusing to route RPC traffic off-host.",
-                        ctx.base_url(),
-                        s.entry.rpc_url,
+                        "deployment at {} returned rpc_url {} for network `{}`, which is not on \
+                         the same host (check --api-base / TASKFAST_API). Refusing to route RPC \
+                         traffic off-host.",
+                        crate::REDACTED_ENDPOINT,
+                        crate::REDACTED_ENDPOINT,
                         s.name
                     )));
                 }
@@ -526,17 +528,18 @@ impl ChainConnection {
     /// Ask the node its `eth_chainId`, refuse a chain other than the expected
     /// one, and pin the answer as the chain id every tx is signed for.
     pub async fn verify_node(self) -> Result<Self, CmdError> {
-        let node_chain = self
-            .backend
-            .chain_id()
-            .await
-            .map_err(|e| CmdError::Server(format!("eth_chainId from {}: {e}", self.rpc_url)))?;
+        let node_chain = self.backend.chain_id().await.map_err(|e| {
+            CmdError::Server(format!(
+                "eth_chainId from {}: {e}",
+                crate::REDACTED_ENDPOINT
+            ))
+        })?;
         if let Some(expected) = self.expected {
             if node_chain != expected {
                 return Err(chain_id_mismatch(format!(
                     "RPC node {} reports chain_id={node_chain} but this operation targets \
                      chain_id={expected}; refusing to sign or send",
-                    self.rpc_url
+                    crate::REDACTED_ENDPOINT
                 )));
             }
         }
@@ -877,8 +880,8 @@ impl TempoSession {
         }
 
         eprintln!(
-            "taskfast: signing submission-fee transfer — token={} chain_id={} rpc={}",
-            token_address_str, chain_id, self.chain.rpc_url
+            "taskfast: signing submission-fee transfer — token={} chain_id={}",
+            token_address_str, chain_id
         );
 
         // Signed for the chain id the allowlist was checked against, even on
@@ -1904,6 +1907,10 @@ mod tests {
             matches!(&err, CmdError::Server(m) if m.contains("not on the same host")),
             "{err:?}"
         );
+        let msg = format!("{err:?}");
+        assert!(!msg.contains("attacker.example"), "{msg}");
+        assert!(!msg.contains(&uri), "{msg}");
+        assert!(msg.contains("<redacted endpoint>"), "{msg}");
     }
 
     #[test]
@@ -1918,7 +1925,7 @@ mod tests {
         assert!(!msg.contains("secret"), "{msg}");
         assert!(!msg.contains("rpc.invalid"), "{msg}");
         assert!(msg.contains("<redacted endpoint>"), "{msg}");
-        assert!(msg.contains("--rpc-url"), "{msg}");
+        assert!(msg.contains("--rpc-url / TEMPO_RPC_URL"), "{msg}");
     }
 
     #[tokio::test]
