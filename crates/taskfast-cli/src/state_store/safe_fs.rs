@@ -21,6 +21,7 @@ pub(super) struct Staged {
     dest: OsString,
     tmp: OsString,
     file: Option<File>,
+    ident: Stat,
     done: bool,
 }
 
@@ -68,6 +69,10 @@ fn require_unlinked_regular(st: &Stat, what: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn same_entry(a: &Stat, b: &Stat) -> bool {
+    (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+}
+
 fn verify_gitignore(dir: &OwnedFd, shown: &Path) -> io::Result<()> {
     let gitignore = shown.join(".gitignore");
     match statat(dir, ".gitignore", AtFlags::SYMLINK_NOFOLLOW) {
@@ -113,7 +118,9 @@ pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDi
         Err(Errno::NOENT) if !create => return Ok(None),
         Err(e) => return Err(os_err(dir, e)),
     };
+    let mut shown = anchor.clone();
     for seg in below {
+        shown.push(seg);
         let next = match openat(&fd, seg, dir_flags(), Mode::empty()) {
             Ok(next) => next,
             Err(Errno::NOENT) if !create => return Ok(None),
@@ -139,9 +146,9 @@ pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDi
         if seg == TASKFAST_DIR {
             if create {
                 fchmod(&next, Mode::RWXU).map_err(|e| os_err(dir, e))?;
-                provision_gitignore(&next, dir)?;
+                provision_gitignore(&next, &shown)?;
             } else {
-                verify_gitignore(&next, dir)?;
+                verify_gitignore(&next, &shown)?;
             }
         }
         fd = next;
@@ -190,6 +197,15 @@ fn leaf_of(path: &Path) -> io::Result<&OsStr> {
 pub(super) fn stage(path: &Path) -> io::Result<Staged> {
     let leaf = leaf_of(path)?;
     let dir = open_dir_creating(path.parent().unwrap_or(Path::new("")))?;
+    let parent = fstat(&dir.0).map_err(|e| os_err(path, e))?;
+    if parent.st_uid != rustix::process::geteuid().as_raw()
+        || Mode::from_raw_mode(parent.st_mode).intersects(Mode::WGRP | Mode::WOTH)
+    {
+        return Err(refuse(
+            path,
+            "parent directory is writable by another user or owned by one",
+        ));
+    }
     match statat(&dir.0, leaf, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(st) => {
             match FileType::from_raw_mode(st.st_mode) {
@@ -197,7 +213,6 @@ pub(super) fn stage(path: &Path) -> io::Result<Staged> {
                 FileType::Symlink => {}
                 _ => return Err(refuse(path, "destination is not a regular file")),
             }
-            let parent = fstat(&dir.0).map_err(|e| os_err(path, e))?;
             let sticky = Mode::from_raw_mode(parent.st_mode).contains(Mode::SVTX);
             if sticky_blocks(
                 sticky,
@@ -223,11 +238,13 @@ pub(super) fn stage(path: &Path) -> io::Result<Staged> {
         file_mode(),
     )
     .map_err(|e| os_err(path, e))?;
+    let staged = fstat(&fd).map_err(|e| os_err(path, e))?;
     Ok(Staged {
         dir,
         dest: leaf.to_os_string(),
         tmp,
         file: Some(File::from(fd)),
+        ident: staged,
         done: false,
     })
 }
@@ -240,7 +257,7 @@ impl Staged {
             let mine = fstat(&f).map_err(io::Error::from)?;
             let named = statat(&self.dir.0, &self.tmp, AtFlags::SYMLINK_NOFOLLOW)
                 .map_err(io::Error::from)?;
-            if (mine.st_dev, mine.st_ino) != (named.st_dev, named.st_ino) {
+            if !same_entry(&mine, &named) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "staged file was replaced before commit",
@@ -255,7 +272,12 @@ impl Staged {
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        if !self.done {
+        if self.done {
+            return;
+        }
+        let ours = statat(&self.dir.0, &self.tmp, AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|now| same_entry(&now, &self.ident));
+        if ours {
             let _ = unlinkat(&self.dir.0, &self.tmp, AtFlags::empty());
         }
     }
@@ -276,7 +298,7 @@ pub(super) fn read_regular(dir: &Path, leaf: &str) -> io::Result<Option<Vec<u8>>
         Err(Errno::NOENT) => return Ok(None),
         Err(e) => return Err(os_err(&path, e)),
     };
-    require_regular(&fstat(&fd).map_err(|e| os_err(&path, e))?, &path)?;
+    require_unlinked_regular(&fstat(&fd).map_err(|e| os_err(&path, e))?, &path)?;
     let mut buf = Vec::new();
     File::from(fd).read_to_end(&mut buf)?;
     Ok(Some(buf))

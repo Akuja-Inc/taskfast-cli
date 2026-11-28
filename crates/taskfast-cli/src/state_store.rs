@@ -262,11 +262,20 @@ impl StateStore {
         return safe_fs::append_line(dir, asset.filename(), line);
         #[cfg(not(unix))]
         {
-            fs::create_dir_all(dir)?;
-            let mut f = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(dir.join(asset.filename()))?;
+            let open = || {
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join(asset.filename()))
+            };
+            let mut f = match open() {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    self.ensure_dir()?;
+                    open()?
+                }
+                Err(e) => return Err(e),
+            };
             writeln!(f, "{line}")
         }
     }
@@ -906,6 +915,11 @@ mod tests {
                 .is_err());
             assert_eq!(fs::read_to_string(&other).unwrap(), "keep\n");
             assert_eq!(mode_of(&other), 0o644);
+            assert!(store.load_seen_lines().is_err());
+            assert!(store
+                .read_regular_optional(StateAsset::EventsCursor)
+                .is_err());
+            assert_eq!(store.read_cursor(), None);
         }
 
         #[test]
@@ -922,6 +936,47 @@ mod tests {
             symlink("/nonexistent", dir.join(".gitignore")).unwrap();
             let store = StateStore::from_config_path(&dir.join("config.json"));
             assert!(store.verify_dir().is_err());
+        }
+
+        #[test]
+        fn stage_refuses_parent_other_users_can_write() {
+            for bits in [0o770, 0o707, 0o777] {
+                let tmp = TempDir::new().unwrap();
+                fs::set_permissions(tmp.path(), fs::Permissions::from_mode(bits)).unwrap();
+                assert!(
+                    StateStore::stage_path(&tmp.path().join("secret")).is_err(),
+                    "{bits:o}"
+                );
+                assert_eq!(names(tmp.path()).len(), 0);
+            }
+        }
+
+        #[test]
+        fn drop_leaves_a_replaced_temp_entry_alone() {
+            let tmp = TempDir::new().unwrap();
+            let staged = StateStore::stage_path(&tmp.path().join("secret")).unwrap();
+            let tmp_name = names(tmp.path()).pop().unwrap();
+            fs::remove_file(tmp.path().join(&tmp_name)).unwrap();
+            fs::write(tmp.path().join(&tmp_name), "theirs").unwrap();
+            drop(staged);
+            assert_eq!(
+                fs::read_to_string(tmp.path().join(&tmp_name)).unwrap(),
+                "theirs"
+            );
+        }
+
+        #[test]
+        fn nested_gitignore_error_names_the_checked_component() {
+            let tmp = TempDir::new().unwrap();
+            let dir = tmp.path().join(".taskfast");
+            fs::create_dir_all(dir.join(".gitignore")).unwrap();
+            let store = StateStore::from_config_path(&dir.join("team/config.json"));
+            let msg = store.verify_dir().unwrap_err().to_string();
+            assert!(
+                msg.contains(dir.join(".gitignore").to_str().unwrap())
+                    && !msg.contains("team/.gitignore"),
+                "{msg}"
+            );
         }
 
         #[test]

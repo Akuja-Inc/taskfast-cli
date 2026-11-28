@@ -68,6 +68,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   (including a directory or symlink named `.gitignore`); `--cursor -` bypasses event
   state only once the config has loaded, so if `.taskfast` is a file or FIFO, point
   `--config` at a valid path instead. An `events.seen` with more than one hard link is
+  refused, as is a symlink, FIFO or hard-linked `events.cursor` (poll fails before the
+  `GET` instead of starting without a cursor). Staged writes are refused in a parent
+  directory that another user can write or that another user owns; the default
+  `.taskfast` is 0700. Config-relative traces are skipped when the state directory is
   refused. With `TASKFAST_NO_CURSOR_STATE=1` the stream no longer loads `events.seen`
   from disk.
 

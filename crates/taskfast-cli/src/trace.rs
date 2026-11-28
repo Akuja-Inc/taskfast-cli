@@ -114,6 +114,14 @@ fn try_emit(
     result: &CmdResult,
     corr: Option<&str>,
 ) -> std::io::Result<()> {
+    let env_dir = std::env::var(TRACE_DIR_ENV).ok().filter(|d| !d.is_empty());
+    if env_dir.is_none()
+        && crate::state_store::StateStore::from_config_path(config_path)
+            .verify_dir()
+            .is_err()
+    {
+        return Ok(());
+    }
     let now = jiff::Timestamp::now();
     let agent = resolve_agent(std::env::var(AGENT_ENV).ok().as_deref(), agent_id);
     let record = build_record(

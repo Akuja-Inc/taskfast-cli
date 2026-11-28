@@ -15,7 +15,7 @@ use taskfast_client::api::types::{AgentEvent, PaginatedMeta};
 
 use super::seen::SeenIds;
 use crate::cmd::{CmdError, Ctx};
-use crate::state_store::StateStore;
+use crate::state_store::{StateAsset, StateStore};
 
 /// Sentinel passed via `--cursor -` to bypass the file completely.
 pub const DISABLE_SENTINEL: &str = "-";
@@ -128,11 +128,18 @@ impl EventIntake {
         if !self.persistence_enabled {
             return Ok(());
         }
-        self.store.verify_dir().map_err(|e| {
+        let refused = |e: std::io::Error| {
             CmdError::Usage(format!(
                 "events state directory is not usable: {e}; pass `--cursor -` to run without persistence"
             ))
-        })
+        };
+        self.store.verify_dir().map_err(refused)?;
+        if !self.replay_mode {
+            self.store
+                .read_regular_optional(StateAsset::EventsCursor)
+                .map_err(refused)?;
+        }
+        Ok(())
     }
 
     /// Effective cursor to use for request pagination.

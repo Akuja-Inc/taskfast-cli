@@ -443,3 +443,73 @@ async fn poll_on_directory_gitignore_fails_before_get() {
     assert!(msg.contains("--cursor -"), "{msg}");
     assert_eq!(server.received_requests().await.unwrap().len(), 0);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn poll_with_refused_cursor_fails_before_get_and_keeps_the_link() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [],
+            "meta": { "next_cursor": "next", "has_more": false, "total_count": 0 },
+        })))
+        .mount(&server)
+        .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let target = tmp.path().join("saved");
+    std::fs::write(&target, "saved-cursor").unwrap();
+    let link = tmp.path().join("events.cursor");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let mut ctx = ctx_for(&server, Some("test-key"));
+    ctx.config_path = tmp.path().join("config.json");
+
+    let err = run(
+        &ctx,
+        Command::Poll(PollArgs {
+            cursor: None,
+            limit: 25,
+        }),
+    )
+    .await
+    .expect_err("a refused cursor is not an absent cursor");
+    let msg = err.to_string();
+    assert!(matches!(err, CmdError::Usage(_)), "{msg}");
+    assert!(msg.contains("--cursor -"), "{msg}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 0);
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "saved-cursor");
+
+    let bypass = run(
+        &ctx,
+        Command::Poll(PollArgs {
+            cursor: Some("-".into()),
+            limit: 25,
+        }),
+    )
+    .await;
+    assert!(bypass.is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_poll_on_symlinked_taskfast_writes_no_trace_under_the_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, tmp.path().join(".taskfast")).unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
+        .current_dir(tmp.path())
+        .env_clear()
+        .args(["--env", "local", "--allow-custom-endpoints"])
+        .args(["--api-base", "http://127.0.0.1:1", "--api-key", "k"])
+        .args(["--config", ".taskfast/config.json"])
+        .args(["events", "poll"])
+        .output()
+        .unwrap();
+
+    assert!(!out.status.success());
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+}
