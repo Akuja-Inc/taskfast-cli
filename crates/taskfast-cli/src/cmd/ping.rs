@@ -69,7 +69,7 @@ async fn probe_authenticated(ctx: &Ctx) -> Result<(u64, &'static str, String, bo
     let latency_ms = started.elapsed().as_millis() as u64;
 
     if let Err(e) = result {
-        return Err(map_probe_error(e, &base_url).await);
+        return Err(map_probe_error(e).await);
     }
     Ok((latency_ms, "GET /agents/me", base_url, true))
 }
@@ -80,17 +80,18 @@ async fn probe_authenticated(ctx: &Ctx) -> Result<(u64, &'static str, String, bo
 /// Diagnose it explicitly (the server's 404 page carries no hint, and a raw
 /// HTML body must not leak into the message). Pairs with the server-side
 /// `:api_hosts` issue Akuja-Inc/taskfast#1163.
-async fn map_probe_error(e: taskfast_client::api::Error<()>, base_url: &str) -> CmdError {
+async fn map_probe_error(e: taskfast_client::api::Error<()>) -> CmdError {
     if let taskfast_client::api::Error::UnexpectedResponse(resp) = &e {
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return CmdError::Validation {
                 code: "not_found".into(),
                 message: format!(
-                    "GET /agents/me returned 404 from {base_url}: the server is reachable \
+                    "GET /agents/me returned 404 from {}: the server is reachable \
                      but did not rewrite this host to its /api routes (it only rewrites \
                      hosts in its :api_hosts list). Point --api-base/TASKFAST_API at the \
                      api.<domain> host for this environment (e.g. https://api.taskfast.app), \
-                     or use 127.0.0.1 against a local dev server."
+                     or use 127.0.0.1 against a local dev server.",
+                    crate::REDACTED_ENDPOINT
                 ),
             };
         }
@@ -104,14 +105,14 @@ async fn probe_anonymous(ctx: &Ctx) -> Result<(u64, &'static str, String, bool),
         .connect_timeout(ANON_CONNECT_TIMEOUT)
         .timeout(ANON_REQUEST_TIMEOUT)
         .build()
-        .map_err(|e| CmdError::Network(e.to_string()))?;
+        .map_err(|e| CmdError::Network(e.without_url().to_string()))?;
 
     let started = Instant::now();
     let resp = http
         .get(&base_url)
         .send()
         .await
-        .map_err(|e| CmdError::Network(e.to_string()))?;
+        .map_err(|e| CmdError::Network(e.without_url().to_string()))?;
     let latency_ms = started.elapsed().as_millis() as u64;
 
     // Any HTTP response — even 4xx/5xx — proves the host is reachable and

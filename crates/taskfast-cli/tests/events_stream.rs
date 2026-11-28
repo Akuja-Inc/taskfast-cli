@@ -303,7 +303,7 @@ async fn run_logged(args: &[&str]) -> String {
             .args(["--no-trace", "--api-key", LOG_KEY])
             .args(args)
             .env("TASKFAST_CONFIG", cfg.path().join("config.json"))
-            .env_remove("RUST_LOG")
+            .env("RUST_LOG", "trace,tungstenite::handshake::client=trace")
             .stdin(Stdio::null())
             .kill_on_drop(true)
             .output(),
@@ -319,7 +319,13 @@ async fn run_logged(args: &[&str]) -> String {
 #[tokio::test]
 async fn verbose_logs_never_contain_the_api_key_over_websocket() {
     let _serial = BINARY_TESTS.lock().await;
-    for level in ["--verbose=trace", "--verbose=tungstenite=trace"] {
+    for level in [
+        "--verbose=trace",
+        "--verbose=tungstenite=trace",
+        "--verbose=tungstenite::handshake::client=trace",
+        "--verbose=trace,tungstenite::protocol=trace",
+        "--verbose=tokio_tungstenite=trace,hyper_util=trace,rustls=trace",
+    ] {
         for format in ["text", "json"] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
@@ -369,16 +375,21 @@ async fn verbose_logs_never_contain_the_api_key_over_http() {
 #[tokio::test]
 async fn transport_errors_do_not_echo_the_request_url() {
     let _serial = BINARY_TESTS.lock().await;
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = socket.local_addr().unwrap().port();
     let all = run_logged(&[
         "--env",
         "local",
         "--allow-custom-endpoints",
         "--api-base",
-        "http://127.0.0.1:1/dummy-route-token",
+        &format!("http://127.0.0.1:{port}/dummy-route-token"),
         "events",
         "poll",
     ])
     .await;
-    assert!(all.contains("\"ok\":false"), "{all}");
+    let envelope: Value = serde_json::from_str(all.lines().next().unwrap()).unwrap();
+    assert_eq!(envelope["error"]["code"], "network", "{all}");
     assert!(!all.contains("dummy-route-token"), "{all}");
+    drop(socket);
 }

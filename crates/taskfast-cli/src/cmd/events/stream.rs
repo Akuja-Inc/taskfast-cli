@@ -128,10 +128,12 @@ pub async fn run(ctx: &Ctx, args: StreamArgs) -> ExitCode {
     .await
 }
 
-fn connection_target(ctx: &Ctx) -> Result<(String, String), CmdError> {
-    let api_key = ctx.api_key.clone().ok_or(CmdError::MissingApiKey)?;
+type WsRequest = tokio_tungstenite::tungstenite::handshake::client::Request;
+
+fn connection_target(ctx: &Ctx) -> Result<WsRequest, CmdError> {
+    let api_key = ctx.api_key.as_deref().ok_or(CmdError::MissingApiKey)?;
     let ws_url = ws_url_from_base(ctx.base_url())?;
-    Ok((api_key, ws_url))
+    build_request(&ws_url, api_key)
 }
 
 async fn run_with(
@@ -140,7 +142,7 @@ async fn run_with(
     out: &mut (dyn Write + Send),
     live: impl FnOnce() -> (Option<UnboundedReceiver<String>>, ShutdownToken),
 ) -> ExitCode {
-    let (api_key, ws_url) = match connection_target(ctx) {
+    let request = match connection_target(ctx) {
         Ok(target) => target,
         Err(e) => {
             emit_error_envelope(out, ctx, &e);
@@ -162,8 +164,7 @@ async fn run_with(
 
         match run_once(
             &mut *out,
-            &ws_url,
-            &api_key,
+            &request,
             &mut ever_joined,
             &mut backoff,
             args.once,
@@ -222,8 +223,7 @@ enum ConnectOutcome {
 
 async fn run_once(
     out: &mut (dyn Write + Send),
-    ws_url: &str,
-    api_key: &str,
+    request: &WsRequest,
     ever_joined: &mut bool,
     backoff: &mut Backoff,
     once: bool,
@@ -231,12 +231,7 @@ async fn run_once(
     mut ack_lines: Option<&mut UnboundedReceiver<String>>,
     intake: &mut super::intake::EventIntake,
 ) -> ConnectOutcome {
-    let req = match build_request(ws_url, api_key) {
-        Ok(r) => r,
-        Err(_) => return ConnectOutcome::Disconnected,
-    };
-
-    let (ws, resp) = match tokio_tungstenite::connect_async(req).await {
+    let (ws, resp) = match tokio_tungstenite::connect_async(request.clone()).await {
         Ok(v) => v,
         Err(e) => {
             if is_auth_error(&e) {
@@ -1124,7 +1119,7 @@ mod tests {
         tokio::spawn(fake_channel(listener, Vec::new()));
         let cfg = tempfile::tempdir().unwrap();
         let ctx = ctx_for(port, cfg.path());
-        let (api_key, ws_url) = connection_target(&ctx).unwrap();
+        let request = connection_target(&ctx).unwrap();
         let shutdown = ShutdownToken::new();
         let mut writer = StopOn {
             buf: Vec::new(),
@@ -1142,8 +1137,7 @@ mod tests {
             Duration::from_secs(5),
             run_once(
                 &mut writer,
-                &ws_url,
-                &api_key,
+                &request,
                 &mut ever_joined,
                 &mut backoff,
                 false,
@@ -1362,6 +1356,30 @@ mod tests {
         .await;
 
         assert_eq!(code, ExitCode::from(2));
+    }
+
+    #[tokio::test]
+    async fn malformed_websocket_authority_is_a_preflight_usage_error() {
+        let cfg = tempfile::tempdir().unwrap();
+        let ctx = Ctx {
+            api_key: Some("dummy-key".into()),
+            allow_custom_endpoints: true,
+            api_base: Some("http://bad host/dummy-route-token".into()),
+            config_path: cfg.path().join("config.json"),
+            ..Default::default()
+        };
+        let mut out: Vec<u8> = Vec::new();
+
+        let code = run_with(&ctx, args(false), &mut out, || {
+            panic!("live I/O must not start before validation")
+        })
+        .await;
+
+        assert_eq!(code, ExitCode::from(2));
+        let raw = String::from_utf8(out).unwrap();
+        assert!(!raw.contains("dummy-route-token"), "{raw}");
+        assert!(raw.contains("<redacted endpoint>"), "{raw}");
+        assert!(raw.contains("custom_endpoints_allowed"), "{raw}");
     }
 
     fn assert_send<T: Send>(_: T) {}

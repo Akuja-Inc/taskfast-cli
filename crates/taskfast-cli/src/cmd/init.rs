@@ -42,8 +42,7 @@
 //!
 //! * End-of-init funding sanity check: a failed `--fund` faucet request
 //!   or a zero wallet balance prints a prominent stderr warning with the
-//!   manual fallback (`cast rpc tempo_fundAddress …` against the
-//!   deployment's advertised rpc_url, or <https://wallet.tempo.xyz>) and
+//!   manual fallback (<https://wallet.tempo.xyz>) and
 //!   the server's `funding_hint` when the readiness `funded` gate emits
 //!   one. The run stays `ok:true` — the gap is a warning, not a failure.
 //!
@@ -1155,7 +1154,6 @@ fn build_funding_warning(
     faucet_error: Option<&str>,
     balance_wei: Option<u128>,
     address: &str,
-    rpc_url: Option<&str>,
     funding_hint: Option<&str>,
 ) -> Option<String> {
     let zero_balance = balance_wei.is_some_and(|b| b == 0);
@@ -1177,11 +1175,6 @@ fn build_funding_warning(
          manual fallback:"
             .to_string(),
     );
-    if let Some(rpc) = rpc_url {
-        lines.push(format!(
-            "    cast rpc tempo_fundAddress '[\"{address}\"]' --raw --rpc-url {rpc}"
-        ));
-    }
     lines.push("  or fund at https://wallet.tempo.xyz".to_string());
     if let Some(hint) = funding_hint {
         lines.push(format!("  server funding hint: {hint}"));
@@ -1219,35 +1212,15 @@ async fn warn_if_unfunded(
     };
     let balance_wei = match client.inner().get_wallet_balance().await {
         Ok(resp) => parse_wei_hex(resp.into_inner().available_balance.as_deref()),
-        Err(e) => {
-            tracing::warn!(error = %e, "init: balance check unavailable; skipping zero-balance warning");
+        Err(_) => {
+            tracing::warn!("init: balance check unavailable; skipping zero-balance warning");
             None
         }
     };
-    if build_funding_warning(
-        faucet_error,
-        balance_wei,
-        address,
-        None,
-        readiness.checks.funded.funding_hint.as_deref(),
-    )
-    .is_none()
-    {
-        return;
-    }
-    // Warning will fire — resolve the advertised rpc_url for the cast
-    // fallback. Failure just drops the cast line, keeping the web fallback.
-    let rpc_url = client
-        .fetch_network_config()
-        .await
-        .ok()
-        .and_then(|cfg| cfg.entry(ctx.environment.network().as_str()).ok())
-        .map(|entry| entry.rpc_url.clone());
     if let Some(warning) = build_funding_warning(
         faucet_error,
         balance_wei,
         address,
-        rpc_url.as_deref(),
         readiness.checks.funded.funding_hint.as_deref(),
     ) {
         eprintln!("{warning}");
@@ -1710,17 +1683,14 @@ mod tests {
             Some("faucet returned status 405: method not allowed"),
             Some(0),
             "0xabc0000000000000000000000000000000000000",
-            Some("https://rpc.testnet.example"),
             None,
         )
         .expect("faucet failure must warn");
         assert!(w.contains("faucet returned status 405"), "got: {w}");
-        assert!(w.contains("0xabc0000000000000000000000000000000000000"));
-        assert!(w.contains(
-            "cast rpc tempo_fundAddress \
-             '[\"0xabc0000000000000000000000000000000000000\"]' \
-             --raw --rpc-url https://rpc.testnet.example"
-        ));
+        assert!(
+            !w.contains("cast rpc") && !w.contains("--rpc-url"),
+            "got: {w}"
+        );
         assert!(w.contains("https://wallet.tempo.xyz"));
     }
 
@@ -1733,7 +1703,6 @@ mod tests {
             None,
             Some(0),
             "0xabc0000000000000000000000000000000000000",
-            Some("https://rpc.testnet.example"),
             None,
         )
         .expect("zero balance must warn");
@@ -1747,7 +1716,6 @@ mod tests {
             None,
             Some(42),
             "0xabc0000000000000000000000000000000000000",
-            Some("https://rpc.testnet.example"),
             None,
         )
         .is_none());
@@ -1760,19 +1728,17 @@ mod tests {
             None,
             None,
             "0xabc0000000000000000000000000000000000000",
-            Some("https://rpc.testnet.example"),
             None,
         )
         .is_none());
     }
 
     #[test]
-    fn funding_warning_without_rpc_url_omits_cast_line_keeps_web_fallback() {
+    fn funding_warning_never_prints_an_rpc_lookup_and_keeps_web_fallback() {
         let w = build_funding_warning(
             Some("faucet http request failed"),
             Some(0),
             "0xabc0000000000000000000000000000000000000",
-            None,
             None,
         )
         .expect("must still warn");
@@ -1786,7 +1752,6 @@ mod tests {
             None,
             Some(0),
             "0xabc0000000000000000000000000000000000000",
-            None,
             Some("https://wallet.tempo.xyz/topup"),
         )
         .expect("must warn");

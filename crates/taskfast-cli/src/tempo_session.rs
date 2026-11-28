@@ -289,8 +289,9 @@ fn network_entry(
     let name = network.as_str();
     let entry = cfg.entry(name).map_err(|e| {
         CmdError::Server(format!(
-            "deployment at {} does not advertise network `{name}`: {e}",
-            ctx.base_url()
+            "deployment at {} (check --api-base / TASKFAST_API) does not advertise network \
+             `{name}`: {e}",
+            crate::REDACTED_ENDPOINT
         ))
     })?;
     Ok(Selected {
@@ -411,16 +412,18 @@ impl ChainConnection {
                                     cfg.entry_by_chain_id(chain_id).map_err(|_| {
                                         chain_id_mismatch(format!(
                                         "the server issued chain_id={chain_id} but the deployment \
-                                         at {} advertises no such chain; refusing to sign or send",
-                                        ctx.base_url()
+                                         at {} (check --api-base / TASKFAST_API) advertises no \
+                                         such chain; refusing to sign or send",
+                                        crate::REDACTED_ENDPOINT
                                     ))
                                     })?;
                                 if name == opposite_l1.0 {
                                     return Err(chain_id_mismatch(format!(
                                         "the server issued chain_id={chain_id}, advertised as \
-                                         `{name}` by the deployment at {}: the opposite L1 network \
-                                         for a `{}` run; refusing to sign or send",
-                                        ctx.base_url(),
+                                         `{name}` by the deployment at {} (check --api-base / \
+                                         TASKFAST_API): the opposite L1 network for a `{}` run; \
+                                         refusing to sign or send",
+                                        crate::REDACTED_ENDPOINT,
                                         network.as_str()
                                     )));
                                 }

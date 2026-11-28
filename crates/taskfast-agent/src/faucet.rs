@@ -19,11 +19,17 @@ pub const TEMPO_TESTNET_FAUCET_URL: &str = "https://docs.tempo.xyz/api/faucet";
 #[derive(Debug, thiserror::Error)]
 pub enum FaucetError {
     #[error("faucet http request failed: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(reqwest::Error),
     #[error("faucet returned status {status}: {body}")]
     Status { status: u16, body: String },
     #[error("faucet response missing data array")]
     MalformedResponse,
+}
+
+impl From<reqwest::Error> for FaucetError {
+    fn from(e: reqwest::Error) -> Self {
+        Self::Http(e.without_url())
+    }
 }
 
 #[derive(Debug, Deserialize)]

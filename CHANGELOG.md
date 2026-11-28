@@ -16,15 +16,21 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 ### Security
 
 - Endpoint values are no longer printed in the errors and warnings the CLI
-  formats itself: the `custom_endpoints_allowed` warning, the unsupported-scheme
-  and invalid-URL errors of `events stream`, the `--allow-custom-endpoints`
-  guard, the `tempo_rpc_url` refusals, the network-config, chain-id and
-  off-host RPC errors, the `init` refusal note and the submission-fee signing
-  line show `<redacted endpoint>` and name the flag or env var to check. The
-  request URL is stripped from API transport errors. The WebSocket handshake
-  log, which carried the API key, is switched off in both log formats whatever
-  `--verbose` says. Error text raised inside dependencies for JSON-RPC calls is
-  not covered. See `docs/adr/0003-never-print-endpoints.md`.
+  formats itself (`custom_endpoints_allowed`, `events stream` URL errors, the
+  `--allow-custom-endpoints` guard, `tempo_rpc_url` refusals, network-config,
+  chain-id and off-host RPC errors, the `ping` 404 diagnosis, `init`
+  refusals, the funding warning and the fee-signing line): they show
+  `<redacted endpoint>` and name the flag or env var to check. The request URL
+  is stripped from transport errors of the API, RPC and faucet clients.
+  `init`'s funding warning no longer prints a `cast` command with an RPC URL.
+- `--verbose` can no longer print the WebSocket handshake, which carried the API
+  key: log events from `tungstenite`, `tokio_tungstenite`, `hyper`,
+  `hyper_util`, `h2`, `reqwest` and `rustls` are always dropped, in both log
+  formats and for every directive.
+- `events stream` checks the WebSocket URL and request before connecting; a
+  malformed authority is a usage error (exit 2) instead of an endless
+  reconnect loop.
+  See `docs/adr/0003-never-print-endpoints.md`.
 
 ### Changed
 

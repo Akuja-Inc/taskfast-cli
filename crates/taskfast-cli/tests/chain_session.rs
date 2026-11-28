@@ -416,6 +416,7 @@ async fn escrow_sign_refuses_a_node_on_another_chain_before_any_tx() {
         matches!(&err, CmdError::Validation { code, .. } if code == "chain_id_mismatch"),
         "{err:?}"
     );
+    assert!(!format!("{err:?}").contains(&server.uri()), "{err:?}");
     assert_eq!(mock.sent_transactions(), Vec::<(Address, Bytes)>::new());
 }
 
@@ -698,6 +699,7 @@ async fn escalate_sign_refuses_a_chain_the_deployment_does_not_advertise() {
         matches!(&err, CmdError::Validation { code, .. } if code == "chain_id_mismatch"),
         "{err:?}"
     );
+    assert!(!format!("{err:?}").contains(&server.uri()), "{err:?}");
     assert_eq!(mock.sent_transactions(), Vec::<(Address, Bytes)>::new());
 }
 
