@@ -285,7 +285,14 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
             {
                 Ok(pat) => {
                     if !ctx.dry_run {
-                        preflight_password = preflight_wallet_args(&args, interactive)?;
+                        if interactive
+                            && args.wallet_address.is_none()
+                            && !args.generate_wallet
+                            && !args.skip_wallet
+                        {
+                            apply_wallet_mode_prompt(&mut args, prompter)?;
+                        }
+                        preflight_password = preflight_wallet_args(&args)?;
                     }
                     mint_agent(ctx, &args, &pat).await?
                 }
@@ -341,21 +348,6 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
         cfg.claim_url = unclaimed.claim_url.clone();
         cfg.claim_expires_at = unclaimed.expires_at.map(|t| t.to_string());
         cfg.save(&cfg_path)?;
-    }
-
-    // 1b. Interactive wallet-mode prompt. Only fires when this run just
-    //     minted a fresh agent AND the human gave us zero wallet signal
-    //     on the command line. Re-init against an existing agent key is
-    //     treated as silent (preserves `init_idempotent_on_reinit`) so
-    //     humans re-running `taskfast init` to refresh state don't get
-    //     re-prompted about wallet setup they already completed.
-    if interactive
-        && matches!(agent_outcome, AgentOutcome::Minted(_))
-        && args.wallet_address.is_none()
-        && !args.generate_wallet
-        && !args.skip_wallet
-    {
-        apply_wallet_mode_prompt(&mut args, prompter)?;
     }
 
     let effective_ctx = Ctx {
@@ -759,7 +751,7 @@ async fn create_unclaimed(
         .map_err(|e| CmdError::Usage(format!("--agent-name: {e}")))?;
     let description = NewAgentRequestDescription::from_str(&args.agent_description)
         .map_err(|e| CmdError::Usage(format!("--agent-description: {e}")))?;
-    *password_out = preflight_wallet_args(args, false)?;
+    *password_out = preflight_wallet_args(args)?;
     if !args.agent_capabilities.is_empty() {
         eprintln!("{}", capabilities_ignored_note(&args.agent_capabilities));
     }
@@ -816,28 +808,20 @@ async fn create_unclaimed(
 const WALLET_FLAG_HINT: &str =
     "pass --wallet-address <0x...> or --generate-wallet (or --skip-wallet to defer)";
 
-/// Fail the ways [`provision_wallet`] would fail later, before the one
-/// request that creates an agent (gh#238 review, P1). The password it
-/// resolves is handed on, so a one-shot source is read once. A fresh agent never
+/// Fail the two ways [`provision_wallet`] would fail later, before the one
+/// request that creates an agent (gh#238 review, P1). A fresh agent never
 /// has a wallet, so the run must carry a wallet signal; and
 /// `--generate-wallet` must be able to find a keystore password. Without
 /// this, `taskfast init` with no wallet flag — the path runs
 /// non-interactively, so nothing prompts — would create an agent and then
 /// drop its key and claim link on the usage error; the user fixes the flag,
 /// re-runs, and a second agent is minted against the same daily quota.
-fn preflight_wallet_args(
-    args: &Args,
-    can_prompt_wallet: bool,
-) -> Result<Option<zeroize::Zeroizing<String>>, CmdError> {
+fn preflight_wallet_args(args: &Args) -> Result<Option<zeroize::Zeroizing<String>>, CmdError> {
     if args.skip_wallet {
         return Ok(None);
     }
     if args.wallet_address.is_none() && !args.generate_wallet {
-        return if can_prompt_wallet {
-            Ok(None)
-        } else {
-            Err(CmdError::Usage(WALLET_FLAG_HINT.into()))
-        };
+        return Err(CmdError::Usage(WALLET_FLAG_HINT.into()));
     }
     if let Some(address) = args.wallet_address.as_deref() {
         WalletSetupRequestTempoWalletAddress::try_from(address).map_err(|e| {
@@ -1003,9 +987,8 @@ fn resolve_api_key(ctx: &Ctx, cfg: &Config) -> Result<String, CmdError> {
 fn stale_key_hint(msg: &str, cfg_path: &Path, cfg: &Config, ctx: &Ctx, args: &Args) -> String {
     let sent = ctx.api_key.as_deref().filter(|k| !k.is_empty());
     let stored = cfg.api_key.as_deref().filter(|k| !k.is_empty());
-    let override_sent = sent.is_some() && sent != stored;
-    let had_pat = args.human_api_key.is_some();
-    let pat_note = if had_pat {
+    let override_differs = sent.is_some() && stored.is_some() && sent != stored;
+    let pat_note = if args.human_api_key.is_some() {
         "\n  note: --human-api-key was provided but ignored because an existing api_key was found; \
          the PAT mints a new agent only when no api_key is resolvable."
     } else {
@@ -1015,7 +998,7 @@ fn stale_key_hint(msg: &str, cfg_path: &Path, cfg: &Config, ctx: &Ctx, args: &Ar
         || ctx.environment.as_str().to_string(),
         |v| v.get_name().to_string(),
     );
-    if override_sent && stored.is_some() {
+    if override_differs {
         return format!(
             "{msg}\n  hint: agent api_key rejected — likely stale (agent deleted or key rotated).\n  \
              source: --api-key flag or TASKFAST_API_KEY env (it overrides the key stored in {path}, which was not sent)\n  \
@@ -1024,28 +1007,27 @@ fn stale_key_hint(msg: &str, cfg_path: &Path, cfg: &Config, ctx: &Ctx, args: &Ar
             path = cfg_path.display(),
         );
     }
-    let (source, clear) = if override_sent {
-        (
-            "--api-key flag or TASKFAST_API_KEY env".to_string(),
-            "drop --api-key and unset TASKFAST_API_KEY",
+    let source = if stored.is_some() {
+        format!(
+            "config file {} (or an --api-key / TASKFAST_API_KEY value equal to it)",
+            cfg_path.display()
         )
-    } else if stored.is_some() {
-        (
-            format!("config file {}", cfg_path.display()),
-            "run `taskfast config set api_key --unset` with the same --config flag you passed",
-        )
+    } else if sent.is_some() {
+        "--api-key flag or TASKFAST_API_KEY env".to_string()
     } else {
-        ("unknown".to_string(), "remove the stale key")
+        "unknown".to_string()
     };
     format!(
         "{msg}\n  hint: agent api_key rejected — likely stale (agent deleted or key rotated).\n  \
-         source: {source}\n  fix: clear only the stale credential ({clear}); the rest of the config stays. \
-         Then re-run `taskfast --env {env_flag} [--config <path>] [--api-base <url>] [--allow-custom-endpoints] init` \
-         with the PAT in TASKFAST_HUMAN_API_KEY (or typed at the prompt). Keep the original environment, \
-         config, endpoint and endpoint opt-in exactly as before (--env, --config, --api-base and \
-         --allow-custom-endpoints, or TASKFAST_ENV, TASKFAST_CONFIG, TASKFAST_API and \
-         TASKFAST_ALLOW_CUSTOM_ENDPOINTS), so the PAT goes to the deployment you meant. Add a wallet \
-         option (--wallet-address <0x...>, --generate-wallet or --skip-wallet) unless init can prompt for one.{pat_note}",
+         source: {source}\n  fix: first drop --api-key and unset TASKFAST_API_KEY if you set either. Do not \
+         reuse this config for a replacement agent: it pairs the rejected key with its wallet address and \
+         keystore. Mint the replacement into a fresh config instead: re-run `taskfast --env {env_flag} \
+         --config <new path> [--api-base <url>] [--allow-custom-endpoints] init` with the PAT in \
+         TASKFAST_HUMAN_API_KEY (or typed at the prompt), keeping the original environment, endpoint and \
+         endpoint opt-in (--env, --api-base and --allow-custom-endpoints, or TASKFAST_ENV, TASKFAST_API and \
+         TASKFAST_ALLOW_CUSTOM_ENDPOINTS) so the PAT goes to the deployment you meant. The original config \
+         and keystore stay untouched. Add a wallet option (--wallet-address <0x...>, --generate-wallet or \
+         --skip-wallet) unless init can prompt for one.{pat_note}"
     )
 }
 
@@ -2031,7 +2013,7 @@ mod tests {
         // after a 201 is raised before the request instead, with the very
         // same wording.
         let no_signal = base_args();
-        match preflight_wallet_args(&no_signal, false) {
+        match preflight_wallet_args(&no_signal) {
             Err(CmdError::Usage(msg)) => assert_eq!(msg, WALLET_FLAG_HINT),
             other => panic!("expected Usage, got {other:?}"),
         }
@@ -2042,15 +2024,14 @@ mod tests {
         // the integration test, which can skip when the variable is set.)
         let mut skip = base_args();
         skip.skip_wallet = true;
-        assert!(preflight_wallet_args(&skip, false).is_ok());
+        assert!(preflight_wallet_args(&skip).is_ok());
         let mut byow = base_args();
         byow.wallet_address = Some("0xdEaDbEeF00000000000000000000000000000001".into());
-        assert!(preflight_wallet_args(&byow, false).is_ok());
+        assert!(preflight_wallet_args(&byow).is_ok());
         let mut inline = base_args();
         inline.generate_wallet = true;
         inline.inline_wallet_password = Some("pw".into());
-        assert!(preflight_wallet_args(&inline, false).unwrap().is_some());
-        assert!(preflight_wallet_args(&no_signal, true).unwrap().is_none());
+        assert!(preflight_wallet_args(&inline).unwrap().is_some());
     }
 
     #[tokio::test]
@@ -2523,39 +2504,43 @@ mod tests {
             wallet_password_file: Some(std::path::PathBuf::from("/nonexistent/password")),
             ..base_args()
         };
-        assert!(preflight_wallet_args(&args, false).unwrap().is_none());
+        assert!(preflight_wallet_args(&args).unwrap().is_none());
     }
 
     #[tokio::test]
-    async fn the_preflight_password_is_the_one_provisioning_uses() {
+    async fn a_wallet_prompt_failure_sends_no_create_request() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path("/agents/me/wallet"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "tempo_wallet_address": "0x0000000000000000000000000000000000000000",
-                "payout_method": "tempo_wallet",
-                "payment_method": "tempo",
-            })))
+            .and(path("/agents"))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(0)
             .mount(&server)
             .await;
         let tmp = tempfile::tempdir().unwrap();
-        let keystore_path = tmp.path().join("wallet.json");
+        let cfg_path = tmp.path().join(".taskfast").join("config.json");
         let args = Args {
-            generate_wallet: true,
-            keystore_path: Some(keystore_path.clone()),
-            wallet_password_file: Some(tmp.path().join("one-shot-password")),
+            human_api_key: Some("tf_user_prompted".into()),
+            no_interactive: false,
             ..base_args()
         };
-        let client = TaskFastClient::from_api_key(&server.uri(), "am_live_x").unwrap();
-        let password = zeroize::Zeroizing::new("read-once".to_string());
 
-        let outcome = provision_wallet(&client, &args, false, Some(password))
-            .await
-            .expect("the resolved password is reused, the source is not read again");
+        let err = run_inner(
+            &local_ctx(&server, cfg_path.clone()),
+            args,
+            &NoPrompts,
+            true,
+            false,
+        )
+        .await
+        .expect_err("a cancelled wallet prompt stops before the mint");
 
-        assert!(matches!(outcome, WalletOutcome::Generated { .. }));
-        assert!(keystore_path.exists());
+        assert!(
+            matches!(&err, CmdError::Usage(m) if m.contains("wallet-mode prompt failed")),
+            "{err:?}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert!(!cfg_path.exists());
     }
 }

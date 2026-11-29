@@ -18,20 +18,12 @@ impl Terminal {
     }
 
     pub(crate) fn interactive(self) -> bool {
-        interactive_with(self.stdin, self.stdout, self.stderr)
+        self.stdin && self.stdout && self.stderr
     }
 
     pub(crate) fn prompt_blocked(self) -> bool {
-        prompt_blocked_with(self.stdin, self.stdout, self.stderr)
+        self.stdin && self.stdout && !self.stderr
     }
-}
-
-pub(crate) fn interactive_with(stdin: bool, stdout: bool, stderr: bool) -> bool {
-    stdin && stdout && stderr
-}
-
-pub(crate) fn prompt_blocked_with(stdin: bool, stdout: bool, stderr: bool) -> bool {
-    stdin && stdout && !stderr
 }
 
 pub(crate) fn is_interactive() -> bool {
@@ -46,32 +38,27 @@ pub(crate) fn dialoguer_err(e: dialoguer::Error) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{interactive_with, prompt_blocked_with};
+    use super::Terminal;
 
     #[test]
-    fn only_a_redirected_stderr_blocks_a_prompt_that_would_otherwise_show() {
+    fn the_two_predicates_over_every_stream_combination() {
         for bits in 0u8..8 {
-            let (stdin, stdout, stderr) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+            let terminal = Terminal {
+                stdin: bits & 1 != 0,
+                stdout: bits & 2 != 0,
+                stderr: bits & 4 != 0,
+            };
+            let all = bits == 7;
+            let only_stderr_redirected = bits == 3;
+            assert_eq!(terminal.interactive(), all, "{terminal:?}");
             assert_eq!(
-                prompt_blocked_with(stdin, stdout, stderr),
-                stdin && stdout && !stderr,
-                "stdin={stdin} stdout={stdout} stderr={stderr}"
+                terminal.prompt_blocked(),
+                only_stderr_redirected,
+                "{terminal:?}"
             );
             assert!(
-                !(interactive_with(stdin, stdout, stderr)
-                    && prompt_blocked_with(stdin, stdout, stderr))
-            );
-        }
-    }
-
-    #[test]
-    fn interactive_needs_every_prompt_surface() {
-        for bits in 0u8..8 {
-            let (stdin, stdout, stderr) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
-            assert_eq!(
-                interactive_with(stdin, stdout, stderr),
-                bits == 7,
-                "stdin={stdin} stdout={stdout} stderr={stderr}"
+                !(terminal.interactive() && terminal.prompt_blocked()),
+                "{terminal:?}"
             );
         }
     }

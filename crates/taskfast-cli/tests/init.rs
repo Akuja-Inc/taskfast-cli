@@ -1358,7 +1358,7 @@ async fn stale_key_hint_names_an_env_value_clap_accepts() {
 }
 
 #[tokio::test]
-async fn stale_key_hint_clears_only_the_credential_and_keeps_config_and_endpoint_flags() {
+async fn stale_key_hint_points_a_replacement_at_a_fresh_config_and_keeps_the_endpoint_flags() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/agents/me"))
@@ -1386,7 +1386,10 @@ async fn stale_key_hint_clears_only_the_credential_and_keeps_config_and_endpoint
     let CmdError::Auth(msg) = err else {
         panic!("expected Auth, got {err:?}");
     };
-    assert!(msg.contains("config set api_key --unset"), "{msg}");
+    assert!(msg.contains("--config <new path>"), "{msg}");
+    assert!(msg.contains("stay untouched"), "{msg}");
+    assert!(msg.contains("unset TASKFAST_API_KEY"), "{msg}");
+    assert!(!msg.contains("config set api_key"), "{msg}");
     assert!(!msg.contains("fix: delete"), "{msg}");
     assert!(
         msg.contains("--config") && msg.contains("--api-base"),
@@ -1429,4 +1432,112 @@ async fn a_rejected_override_is_blamed_before_the_stored_key() {
     assert!(msg.contains("remove that override"), "{msg}");
     assert!(!msg.contains("config set api_key --unset"), "{msg}");
     assert!(!msg.contains(&server.uri()), "{msg}");
+}
+
+#[tokio::test]
+async fn an_env_key_equal_to_the_rejected_stored_key_is_still_blamed() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": "unauthorized",
+            "message": "invalid api key",
+        })))
+        .mount(&server)
+        .await;
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = config_path_in(tmp.path());
+    Config {
+        api_key: Some("am_live_same".into()),
+        ..Config::default()
+    }
+    .save(&cfg_path)
+    .unwrap();
+
+    let err = run(
+        &ctx_for(&server, Some("am_live_same"), cfg_path, false),
+        base_args(),
+    )
+    .await
+    .expect_err("the shared key is rejected");
+
+    let CmdError::Auth(msg) = err else {
+        panic!("expected Auth, got {err:?}");
+    };
+    assert!(
+        msg.contains("drop --api-key and unset TASKFAST_API_KEY"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("an --api-key / TASKFAST_API_KEY value equal to it"),
+        "{msg}"
+    );
+}
+
+struct DeletesThenCreates {
+    password_file: PathBuf,
+}
+
+impl wiremock::Respond for DeletesThenCreates {
+    fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+        fs::remove_file(&self.password_file).unwrap();
+        ResponseTemplate::new(201).set_body_json(json!({
+            "id": MINTED_AGENT_ID,
+            "api_key": MINTED_KEY,
+            "name": "taskfast-agent",
+            "status": "active",
+        }))
+    }
+}
+
+#[tokio::test]
+async fn a_pat_mint_reads_the_wallet_password_once_even_if_the_file_vanishes() {
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let password_file = tmp.path().join("one-shot-password");
+    fs::write(&password_file, "read-once\n").unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(
+        &password_file,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+    Mock::given(method("POST"))
+        .and(path("/agents"))
+        .respond_with(DeletesThenCreates {
+            password_file: password_file.clone(),
+        })
+        .mount(&server)
+        .await;
+    mount_profile_active(&server).await;
+    mount_readiness(&server, "not_configured", false).await;
+    Mock::given(method("POST"))
+        .and(path("/agents/me/wallet"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "tempo_wallet_address": BYOW_ADDRESS,
+            "payout_method": "tempo_wallet",
+            "payment_method": "tempo",
+        })))
+        .mount(&server)
+        .await;
+    let keystore_path = tmp.path().join("wallet.json");
+    let mut args = base_args();
+    args.human_api_key = Some("tf_user_test".into());
+    args.generate_wallet = true;
+    args.wallet_password_file = Some(password_file.clone());
+    args.keystore_path = Some(keystore_path.clone());
+
+    let envelope = run(
+        &ctx_for(&server, None, config_path_in(tmp.path()), false),
+        args,
+    )
+    .await
+    .expect("the password resolved before the mint is the one provisioning uses");
+
+    assert_eq!(
+        envelope_value(&envelope)["data"]["wallet"]["status"],
+        "generated"
+    );
+    assert!(keystore_path.exists());
+    assert!(!password_file.exists());
 }
