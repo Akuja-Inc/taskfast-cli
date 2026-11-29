@@ -358,10 +358,6 @@ impl EventIntake {
         self.awaiting_ack.as_deref()
     }
 
-    pub(super) fn defers_acks(&self) -> bool {
-        self.acked.is_some()
-    }
-
     fn persist_seen(&mut self, ids: &[String]) {
         if self.persistence_enabled {
             self.seen.commit_ids(ids);

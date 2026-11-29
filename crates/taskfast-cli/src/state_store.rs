@@ -212,6 +212,15 @@ impl StateStore {
         self.rewrite_named(asset.filename(), contents)
     }
 
+    fn rewrite_lines(&self, name: &str, ids: &VecDeque<String>) -> io::Result<()> {
+        let mut body = String::new();
+        for id in ids {
+            body.push_str(id);
+            body.push('\n');
+        }
+        self.rewrite_named(name, body.as_bytes())
+    }
+
     fn rewrite_named(&self, name: &str, contents: &[u8]) -> io::Result<()> {
         let Some(dir) = self.root_dir() else {
             return Ok(());
@@ -352,12 +361,7 @@ impl StateStore {
 
     /// Rewrite `events.seen` with the given IDs, separated by newlines.
     pub fn rewrite_seen_lines(&self, ids: &VecDeque<String>) -> io::Result<()> {
-        let mut body = String::new();
-        for id in ids {
-            body.push_str(id);
-            body.push('\n');
-        }
-        self.write_asset(StateAsset::EventsSeen, body.as_bytes())
+        self.rewrite_lines(StateAsset::EventsSeen.filename(), ids)
     }
 
     pub(crate) fn load_ack_lines(&self) -> io::Result<Vec<String>> {
@@ -378,12 +382,7 @@ impl StateStore {
     }
 
     pub(crate) fn rewrite_ack_lines(&self, ids: &VecDeque<String>) -> io::Result<()> {
-        let mut body = String::new();
-        for id in ids {
-            body.push_str(id);
-            body.push('\n');
-        }
-        self.rewrite_named(ACKED_FILE, body.as_bytes())
+        self.rewrite_lines(ACKED_FILE, ids)
     }
 
     pub(crate) fn ack_path(&self) -> Option<PathBuf> {

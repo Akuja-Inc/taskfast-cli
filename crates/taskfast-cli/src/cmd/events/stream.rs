@@ -63,8 +63,10 @@
 //! (1s → 2s → 4s → … → 30s cap, back to 1s after a join); same backlog replays from cursor on
 //! resume (server-side state).
 
+use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -72,6 +74,7 @@ use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use tokio::sync::Notify;
 use tokio::time::{sleep, Instant};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::Uri;
@@ -168,13 +171,30 @@ async fn run_with(
             return e.exit_code().into();
         }
     };
-    let ack_stdin = args.ack_stdin;
-    let (mut ack_lines, shutdown) = live();
+    let (ack_rx, shutdown) = live();
+    let input = ack_rx.map(AckInput::spawn);
+    let intake = std::sync::Mutex::new(super::intake::EventIntake::for_stream(ctx, args.ack_stdin));
 
+    let code = tokio::select! {
+        code = stream_loop(out, &request, &args, &shutdown, input.as_ref(), &intake) => code,
+        () = ack_input_dead(input.as_ref(), &intake) => ack_input_closed(),
+    };
+    if let Some(input) = &input {
+        input.pump.abort();
+    }
+    code
+}
+
+async fn stream_loop(
+    out: &mut (dyn Write + Send),
+    request: &WsRequest,
+    args: &StreamArgs,
+    shutdown: &ShutdownToken,
+    input: Option<&AckInput>,
+    intake: &std::sync::Mutex<super::intake::EventIntake>,
+) -> ExitCode {
     let mut backoff = Backoff::new();
     let mut ever_joined = false;
-
-    let mut intake = super::intake::EventIntake::for_stream(ctx, ack_stdin);
 
     loop {
         if shutdown.is_cancelled() {
@@ -184,13 +204,13 @@ async fn run_with(
 
         match run_once(
             &mut *out,
-            &request,
+            request,
             &mut ever_joined,
             &mut backoff,
             args.once,
-            &shutdown,
-            ack_lines.as_mut(),
-            &mut intake,
+            shutdown,
+            input,
+            intake,
         )
         .await
         {
@@ -198,7 +218,6 @@ async fn run_with(
                 let _ = emit_sentinel(out, "auth_failed");
                 return crate::exit::ExitCode::Auth.into();
             }
-            ConnectOutcome::AckInputClosed => return ack_input_closed(),
             ConnectOutcome::Shutdown => {
                 let _ = emit_sentinel(out, "closing");
                 return ExitCode::SUCCESS;
@@ -229,25 +248,11 @@ async fn run_with(
             return crate::exit::ExitCode::Server.into();
         }
         let wait = backoff.next_wait();
-        let pause = sleep(wait);
-        tokio::pin!(pause);
-        let mut stdin = ack_lines.as_mut();
-        loop {
-            tokio::select! {
-                () = &mut pause => break,
-                () = shutdown.cancelled() => {
-                    let _ = emit_sentinel(out, "closing");
-                    return ExitCode::SUCCESS;
-                }
-                line = next_ack(&mut stdin) => match line {
-                    Some(id) => intake.stream_acked(id.trim()),
-                    None => {
-                        stdin = None;
-                        if intake.awaiting_ack().is_some() {
-                            return ack_input_closed();
-                        }
-                    }
-                },
+        tokio::select! {
+            () = sleep(wait) => {},
+            () = shutdown.cancelled() => {
+                let _ = emit_sentinel(out, "closing");
+                return ExitCode::SUCCESS;
             }
         }
     }
@@ -262,7 +267,6 @@ fn ack_input_closed() -> ExitCode {
 }
 
 enum ConnectOutcome {
-    AckInputClosed,
     AuthFailed,
     RateLimited,
     Shutdown,
@@ -278,8 +282,8 @@ async fn run_once(
     backoff: &mut Backoff,
     once: bool,
     shutdown: &ShutdownToken,
-    mut ack_lines: Option<&mut UnboundedReceiver<String>>,
-    intake: &mut super::intake::EventIntake,
+    input: Option<&AckInput>,
+    intake: &std::sync::Mutex<super::intake::EventIntake>,
 ) -> ConnectOutcome {
     let (ws, resp) = match tokio_tungstenite::connect_async(fresh_handshake_request(request)).await
     {
@@ -334,29 +338,18 @@ async fn run_once(
                 }
                 heartbeat_next = Instant::now() + HEARTBEAT_INTERVAL;
             }
-            line = next_ack(&mut ack_lines) => match line {
-                Some(id) => {
-                    let id = id.trim();
-                    if id.is_empty() {
-                        continue;
-                    }
-                    intake.stream_acked(id);
-                    if join_acked {
-                        msg_ref += 1;
-                        let ack = phx_frame(JOIN_REF, &msg_ref.to_string(), TOPIC, "ack", json!({ "event_id": id }));
-                        if sink.send(Message::Text(ack.into())).await.is_err() {
-                            return ConnectOutcome::Disconnected;
-                        }
-                    }
+            id = next_ack(input), if join_acked => {
+                let id = id.trim();
+                if id.is_empty() {
+                    continue;
                 }
-                // EOF or unreadable stdin: stop reading, keep streaming.
-                None => {
-                    ack_lines = None;
-                    if intake.awaiting_ack().is_some() {
-                        return ConnectOutcome::AckInputClosed;
-                    }
+                intake.lock().unwrap().stream_acked(id);
+                msg_ref += 1;
+                let ack = phx_frame(JOIN_REF, &msg_ref.to_string(), TOPIC, "ack", json!({ "event_id": id }));
+                if sink.send(Message::Text(ack.into())).await.is_err() {
+                    return ConnectOutcome::Disconnected;
                 }
-            },
+            }
             frame = source.next() => {
                 match frame {
                     Some(Ok(Message::Text(text))) => {
@@ -368,7 +361,7 @@ async fn run_once(
                                     error = %e,
                                     "WS text frame was not valid JSON; surfacing as unparseable"
                                 );
-                                intake.record_unparseable();
+                                intake.lock().unwrap().record_unparseable();
                                 if emit_unparseable(out, &text, &e.to_string()).is_err() {
                                     return ConnectOutcome::OutputClosed;
                                 }
@@ -391,7 +384,8 @@ async fn run_once(
                                 return ConnectOutcome::AuthFailed;
                             }
                             FrameKind::Event(payload) => {
-                                match intake.classify_stream_payload(&payload) {
+                                let class = intake.lock().unwrap().classify_stream_payload(&payload);
+                                match class {
                                     super::intake::StreamClass::AwaitingAck => {}
                                     super::intake::StreamClass::Item(super::intake::StreamItemOutcome::Duplicate { event_id }) => {
                                         // Duplicate (replay after a lost ack): re-ack so the
@@ -406,13 +400,13 @@ async fn run_once(
                                         if emit_event(out, &payload).is_err() {
                                             return ConnectOutcome::OutputClosed;
                                         }
-                                        intake.stream_emitted(&event_id);
+                                        intake.lock().unwrap().stream_emitted(&event_id);
+                                        if let Some(input) = input {
+                                            input.wake();
+                                        }
                                         if once {
                                             let _ = sink.send(Message::Close(None)).await;
                                             return ConnectOutcome::OnceDone;
-                                        }
-                                        if intake.defers_acks() && ack_lines.is_none() {
-                                            return ConnectOutcome::AckInputClosed;
                                         }
                                     }
                                     super::intake::StreamClass::Item(super::intake::StreamItemOutcome::Malformed { error }) => {
@@ -465,11 +459,92 @@ fn spawn_stdin_reader() -> UnboundedReceiver<String> {
     rx
 }
 
-/// Next ack id from stdin; never resolves once stdin is closed (`None`).
-async fn next_ack(rx: &mut Option<&mut UnboundedReceiver<String>>) -> Option<String> {
-    match rx {
-        Some(rx) => rx.recv().await,
+struct AckShared {
+    lines: std::sync::Mutex<VecDeque<String>>,
+    closed: AtomicBool,
+    wake: Notify,
+}
+
+struct AckInput {
+    shared: Arc<AckShared>,
+    pump: tokio::task::JoinHandle<()>,
+}
+
+impl AckInput {
+    fn spawn(mut rx: UnboundedReceiver<String>) -> Self {
+        let shared = Arc::new(AckShared {
+            lines: std::sync::Mutex::new(VecDeque::new()),
+            closed: AtomicBool::new(false),
+            wake: Notify::new(),
+        });
+        let pumped = shared.clone();
+        let pump = tokio::spawn(async move {
+            while let Some(line) = rx.recv().await {
+                pumped.lines.lock().unwrap().push_back(line);
+                pumped.wake.notify_waiters();
+            }
+            pumped.closed.store(true, Ordering::SeqCst);
+            pumped.wake.notify_waiters();
+        });
+        Self { shared, pump }
+    }
+
+    fn wake(&self) {
+        self.shared.wake.notify_waiters();
+    }
+
+    fn take(&self, id: &str) -> bool {
+        let mut lines = self.shared.lines.lock().unwrap();
+        match lines.iter().position(|l| l.trim() == id) {
+            Some(i) => lines.remove(i).is_some(),
+            None => false,
+        }
+    }
+
+    async fn next(&self) -> String {
+        loop {
+            let woken = self.shared.wake.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            if let Some(line) = self.shared.lines.lock().unwrap().pop_front() {
+                return line;
+            }
+            woken.await;
+        }
+    }
+}
+
+/// Next queued ack id from stdin; never resolves without one.
+async fn next_ack(input: Option<&AckInput>) -> String {
+    match input {
+        Some(input) => input.next().await,
         None => std::future::pending().await,
+    }
+}
+
+async fn ack_input_dead(
+    input: Option<&AckInput>,
+    intake: &std::sync::Mutex<super::intake::EventIntake>,
+) {
+    let Some(input) = input else {
+        return std::future::pending().await;
+    };
+    loop {
+        let woken = input.shared.wake.notified();
+        tokio::pin!(woken);
+        woken.as_mut().enable();
+        if input.shared.closed.load(Ordering::SeqCst) {
+            let mut intake = intake.lock().unwrap();
+            if let Some(id) = intake.awaiting_ack().map(str::to_string) {
+                if input.take(&id) {
+                    intake.stream_acked(&id);
+                }
+                if intake.awaiting_ack().is_some() {
+                    return;
+                }
+            }
+        }
+        woken.await;
     }
 }
 
@@ -1032,17 +1107,17 @@ mod tests {
         assert!(printed(&second), "{second:?}");
     }
 
-    struct DropStdinOn {
+    struct OnLine {
         buf: Vec<u8>,
-        stdin: Option<tokio::sync::mpsc::UnboundedSender<String>>,
         needle: &'static str,
+        act: Box<dyn FnMut() + Send>,
     }
 
-    impl Write for DropStdinOn {
+    impl Write for OnLine {
         fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
             self.buf.extend_from_slice(data);
             if String::from_utf8_lossy(data).contains(self.needle) {
-                self.stdin = None;
+                (self.act)();
             }
             Ok(data.len())
         }
@@ -1059,11 +1134,12 @@ mod tests {
         no_reconnect: bool,
     ) -> (ExitCode, Vec<Value>) {
         let ctx = ctx_for(port, cfg);
-        let (tx, rx) = unbounded_channel();
-        let mut writer = DropStdinOn {
+        let (tx, rx) = unbounded_channel::<String>();
+        let mut tx = Some(tx);
+        let mut writer = OnLine {
             buf: Vec::new(),
-            stdin: Some(tx),
             needle,
+            act: Box::new(move || drop(tx.take())),
         };
         let args = StreamArgs {
             no_reconnect,
@@ -1102,7 +1178,7 @@ mod tests {
     }
 
     #[allow(clippy::result_large_err)]
-    async fn join_push_then_vanish(listener: TcpListener) {
+    async fn join_push_then_vanish(listener: TcpListener, second_started: Arc<Notify>) {
         let (tcp, _) = listener.accept().await.unwrap();
         let mut ws = tokio_tungstenite::accept_hdr_async(tcp, |_: &Request, mut resp: Response| {
             resp.headers_mut().insert(
@@ -1121,23 +1197,89 @@ mod tests {
                 ws.send(text(reply)).await.unwrap();
                 ws.send(push(EVENT_A)).await.unwrap();
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                return;
+                break;
             }
         }
+        drop(ws);
+        let (_stalled, _) = listener.accept().await.unwrap();
+        second_started.notify_one();
+        std::future::pending::<()>().await;
     }
 
     #[tokio::test]
-    async fn stdin_closing_while_reconnecting_with_a_pending_event_exits_nonzero() {
+    async fn stdin_closing_during_a_stalled_upgrade_with_a_pending_event_exits_nonzero() {
         let cfg = crate::state_store::private_tempdir();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        tokio::spawn(join_push_then_vanish(listener));
+        let second_started = Arc::new(Notify::new());
+        tokio::spawn(join_push_then_vanish(listener, second_started.clone()));
+        let ctx = ctx_for(port, cfg.path());
+        let (tx, rx) = unbounded_channel::<String>();
+        let mut out = Vec::new();
+        let args = StreamArgs {
+            no_reconnect: false,
+            ..ack_args()
+        };
 
-        let (code, lines) = run_closing_stdin_on(cfg.path(), port, "reconnecting", false).await;
+        let run = run_with(&ctx, args, &mut out, || (Some(rx), ShutdownToken::new()));
+        let close = async {
+            second_started.notified().await;
+            drop(tx);
+        };
+        let (code, ()) = tokio::time::timeout(
+            Duration::from_secs(8),
+            Box::pin(async { tokio::join!(run, close) }),
+        )
+        .await
+        .expect("stream kept running after stdin closed");
 
         assert_eq!(code, ExitCode::from(6));
-        assert!(printed(&lines), "{lines:?}");
+        assert!(printed(&lines(&out)));
         assert_nothing_recorded(cfg.path());
+    }
+
+    #[tokio::test]
+    async fn ack_queued_before_the_rejoin_is_sent_after_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let acks = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let replayed = Arc::new(Notify::new());
+        tokio::spawn(drop_then_replay(listener, acks.clone(), replayed));
+        let cfg = crate::state_store::private_tempdir();
+        let ctx = ctx_for(port, cfg.path());
+        let shutdown = ShutdownToken::new();
+        let (tx, rx) = unbounded_channel::<String>();
+        let queue = tx.clone();
+        let mut writer = OnLine {
+            buf: Vec::new(),
+            needle: "reconnecting",
+            act: Box::new(move || queue.send(EVENT_B.to_string()).unwrap()),
+        };
+        let args = StreamArgs {
+            no_reconnect: false,
+            ..ack_args()
+        };
+
+        let run = run_with(&ctx, args, &mut writer, || (Some(rx), shutdown.clone()));
+        let drive = async {
+            for _ in 0..120 {
+                if acks.lock().unwrap().contains(&EVENT_B.to_string()) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            shutdown.trigger();
+        };
+        let (code, ()) = tokio::time::timeout(
+            Duration::from_secs(10),
+            Box::pin(async { tokio::join!(run, drive) }),
+        )
+        .await
+        .expect("stream did not finish");
+
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(acks.lock().unwrap().contains(&EVENT_B.to_string()));
+        drop(tx);
     }
 
     #[tokio::test]
@@ -1936,7 +2078,7 @@ mod tests {
         let mut backoff = Backoff::new();
         backoff.next_wait();
         let mut ever_joined = false;
-        let mut intake = super::super::intake::EventIntake::from_ctx(&ctx, None);
+        let intake = std::sync::Mutex::new(super::super::intake::EventIntake::from_ctx(&ctx, None));
 
         let outcome = tokio::time::timeout(
             Duration::from_secs(5),
@@ -1948,7 +2090,7 @@ mod tests {
                 false,
                 &shutdown,
                 None,
-                &mut intake,
+                &intake,
             ),
         )
         .await
