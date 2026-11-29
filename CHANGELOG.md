@@ -43,9 +43,11 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   `cargo xtask verify-publish` and `cargo xtask release <level> [--push]` check
   the registry, dry-run the unpublished crates together, and tag only after both
   pass. A failed `release` never resets or restores files: it prints what it wrote
-  and the commands to undo it. It tags and pushes the recorded release commit
-  with explicit destinations and `--atomic --no-follow-tags`, and prints that
-  push when run without `--push`. `verify-publish --require-tag` needs an annotated tag at
+  and safe undo steps for those paths. It commits only the release paths, and
+  tags and pushes the recorded release commit and tag object with
+  `--atomic --no-follow-tags`, printing that push when run without `--push`.
+  With `--require-tag` or `--recover`, `verify-publish` reads versions from the
+  tag or `HEAD`, not the working tree, and does not follow index redirects. `verify-publish --require-tag` needs an annotated tag at
   `HEAD`, and the dry run targets crates.io. `bump.yml` stages every crate
   manifest. The workflows are otherwise unchanged.
 

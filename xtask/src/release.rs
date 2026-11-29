@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
+use toml_edit::DocumentMut;
 
 use crate::{version_groups, BumpLevel};
 
@@ -34,6 +35,7 @@ impl SparseHttpIndex {
     pub(crate) fn new(base: &str) -> Result<Self> {
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent("xtask-verify-publish")
             .build()
             .context("build index client")?;
@@ -170,6 +172,71 @@ impl WorkspaceMeta {
             );
         }
         Self::from_json(root, &String::from_utf8_lossy(&output.stdout))
+    }
+
+    pub(crate) fn load_at(root: &Path, rev: &str) -> Result<Self> {
+        let show = |path: &str| -> Result<DocumentMut> {
+            git(root, &["show", &format!("{rev}:{path}")])?
+                .parse()
+                .with_context(|| format!("parse {path} at {rev}"))
+        };
+        let top = show("Cargo.toml")?;
+        let workspace = top.get("workspace").context("no [workspace] table")?;
+        let ws_package = workspace.get("package");
+        let ws_field = |key: &str| ws_package.and_then(|p| p.get(key));
+        let paths: Vec<String> = workspace
+            .get("members")
+            .and_then(|m| m.as_array())
+            .context("workspace has no `members` array")?
+            .iter()
+            .filter_map(|m| m.as_str().map(str::to_owned))
+            .collect();
+        let mut members = Vec::new();
+        for path in paths {
+            if path.contains('*') {
+                bail!("workspace member glob `{path}` is not supported at {rev}");
+            }
+            let doc = show(&format!("{path}/Cargo.toml"))?;
+            let package = doc
+                .get("package")
+                .with_context(|| format!("{path} has no [package]"))?;
+            let name = package
+                .get("name")
+                .and_then(|n| n.as_str())
+                .with_context(|| format!("{path} has no package name"))?
+                .to_owned();
+            let field = |key: &str| {
+                let own = package.get(key)?;
+                if own.get("workspace").and_then(toml_edit::Item::as_bool) == Some(true) {
+                    ws_field(key)
+                } else {
+                    Some(own)
+                }
+            };
+            let version = field("version")
+                .and_then(|v| v.as_str())
+                .with_context(|| format!("{name} has no version at {rev}"))?
+                .to_owned();
+            let publishable = match field("publish") {
+                None => true,
+                Some(publish) => match (publish.as_bool(), publish.as_array()) {
+                    (Some(allowed), _) => allowed,
+                    (_, Some(registries)) => registries
+                        .iter()
+                        .any(|registry| registry.as_str() == Some("crates-io")),
+                    _ => true,
+                },
+            };
+            members.push(Member {
+                name,
+                version,
+                publishable,
+            });
+        }
+        Ok(Self {
+            root: root.to_path_buf(),
+            members,
+        })
     }
 
     fn cli_version(&self) -> Result<&str> {
@@ -318,7 +385,10 @@ pub(crate) fn run_verify_publish(
     require_tag: Option<&str>,
     github_output: Option<&Path>,
 ) -> Result<()> {
-    let meta = WorkspaceMeta::load(root)?;
+    let meta = match require_tag.or(recover.then_some("HEAD")) {
+        Some(rev) => WorkspaceMeta::load_at(root, rev)?,
+        None => WorkspaceMeta::load(root)?,
+    };
     let index = SparseHttpIndex::new(CRATES_IO_INDEX)?;
     let plan = verify_publish(
         &meta,
@@ -415,37 +485,43 @@ fn check_release_preconditions(root: &Path) -> Result<String> {
     Ok(head)
 }
 
-fn push_args(sha: &str, version: &str) -> Vec<String> {
-    let tag = format!("refs/tags/taskfast-cli-v{version}");
+fn push_args(sha: &str, tag_object: &str, version: &str) -> Vec<String> {
     [
         "push".to_owned(),
         "--atomic".to_owned(),
         "--no-follow-tags".to_owned(),
         "origin".to_owned(),
         format!("{sha}:refs/heads/main"),
-        format!("{tag}:{tag}"),
+        format!("{tag_object}:refs/tags/taskfast-cli-v{version}"),
     ]
     .to_vec()
 }
 
-fn undo_hint(orig_head: &str, files: &[&str], committed: bool, version: Option<&str>) -> String {
-    let undo = if committed {
-        format!(
-            "It also made a release commit. To undo it, save any local changes, then run:\n  git reset --hard {orig_head}"
-        )
-    } else {
-        format!(
-            "To undo the file edits, save any local changes, then run:\n  git restore --source={orig_head} --staged --worktree -- {}",
-            files.join(" ")
-        )
+fn commit_release(root: &Path, files: &[&str], version: &str) -> Result<()> {
+    let message = format!("chore(release): v{version}");
+    let mut args = vec!["commit", "-m", &message, "--"];
+    args.extend(files.iter().copied());
+    git(root, &args).map(|_| ())
+}
+
+fn undo_hint(
+    orig_head: &str,
+    release_commit: Option<&str>,
+    files: &[&str],
+    version: Option<&str>,
+) -> String {
+    let commit = match release_commit {
+        Some(sha) => format!("\nRelease commit: {sha}."),
+        None => String::new(),
     };
     let tag = match version {
-        Some(v) => format!("\n  git tag -d taskfast-cli-v{v}"),
+        Some(v) => format!("\nTo delete only the release tag: git tag -d taskfast-cli-v{v}"),
         None => String::new(),
     };
     format!(
-        "the release command wrote these files: {}.\nNothing was reset or restored; the checkout is as it was when the command failed.\n{undo}{tag}",
-        files.join(", ")
+        "the release command wrote these files: {}.\nNothing was reset or restored; the checkout is as it was when the command failed.\nStarting commit: {orig_head}.{commit}\nFirst check that you are on the branch you expect (git branch --show-current) and review git status. To put just these paths back to the starting commit, save any local changes to them, then run:\n  git restore --source={orig_head} --staged --worktree -- {}{tag}",
+        files.join(", "),
+        files.join(" ")
     )
 }
 
@@ -458,54 +534,46 @@ pub(crate) fn release(
 ) -> Result<String> {
     let orig_head = check_release_preconditions(root)?;
     let files = release_files(lock);
-    let mut committed = false;
+    let mut release_commit: Option<String> = None;
     let mut tagged: Option<String> = None;
 
-    let outcome = (|| -> Result<(String, String)> {
+    let outcome = (|| -> Result<(String, String, String)> {
         let version = crate::run_bump(root, level, !lock, false)?;
         let mut add = vec!["add", "--"];
         add.extend(files.iter().copied());
         git(root, &add)?;
-        git(
-            root,
-            &["commit", "-m", &format!("chore(release): v{version}")],
-        )?;
-        committed = true;
+        commit_release(root, &files, &version)?;
         let sha = git(root, &["rev-parse", "HEAD"])?;
+        release_commit = Some(sha.clone());
         verify()?;
         let branch = git(root, &["symbolic-ref", "-q", "HEAD"]).unwrap_or_default();
         let head = git(root, &["rev-parse", "HEAD"])?;
         if branch != "refs/heads/main" || head != sha {
             bail!("HEAD moved during verification ({branch} at {head}, release commit is {sha})");
         }
+        let tag = format!("taskfast-cli-v{version}");
         git(
             root,
-            &[
-                "tag",
-                "-a",
-                &format!("taskfast-cli-v{version}"),
-                "-m",
-                &format!("Release {version}"),
-                &sha,
-            ],
+            &["tag", "-a", &tag, "-m", &format!("Release {version}"), &sha],
         )?;
         tagged = Some(version.clone());
+        let tag_object = git(root, &["rev-parse", &format!("refs/tags/{tag}")])?;
         if push {
-            git(
-                root,
-                &push_args(&sha, &version)
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>(),
-            )
-            .context("atomic push of main and the release tag")?;
+            let args = push_args(&sha, &tag_object, &version);
+            git(root, &args.iter().map(String::as_str).collect::<Vec<_>>())
+                .context("atomic push of main and the release tag")?;
         }
-        Ok((version, sha))
+        Ok((version, sha, tag_object))
     })();
-    let (version, sha) = match outcome {
+    let (version, sha, tag_object) = match outcome {
         Ok(done) => done,
         Err(err) => {
-            let hint = undo_hint(&orig_head, &files, committed, tagged.as_deref());
+            let hint = undo_hint(
+                &orig_head,
+                release_commit.as_deref(),
+                &files,
+                tagged.as_deref(),
+            );
             return Err(err.context(format!("release failed; {hint}")));
         }
     };
@@ -515,7 +583,7 @@ pub(crate) fn release(
     } else {
         eprintln!(
             "release: committed and tagged taskfast-cli-v{version} locally. To publish: git {}",
-            push_args(&sha, &version).join(" ")
+            push_args(&sha, &tag_object, &version).join(" ")
         );
     }
     Ok(version)
@@ -876,8 +944,13 @@ mod tests {
                 let text = String::from_utf8_lossy(&request);
                 let path = text.split_whitespace().nth(1).unwrap_or("").to_owned();
                 if let Some(canned) = handler(&path) {
+                    let extra = if canned.status == 301 {
+                        "Location: /gone\r\n"
+                    } else {
+                        ""
+                    };
                     let head = format!(
-                        "HTTP/1.1 {} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 {} X\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
                         canned.status,
                         canned.body.len()
                     );
@@ -1148,7 +1221,12 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("stale sibling"), "{msg}");
         assert!(msg.contains("Nothing was reset"), "{msg}");
-        assert!(msg.contains(&format!("git reset --hard {orig}")), "{msg}");
+        assert!(!msg.contains("reset --hard"), "{msg}");
+        assert!(
+            msg.contains(&format!("git restore --source={orig}")),
+            "{msg}"
+        );
+        assert!(msg.contains("git branch --show-current"), "{msg}");
         assert_eq!(Some(state(&repo.work)), at_failure);
         assert!(std::fs::read_to_string(&manifest)
             .unwrap()
@@ -1385,11 +1463,17 @@ mod tests {
         let repo = release_repo();
         let version = run(&repo.work, false, &mut || Ok(())).unwrap();
         let sha = git(&repo.work, &["rev-parse", "HEAD"]).unwrap();
-        let args = push_args(&sha, &version);
+        let tag_object = git(
+            &repo.work,
+            &["rev-parse", &format!("refs/tags/taskfast-cli-v{version}")],
+        )
+        .unwrap();
+        assert_ne!(tag_object, sha);
+        let args = push_args(&sha, &tag_object, &version);
         assert_eq!(
             args.join(" "),
             format!(
-                "push --atomic --no-follow-tags origin {sha}:refs/heads/main refs/tags/taskfast-cli-v{version}:refs/tags/taskfast-cli-v{version}"
+                "push --atomic --no-follow-tags origin {sha}:refs/heads/main {tag_object}:refs/tags/taskfast-cli-v{version}"
             )
         );
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1402,6 +1486,124 @@ mod tests {
             git(&repo.origin, &["tag", "--list"]).unwrap(),
             format!("taskfast-cli-v{version}")
         );
+    }
+
+    #[test]
+    fn the_release_commit_holds_only_the_release_paths() {
+        let repo = release_repo();
+        let work = &repo.work;
+        let mut changelog = std::fs::read_to_string(work.join("CHANGELOG.md")).unwrap();
+        changelog.push_str("- more\n");
+        std::fs::write(work.join("CHANGELOG.md"), changelog).unwrap();
+        git(work, &["add", "CHANGELOG.md"]).unwrap();
+        std::fs::write(work.join("stray"), "unrelated").unwrap();
+        git(work, &["add", "stray"]).unwrap();
+        commit_release(work, &["CHANGELOG.md"], "9.9.9").unwrap();
+        assert_eq!(
+            git(work, &["show", "--name-only", "--format=", "HEAD"]).unwrap(),
+            "CHANGELOG.md"
+        );
+        assert_eq!(
+            git(work, &["diff", "--cached", "--name-only"]).unwrap(),
+            "stray"
+        );
+    }
+
+    #[test]
+    fn tagged_recovery_reads_versions_from_the_tag_not_the_working_tree() {
+        let repo = repo();
+        let work = &repo.work;
+        std::fs::create_dir_all(work.join("crates/cli")).unwrap();
+        std::fs::create_dir_all(work.join("crates/client")).unwrap();
+        std::fs::write(
+            work.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/cli\", \"crates/client\"]\n[workspace.package]\nversion = \"1.2.3\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            work.join("crates/cli/Cargo.toml"),
+            "[package]\nname = \"taskfast-cli\"\nversion.workspace = true\n",
+        )
+        .unwrap();
+        let client = work.join("crates/client/Cargo.toml");
+        std::fs::write(
+            &client,
+            "[package]\nname = \"taskfast-client\"\nversion = \"0.3.0\"\n",
+        )
+        .unwrap();
+        git(work, &["add", "-A"]).unwrap();
+        git(work, &["commit", "-m", "tree"]).unwrap();
+        git(work, &["tag", "-a", "taskfast-cli-v1.2.3", "-m", "r"]).unwrap();
+        std::fs::write(
+            &client,
+            "[package]\nname = \"taskfast-client\"\nversion = \"0.2.0\"\n",
+        )
+        .unwrap();
+
+        let meta = WorkspaceMeta::load_at(work, "refs/tags/taskfast-cli-v1.2.3").unwrap();
+        let versions: Vec<(&str, &str)> = meta
+            .members
+            .iter()
+            .map(|m| (m.name.as_str(), m.version.as_str()))
+            .collect();
+        assert_eq!(
+            versions,
+            [("taskfast-cli", "1.2.3"), ("taskfast-client", "0.3.0")]
+        );
+
+        let index = FakeIndex::new(&[
+            ("taskfast-cli", "1.2.3", IndexStatus::Published),
+            ("taskfast-client", "0.3.0", IndexStatus::New),
+        ]);
+        let plan = plan_publish(&meta, &index, true, None, false).unwrap();
+        assert_eq!(plan.pending, ["taskfast-client"]);
+    }
+
+    #[test]
+    fn load_at_honours_publish_settings_and_inheritance() {
+        let repo = repo();
+        let work = &repo.work;
+        std::fs::create_dir_all(work.join("a")).unwrap();
+        std::fs::create_dir_all(work.join("b")).unwrap();
+        std::fs::write(
+            work.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"a\", \"b\"]\n[workspace.package]\nversion = \"1.0.0\"\npublish = false\n",
+        )
+        .unwrap();
+        std::fs::write(
+            work.join("a/Cargo.toml"),
+            "[package]\nname = \"a\"\nversion.workspace = true\npublish.workspace = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            work.join("b/Cargo.toml"),
+            "[package]\nname = \"b\"\nversion = \"2.0.0\"\npublish = [\"crates-io\"]\n",
+        )
+        .unwrap();
+        git(work, &["add", "-A"]).unwrap();
+        git(work, &["commit", "-m", "tree"]).unwrap();
+        let meta = WorkspaceMeta::load_at(work, "HEAD").unwrap();
+        let flags: Vec<bool> = meta.members.iter().map(|m| m.publishable).collect();
+        assert_eq!(flags, [false, true]);
+    }
+
+    #[test]
+    fn sparse_index_does_not_follow_redirects() {
+        let base = serve(|path| {
+            if path == "/gone" {
+                Some(Canned {
+                    status: 404,
+                    body: String::new(),
+                })
+            } else {
+                Some(Canned {
+                    status: 301,
+                    body: String::new(),
+                })
+            }
+        });
+        let index = SparseHttpIndex::new(&base).unwrap();
+        assert!(index.status("taskfast-cli", "1.0.0").is_err());
     }
 
     fn doc_of(work: &Path, file: &str) -> toml_edit::DocumentMut {

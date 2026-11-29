@@ -170,12 +170,19 @@ cargo xtask release minor           # or: patch | major
 
 git show --stat HEAD                # review the full diff: every manifest,
 git show HEAD                       # Cargo.lock and CHANGELOG.md
-git push --atomic --no-follow-tags origin "$(git rev-parse HEAD)":refs/heads/main \
-  refs/tags/taskfast-cli-vX.Y.Z:refs/tags/taskfast-cli-vX.Y.Z
 ```
 
-`cargo xtask release <level> --push` does the last step itself. The atomic push
-means a rejected `main` push never leaves the tag on the remote, and the explicit destinations stop `remote.origin.push` from redirecting `main`. A failed `release` never resets or restores anything; it prints what it wrote and the commands to undo it.
+`release` ends by printing the exact push for what it just made, pinned to the
+release commit and the annotated tag object:
+
+```bash
+git push --atomic --no-follow-tags origin <release-commit-sha>:refs/heads/main \
+  <tag-object-sha>:refs/tags/taskfast-cli-vX.Y.Z
+```
+
+Run that printed command, not a rebuilt one; a commit made after review is not
+part of the verified release. `cargo xtask release <level> --push` does the same push itself. The atomic push
+means a rejected `main` push never leaves the tag on the remote, and the explicit destinations stop `remote.origin.push` from redirecting `main`. A failed `release` never resets or restores anything; it prints what it wrote and safe undo steps for those paths only.
 
 ### Scope notes
 

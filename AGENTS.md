@@ -30,8 +30,9 @@ These look like violations of the above but are intentional — don't "fix" them
 
 Releases are cut by **pushing an annotated tag** `taskfast-cli-vX.Y.Z`, which
 triggers `release.yml` (cargo-dist binaries), `docker.yml`, and
-`publish-crates.yml` (crates.io). The intended entry point is the `bump.yml`
-workflow (Actions → "Release bump"), or the documented local fallback:
+`publish-crates.yml` (crates.io). Until the next slice wires the workflows, the `bump.yml` button (Actions →
+"Release bump") does **not** run `verify-publish`: it commits, tags and pushes
+without the registry and dry-run gate. Use the local path, which does:
 
 ```bash
 cargo xtask release <patch|minor|major>   # clean main only: bump, commit, verify, tag; no push

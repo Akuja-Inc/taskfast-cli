@@ -63,7 +63,7 @@ enum Cmd {
     },
     #[command(
         about = "Check every release invariant before anything is published.",
-        long_about = "Fails when no member is publishable, when a crate version is already in the registry (unless --recover), or when the multi-package `cargo publish --dry-run` of the unpublished crates fails. With --require-tag, the ref must be refs/tags/taskfast-cli-v<version> and HEAD must be an ancestor of origin/main."
+        long_about = "Fails when no member is publishable, when a crate version is already in the registry (unless --recover), or when the multi-package `cargo publish --dry-run` of the unpublished crates fails. With --require-tag, the ref must be refs/tags/taskfast-cli-v<version> and HEAD must be an ancestor of origin/main. With --require-tag or --recover, versions are read from that tag (or HEAD), not the working tree."
     )]
     VerifyPublish {
         #[arg(long)]
@@ -75,7 +75,7 @@ enum Cmd {
     },
     #[command(
         about = "Bump, commit, verify and tag a release from a clean main.",
-        long_about = "Requires a clean checkout of main at origin/main. Bumps every version group, commits, runs verify-publish, then tags taskfast-cli-v<version>. Any failure before the tag restores the starting commit. With --push, main and the tag are pushed in one atomic push."
+        long_about = "Requires a clean checkout of main at origin/main. Bumps every version group, commits, runs verify-publish, then tags taskfast-cli-v<version>. A failure never resets or restores anything: it leaves the checkout as it is and prints the files it wrote and safe commands to put those paths back. With --push, main and the tag are pushed in one atomic push."
     )]
     Release {
         level: BumpLevel,
