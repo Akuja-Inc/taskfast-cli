@@ -35,7 +35,9 @@ pub enum WalletMode {
 /// terminal; tests inject a scripted double.
 pub trait Prompter {
     /// Prompt for a user PAT (`tf_user_*`). `accounts_url` is the page
-    /// where the human can mint/copy one.
+    /// where the human can mint/copy one. It is the empty string for a
+    /// custom API base, whose link could carry credentials: implementations
+    /// must then prompt without a link and must not parse the value.
     fn pat(&self, accounts_url: &str) -> io::Result<String>;
     /// Prompt for a wallet-mode choice (BYOW / generate / skip).
     fn wallet_mode(&self) -> io::Result<WalletMode>;

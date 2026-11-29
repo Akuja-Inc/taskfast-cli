@@ -347,12 +347,17 @@ impl TaskFastClient {
     /// `GET /asyncapi.json` — the public AsyncAPI event spec, as raw JSON.
     ///
     /// Build the client with [`Self::anonymous`]: the route needs no key.
-    /// Non-2xx responses funnel through `classify_response`.
+    /// A non-2xx answer is [`Error::Server`] carrying only the status: the body
+    /// is never read, so a stalled error body cannot hold the call.
     pub async fn get_asyncapi_raw(&self) -> Result<serde_json::Value> {
         let url = format!("{}/asyncapi.json", self.inner.baseurl());
         let resp = self.send(self.inner.client().get(url)).await?;
-        if !resp.status().is_success() {
-            return Err(classify_response(resp).await);
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(Error::Server(format!(
+                "GET /asyncapi.json → HTTP {}",
+                status.as_u16()
+            )));
         }
         let bytes = read_body_capped(resp, MAX_RESPONSE_BYTES).await?;
         Ok(serde_json::from_slice::<serde_json::Value>(&bytes)?)

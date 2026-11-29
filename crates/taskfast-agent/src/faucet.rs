@@ -96,9 +96,9 @@ mod tests {
 
     #[tokio::test]
     async fn http_error_keeps_its_source_without_the_url() {
-        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let held = tokio::net::TcpSocket::new_v4().unwrap();
+        held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let port = held.local_addr().unwrap().port();
-        drop(held);
         let e = reqwest::Client::new()
             .get(format!("http://127.0.0.1:{port}/dummy-route-token"))
             .send()

@@ -18,7 +18,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 - `taskfast events schema` always fetches `/asyncapi.json` without the API key,
   with the client's 15 s connect and 30 s total timeouts and a 16 MiB body cap, and
   does not follow redirects; a missing key no longer falls back to an untimed
-  client. A non-2xx answer is now classified like any other API error. `init --fund`
+  client. `init --fund`
   calls the testnet faucet with the same timeouts and also refuses redirects: if
   the faucet answers with a 3xx, the request fails and `init` reports it as a
   funding failure with the usual warning. Added
@@ -46,6 +46,38 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   See `docs/adr/0003-never-print-endpoints.md`.
 
 ### Changed
+
+- **BREAKING (exit code):** `events stream` exits through the shared exit-code
+  table; update supervisors that branch on `2` or `1`. Details in
+  `wiki/Commands-Events.md`.
+  - Auth stops: HTTP 401/403 on the upgrade, a rejected join, or a response
+    that selects only the offered bearer protocol instead of `taskfast.v1`
+    now exit `3` with the `auth_failed` sentinel (all were `2`).
+  - Malformed upgrades: a response with no `Sec-WebSocket-Protocol` header, an
+    unoffered one, non-ASCII bytes, or more than one such header (either
+    order) reconnects with backoff, or exits `6` with `--no-reconnect`. Before:
+    missing, unoffered and non-ASCII responses reconnected (and exited `1`
+    with `--no-reconnect`); two headers with the bearer first exited `2`; two
+    headers with `taskfast.v1` first connected and streamed.
+  - Ordinary drops: a dropped connection under `--no-reconnect` exits `6`
+    (was `1`); by default it still reconnects.
+  - An API key that cannot be sent as a subprotocol (empty, or with a space,
+    comma or non-ASCII byte) is a usage error (`2`) before any connection.
+- `events stream` exits `4` (rate limited) when the upgrade gets HTTP 429 under
+  `--no-reconnect`; by default it still reconnects with backoff.
+- `TempoRpcClient::without_error_bodies` (new): the CLI's RPC clients no longer
+  read a non-2xx body, so a proxy that stalls after sending a `502` cannot hang
+  the command. `ChainConnection` and `TempoSession` read methods built through
+  the normal constructors now return `RpcError::Http` with an empty `body`.
+  Direct `TempoRpcClient` callers keep the body unless they opt out.
+- `events stream` rejects an empty WebSocket host and a bracketed host that is
+  not an IPv6 literal before connecting (usage error, exit `2`).
+- `Prompter::pat` documents that an empty Accounts URL (a custom API base)
+  means "prompt without a link"; custom `Prompter`s must not parse it.
+- `events schema`, `cast`, the on-chain commands and the other CLI RPC calls
+  report a non-2xx response as its HTTP status only, never the raw body (a
+  proxy error page can echo a route token). `taskfast_agent::tempo_rpc::RpcError`
+  still carries the body for library callers.
 
 - Internal: `task`, `escrow`, `escalate`, `bond`, `post` and `settle` call the API
   through `TaskFastClient::call`. Output, errors and exit codes are unchanged.

@@ -59,6 +59,18 @@ done
 
 Each confirmed ack prints `{"sentinel":"acked","event_id":"…"}`. The server ignores an ack for any event other than the one in flight. Acked events are not replayed when the stream reconnects. Without `--ack-stdin`, the server re-sends the unacked event after its ack timeout (default 300 s) and never delivers the events behind it.
 
+### Exit codes
+
+The exit code is the contract. The `auth_failed` sentinel is best effort and is not written when stdout is closed.
+
+| Code | Meaning |
+|---|---|
+| `0` | Clean shutdown (SIGINT/SIGTERM) or `--once` done |
+| `2` | Usage error: missing, empty or invalid API key; missing or malformed base URL, host or port |
+| `3` | Auth: handshake 401/403, join rejected, or an upgrade that selects only the offered bearer protocol instead of `taskfast.v1` (this was `2` before) |
+| `4` | Rate limited: HTTP 429 on the upgrade under `--no-reconnect` (without it the stream reconnects with backoff) |
+| `6` | Server/network: connection dropped under `--no-reconnect` (this includes a malformed upgrade: no, an unoffered, a non-ASCII or more than one `Sec-WebSocket-Protocol` header; without the flag the stream reconnects with backoff), or stdout closed |
+
 ## `events ack`
 
 Retired. The server has no HTTP ack route, and a second socket would disconnect the stream (one socket per agent). The command exits with a usage error pointing to `events stream --ack-stdin`.
