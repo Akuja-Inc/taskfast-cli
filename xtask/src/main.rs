@@ -27,7 +27,7 @@ enum Cmd {
     /// modified.
     SyncSpec {
         /// Path to the input spec (default: `spec/openapi.yaml` relative to cwd).
-        #[arg(long, default_value = DEFAULT_SPEC)]
+        #[arg(long, default_value = "spec/openapi.yaml")]
         input: PathBuf,
         /// Path to write the normalized output (default: `spec/openapi.normalized.yaml`).
         #[arg(long, default_value = "spec/openapi.normalized.yaml")]
@@ -35,6 +35,10 @@ enum Cmd {
         /// Don't write output; just report what would change. Exit 0.
         #[arg(long)]
         dry_run: bool,
+        /// For a spec unrelated to the TaskFast API: keep the client's
+        /// keep-required pairs the input declares, skip the rest and list them.
+        #[arg(long)]
+        best_effort: bool,
     },
     /// Bump every version group (see `version_groups()`) by `level`, then
     /// refresh `Cargo.lock`.
@@ -71,7 +75,8 @@ fn main() -> Result<()> {
             input,
             output,
             dry_run,
-        } => run_sync_spec(&input, &output, dry_run),
+            best_effort,
+        } => run_sync_spec(&input, &output, dry_run, best_effort),
         Cmd::Bump {
             level,
             no_lock,
@@ -80,29 +85,47 @@ fn main() -> Result<()> {
     }
 }
 
-const DEFAULT_SPEC: &str = "spec/openapi.yaml";
+type Pairs = Vec<(&'static str, &'static str)>;
 
-fn run_sync_spec(input: &std::path::Path, output: &std::path::Path, dry_run: bool) -> Result<()> {
+fn normalize_for_sync(
+    src: &str,
+    client_list: &[(&'static str, &'static str)],
+    best_effort: bool,
+) -> Result<(String, taskfast_codegen::Report, Pairs)> {
+    let (keep_required, skipped) = if best_effort {
+        let kept = taskfast_codegen::declared_keep_required(src, client_list)?;
+        let skipped = client_list
+            .iter()
+            .copied()
+            .filter(|pair| !kept.contains(pair))
+            .collect();
+        (kept, skipped)
+    } else {
+        (client_list.to_vec(), Vec::new())
+    };
+    let (normalized, report) = taskfast_codegen::normalize_spec(src, &keep_required)?;
+    Ok((normalized, report, skipped))
+}
+
+fn run_sync_spec(
+    input: &std::path::Path,
+    output: &std::path::Path,
+    dry_run: bool,
+    best_effort: bool,
+) -> Result<()> {
     let src = std::fs::read_to_string(input)
         .with_context(|| format!("read spec from {}", input.display()))?;
 
-    let client_list: &[(&str, &str)] = include!("../../crates/taskfast-client/keep_required.rs");
-    let keep_required: Vec<(&str, &str)> = if input == Path::new(DEFAULT_SPEC) {
-        client_list.to_vec()
-    } else {
-        let (matched, skipped): (Vec<_>, Vec<_>) = client_list
-            .iter()
-            .partition(|pair| taskfast_codegen::normalize_spec(&src, &[**pair]).is_ok());
-        if !skipped.is_empty() {
-            eprintln!(
-                "  skipped keep-required pairs not in {}: {skipped:?}",
-                input.display()
-            );
-        }
-        matched.into_iter().copied().collect()
-    };
-    let (normalized, report) = taskfast_codegen::normalize_spec(&src, &keep_required)
-        .context("normalize spec in-memory")?;
+    let client_list: &[(&'static str, &'static str)] =
+        include!("../../crates/taskfast-client/keep_required.rs");
+    let (normalized, report, skipped) =
+        normalize_for_sync(&src, client_list, best_effort).context("normalize spec in-memory")?;
+    if !skipped.is_empty() {
+        eprintln!(
+            "sync-spec: skipped keep-required pairs not declared by {}: {skipped:?}",
+            input.display()
+        );
+    }
 
     eprintln!(
         "sync-spec: stripped {} multipart op(s), collapsed {} multi-media request body(ies), dropped {} non-2xx response(s), stripped {} null-type variant(s), opened {} response string enum(s), relaxed {} response required field(s)",
@@ -454,16 +477,42 @@ fn find_workspace_root() -> Result<PathBuf> {
 mod tests {
     use super::*;
 
-    const GOLDEN_INPUT: &str = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../crates/taskfast-codegen/tests/golden/input.yaml"
-    );
+    const SPEC: &str = "openapi: 3.0.0
+info: { title: t, version: 0.0.0 }
+paths:
+  /a:
+    get:
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Artifact' }
+components:
+  schemas:
+    Error: { type: object }
+    Artifact:
+      type: object
+      required: [id, name]
+      properties:
+        id: { type: string }
+        name: { type: string }
+";
+
+    const LIST: &[(&str, &str)] = &[("Artifact", "id"), ("Absent", "x")];
 
     #[test]
-    fn sync_spec_on_a_custom_input_keeps_matching_pairs_and_skips_the_rest() {
-        let out = Path::new("unused.yaml");
-        run_sync_spec(Path::new(GOLDEN_INPUT), out, true).unwrap();
-        assert!(!out.exists());
+    fn best_effort_keeps_the_declared_pair_and_lists_the_rest() {
+        let (out, _, skipped) = normalize_for_sync(SPEC, LIST, true).unwrap();
+        assert_eq!(skipped, [("Absent", "x")]);
+        assert!(out.contains("required:\n      - id\n"), "got:\n{out}");
+        assert!(!out.contains("- name"), "got:\n{out}");
+    }
+
+    #[test]
+    fn default_sync_rejects_a_pair_the_input_does_not_declare() {
+        let err = normalize_for_sync(SPEC, LIST, false).unwrap_err();
+        assert!(format!("{err:#}").contains("Absent"), "got: {err:#}");
     }
 
     #[test]

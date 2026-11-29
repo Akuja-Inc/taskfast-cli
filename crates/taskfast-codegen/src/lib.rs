@@ -133,7 +133,7 @@ pub struct Report {
     pub response_required_relaxed: usize,
 }
 
-fn normalize_in_place(doc: &mut Value, keep_required: &[(&str, &str)]) -> Result<Report> {
+fn structural_passes(doc: &mut Value) -> Result<Report> {
     let mut report = Report::default();
 
     let has_error = doc
@@ -169,8 +169,6 @@ fn normalize_in_place(doc: &mut Value, keep_required: &[(&str, &str)]) -> Result
     report.response_enums_stripped = strip_response_enums(doc);
 
     // Pass 9: relax response `required` lists (gh#178). See [`relax_response_required`].
-    report.response_required_relaxed = relax_response_required(doc, keep_required)?;
-
     Ok(report)
 }
 
@@ -208,6 +206,50 @@ fn strip_response_enums(doc: &mut Value) -> usize {
     stripped
 }
 
+fn normalize_in_place(doc: &mut Value, keep_required: &[(&str, &str)]) -> Result<Report> {
+    let mut report = structural_passes(doc)?;
+    report.response_required_relaxed = relax_response_required(doc, keep_required)?;
+    Ok(report)
+}
+
+/// The pairs of `keep_required` that exactly one response-reachable schema of
+/// `yaml` declares as required. For callers normalizing a spec that is not the
+/// one the list was written for: pass the result to [`normalize_spec`] and
+/// report the rest as skipped.
+pub fn declared_keep_required<'a>(
+    yaml: &str,
+    keep_required: &[(&'a str, &'a str)],
+) -> Result<Vec<(&'a str, &'a str)>> {
+    let mut doc: Value = serde_yaml::from_str(yaml).context("parse spec YAML")?;
+    structural_passes(&mut doc)?;
+    let declared = declared_required_counts(&doc);
+    Ok(keep_required
+        .iter()
+        .copied()
+        .filter(|(key, property)| {
+            declared.get(&((*key).to_owned(), (*property).to_owned())) == Some(&1)
+        })
+        .collect())
+}
+
+fn declared_required_counts(doc: &Value) -> BTreeMap<(String, String), usize> {
+    let mut counts = BTreeMap::new();
+    for path in response_schema_paths(doc) {
+        let key = schema_key(doc, &path);
+        if let Some(required) = value_at_path(doc, &path)
+            .and_then(|schema| schema.get("required"))
+            .and_then(Value::as_sequence)
+        {
+            for property in required.iter().filter_map(Value::as_str) {
+                *counts
+                    .entry((key.clone(), property.to_owned()))
+                    .or_default() += 1;
+            }
+        }
+    }
+    counts
+}
+
 /// Cut every `required` list in a response-reachable schema down to the
 /// properties named in `keep_required`. Returns how many entries were dropped,
 /// or an error naming every pair that matches no required property.
@@ -221,38 +263,28 @@ fn strip_response_enums(doc: &mut Value) -> usize {
 /// an optional field it always sets serializes the same). Optional arrays become
 /// `#[serde(default)] Vec<T>`, not `Option`.
 fn relax_response_required(doc: &mut Value, keep_required: &[(&str, &str)]) -> Result<usize> {
-    let paths = response_schema_paths(doc);
-    let mut present = BTreeSet::new();
-    let mut key_paths: BTreeMap<String, usize> = BTreeMap::new();
-    for path in &paths {
-        let key = schema_key(doc, path);
-        *key_paths.entry(key.clone()).or_default() += 1;
-        if let Some(required) = value_at_path(doc, path)
-            .and_then(|schema| schema.get("required"))
-            .and_then(Value::as_sequence)
-        {
-            for property in required.iter().filter_map(Value::as_str) {
-                present.insert((key.clone(), property.to_owned()));
-            }
-        }
-    }
-    let ambiguous: BTreeSet<&str> = keep_required
+    let declared = declared_required_counts(doc);
+    let ambiguous: Vec<_> = keep_required
         .iter()
-        .map(|(key, _)| *key)
-        .filter(|key| key_paths.get(*key).is_some_and(|count| *count > 1))
+        .filter(|(key, property)| {
+            declared
+                .get(&((*key).to_owned(), (*property).to_owned()))
+                .is_some_and(|count| *count > 1)
+        })
         .collect();
     if !ambiguous.is_empty() {
-        bail!(
-            "keep_required keys resolve to more than one response-reachable schema: {ambiguous:?}"
-        );
+        bail!("keep_required pairs are required by more than one response-reachable schema: {ambiguous:?}");
     }
     let stale: Vec<_> = keep_required
         .iter()
-        .filter(|(key, property)| !present.contains(&((*key).to_owned(), (*property).to_owned())))
+        .filter(|(key, property)| {
+            !declared.contains_key(&((*key).to_owned(), (*property).to_owned()))
+        })
         .collect();
     if !stale.is_empty() {
         bail!("keep_required pairs match no response-reachable required property: {stale:?}");
     }
+    let paths = response_schema_paths(doc);
     let mut relaxed = 0;
     for path in paths {
         let key = schema_key(doc, &path);
@@ -1272,6 +1304,27 @@ components:
             "got: {err:#}"
         );
         assert!(normalize_spec(spec, &[]).is_ok());
+    }
+
+    #[test]
+    fn extra_response_format_does_not_make_a_declared_pair_ambiguous() {
+        let spec = RELAX_SPEC.replacen(
+            "              schema: { $ref: '#/components/schemas/Reply' }\n",
+            "              schema: { $ref: '#/components/schemas/Reply' }\n          text/plain:\n            schema: { type: string }\n",
+            1,
+        );
+        assert_ne!(spec, RELAX_SPEC);
+        let (out, _) = normalize_spec(&spec, &[("Reply", "id")]).unwrap();
+        assert!(out.contains("text/plain"));
+    }
+
+    #[test]
+    fn declared_keep_required_returns_only_pairs_one_schema_declares() {
+        let keep = [("Reply", "id"), ("Reply", "absent"), ("Gone", "id")];
+        assert_eq!(
+            declared_keep_required(RELAX_SPEC, &keep).unwrap(),
+            [("Reply", "id")]
+        );
     }
 
     #[test]

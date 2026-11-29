@@ -48,37 +48,95 @@ fn component_refs(node: &Value, schemas: &Mapping, found: &mut BTreeSet<String>)
     }
 }
 
-#[test]
-fn only_allow_listed_enum_schemas_are_shared_by_requests_and_responses() {
-    let doc: Value = serde_yaml::from_str(SPEC).unwrap();
+struct Inventory {
+    request_refs: BTreeSet<String>,
+    response_refs: BTreeSet<String>,
+    inline_response_enums: usize,
+    inline_request_enums: usize,
+}
+
+fn inventory(doc: &Value) -> Inventory {
     let schemas = doc["components"]["schemas"].as_mapping().unwrap();
-    let mut request = BTreeSet::new();
-    let mut response = BTreeSet::new();
+    let mut inv = Inventory {
+        request_refs: BTreeSet::new(),
+        response_refs: BTreeSet::new(),
+        inline_response_enums: 0,
+        inline_request_enums: 0,
+    };
     for (path, item) in doc["paths"].as_mapping().unwrap() {
         if !path.as_str().is_some_and(|path| path.starts_with('/')) {
             continue;
         }
-        component_refs(&item["parameters"], schemas, &mut request);
+        component_refs(&item["parameters"], schemas, &mut inv.request_refs);
+        inv.inline_request_enums += enum_count(&item["parameters"]);
         for method in ["get", "put", "post", "delete", "options", "head", "patch"] {
             let Some(op) = item.get(method).filter(|op| op.is_mapping()) else {
                 continue;
             };
-            component_refs(&op["requestBody"], schemas, &mut request);
-            component_refs(&op["parameters"], schemas, &mut request);
+            component_refs(&op["requestBody"], schemas, &mut inv.request_refs);
+            component_refs(&op["parameters"], schemas, &mut inv.request_refs);
+            inv.inline_request_enums +=
+                enum_count(&op["requestBody"]) + enum_count(&op["parameters"]);
             for (code, body) in op["responses"].as_mapping().unwrap() {
                 let code = code.as_str().unwrap();
                 if code == "default" || code.starts_with('2') {
-                    component_refs(&body["content"], schemas, &mut response);
+                    component_refs(&body["content"], schemas, &mut inv.response_refs);
+                    inv.inline_response_enums += enum_count(&body["content"]);
                 }
             }
         }
     }
-    let shared: Vec<&str> = request
-        .intersection(&response)
+    inv
+}
+
+fn enum_components(doc: &Value, names: &BTreeSet<String>) -> BTreeSet<String> {
+    let schemas = doc["components"]["schemas"].as_mapping().unwrap();
+    names
+        .iter()
         .filter(|name| enum_count(&schemas[name.as_str()]) > 0)
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn live_spec_response_enums_open_and_request_only_enums_stay_typed() {
+    let input: Value = serde_yaml::from_str(SPEC).unwrap();
+    let before = inventory(&input);
+    let response = enum_components(&input, &before.response_refs);
+    let request = enum_components(&input, &before.request_refs);
+    let shared: Vec<&str> = response
+        .intersection(&request)
         .map(String::as_str)
         .collect();
     assert_eq!(shared, SHARED_ENUM_SCHEMAS);
+    assert!(before.inline_response_enums > 0);
+    assert!(before.inline_request_enums > 0);
+    assert!(response.difference(&request).count() > 0);
+    assert!(request.difference(&response).count() > 0);
+
+    let (out, report) = normalize_spec(SPEC, KEEP_REQUIRED).unwrap();
+    let output: Value = serde_yaml::from_str(&out).unwrap();
+    let schemas = output["components"]["schemas"].as_mapping().unwrap();
+    let originals = input["components"]["schemas"].as_mapping().unwrap();
+    for name in &response {
+        assert_eq!(enum_count(&schemas[name.as_str()]), 0, "response {name}");
+    }
+    for name in request.difference(&response) {
+        assert_eq!(
+            enum_count(&schemas[name.as_str()]),
+            enum_count(&originals[name.as_str()]),
+            "request-only {name}"
+        );
+    }
+    let after = inventory(&output);
+    assert_eq!(after.inline_response_enums, 0);
+    assert_eq!(after.inline_request_enums, before.inline_request_enums);
+    let expected = before.inline_response_enums
+        + response
+            .iter()
+            .map(|name| enum_count(&originals[name.as_str()]))
+            .sum::<usize>();
+    assert_eq!(report.response_enums_stripped, expected);
 }
 
 #[test]
