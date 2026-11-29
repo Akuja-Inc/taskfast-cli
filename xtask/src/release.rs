@@ -843,6 +843,12 @@ fn open_output_with(
     let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) else {
         bail!("--github-output {} has no file name", path.display());
     };
+    if name == ".git" {
+        bail!(
+            "--github-output {} is a .git entry, which Git reads as repository metadata; use another file name",
+            path.display()
+        );
+    }
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
     let dir = open(parent, dir_flags, Mode::empty()).with_context(|| {
         format!(
@@ -2306,6 +2312,40 @@ mod tests {
         let dirs = git_metadata_dirs(&work).unwrap();
         assert_eq!(dirs, [spaced.canonicalize().unwrap()]);
         assert!(!dirs.contains(&trimmed.canonicalize().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_sibling_worktrees_git_pointer_file_is_refused_as_output() {
+        let repo = release_repo();
+        git(&repo.work, &["checkout", "-q", "-b", "other"]).unwrap();
+        let sibling = repo.work.with_file_name("sibling");
+        git(
+            &repo.work,
+            &["worktree", "add", "-b", "sib", sibling.to_str().unwrap()],
+        )
+        .unwrap();
+        let linked = repo.work.with_file_name("releaser");
+        git(
+            &repo.work,
+            &["worktree", "add", linked.to_str().unwrap(), "main"],
+        )
+        .unwrap();
+        let pointer = sibling.join(".git");
+        let before = std::fs::read_to_string(&pointer).unwrap();
+        let head = git(&linked, &["rev-parse", "HEAD"]).unwrap();
+        let err = run_release_with(
+            &linked,
+            BumpLevel::Patch,
+            false,
+            false,
+            Some(&pointer),
+            &mut |_| panic!("verify must not run"),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains(".git"), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&pointer).unwrap(), before);
+        assert_eq!(git(&linked, &["rev-parse", "HEAD"]).unwrap(), head);
     }
 
     #[test]

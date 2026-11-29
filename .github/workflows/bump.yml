@@ -58,7 +58,6 @@ jobs:
         with:
           name: release-bundle
           path: release.bundle
-          retention-days: 1
 
   push:
     needs: release

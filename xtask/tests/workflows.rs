@@ -1464,4 +1464,162 @@ fn the_bundle_is_uploaded_and_downloaded_under_the_same_name_and_location() {
         up.get("name").and_then(Value::as_str),
         Some("release-bundle")
     );
+    assert!(
+        up.get("retention-days").is_none(),
+        "the bundle must outlive the release-main approval wait, so keep the repository default retention"
+    );
+}
+
+#[cfg(unix)]
+fn bump_patch(version: &str) -> String {
+    let parts: Vec<u64> = version.split('.').map(|p| p.parse().unwrap()).collect();
+    format!("{}.{}.{}", parts[0], parts[1], parts[2] + 1)
+}
+
+#[cfg(unix)]
+fn bump_lock_versions(lock: &str) -> String {
+    let mut out = String::new();
+    let mut release_package = false;
+    for line in lock.split_inclusive('\n') {
+        let trimmed = line.trim_end();
+        if trimmed == "[[package]]" {
+            release_package = false;
+        } else if let Some(name) = trimmed
+            .strip_prefix("name = \"")
+            .and_then(|n| n.strip_suffix('"'))
+        {
+            release_package = name.starts_with("taskfast-") || name == "xtask";
+        } else if release_package {
+            if let Some(version) = trimmed
+                .strip_prefix("version = \"")
+                .and_then(|v| v.strip_suffix('"'))
+            {
+                out.push_str("version = \"");
+                out.push_str(&bump_patch(version));
+                out.push_str("\"\n");
+                release_package = false;
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bump_made_by_xtask_over_the_real_manifest_layout_passes_the_push_gate() {
+    let real = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let dir = spaced_tempdir();
+    let origin = dir.path().join("origin.git");
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&origin).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    git(&origin, &["init", "--bare", "-b", "main"]);
+    git(&work, &["init", "-b", "main"]);
+    for (key, value) in [
+        ("user.name", "t"),
+        ("user.email", "t@example.invalid"),
+        ("commit.gpgsign", "false"),
+        ("tag.gpgsign", "false"),
+        ("core.hooksPath", "/dev/null"),
+    ] {
+        git(&work, &["config", key, value]);
+    }
+    git(
+        &work,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    let mut files = vec![
+        "Cargo.toml",
+        "Cargo.lock",
+        "CHANGELOG.md",
+        "xtask/Cargo.toml",
+    ];
+    let crate_manifests: Vec<String> = std::fs::read_dir(real.join("crates"))
+        .unwrap()
+        .map(|entry| {
+            format!(
+                "crates/{}/Cargo.toml",
+                entry.unwrap().file_name().to_string_lossy()
+            )
+        })
+        .collect();
+    files.extend(crate_manifests.iter().map(String::as_str));
+    for file in &files {
+        let dest = work.join(file);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::copy(real.join(file), dest).unwrap();
+    }
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-m", "base"]);
+    git(&work, &["push", "origin", "main"]);
+    git(&work, &["fetch", "origin"]);
+
+    let before = std::fs::read_to_string(work.join("Cargo.toml")).unwrap();
+    let old_version = before
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("version = \"")
+                .and_then(|v| v.split('"').next())
+        })
+        .unwrap()
+        .to_owned();
+    let version = bump_patch(&old_version);
+    let status = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["bump", "patch", "--no-lock"])
+        .current_dir(&work)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let lock = std::fs::read_to_string(work.join("Cargo.lock")).unwrap();
+    std::fs::write(work.join("Cargo.lock"), bump_lock_versions(&lock)).unwrap();
+    git(&work, &["add", "-A"]);
+    git(
+        &work,
+        &["commit", "-m", &format!("chore(release): v{version}")],
+    );
+    let tag = format!("taskfast-cli-v{version}");
+    git(&work, &["tag", "-a", &tag, "-m", "r"]);
+    let commit = git(&work, &["rev-parse", "HEAD"]);
+    let tag_object = git(&work, &["rev-parse", &format!("refs/tags/{tag}")]);
+
+    let (_, doc) = load("bump.yml");
+    let bundle_script = run_of(step_named(
+        job(&doc, "release"),
+        "Bundle the release objects",
+    ));
+    let stubs = spaced_tempdir();
+    let bundled = bash(&bundle_script, &work, stubs.path(), &[("TAG", &tag)]);
+    assert!(
+        bundled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bundled.stderr)
+    );
+    let runner = dir.path().join("runner");
+    std::fs::create_dir_all(runner.join("artifact")).unwrap();
+    std::fs::rename(
+        work.join("release.bundle"),
+        runner.join("artifact/release.bundle"),
+    )
+    .unwrap();
+
+    let push = job(&doc, "push");
+    let verify_script = run_of(step_named(push, "Import and verify the release"));
+    let main = git(&origin, &["rev-parse", "main"]);
+    let env = [
+        ("COMMIT", commit.as_str()),
+        ("TAG", tag.as_str()),
+        ("TAG_OBJECT", tag_object.as_str()),
+        ("ORIGIN_URL", origin.to_str().unwrap()),
+        ("RUNNER_TEMP", runner.to_str().unwrap()),
+        ("LEVEL", "patch"),
+        ("DISPATCH_SHA", main.as_str()),
+    ];
+    let verified = bash(&verify_script, &work, stubs.path(), &env);
+    assert!(
+        verified.status.success(),
+        "the push gate rejected a bump made by xtask: {}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
 }
