@@ -681,6 +681,7 @@ fn origin_with_release(
     edits: &[Edit],
     tag: &str,
     overrides: &[(&str, &str)],
+    message: &str,
 ) -> (Remote, String, String) {
     let dir = spaced_tempdir();
     let origin = dir.path().join("origin.git");
@@ -737,7 +738,7 @@ fn origin_with_release(
         }
     }
     git(&work, &["add", "-A"]);
-    git(&work, &["commit", "-m", "release"]);
+    git(&work, &["commit", "-m", message]);
     git(&work, &["tag", "-a", tag, "-m", "r"]);
     let commit = git(&work, &["rev-parse", "HEAD"]);
     let tag_object = git(&work, &["rev-parse", &format!("refs/tags/{tag}")]);
@@ -780,6 +781,8 @@ struct Case<'a> {
     extra_artifact_file: bool,
     rewind_before_push: bool,
     dispatched_earlier: bool,
+    message: &'a str,
+    verify_must_pass: bool,
     base: Vec<(&'a str, &'a str)>,
     level: &'a str,
     expect_push: bool,
@@ -798,6 +801,8 @@ fn case<'a>(label: &'a str, edits: Vec<Edit<'a>>) -> Case<'a> {
         extra_artifact_file: false,
         rewind_before_push: false,
         dispatched_earlier: false,
+        message: "chore(release): v0.28.1",
+        verify_must_pass: false,
         base: Vec::new(),
         level: "patch",
         expect_push: false,
@@ -1032,6 +1037,15 @@ fn the_push_job_verifies_the_bundle_and_pushes_exactly_the_recorded_ids() {
                 edits
             })
         },
+        case(
+            "a release message with a skip directive",
+            REAL_BUMP.to_vec(),
+        ),
+        case(
+            "a release message that is not the release subject",
+            REAL_BUMP.to_vec(),
+        ),
+        case("a release message with an extra body", REAL_BUMP.to_vec()),
         case("a source file", vec![("f", "1", "2")]),
         case("a workflow file", vec![(".github/x.yml", "1", "2")]),
         case("a bump plus a source file", bump_plus(("f", "1", "2"))),
@@ -1095,11 +1109,24 @@ fn the_push_job_verifies_the_bundle_and_pushes_exactly_the_recorded_ids() {
             "bad tag name" => c.tag = "v1.2.3",
             "origin moved on" => c.advance_origin = true,
             "an extra file in the artifact" => c.extra_artifact_file = true,
-            "main rewound between verification and push" => c.rewind_before_push = true,
+            "main rewound between verification and push" => {
+                c.rewind_before_push = true;
+                c.verify_must_pass = true;
+            }
             "a valid bump on a main newer than the dispatched commit" => {
                 c.dispatched_earlier = true
             }
-            "empty token" => c.token = "",
+            "a release message with a skip directive" => {
+                c.message = "chore(release): v0.28.1 [skip ci]"
+            }
+            "a release message that is not the release subject" => c.message = "release",
+            "a release message with an extra body" => {
+                c.message = "chore(release): v0.28.1\n\nextra"
+            }
+            "empty token" => {
+                c.token = "";
+                c.verify_must_pass = true;
+            }
             "a tag that is not the bumped version" => c.tag = "taskfast-cli-v0.28.2",
             "a bump level that differs from the request" => c.level = "minor",
             "a commit that does not bump the version" => c.tag = "taskfast-cli-v0.28.0",
@@ -1107,7 +1134,8 @@ fn the_push_job_verifies_the_bundle_and_pushes_exactly_the_recorded_ids() {
         }
     }
     for c in cases {
-        let (fixture, real_commit, real_tag_object) = origin_with_release(&c.edits, c.tag, &c.base);
+        let (fixture, real_commit, real_tag_object) =
+            origin_with_release(&c.edits, c.tag, &c.base, c.message);
         if c.advance_origin {
             let other = fixture.dir.path().join("other");
             std::fs::create_dir_all(&other).unwrap();
@@ -1158,6 +1186,13 @@ fn the_push_job_verifies_the_bundle_and_pushes_exactly_the_recorded_ids() {
         ];
         let verified = bash(&verify_script, &fixture.work, stubs.path(), &env);
         let mut err = String::from_utf8_lossy(&verified.stderr).into_owned();
+        if c.verify_must_pass {
+            assert!(
+                verified.status.success(),
+                "{}: the bundle must import and verify so the push step is what rejects it: {err}",
+                c.label
+            );
+        }
         let mut pushed = false;
         let mut push_stdout = String::new();
         if verified.status.success() {
@@ -1336,8 +1371,12 @@ fn the_verify_job_fetches_main_and_the_release_tag_itself() {
         job(&doc, "verify"),
         "Fetch main and the release tag",
     ));
-    let (remote, _commit, tag_object) =
-        origin_with_release(&REAL_BUMP, "taskfast-cli-v0.28.1", &[]);
+    let (remote, _commit, tag_object) = origin_with_release(
+        &REAL_BUMP,
+        "taskfast-cli-v0.28.1",
+        &[],
+        "chore(release): v0.28.1",
+    );
     git(
         &remote.work,
         &["push", "origin", "main", "taskfast-cli-v0.28.1"],

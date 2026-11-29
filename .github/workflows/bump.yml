@@ -206,6 +206,11 @@ jobs:
           if tag != f"taskfast-cli-v{version}":
               fail(f"the tag {tag} does not match the released version {version}")
 
+          commit_object = git_bytes("cat-file", "commit", commit)
+          message = commit_object.split(b"\n\n", 1)[1] if b"\n\n" in commit_object else b""
+          if message != f"chore(release): v{version}\n".encode():
+              fail(f"the release commit message must be exactly 'chore(release): v{version}'")
+
           changed = git("diff", "--no-renames", "--name-only", base, commit).splitlines()
           for path in changed:
               if path == "CHANGELOG.md":

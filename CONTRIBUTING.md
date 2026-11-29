@@ -197,8 +197,15 @@ publishes and skips the versions *visible in the sparse index*, so a stale
 **Re-run failed jobs** or an overlapping run does not upload an old list. The index
 can lag an accepted upload: if a run stopped right after an upload, wait a few
 minutes for it to appear before retrying, or the retry can try that crate again,
-be rejected as a duplicate, and stop before the remaining crates. `dry_run` verifies without a tag and uploads nothing; on an un-bumped
-commit it fails by design, because every version is already published.
+be rejected as a duplicate, and stop before the remaining crates.
+
+A dispatch from a branch (such as `main`) must set `dry_run=true`, with `recover`
+optional: it verifies and uploads nothing, and on an un-bumped commit it fails by
+design, because every version is already published. `recover=true` on its own
+needs the release tag as its ref, because it then requires that tag. GitHub
+replaces a queued run in the same concurrency group with a newer one, so start a
+recovery only when `gh run list --workflow publish-crates.yml` shows no other run
+for that tag queued or running.
 `cargo xtask verify-publish [--recover]` runs the same check locally. `--github-output`
 is supported on Unix only.
 
@@ -222,10 +229,15 @@ tag protection, then the environments, then the credentials.
    branches and tags choose Selected branches and tags, add a rule with ref type
    Tag and pattern `taskfast-cli-v*`, and add no branch rules or reviewers.
 4. Settings → Environments → New environment `release-main`. Add one deployment
-   rule, ref type Branch and pattern `main`, and nothing else.
+   rule, ref type Branch and pattern `main`, and add **required reviewers**: the release
+   maintainers who may authorize a release. Anyone who can dispatch the workflow can
+   start it, so this approval is the only check on who may release; the job then uses
+   a token with bypass rights the dispatcher may not have.
 5. crates.io → Account Settings → API Tokens → New Token: name
    `taskfast-cli-gha-publish`, scope publish-update only, crate pattern
-   `taskfast-*`, with an expiry. In `crates-io`, add the environment secret
+   `taskfast-*`, with an expiry. The crates.io account that owns the token needs a
+   verified email address, or every upload fails with HTTP 400 even though the dry run
+   passes. In `crates-io`, add the environment secret
    `CRATES_IO_PUBLISH_TOKEN` with that token.
 6. In `release-main`, add the environment secret `RELEASE_MAIN_PUSH_TOKEN`: a
    fine-grained PAT with `Contents: Read and write`, owned by an actor that may
@@ -235,6 +247,12 @@ tag protection, then the environments, then the credentials.
    retry of a pre-cutover release uses the old workflow and its repository secret. Only then delete the repository-level secrets `CARGO_REGISTRY_TOKEN` and
    `RELEASE_PLZ_TOKEN` (Settings → Secrets and variables → Actions), and revoke
    the old crates.io token (API Tokens → Revoke).
+
+Before cutover, run one token-free dry run on a bumped commit: dispatch `publish-crates` from a
+branch whose head is a `cargo xtask release` commit with `dry_run=true`, and confirm in the
+`verify` log that Cargo packages and builds the siblings together (one multi-crate
+`cargo publish --dry-run`, not a no-op recovery). This repository's tests replace Cargo
+with a recorder and cannot prove it.
 
 Do steps 1 to 6 before the first release, and before merging the change that
 wires the workflows. Until step 6 the CI button cannot push (its `push` job fails
