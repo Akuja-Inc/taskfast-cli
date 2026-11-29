@@ -24,13 +24,21 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   parent is refused before it is read, so a custom state directory can no longer be
   redirected through one. Nothing is created under a parent that is refused. The
   error names the directory and the property to fix, and gives no shell command.
-  Read access is not needed on parent directories, only search.
+  On Linux, read access is not needed on parent directories, only search.
 - A group-writable directory or file whose group is your own private group (group id
   equal to your user id and primary group id, and on Linux no POSIX ACL) is
   accepted, so a stock Ubuntu `mkdir` under umask 002 keeps working. With an ACL,
   or with any other group, it is refused. macOS ACLs are not checked yet.
 - Moving a staged file into place checks the destination again and refuses a
   symlink, a file that is not yours, or one writable by others.
+- `taskfast events schema` always fetches `/asyncapi.json` without the API key,
+  with the client's 15 s connect and 30 s total timeouts and a 16 MiB body cap, and
+  does not follow redirects; a missing key no longer falls back to an untimed
+  client. `init --fund`
+  calls the testnet faucet with the same timeouts and also refuses redirects: if
+  the faucet answers with a 3xx, the request fails and `init` reports it as a
+  funding failure with the usual warning. Added
+  `taskfast_client::keyless_http_client` and `TaskFastClient::get_asyncapi_raw`.
 
 - Endpoint values are no longer printed in the errors and warnings the CLI
   formats itself (`custom_endpoints_allowed`, `events stream` URL errors, the
@@ -195,7 +203,9 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 - JSON-RPC calls (through the deployment proxy or a direct RPC URL) clear the trace
   request id before sending and never record one from the response. A chain failure
-  no longer carries the id of an earlier API call; it carries none. Added
+  no longer carries the id of an earlier API call; it carries none. An RPC call
+  clears the earlier correlation id and adds none, and a later REST response (for
+  example in `post`) can still set one. Added
   `taskfast_client::clear_last_corr`. See `docs/adr/0002-rpc-calls-clear-the-trace-request-id.md`.
 
 - **`events stream` reconnects promptly after a healthy connection.** The
