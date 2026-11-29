@@ -223,66 +223,14 @@ async fn retry(ctx: &Ctx, args: RetryArgs) -> CmdResult {
     // Pass-through form was not provided. Check whether a previous broadcast
     // was recorded in local state, avoiding double-payment if server submit failed.
     let client = ctx.client()?;
-    let _journal_lock = state_store
-        .lock_fee_journal()
-        .map_err(|e| CmdError::Validation {
-            code: "fee_journal_unavailable".into(),
-            message: format!("could not take the fee-retry lock, so nothing was signed: {e}"),
-        })?;
-    let pending_voucher = state_store
-        .read_fee_journal()
-        .map_err(|e| {
-            let (code, what) = match e {
-                crate::state_store::FeeJournalError::Unreadable(_) => {
-                    ("fee_journal_unreadable", "unreadable")
-                }
-                crate::state_store::FeeJournalError::Malformed => {
-                    ("fee_journal_malformed", "malformed")
-                }
-            };
-            CmdError::Validation {
-                code: code.into(),
-                message: format!(
-                    "the fee-retry journal `fee_retries.json` in the state directory is {what}, so \
-                     nothing was signed: a lost earlier transfer could be recorded there. Repair or \
-                     remove the file once you have checked for an earlier fee transfer for task \
-                     {task_id}, then rerun"
-                ),
-            }
-        })?
-        .get(&task_id.to_string())
-        .cloned();
+    let pending_voucher = state_store.get_pending_fee_retry(&task_id);
 
-    let mut journal_saved = true;
-    let voucher_to_submit = if let Some(saved) = pending_voucher {
-        if let Some(unconfirmed) = saved.strip_prefix(UNCONFIRMED_PREFIX) {
-            return Err(CmdError::Validation {
-                code: "unconfirmed_fee_transfer".into(),
-                message: format!(
-                    "an earlier fee transfer {unconfirmed} for task {task_id} was never confirmed, \
-                     so it was not submitted. Check that transaction on chain. If it succeeded, run \
-                     `taskfast fee retry {task_id} --submission-fee-voucher {unconfirmed}`. If it is \
-                     known not to have landed, remove task {task_id}'s entry from \
-                     `fee_retries.json` in the state directory (`.taskfast/`) and rerun"
-                ),
-            });
-        }
-        if ctx.dry_run {
-            return Ok(Envelope::success(
-                ctx.environment,
-                ctx.dry_run,
-                json!({
-                    "action": "would_submit_saved_voucher",
-                    "task_id": task_id.to_string(),
-                    "submission_fee_voucher": saved,
-                }),
-            ));
-        }
+    let voucher_to_submit = if let Some(saved_tx_hash) = pending_voucher {
         eprintln!(
-            "taskfast: found pending broadcast transaction {saved} for task {task_id}; \
+            "taskfast: found pending broadcast transaction {saved_tx_hash} for task {task_id}; \
              reusing to avoid double-payment"
         );
-        saved
+        saved_tx_hash
     } else {
         // Read payment data from server. Server's GET /retry-fee guards status
         // and returns 409 retry_not_needed / invalid_status when not retryable.
@@ -356,17 +304,11 @@ async fn retry(ctx: &Ctx, args: RetryArgs) -> CmdResult {
                 token_address_str,
                 alloy_primitives::Bytes::from(calldata),
             )
-            .await
-            .map_err(|e| remember_unconfirmed(&state_store, &task_id, e))?;
+            .await?;
         let tx_hash_hex = format!("{tx_hash:#x}");
 
-        journal_saved = state_store
-            .record_pending_fee_retry(&task_id, &tx_hash_hex)
-            .is_ok();
-        if !journal_saved {
-            eprintln!(
-                "taskfast: warning: failed to persist the fee transfer {tx_hash_hex} to the state store"
-            );
+        if let Err(e) = state_store.record_pending_fee_retry(&task_id, &tx_hash_hex) {
+            eprintln!("taskfast: warning: failed to persist pending fee retry to state store: {e}");
         }
 
         tx_hash_hex
@@ -392,37 +334,15 @@ async fn retry(ctx: &Ctx, args: RetryArgs) -> CmdResult {
                     let _ = state_store.clear_pending_fee_retry(&task_id);
                 }
             }
-            let reuse = if journal_saved {
-                format!(
-                    "The pending transaction has been saved locally; re-running `taskfast fee \
-                     retry {task_id}` will reuse it."
-                )
-            } else {
-                "The hash could not be saved, so do not rerun `fee retry` without the voucher: a \
-                 bare rerun could pay again."
-                    .to_string()
-            };
             let retry_cmd = format!(
                 "taskfast fee retry {task_id} --submission-fee-voucher {voucher_to_submit}"
             );
             eprintln!(
                 "taskfast: fee transfer was broadcast ({voucher_to_submit}) but server retry failed: {server_err}.\n\
-                 {reuse}\nAlternatively, run:\n  {retry_cmd}"
+                 The pending transaction has been saved locally; re-running `taskfast fee retry {task_id}` will reuse it.\n\
+                 Alternatively, run:\n  {retry_cmd}"
             );
-            let text = format!("{reuse} Retry only the voucher submission: {retry_cmd}");
-            return Err(CmdError::partial(
-                CmdError::from(server_err),
-                crate::partial::Recovery {
-                    operation: "fee_transfer".to_string(),
-                    state: "voucher_submit_failed",
-                    signed_tx_hash: voucher_to_submit.clone(),
-                    draft_id: None,
-                    summary: format!(
-                        "fee transfer {voucher_to_submit} was sent but submitting its voucher failed"
-                    ),
-                    text,
-                },
-            ));
+            return Err(server_err.into());
         }
     };
 
@@ -436,63 +356,4 @@ async fn retry(ctx: &Ctx, args: RetryArgs) -> CmdResult {
             "submission_fee_voucher": voucher_to_submit,
         }),
     ))
-}
-
-const UNCONFIRMED_PREFIX: &str = "unconfirmed:";
-
-fn remember_unconfirmed(
-    state_store: &crate::state_store::StateStore,
-    task_id: &uuid::Uuid,
-    e: CmdError,
-) -> CmdError {
-    let Some(recovery) = e.recovery() else {
-        return e;
-    };
-    if recovery.state != "broadcast_unconfirmed" {
-        return e;
-    }
-    let record = format!("{UNCONFIRMED_PREFIX}{}", recovery.signed_tx_hash);
-    match state_store.record_pending_fee_retry(task_id, &record) {
-        Ok(()) => e.with_recovery_note(
-            "The hash is saved as unconfirmed: a rerun stops before paying again. Once you have \
-             verified the transfer, use --submission-fee-voucher; if it is known not to have \
-             landed, remove this task's entry from `fee_retries.json` in the state directory.",
-        ),
-        Err(_) => e.with_recovery_note(
-            "The hash could not be saved, so do not rerun `fee retry`: a rerun could pay again. \
-             Keep this hash and, once the transfer is verified, use --submission-fee-voucher.",
-        ),
-    }
-}
-
-#[cfg(test)]
-mod journal_tests {
-    use super::*;
-
-    #[test]
-    fn an_ephemeral_store_is_reported_as_not_saved() {
-        let hash = format!("0x{}", "ab".repeat(32));
-        let lost = CmdError::partial(
-            CmdError::Server("lost".into()),
-            crate::partial::Recovery {
-                operation: "fee_transfer".into(),
-                state: "broadcast_unconfirmed",
-                signed_tx_hash: hash,
-                draft_id: None,
-                text: "Check it.".into(),
-                summary: "lost".into(),
-            },
-        );
-
-        let err = remember_unconfirmed(
-            &crate::state_store::StateStore::ephemeral(),
-            &uuid::Uuid::nil(),
-            lost,
-        );
-
-        let message = err.to_string();
-        assert!(message.contains("could not be saved"), "{message}");
-        assert!(message.contains("do not rerun"), "{message}");
-        assert!(!message.contains("stops before paying again"), "{message}");
-    }
 }

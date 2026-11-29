@@ -480,12 +480,12 @@ async fn fee_retry_server_500_after_broadcast_returns_typed_server_error() {
         .await
         .expect_err("500 after broadcast must error");
     assert_eq!(node.sent_transactions().len(), 1, "the broadcast happened");
-    assert_eq!(err.code(), "server");
-    assert!(err.to_string().contains("database exploded"), "{err}");
-    assert!(
-        err.recovery().is_some(),
-        "the voucher is carried on the error"
-    );
+    match err {
+        CmdError::Server(msg) => {
+            assert!(msg.contains("database exploded"));
+        }
+        other => panic!("expected Server error, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -516,12 +516,13 @@ async fn fee_retry_post_broadcast_server_409_preserves_error_code() {
 
     let err = run(&ctx, cmd).await.expect_err("409 must fail");
     assert_eq!(node.sent_transactions().len(), 1, "the broadcast happened");
-    assert_eq!(err.code(), "validation");
-    assert!(err.to_string().contains("retry_in_progress"), "{err}");
-    assert!(
-        err.to_string().contains("another retry holds the task"),
-        "{err}"
-    );
+    match err {
+        CmdError::Validation { code, message } => {
+            assert_eq!(code, "retry_in_progress");
+            assert!(message.contains("another retry holds the task"));
+        }
+        other => panic!("expected Validation retry_in_progress, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -544,11 +545,6 @@ async fn fee_retry_reuses_pending_broadcast_tx_on_server_failure() {
         .await;
 
     let tmp_config = tempfile::tempdir().expect("tempdir");
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(tmp_config.path(), std::fs::Permissions::from_mode(0o700))
-            .unwrap();
-    }
     let config_path = tmp_config.path().join("config.json");
 
     let cmd = retry_wallet(
@@ -562,8 +558,7 @@ async fn fee_retry_reuses_pending_broadcast_tx_on_server_failure() {
     ctx.allow_custom_endpoints = true;
 
     let err = run(&ctx, cmd).await.expect_err("first run must fail");
-    assert_eq!(err.code(), "server");
-    assert!(err.to_string().contains("database exploded"), "{err}");
+    assert!(matches!(err, CmdError::Server(msg) if msg.contains("database exploded")));
 
     // Exactly one broadcast so far; its hash is the pending voucher.
     assert_eq!(node.sent_transactions().len(), 1);

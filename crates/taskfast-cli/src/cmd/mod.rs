@@ -488,15 +488,6 @@ impl CmdError {
         }
     }
 
-    /// Append `note` to this error's recovery instruction, when it carries one.
-    #[must_use]
-    pub fn with_recovery_note(mut self, note: &str) -> Self {
-        if let Self::Partial(p) = &mut self {
-            p.recovery.text = format!("{} {note}", p.recovery.text);
-        }
-        self
-    }
-
     /// Attach the draft a failed send paid for, when this error carries recovery facts.
     #[must_use]
     pub fn with_draft_id(mut self, draft_id: &str) -> Self {
