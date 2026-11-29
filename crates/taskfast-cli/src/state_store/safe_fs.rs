@@ -18,6 +18,10 @@ use rustix::fs::{renameat_with, RenameFlags};
 use rustix::io::Errno;
 
 const TASKFAST_DIR: &str = ".taskfast";
+
+fn is_taskfast(seg: &OsStr) -> bool {
+    seg.as_bytes().eq_ignore_ascii_case(TASKFAST_DIR.as_bytes())
+}
 const MAX_LINKS: usize = 40;
 const NO_CHILD: u32 = u32::MAX;
 
@@ -241,6 +245,10 @@ pub(super) fn open_dir_creating(dir: &Path) -> io::Result<VerifiedDir> {
     open_dir(dir, true)?.ok_or_else(|| refusal(dir, "directory vanished"))
 }
 
+pub(super) fn open_dir_pinned(dir: &Path) -> io::Result<VerifiedDir> {
+    open_dir_with(dir, true, true)?.ok_or_else(|| refusal(dir, "directory vanished"))
+}
+
 struct Held {
     fd: OwnedFd,
     shown: PathBuf,
@@ -284,7 +292,7 @@ fn check_edge(parent: &Held, child_uid: u32, dir: &Path, child: &OsStr) -> io::R
     }
 }
 
-fn not_a_dir(dir: &Path, seg: &OsStr, e: Errno) -> io::Error {
+fn open_failed(dir: &Path, seg: &OsStr, e: Errno) -> io::Error {
     if matches!(e, Errno::ACCESS | Errno::PERM) {
         return refusal(
             dir,
@@ -295,17 +303,24 @@ fn not_a_dir(dir: &Path, seg: &OsStr, e: Errno) -> io::Error {
             ),
         );
     }
-    refusal(
-        dir,
-        &format!(
-            "{} is a symlink or not a directory ({})",
-            seg.to_string_lossy(),
-            io::Error::from(e)
-        ),
-    )
+    if matches!(e, Errno::LOOP | Errno::NOTDIR) {
+        return refusal(
+            dir,
+            &format!(
+                "{} is a symlink or not a directory ({})",
+                seg.to_string_lossy(),
+                io::Error::from(e)
+            ),
+        );
+    }
+    os_err(dir, e)
 }
 
 pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDir>> {
+    open_dir_with(dir, create, false)
+}
+
+fn open_dir_with(dir: &Path, create: bool, retain: bool) -> io::Result<Option<VerifiedDir>> {
     let absolute;
     let dir = if dir.is_relative() {
         absolute = std::env::current_dir()?.join(dir);
@@ -317,7 +332,7 @@ pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDi
     let mut in_state = false;
     for comp in dir.components() {
         match comp {
-            Component::Normal(seg) if in_state || seg == TASKFAST_DIR => {
+            Component::Normal(seg) if in_state || is_taskfast(seg) => {
                 in_state = true;
                 items.push(Item {
                     comp: Piece::Name(seg.to_os_string()),
@@ -371,7 +386,7 @@ pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDi
         let parent = stack.last().expect("root is never popped");
         let shown = parent.shown.join(&seg);
 
-        if item.in_state || state_mode || (item.spliced && seg == TASKFAST_DIR) {
+        if item.in_state || state_mode || (item.spliced && is_taskfast(&seg)) {
             state_mode = true;
             custom = false;
             let fd = match openat(&parent.fd, &seg, dir_flags(), Mode::empty()) {
@@ -393,10 +408,9 @@ pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDi
                         Err(e) => return Err(os_err(dir, e)),
                     }
                     openat(&parent.fd, &seg, dir_flags(), Mode::empty())
-                        .map_err(|e| not_a_dir(dir, &seg, e))?
+                        .map_err(|e| open_failed(dir, &seg, e))?
                 }
-                Err(e @ (Errno::LOOP | Errno::NOTDIR)) => return Err(not_a_dir(dir, &seg, e)),
-                Err(e) => return Err(os_err(dir, e)),
+                Err(e) => return Err(open_failed(dir, &seg, e)),
             };
             if first_state {
                 let st = fstat(&fd).map_err(|e| os_err(&shown, e))?;
@@ -404,7 +418,7 @@ pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDi
                 first_state = false;
             }
             trusted_state_dir(&fd, &shown)?;
-            if seg == TASKFAST_DIR {
+            if is_taskfast(&seg) {
                 state_at.push(stack.len());
             }
             stack.push(Held {
@@ -449,7 +463,7 @@ pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDi
                     search_flags()
                 };
                 let fd = openat(&parent.fd, &seg, flags, Mode::empty())
-                    .map_err(|e| not_a_dir(dir, &seg, e))?;
+                    .map_err(|e| open_failed(dir, &seg, e))?;
                 st = fstat(&fd).map_err(|e| os_err(&shown, e))?;
                 check_edge(parent, st.st_uid, dir, &seg)?;
                 stack.push(Held {
@@ -502,21 +516,11 @@ pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDi
             verify_gitignore(&held.fd, &held.shown)?;
         }
     }
-    let mut chain = None;
-    if create {
-        let dup = |held: &Held| {
-            held.fd
-                .try_clone()
-                .map(|fd| (fd, held.shown.clone()))
-                .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", held.shown.display())))
-        };
-        let held = stack.iter().map(dup).collect::<io::Result<Vec<_>>>()?;
-        chain = Some(Chain {
-            held,
-            state: state_at.clone(),
-        });
-    }
     let top = stack.pop().expect("root is never popped");
+    let chain = retain.then(|| Chain {
+        held: stack.into_iter().map(|h| (h.fd, h.shown)).collect(),
+        state: state_at,
+    });
     Ok(Some(VerifiedDir(top.fd, top.shown, chain)))
 }
 
@@ -627,8 +631,10 @@ pub(super) fn check_leaf_in(dir_fd: &VerifiedDir, leaf: &str) -> io::Result<()> 
 
 pub(super) fn recheck_dir(dir_fd: &VerifiedDir) -> io::Result<()> {
     if let Some(chain) = &dir_fd.2 {
-        for pair in chain.held.windows(2) {
-            let ((parent, shown), (child, child_shown)) = (&pair[0], &pair[1]);
+        let mut all: Vec<(&OwnedFd, &PathBuf)> = chain.held.iter().map(|(f, p)| (f, p)).collect();
+        all.push((&dir_fd.0, &dir_fd.1));
+        for pair in all.windows(2) {
+            let ((parent, shown), (child, child_shown)) = (pair[0], pair[1]);
             let parent_st = fstat(parent).map_err(|e| os_err(shown, e))?;
             let child_st = fstat(child).map_err(|e| os_err(child_shown, e))?;
             let name = child_shown.file_name().unwrap_or_default();
@@ -637,7 +643,7 @@ pub(super) fn recheck_dir(dir_fd: &VerifiedDir) -> io::Result<()> {
             }
         }
         for &at in &chain.state {
-            let (fd, shown) = &chain.held[at];
+            let (fd, shown) = all[at];
             trusted_state_dir(fd, shown)?;
             fchmod(fd, Mode::RWXU).map_err(|e| os_err(shown, e))?;
             provision_gitignore(fd, shown)?;
@@ -1038,5 +1044,57 @@ mod tests {
         let msg = err.expect("refused").to_string();
         assert!(msg.contains("search permission"), "{msg}");
         assert!(!msg.contains("symlink"), "{msg}");
+    }
+
+    #[test]
+    fn taskfast_boundary_matches_any_ascii_case() {
+        for name in [".taskfast", ".TASKFAST", ".TaskFast"] {
+            assert!(is_taskfast(OsStr::new(name)), "{name}");
+        }
+        for name in [".taskfast2", "taskfast", ".taskfas"] {
+            assert!(!is_taskfast(OsStr::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn uppercase_taskfast_gets_the_state_protections() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = crate::state_store::private_tempdir();
+        let state = tmp.path().join(".TASKFAST");
+        let dir = open_dir_creating(&state).unwrap();
+        drop(dir);
+        assert_eq!(
+            std::fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::read_to_string(state.join(".gitignore")).unwrap(),
+            "*\n"
+        );
+    }
+
+    #[test]
+    fn open_errors_other_than_path_refusals_keep_their_os_error() {
+        let msg = open_failed(Path::new("/x"), OsStr::new("d"), Errno::MFILE).to_string();
+        assert!(!msg.contains("symlink"), "{msg}");
+        let msg = open_failed(Path::new("/x"), OsStr::new("d"), Errno::LOOP).to_string();
+        assert!(msg.contains("symlink"), "{msg}");
+    }
+
+    #[test]
+    fn unreadable_existing_taskfast_reports_the_permission_problem() {
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let tmp = crate::state_store::private_tempdir();
+        let state = tmp.path().join(".taskfast");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o300))
+            .unwrap();
+        let err = open_dir(&state, false).err();
+        std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        let msg = err.expect("refused").to_string();
+        assert!(msg.contains("search permission"), "{msg}");
     }
 }

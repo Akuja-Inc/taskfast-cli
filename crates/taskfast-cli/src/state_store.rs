@@ -16,6 +16,7 @@ use crate::config::DEFAULT_CONFIG_PATH;
 mod safe_fs;
 
 /// A destination file reserved before the action that produces its contents.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) struct StagedWrite {
     disk: Option<Reserved>,
 }
@@ -318,7 +319,7 @@ impl StateStore {
         #[cfg(unix)]
         return match self.root_dir() {
             Some(dir) => Ok(Some(PinnedDir {
-                dir: std::sync::Arc::new(safe_fs::open_dir_creating(dir)?),
+                dir: std::sync::Arc::new(safe_fs::open_dir_pinned(dir)?),
             })),
             None => Ok(None),
         };
@@ -327,7 +328,7 @@ impl StateStore {
     }
 
     /// Stage a write to the path of `asset`; ephemeral stores stage nothing.
-    #[cfg(any(test, not(unix)))]
+    #[cfg(all(unix, test))]
     pub(crate) fn stage_asset(&self, asset: StateAsset) -> io::Result<StagedWrite> {
         match self.path_for(asset) {
             Some(path) => Self::stage_path(&path),
@@ -336,12 +337,11 @@ impl StateStore {
     }
 
     /// Reserve `path` for a later atomic write, always on disk.
+    #[cfg(unix)]
     pub(crate) fn stage_path(path: &Path) -> io::Result<StagedWrite> {
-        #[cfg(unix)]
-        let disk = safe_fs::stage(path)?;
-        #[cfg(not(unix))]
-        let disk = path.to_path_buf();
-        Ok(StagedWrite { disk: Some(disk) })
+        Ok(StagedWrite {
+            disk: Some(safe_fs::stage(path)?),
+        })
     }
 
     fn write_asset(&self, asset: StateAsset, contents: &[u8]) -> io::Result<()> {

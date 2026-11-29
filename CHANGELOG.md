@@ -221,6 +221,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   that became group- or other-writable, before it writes. `events stream` keeps
   validating each write by path. A relative `--config` path finds the `.taskfast`
   boundary the same way an absolute one does.
+- The `.taskfast` directory name is matched without regard to ASCII case, so a
+  case-insensitive volume cannot reach it under another spelling and skip its
+  `0700` mode, `.gitignore` and no-symlink rules (a directory named `.TaskFast` on a
+  case-sensitive volume gets the same treatment).
 - New parent directories are requested with mode 0700 for a custom state path and
   0755 above `.taskfast`, then narrowed by the umask, so never looser than that. `..` in a state path now needs search
   permission on the directory it leaves.
