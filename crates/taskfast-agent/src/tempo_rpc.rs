@@ -59,10 +59,57 @@ impl From<reqwest::Error> for RpcError {
     }
 }
 
+const READ_METHODS: &[&str] = &[
+    "eth_accounts",
+    "eth_blobBaseFee",
+    "eth_blockNumber",
+    "eth_call",
+    "eth_chainId",
+    "eth_coinbase",
+    "eth_createAccessList",
+    "eth_estimateGas",
+    "eth_feeHistory",
+    "eth_gasPrice",
+    "eth_getBalance",
+    "eth_getBlockByHash",
+    "eth_getBlockByNumber",
+    "eth_getBlockReceipts",
+    "eth_getBlockTransactionCountByHash",
+    "eth_getBlockTransactionCountByNumber",
+    "eth_getCode",
+    "eth_getLogs",
+    "eth_getProof",
+    "eth_getStorageAt",
+    "eth_getTransactionByBlockHashAndIndex",
+    "eth_getTransactionByBlockNumberAndIndex",
+    "eth_getTransactionByHash",
+    "eth_getTransactionCount",
+    "eth_getTransactionReceipt",
+    "eth_getUncleByBlockHashAndIndex",
+    "eth_getUncleByBlockNumberAndIndex",
+    "eth_getUncleCountByBlockHash",
+    "eth_getUncleCountByBlockNumber",
+    "eth_hashrate",
+    "eth_maxPriorityFeePerGas",
+    "eth_mining",
+    "eth_protocolVersion",
+    "eth_syncing",
+    "net_listening",
+    "net_peerCount",
+    "net_version",
+    "web3_clientVersion",
+    "web3_sha3",
+];
+
+fn is_read_method(method: &str) -> bool {
+    READ_METHODS.contains(&method)
+}
+
 /// Thin JSON-RPC client over reqwest. One instance = one RPC endpoint.
 #[derive(Debug, Clone)]
 pub struct TempoRpcClient {
     http: reqwest::Client,
+    read_timeout: Option<std::time::Duration>,
     url: String,
     read_error_bodies: bool,
 }
@@ -98,6 +145,7 @@ impl TempoRpcClient {
     pub fn new(http: reqwest::Client, url: impl Into<String>) -> Self {
         Self {
             http,
+            read_timeout: None,
             url: url.into(),
             read_error_bodies: true,
         }
@@ -109,6 +157,17 @@ impl TempoRpcClient {
     #[must_use]
     pub fn without_error_bodies(mut self) -> Self {
         self.read_error_bodies = false;
+        self
+    }
+
+    /// Set the total timeout of each request for a known read method to
+    /// `timeout`, replacing the client's own total timeout for those requests
+    /// (it can lengthen as well as shorten it). Every other method keeps the
+    /// client's own total timeout unchanged; with a client that has none, a
+    /// node that accepts a write and answers late is not cut off.
+    #[must_use]
+    pub fn with_read_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.read_timeout = Some(timeout);
         self
     }
 
@@ -263,19 +322,25 @@ impl TempoRpcClient {
         timeout: std::time::Duration,
         interval: std::time::Duration,
     ) -> Result<bool, RpcError> {
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            if let Some(ok) = self.transaction_receipt_status(tx_hash).await? {
-                return Ok(ok);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let poll = async {
+            loop {
+                match self.transaction_receipt_status(tx_hash).await {
+                    Ok(Some(ok)) => return Ok(ok),
+                    Ok(None) => {}
+                    Err(RpcError::Transport(e)) if e.is_timeout() => {}
+                    Err(e) => return Err(e),
+                }
+                tokio::time::sleep(interval).await;
             }
-            if std::time::Instant::now() >= deadline {
-                return Err(RpcError::Decode(format!(
-                    "receipt for {tx_hash:#x} not mined within {:?}",
-                    timeout
-                )));
-            }
-            tokio::time::sleep(interval).await;
-        }
+        };
+        tokio::time::timeout_at(deadline, poll)
+            .await
+            .unwrap_or_else(|_| {
+                Err(RpcError::Decode(format!(
+                    "receipt for {tx_hash:#x} not observed before the {timeout:?} deadline; check the transaction before retrying"
+                )))
+            })
     }
 
     /// `eth_sendRawTransaction(0x<rlp>)` → tx hash.
@@ -321,7 +386,11 @@ impl TempoRpcClient {
         // call. Every other non-2xx (incl. 5xx) surfaces immediately.
         let mut attempt: u32 = 0;
         let parsed: RpcResponse = loop {
-            let resp = self.http.post(&self.url).json(&req).send().await?;
+            let mut request = self.http.post(&self.url).json(&req);
+            if let Some(timeout) = self.read_timeout.filter(|_| is_read_method(method)) {
+                request = request.timeout(timeout);
+            }
+            let resp = request.send().await?;
             let status = resp.status();
             if status.is_success() {
                 break resp.json().await?;
