@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 use std::io::{Read, Write};
 
+#[allow(dead_code)]
 pub(crate) fn stalled_502() -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -13,4 +14,19 @@ pub(crate) fn stalled_502() -> String {
         while matches!(tcp.read(&mut buf), Ok(n) if n > 0) {}
     });
     format!("http://127.0.0.1:{port}")
+}
+
+#[allow(dead_code)]
+#[cfg(unix)]
+pub(crate) fn private_tempdir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+#[allow(dead_code)]
+#[cfg(not(unix))]
+pub(crate) fn private_tempdir() -> tempfile::TempDir {
+    tempfile::tempdir().unwrap()
 }

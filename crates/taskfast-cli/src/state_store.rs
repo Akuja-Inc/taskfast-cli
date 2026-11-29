@@ -47,6 +47,19 @@ impl StagedWrite {
 }
 
 #[cfg(unix)]
+pub(crate) type SecretWrite = StagedWrite;
+
+#[cfg(not(unix))]
+pub(crate) struct SecretWrite(PathBuf);
+
+#[cfg(not(unix))]
+impl SecretWrite {
+    pub(crate) fn commit_or_keep(self, contents: &[u8]) -> io::Result<()> {
+        StateStore::atomic_write_file(&self.0, contents)
+    }
+}
+
+#[cfg(unix)]
 #[derive(Clone)]
 pub(crate) struct PinnedDir {
     dir: std::sync::Arc<safe_fs::VerifiedDir>,
@@ -342,6 +355,13 @@ impl StateStore {
         self.path_for(asset)
             .map(|path| Self::stage_path(&path))
             .transpose()
+    }
+
+    pub(crate) fn stage_secret(path: &Path) -> io::Result<SecretWrite> {
+        #[cfg(unix)]
+        return Self::stage_path(path);
+        #[cfg(not(unix))]
+        Ok(SecretWrite(path.to_path_buf()))
     }
 
     /// Reserve `path` for a later atomic write, always on disk.

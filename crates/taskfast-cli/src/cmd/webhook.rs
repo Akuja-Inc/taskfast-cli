@@ -130,7 +130,7 @@ pub async fn provision_webhook(
 ) -> Result<WebhookProvisionOutcome, CmdError> {
     let staged = secret_file
         .map(|path| {
-            crate::state_store::StateStore::stage_path(path)
+            crate::state_store::StateStore::stage_secret(path)
                 .map_err(|e| CmdError::Usage(format!("write secret {}: {e}", path.display())))
         })
         .transpose()?;

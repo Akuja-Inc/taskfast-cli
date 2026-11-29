@@ -446,7 +446,11 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
             Some(stage) => stage,
             None => Config::stage(&cfg_path)?,
         };
-        cfg.commit_staged(stage)?;
+        if matches!(agent_outcome, AgentOutcome::Minted(_)) {
+            cfg.commit_staged_or_keep(stage)?;
+        } else {
+            cfg.commit_staged(stage)?;
+        }
         true
     };
 

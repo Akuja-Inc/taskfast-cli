@@ -17,18 +17,8 @@ use taskfast_cli::cmd::{CmdError, Ctx};
 use taskfast_cli::config::Config;
 use taskfast_cli::{Envelope, Environment};
 
-#[cfg(unix)]
-fn private_tempdir() -> tempfile::TempDir {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
-
-#[cfg(not(unix))]
-fn private_tempdir() -> tempfile::TempDir {
-    tempfile::tempdir().unwrap()
-}
+mod common;
+use common::private_tempdir;
 
 const BYOW_ADDRESS: &str = "0xdEaDbEeF00000000000000000000000000000001";
 
@@ -1439,9 +1429,15 @@ mod hardening {
         )
         .await;
 
-        assert!(res.is_err());
+        let err = res.expect_err("the moved directory is reported");
+        assert!(err.to_string().contains(".taskfast.old"), "{err}");
         assert_eq!(fs::read_dir(&attacker).unwrap().count(), 0);
-        let saved = fs::read_to_string(tmp.path().join(".taskfast.old/config.json")).unwrap();
+        let kept = fs::read_dir(tmp.path().join(".taskfast.old"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.to_string_lossy().contains("config.json.tmp."))
+            .expect("key kept in the held directory");
+        let saved = fs::read_to_string(kept).unwrap();
         assert!(saved.contains(NEW_AGENT_KEY), "{saved}");
     }
 
@@ -1490,5 +1486,48 @@ mod hardening {
             .filter(|r| r.method.as_str() == "PUT")
             .count();
         assert_eq!(puts, 0);
+    }
+
+    struct PatMintBlocksConfig(PathBuf);
+
+    impl wiremock::Respond for PatMintBlocksConfig {
+        fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+            fs::create_dir(&self.0).unwrap();
+            ResponseTemplate::new(201).set_body_json(json!({
+                "id": MINTED_AGENT_ID,
+                "api_key": MINTED_KEY,
+                "name": "taskfast-agent",
+                "status": "active",
+                "capabilities": ["general"],
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn pat_minted_key_is_kept_when_publishing_the_config_fails() {
+        let tmp = private_tempdir();
+        let cfg_path = config_path_in(tmp.path());
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/agents"))
+            .respond_with(PatMintBlocksConfig(cfg_path.clone()))
+            .mount(&server)
+            .await;
+        mount_profile_active(&server).await;
+        mount_readiness(&server, "complete", true).await;
+        let mut args = base_args();
+        args.human_api_key = Some("tf_user_test".into());
+
+        let err = run(&ctx_for(&server, None, cfg_path.clone(), false), args)
+            .await
+            .expect_err("publish fails");
+
+        assert!(err.to_string().contains("config.json.tmp."), "{err}");
+        let kept = fs::read_dir(tmp.path().join(".taskfast"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.to_string_lossy().contains("config.json.tmp."))
+            .expect("temp kept");
+        assert!(fs::read_to_string(kept).unwrap().contains(MINTED_KEY));
     }
 }

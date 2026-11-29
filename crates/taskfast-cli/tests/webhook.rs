@@ -16,18 +16,8 @@ use taskfast_cli::cmd::webhook::{self, Command, RegisterArgs, SubscribeArgs};
 use taskfast_cli::cmd::Ctx;
 use taskfast_cli::{Envelope, Environment};
 
-#[cfg(unix)]
-fn private_tempdir() -> tempfile::TempDir {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
-
-#[cfg(not(unix))]
-fn private_tempdir() -> tempfile::TempDir {
-    tempfile::tempdir().unwrap()
-}
+mod common;
+use common::private_tempdir;
 
 fn ctx_for(server: &MockServer, dry_run: bool) -> Ctx {
     Ctx {
@@ -466,5 +456,72 @@ mod hardening {
 
         assert_eq!(fs::read_to_string(&secret).unwrap(), "old");
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    struct Runs(Box<dyn Fn() + Send + Sync>);
+
+    impl wiremock::Respond for Runs {
+        fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+            (self.0)();
+            put_response(json!("whsec_one_time"))
+        }
+    }
+
+    #[tokio::test]
+    async fn register_secret_refused_when_an_ancestor_becomes_group_writable_during_the_request() {
+        let tmp = private_tempdir();
+        let mid = tmp.path().join("mid");
+        mkdir(&mid.join("dir"), 0o700);
+        fs::set_permissions(&mid, fs::Permissions::from_mode(0o700)).unwrap();
+        let secret = mid.join("dir/hook.secret");
+        let server = MockServer::start().await;
+        let loosen = mid.clone();
+        Mock::given(method("PUT"))
+            .and(path("/agents/me/webhooks"))
+            .respond_with(Runs(Box::new(move || {
+                fs::set_permissions(&loosen, fs::Permissions::from_mode(0o770)).unwrap();
+            })))
+            .mount(&server)
+            .await;
+
+        let err = webhook::run(&ctx_for(&server, false), register(&secret))
+            .await
+            .expect_err("refused");
+
+        fs::set_permissions(&mid, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!secret.exists());
+        assert!(err.to_string().contains("hook.secret.tmp."), "{err}");
+    }
+
+    #[tokio::test]
+    async fn register_reports_a_recovery_path_when_the_directory_is_renamed_during_the_request() {
+        let tmp = private_tempdir();
+        let dir = tmp.path().join("dir");
+        mkdir(&dir, 0o700);
+        let secret = dir.join("hook.secret");
+        let server = MockServer::start().await;
+        let (from, to) = (dir.clone(), tmp.path().join("dir2"));
+        Mock::given(method("PUT"))
+            .and(path("/agents/me/webhooks"))
+            .respond_with(Runs(Box::new(move || {
+                fs::rename(&from, &to).unwrap();
+            })))
+            .mount(&server)
+            .await;
+
+        let err = webhook::run(&ctx_for(&server, false), register(&secret))
+            .await
+            .expect_err("recovery error");
+
+        let msg = err.to_string();
+        assert!(msg.contains("dir2"), "{msg}");
+        assert!(msg.contains("hook.secret.tmp."), "{msg}");
+        let kept = fs::read_dir(tmp.path().join("dir2"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.to_string_lossy().contains("hook.secret.tmp."))
+            .expect("temp kept in the moved directory");
+        assert_eq!(fs::read_to_string(kept).unwrap(), "whsec_one_time");
+        assert!(!tmp.path().join("dir/hook.secret").exists());
     }
 }

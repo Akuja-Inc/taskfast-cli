@@ -642,6 +642,17 @@ fn walk_dir(
     Ok(Some(VerifiedDir(top.fd, top.shown, chain)))
 }
 
+#[cfg(target_os = "linux")]
+fn moved_to(dir: &OwnedFd) -> Option<PathBuf> {
+    use std::os::fd::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn moved_to(_dir: &OwnedFd) -> Option<PathBuf> {
+    None
+}
+
 fn no_atomic_publish() -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
@@ -797,7 +808,7 @@ fn leaf_of(path: &Path) -> io::Result<&OsStr> {
 
 pub(super) fn stage(path: &Path) -> io::Result<Staged> {
     let leaf = leaf_of(path)?;
-    let dir = open_dir_creating(path.parent().unwrap_or(Path::new("")))?;
+    let dir = open_dir_pinned(path.parent().unwrap_or(Path::new("")))?;
     stage_in(Arc::new(dir), leaf)
 }
 
@@ -842,14 +853,17 @@ impl Staged {
 
     fn finish(mut self, contents: &[u8], keep: bool) -> io::Result<()> {
         self.write_contents(contents)?;
-        match self.publish() {
+        match self.publish(keep) {
             Ok(()) => {
                 self.done = true;
                 Ok(())
             }
             Err(e) if keep => {
                 self.done = true;
-                let kept = self.shown.with_file_name(&self.tmp);
+                let kept = moved_to(&self.dir.0).map_or_else(
+                    || self.shown.with_file_name(&self.tmp),
+                    |dir| dir.join(&self.tmp),
+                );
                 Err(io::Error::new(
                     e.kind(),
                     format!(
@@ -892,7 +906,31 @@ impl Staged {
         Ok(())
     }
 
-    fn publish(&self) -> io::Result<()> {
+    fn names_held_dir(&self) -> io::Result<()> {
+        let parent = self.shown.parent().unwrap_or(Path::new(""));
+        let held = fstat(&self.dir.0).map_err(|e| os_err(&self.shown, e))?;
+        let named = open_dir(parent, false)?
+            .map(|d| fstat(&d.0))
+            .transpose()
+            .map_err(|e| os_err(&self.shown, e))?;
+        if named.is_some_and(|n| same_entry(&n, &held)) {
+            return Ok(());
+        }
+        let now = moved_to(&self.dir.0).map_or_else(
+            || "an unknown path".to_string(),
+            |p| p.display().to_string(),
+        );
+        refuse(
+            &self.shown,
+            &format!("the directory was moved while the request was in flight; it is now at {now}"),
+        )
+    }
+
+    fn publish(&self, require_named: bool) -> io::Result<()> {
+        recheck_dir(&self.dir)?;
+        if require_named {
+            self.names_held_dir()?;
+        }
         match statat(&self.dir.0, &self.dest, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(st) => trusted_leaf(&st, &self.shown)?,
             Err(Errno::NOENT) => {}

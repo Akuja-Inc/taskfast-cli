@@ -100,6 +100,18 @@ fn read_config_text(path: &Path) -> std::io::Result<String> {
         Mode::empty(),
     )
     .map_err(std::io::Error::from)?;
+    if rustix::fs::fstat(&fd)
+        .map_err(std::io::Error::from)?
+        .st_mode
+        & 0o170_000
+        == 0o010_000
+        && !path.starts_with("/dev")
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "config path is a FIFO; point --config at a regular file",
+        ));
+    }
     let flags = fcntl_getfl(&fd).map_err(std::io::Error::from)?;
     fcntl_setfl(&fd, flags - OFlags::NONBLOCK).map_err(std::io::Error::from)?;
     let mut text = String::new();
@@ -243,8 +255,13 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Atomic write: JSON-serialize, chmod `0600` on unix from creation, rename into place.
-    /// Creates the parent directory if it doesn't exist and tightens to `0700`.
+    /// Atomic write: JSON-serialize into a private temp file, then rename it into place.
+    ///
+    /// On Unix the path is walked from `/` and refused when any directory on it can be
+    /// replaced by another user, when a `.taskfast` component is a symlink, or when an
+    /// existing file at `path` is a symlink, not regular, hard-linked, not yours or
+    /// writable by group or others; every `.taskfast` level is hardened (`0700`,
+    /// `.gitignore`). A path of exactly `/dev/null` is ephemeral and nothing is written.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
         self.commit_staged(Self::stage(path)?)
     }
@@ -283,6 +300,9 @@ impl Config {
 
     fn commit_with(&self, stage: ConfigStage, keep: bool) -> Result<(), ConfigError> {
         let ConfigStage { path, staged } = stage;
+        if crate::state_store::StateStore::from_config_path(&path).is_ephemeral() {
+            return Ok(());
+        }
         let mut to_write = self.clone();
         if to_write.schema_version == 0 {
             to_write.schema_version = CURRENT_SCHEMA_VERSION;
@@ -486,6 +506,29 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(Config::load(&fifo).is_err());
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_does_not_block_on_a_fifo_with_an_open_writer() {
+        let tmp = crate::state_store::private_tempdir();
+        let fifo = tmp.path().join("config.json");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let _writer = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo)
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Config::load(&path).is_err());
         });
         assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
     }

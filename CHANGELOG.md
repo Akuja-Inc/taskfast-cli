@@ -91,7 +91,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   Keep the file private (`chmod 600`) or point `--config` / `--secret-file` into a
   directory only you can write.
 - **BREAKING:** `--config` is ephemeral only for exactly `/dev/null`. `--config
-  /dev/stdin` or `/dev/fd/N` now use `/dev` as the state directory, which `events
+  /dev/stdin` or `/dev/fd/N` now use `/dev` or `/dev/fd` (the config's parent) as the state directory, which `events
   poll` refuses (pass `--cursor -`), and traces print the warning (use `--no-trace`).
 - To update a webhook URL without rewriting a read-only secret file, omit
   `--secret-file`.

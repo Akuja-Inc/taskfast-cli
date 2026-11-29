@@ -6,18 +6,8 @@ use taskfast_cli::cmd::config::{run, Command, SetArgs, ShowArgs};
 use taskfast_cli::cmd::Ctx;
 use taskfast_cli::{Envelope, Environment};
 
-#[cfg(unix)]
-fn private_tempdir() -> tempfile::TempDir {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
-
-#[cfg(not(unix))]
-fn private_tempdir() -> tempfile::TempDir {
-    tempfile::tempdir().unwrap()
-}
+mod common;
+use common::private_tempdir;
 
 fn ctx_for(path: std::path::PathBuf) -> Ctx {
     Ctx {
