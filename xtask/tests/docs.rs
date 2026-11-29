@@ -55,6 +55,16 @@ fn the_report_only_recovery_uses_the_spec_stake_sources_and_a_verbatim_hash() {
             "the stake source must be a placeholder, not a hardcoded {value}"
         );
     }
-    assert!(section.contains("\"$STAKE_SOURCE\"") || section.contains("$STAKE_SOURCE"));
-    assert!(section.contains("$TX_HASH"));
+    assert!(section.contains("$STAKE_SOURCE"));
+    assert!(
+        section.contains(r#"\"tx_hash\":\"$TX_HASH\""#),
+        "tx_hash must be exactly $TX_HASH"
+    );
+    assert!(!section.contains("0x$TX_HASH"));
+    assert!(
+        !section.contains("$HOST"),
+        "$HOST is the machine name in zsh"
+    );
+    assert!(section.contains("TASKFAST_API=") && section.contains("TASK_ID="));
+    assert!(section.contains("$TASKFAST_API/tasks/$TASK_ID/stake/report"));
 }

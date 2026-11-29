@@ -67,8 +67,8 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   A `bond post` whose post receipt is not observed names the transaction and says
   to wait if it is pending and report that same hash if it succeeded (README:
   "Report-only bond recovery"), and not to post again unless it is confirmed
-  reverted. With `--quiet` the hash and this guidance go to stderr and stdout stays
-  empty. The README's raw bond flow now sends `stake_source` as `operator_self`
+  reverted. With `--quiet` the validated hash and fixed recovery steps go to stderr, never
+  the RPC error text, and stdout stays empty. The README's raw bond flow now sends `stake_source` as `operator_self`
   with a JSON content type, and its report-only recovery takes the hash verbatim
   and the original stake source as placeholders.
 - **BREAKING (Rust):** removed `taskfast_cli::cmd::Ctx::rpc_http_client`. Use

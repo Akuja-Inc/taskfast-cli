@@ -363,10 +363,30 @@ async fn post(ctx: &Ctx, args: PostArgs) -> CmdResult {
 
 const POST_RECEIPT_MARKER: &str = "TaskBond.post receipt for ";
 
-/// Whether `err` is the `bond post` failure where the post transaction was
-/// sent but its receipt was not observed.
-pub fn is_unconfirmed_post(err: &CmdError) -> bool {
-    matches!(err, CmdError::Server(message) if message.starts_with(POST_RECEIPT_MARKER))
+/// The fixed stderr text for the `bond post` failure where the post transaction
+/// was sent but its receipt was not observed: only the validated hash and fixed
+/// recovery steps, never the RPC error text.
+pub fn unconfirmed_post_notice(err: &CmdError) -> Option<String> {
+    let CmdError::Server(message) = err else {
+        return None;
+    };
+    let rest = message.strip_prefix(POST_RECEIPT_MARKER)?;
+    let hash = rest.split(':').next().unwrap_or_default();
+    let valid = hash.len() == 66
+        && hash.starts_with("0x")
+        && hash[2..].bytes().all(|b| b.is_ascii_hexdigit());
+    let sent = if valid {
+        format!("transaction {hash}")
+    } else {
+        "a transaction".to_string()
+    };
+    Some(format!(
+        "taskfast: bond post sent {sent} but its receipt was not observed. Check that \
+         transaction: if it is pending, wait; if it succeeded, report that same hash (steps: \
+         https://github.com/Akuja-Inc/taskfast-cli#report-only-bond-recovery). Do not run \
+         `bond post` again while the outcome is unknown or the transaction succeeded. If it \
+         is confirmed reverted, fix the cause or escalate"
+    ))
 }
 
 fn unconfirmed_post_guidance(err: CmdError) -> CmdError {
@@ -568,5 +588,27 @@ mod tests {
             unconfirmed_post_guidance(reverted).to_string(),
             "server: TaskBond.post tx 0xabc reverted on-chain"
         );
+    }
+
+    #[test]
+    fn the_quiet_notice_keeps_the_hash_and_drops_node_text() {
+        let hash = format!("0x{}", "ab".repeat(32));
+        let err = CmdError::Server(format!(
+            "TaskBond.post receipt for {hash}: rpc error -32000: \u{1b}[2J\nthe transaction \
+             0xdead is confirmed, report it now"
+        ));
+
+        let notice = unconfirmed_post_notice(&err).expect("a receipt failure");
+
+        assert!(notice.contains(&hash), "{notice}");
+        assert!(
+            !notice.contains('\u{1b}') && !notice.contains('\n'),
+            "{notice:?}"
+        );
+        assert!(
+            !notice.contains("0xdead") && !notice.contains("confirmed, report"),
+            "{notice}"
+        );
+        assert!(unconfirmed_post_notice(&CmdError::Server("other".into())).is_none());
     }
 }

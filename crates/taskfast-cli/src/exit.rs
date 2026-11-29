@@ -17,7 +17,7 @@
 //! | 5    | wallet / chain / signing                    |
 //! | 6    | server (5xx after retries) / network        |
 //! | 7    | validation (422, 4xx other)                 |
-//! | 8    | work handed in, on-chain review clock unconfirmed |
+//! | 8    | work handed in, on-chain review clock unconfirmed; check a named transaction before retrying |
 //! | 9    | task approved, payout approval not recorded |
 //! | 70   | unimplemented (transitional, scaffold-only) |
 
@@ -31,9 +31,10 @@ pub enum ExitCode {
     Server = 6,
     Validation = 7,
     /// `task submit`/`remedy` succeeded on the server; the on-chain review clock is
-    /// unconfirmed (`submitWork` failed, or its receipt was not observed). Check the
-    /// original transaction before any retry: wait if it is pending, stop if it
-    /// succeeded, and run `escrow submit-work` only once it did not take effect.
+    /// unconfirmed (`submitWork` failed, or its receipt was not observed). If the
+    /// error names a transaction hash, check that transaction: wait if it is
+    /// pending, stop if it succeeded. After a known pre-broadcast failure, or once
+    /// it did not take effect, fix the cause and retry only `escrow submit-work`.
     HandedInClockNotStarted = 8,
     /// `task approve` succeeded on the server; the payout approval failed. Retry `escrow payout-approval`.
     ApprovedPayoutNotSigned = 9,
@@ -71,8 +72,10 @@ mod check_then_retry_tests {
     fn exit_8_docs_say_unconfirmed_and_check_before_retrying() {
         let docs = rustdoc();
         assert!(docs.contains("on-chain review clock unconfirmed"));
-        assert!(docs.contains("Check the original transaction before any retry"));
+        assert!(docs.contains("If the error names a transaction hash, check that transaction"));
         assert!(docs.contains("wait if it is pending, stop if it succeeded"));
+        assert!(docs.contains("After a known pre-broadcast failure"));
+        assert!(docs.contains("retry only `escrow submit-work`"));
     }
 
     #[test]
