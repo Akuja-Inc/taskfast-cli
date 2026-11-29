@@ -93,7 +93,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   directory only you can write.
 - **BREAKING:** `--config` paths that are direct children of `/dev` other than `/dev/null`,
   `/dev/stdin` and `/dev/fd/N` (for example `/dev/tty`) now use `/dev` as their state
-  directory instead of keeping state in memory; `/dev/stdin` and `/dev/fd/N` keep event state
+  directory instead of keeping state in memory; `/dev/stdin`, `/dev/fd/N` and `/proc/self/fd/N` keep event state
   and traces in memory only, like `/dev/null`. Nested paths such as `/dev/shm/config.json`
   are unchanged. A config save to these ephemeral paths writes nothing, and `config set`,
   `config migrate` and `init` report `written: false`.
@@ -252,7 +252,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 ### Fixed
 
 - A FIFO at an ordinary config path no longer hangs every command: it is refused with an
-  I/O error before it is read. `/dev/stdin` and `/dev/fd/N` are read as streams as before.
+  I/O error before it is read. `/dev/stdin`, `/dev/fd/N` and `/proc/self/fd/N` are read as streams as before, and a terminal such as `/dev/tty` still waits for input.
 - On Unix, `events poll` reserves the cursor file before it sends the request, so an
   unwritable state directory is refused with no request sent, and the cursor is
   saved, with the seen IDs, into the directory that was verified, which is also where the saved cursor and seen IDs are read from. The retained directory chain (every ancestor on its path and the state directory) is checked again through the held handles after the request, so a directory made group-writable meanwhile is not written. A state symlink switched meanwhile cannot split the files. A poll that is killed leaves an

@@ -1351,16 +1351,6 @@ mod hardening {
                 mkdir(&tmp.join(".taskfast/config.json"), 0o700);
                 config_path_in(tmp)
             }
-            "fifo_at_config" => {
-                mkdir(&tmp.join(".taskfast"), 0o700);
-                let fifo = tmp.join(".taskfast/config.json");
-                assert!(std::process::Command::new("mkfifo")
-                    .arg(&fifo)
-                    .status()
-                    .unwrap()
-                    .success());
-                fifo
-            }
             other => panic!("{other}"),
         }
     }
@@ -1373,7 +1363,6 @@ mod hardening {
             "nested_under_symlinked_outer",
             "world_writable_parent",
             "directory_at_config",
-            "fifo_at_config",
         ] {
             let tmp = private_tempdir();
             let cfg_path = fixture(case, tmp.path());

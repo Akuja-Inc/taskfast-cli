@@ -92,7 +92,7 @@ pub(crate) struct ConfigStage {
 
 #[cfg(unix)]
 fn read_config_text(path: &Path) -> std::io::Result<String> {
-    use rustix::fs::{fstat, open, FileType, Mode, OFlags};
+    use rustix::fs::{fcntl_getfl, fcntl_setfl, fstat, open, FileType, Mode, OFlags};
     use std::io::Read;
     if crate::state_store::is_stream_alias(path) {
         return std::fs::read_to_string(path);
@@ -110,6 +110,8 @@ fn read_config_text(path: &Path) -> std::io::Result<String> {
             "config path is a FIFO; point --config at a regular file",
         ));
     }
+    let flags = fcntl_getfl(&fd).map_err(std::io::Error::from)?;
+    fcntl_setfl(&fd, flags - OFlags::NONBLOCK).map_err(std::io::Error::from)?;
     let mut text = String::new();
     std::fs::File::from(fd).read_to_string(&mut text)?;
     Ok(text)
@@ -565,6 +567,34 @@ mod tests {
         assert!(lost.contains("config.json"), "{lost}");
         let plain = blocked(false);
         assert!(!plain.contains("was lost"), "{plain}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn load_waits_for_a_terminal_that_supplies_input_after_the_open() {
+        use rustix::fs::{open, Mode, OFlags};
+        use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
+        use std::io::Write;
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        grantpt(&master).unwrap();
+        unlockpt(&master).unwrap();
+        let slave = PathBuf::from(std::ffi::OsString::from(
+            String::from_utf8(ptsname(&master, Vec::new()).unwrap().into_bytes()).unwrap(),
+        ));
+        let keep = open(&slave, OFlags::RDWR | OFlags::NOCTTY, Mode::empty()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = slave.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Config::load(&reader));
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let mut master = std::fs::File::from(master);
+        master
+            .write_all(b"{\"agent_id\": \"from-tty\"}\n\x04")
+            .unwrap();
+        let loaded = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        drop(keep);
+        assert_eq!(loaded.unwrap().agent_id.as_deref(), Some("from-tty"));
     }
 
     #[test]

@@ -52,12 +52,14 @@ impl SecretWrite {
 }
 
 pub(crate) fn is_stream_alias(path: &Path) -> bool {
-    path == Path::new("/dev/stdin")
-        || (path.parent() == Some(Path::new("/dev/fd"))
+    let numbered = |dir: &str| {
+        path.parent() == Some(Path::new(dir))
             && path
                 .file_name()
                 .and_then(std::ffi::OsStr::to_str)
-                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    path == Path::new("/dev/stdin") || numbered("/dev/fd") || numbered("/proc/self/fd")
 }
 
 #[cfg(unix)]
@@ -728,13 +730,19 @@ mod tests {
 
     #[test]
     fn from_config_path_is_ephemeral_only_for_dev_null_and_stream_aliases() {
-        for path in ["/dev/null", "/dev/stdin", "/dev/fd/3"] {
+        for path in ["/dev/null", "/dev/stdin", "/dev/fd/3", "/proc/self/fd/3"] {
             assert!(
                 StateStore::from_config_path(Path::new(path)).is_ephemeral(),
                 "{path}"
             );
         }
-        for no in ["/dev/fd/x", "/dev/fd/", "/dev/stdout"] {
+        for no in [
+            "/dev/fd/x",
+            "/dev/fd/",
+            "/dev/stdout",
+            "/proc/self/fd/x",
+            "/proc/self/fd/3/y",
+        ] {
             assert!(!is_stream_alias(Path::new(no)), "{no}");
         }
         for path in ["/dev/shm/config.json", "/dev/stdout"] {
