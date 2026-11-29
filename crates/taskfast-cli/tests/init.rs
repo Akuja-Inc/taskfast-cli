@@ -1691,6 +1691,11 @@ async fn stale_key_hint_points_a_replacement_at_a_fresh_config_and_keeps_the_end
         "{msg}"
     );
     assert!(msg.contains("--keystore-path or omit it"), "{msg}");
+    assert!(
+        msg.contains("Verify the destination before you give a personal key"),
+        "{msg}"
+    );
+    assert!(msg.contains("only if that is the"), "{msg}");
     assert!(!msg.contains(&server.uri()), "{msg}");
 }
 
@@ -1752,6 +1757,15 @@ async fn a_rejected_override_is_blamed_before_the_stored_key() {
         "{msg}"
     );
     assert!(msg.contains("--keystore-path or omit it"), "{msg}");
+    assert!(
+        msg.contains("Verify the destination before you give a personal key"),
+        "{msg}"
+    );
+    assert!(msg.contains("only if that is the"), "{msg}");
+    assert!(
+        msg.contains("unset TASKFAST_API_KEY and omit --api-key"),
+        "{msg}"
+    );
     assert!(!msg.contains(&server.uri()), "{msg}");
 }
 

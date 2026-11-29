@@ -1015,9 +1015,11 @@ fn stale_key_hint(msg: &str, cfg_path: &Path, cfg: &Config, ctx: &Ctx, args: &Ar
              --config <new dir>/config.json (a fresh directory, for example .taskfast/replacement/config.json, \
              not just a fresh file: configs in one directory share events.cursor), and use that file for every \
              later command of the replacement agent: point TASKFAST_CONFIG at it or pass --config on every \
-             command. Re-run with --env {env_flag} and keep any --api-base / TASKFAST_API and \
-             --allow-custom-endpoints / TASKFAST_ALLOW_CUSTOM_ENDPOINTS exactly as before, and also on every \
-             later command, because the config does not store them. Give the new run its own \
+             command. When later commands should use the saved replacement key, unset TASKFAST_API_KEY and omit \
+             --api-key: they take priority over the config. Re-run with --env {env_flag}. Verify the \
+             destination before you give a personal key to it: keep --api-base / TASKFAST_API and \
+             --allow-custom-endpoints / TASKFAST_ALLOW_CUSTOM_ENDPOINTS only if that is the deployment you \
+             intended, and then also on every later command, because the config does not store them. Give the new run its own \
              --keystore-path or omit it, so the original wallet file is not overwritten. Pass a wallet \
              option (--wallet-address <0x...>, --generate-wallet --wallet-password-file <path> or --skip-wallet) if the replacement \
              agent needs one.{pat_note}",
@@ -1040,13 +1042,14 @@ fn stale_key_hint(msg: &str, cfg_path: &Path, cfg: &Config, ctx: &Ctx, args: &Ar
          reuse this config for a replacement agent: it pairs the rejected key with its wallet address and \
          keystore. Mint the replacement into a fresh config instead: re-run `taskfast --env {env_flag} \
          --config <new dir>/config.json [--api-base <url>] [--allow-custom-endpoints] init` with the PAT in \
-         TASKFAST_HUMAN_API_KEY (or typed at the prompt), keeping the original environment, endpoint and \
-         endpoint opt-in (--env, --api-base and --allow-custom-endpoints, or TASKFAST_ENV, TASKFAST_API and \
-         TASKFAST_ALLOW_CUSTOM_ENDPOINTS) so the PAT goes to the deployment you meant. Use a fresh directory for the new \
+         TASKFAST_HUMAN_API_KEY (or typed at the prompt), keeping the original environment (--env or \
+         TASKFAST_ENV). Verify the destination before you give a personal key to it: keep --api-base and \
+         --allow-custom-endpoints (or TASKFAST_API and TASKFAST_ALLOW_CUSTOM_ENDPOINTS) only if that is the \
+         deployment you intended. Use a fresh directory for the new \
          config, for example .taskfast/replacement/config.json, not just a fresh file: configs in one \
          directory share events.cursor. Then point TASKFAST_CONFIG at the new file, or pass --config on \
-         every command for the replacement agent, so later commands do not keep using the old file. Keep \
-         --api-base / TASKFAST_API and --allow-custom-endpoints / TASKFAST_ALLOW_CUSTOM_ENDPOINTS on every \
+         every command for the replacement agent, so later commands do not keep using the old file. If you keep \
+         --api-base / TASKFAST_API and --allow-custom-endpoints / TASKFAST_ALLOW_CUSTOM_ENDPOINTS, keep them on every \
          later command too, because the config does not store them. Leave the original \
          config alone, and give the new run its own --keystore-path or omit it. Add a wallet option \
          (--wallet-address <0x...>, --generate-wallet --wallet-password-file <path> or --skip-wallet) unless init can prompt for one.{pat_note}"
