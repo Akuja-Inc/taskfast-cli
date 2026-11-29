@@ -267,6 +267,14 @@ impl Config {
     }
 
     pub(crate) fn stage(path: &Path) -> Result<ConfigStage, ConfigError> {
+        Self::stage_with(path, false)
+    }
+
+    pub(crate) fn stage_credential(path: &Path) -> Result<ConfigStage, ConfigError> {
+        Self::stage_with(path, true)
+    }
+
+    fn stage_with(path: &Path, credential: bool) -> Result<ConfigStage, ConfigError> {
         let io = |source| ConfigError::Io {
             path: path.to_path_buf(),
             source,
@@ -278,10 +286,14 @@ impl Config {
             });
         }
         #[cfg(unix)]
-        let staged = Some(crate::state_store::StateStore::stage_path(path).map_err(io)?);
+        let staged = Some(if credential {
+            crate::state_store::StateStore::stage_credential(path).map_err(io)?
+        } else {
+            crate::state_store::StateStore::stage_path(path).map_err(io)?
+        });
         #[cfg(not(unix))]
         let staged = {
-            let _ = io;
+            let _ = (io, credential);
             None
         };
         Ok(ConfigStage {

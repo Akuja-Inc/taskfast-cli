@@ -22,9 +22,9 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   `POST /new` and the one-time webhook secret are written into the reserved file, in
   the directory that was verified, whose directory chain is checked again before the
   move. If the final move fails after the server returned a one-time secret or a new
-  key, the 0600 temp file is kept next to the destination, named in the error, and
-  named with the destination's extension last (`webhook.tmp-<id>.key`) so a `*.key`
-  ignore rule still covers it; do not commit it. `config set` and every other config save go
+  key, the 0600 temp file is kept in a private `.taskfast-recovery/` directory next to
+  the destination (with its own `*` `.gitignore`, so `git add -A` skips it), and its path
+  is named in the error; do not commit it. `config set` and every other config save go
   through the same checks, and `.taskfast` is hardened at every level of the path.
 - Local state (the events cursor and seen IDs, and the default traces) is checked
   along its whole path from `/`, not only from `.taskfast`. A directory on the path
@@ -96,8 +96,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   `/dev/stdin` and `/dev/fd/N` (for example `/dev/tty`) now use `/dev` as their state
   directory instead of keeping state in memory; `/dev/stdin` and `/dev/fd/N` keep event state
   and traces in memory only, like `/dev/null`. Nested paths such as `/dev/shm/config.json`
-  are unchanged. A config save to these ephemeral paths writes nothing, and `config set`
-  and `init` report `written: false`.
+  are unchanged. A config save to these ephemeral paths writes nothing, and `config set`,
+  `config migrate` and `init` report `written: false`.
+- `init` prints a warning with the kept recovery path as soon as webhook registration fails to
+  save the secret, before the final readiness request.
 - To update a webhook URL without rewriting a read-only secret file, omit
   `--secret-file`.
 - Releases run through `cargo xtask release`. `bump.yml` runs it in a token-free `release` job and a

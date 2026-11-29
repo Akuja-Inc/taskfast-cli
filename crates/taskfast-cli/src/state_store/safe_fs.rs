@@ -35,6 +35,8 @@ struct Chain {
 
 pub(super) struct Staged {
     dir: Arc<VerifiedDir>,
+    tmp_dir: Option<OwnedFd>,
+    tmp_shown: Option<PathBuf>,
     shown: PathBuf,
     dest: OsString,
     tmp: OsString,
@@ -798,6 +800,12 @@ fn leaf_of(path: &Path) -> io::Result<&OsStr> {
 pub(super) fn stage(path: &Path) -> io::Result<Staged> {
     let leaf = leaf_of(path)?;
     let dir = open_dir_pinned(path.parent().unwrap_or(Path::new("")))?;
+    stage_named_in(Arc::new(dir), leaf, false)
+}
+
+pub(super) fn stage_kept(path: &Path) -> io::Result<Staged> {
+    let leaf = leaf_of(path)?;
+    let dir = open_dir_pinned(path.parent().unwrap_or(Path::new("")))?;
     stage_named_in(Arc::new(dir), leaf, true)
 }
 
@@ -805,18 +813,20 @@ pub(super) fn stage_in(dir: Arc<VerifiedDir>, leaf: &OsStr) -> io::Result<Staged
     stage_named_in(dir, leaf, false)
 }
 
-fn kept_name(leaf: &OsStr) -> OsString {
-    let id = uuid::Uuid::new_v4().simple();
-    let path = Path::new(leaf);
-    let mut name = path
-        .file_stem()
-        .map_or_else(|| leaf.to_os_string(), OsStr::to_os_string);
-    name.push(format!(".tmp-{id}"));
-    if let Some(ext) = path.extension() {
-        name.push(".");
-        name.push(ext);
+const RECOVERY_DIR: &str = ".taskfast-recovery";
+
+fn open_recovery_dir(dir: &VerifiedDir) -> io::Result<(OwnedFd, PathBuf)> {
+    let shown = dir.1.join(RECOVERY_DIR);
+    match mkdirat(&dir.0, RECOVERY_DIR, Mode::RWXU) {
+        Ok(()) | Err(Errno::EXIST) => {}
+        Err(e) => return Err(os_err(&shown, e)),
     }
-    name
+    let fd = openat(&dir.0, RECOVERY_DIR, dir_flags(), Mode::empty())
+        .map_err(|e| open_failed(&shown, OsStr::new(RECOVERY_DIR), e))?;
+    trusted_state_dir(&fd, &shown)?;
+    fchmod(&fd, Mode::RWXU).map_err(|e| os_err(&shown, e))?;
+    provision_gitignore(&fd, &shown)?;
+    Ok((fd, shown))
 }
 
 fn stage_named_in(dir: Arc<VerifiedDir>, leaf: &OsStr, keep_ext: bool) -> io::Result<Staged> {
@@ -828,13 +838,16 @@ fn stage_named_in(dir: Arc<VerifiedDir>, leaf: &OsStr, keep_ext: bool) -> io::Re
         Err(e) => return Err(os_err(path, e)),
     }
     let mut tmp = leaf.to_os_string();
-    if keep_ext {
-        tmp = kept_name(leaf);
+    tmp.push(format!(".tmp.{}", uuid::Uuid::new_v4().simple()));
+    let recovery = if keep_ext {
+        Some(open_recovery_dir(&dir)?)
     } else {
-        tmp.push(format!(".tmp.{}", uuid::Uuid::new_v4().simple()));
-    }
+        None
+    };
+    let (tmp_dir, tmp_shown) = recovery.unzip();
+    let tmp_fd = tmp_dir.as_ref().unwrap_or(&dir.0);
     let fd = openat(
-        &dir.0,
+        tmp_fd,
         &tmp,
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         file_mode(),
@@ -844,6 +857,8 @@ fn stage_named_in(dir: Arc<VerifiedDir>, leaf: &OsStr, keep_ext: bool) -> io::Re
     let staged = fstat(&fd).map_err(|e| os_err(path, e))?;
     Ok(Staged {
         dir,
+        tmp_dir,
+        tmp_shown,
         shown: path.to_path_buf(),
         dest: leaf.to_os_string(),
         tmp,
@@ -854,6 +869,10 @@ fn stage_named_in(dir: Arc<VerifiedDir>, leaf: &OsStr, keep_ext: bool) -> io::Re
 }
 
 impl Staged {
+    fn tmp_fd(&self) -> &OwnedFd {
+        self.tmp_dir.as_ref().unwrap_or(&self.dir.0)
+    }
+
     pub(super) fn commit(self, contents: &[u8]) -> io::Result<()> {
         self.finish(contents, false)
     }
@@ -871,7 +890,10 @@ impl Staged {
             }
             Err(e) if keep => {
                 self.done = true;
-                let kept = self.shown.with_file_name(&self.tmp);
+                let kept = self.tmp_shown.as_ref().map_or_else(
+                    || self.shown.with_file_name(&self.tmp),
+                    |d| d.join(&self.tmp),
+                );
                 Err(io::Error::new(
                     e.kind(),
                     format!(
@@ -887,7 +909,7 @@ impl Staged {
     fn write_contents(&mut self, contents: &[u8]) -> io::Result<()> {
         if let Some(mut f) = self.file.take() {
             let staged = fstat(&f).map_err(io::Error::from)?;
-            let named_now = statat(&self.dir.0, &self.tmp, AtFlags::SYMLINK_NOFOLLOW)
+            let named_now = statat(self.tmp_fd(), &self.tmp, AtFlags::SYMLINK_NOFOLLOW)
                 .map_err(io::Error::from)?;
             if !same_entry(&staged, &named_now) {
                 return refuse(&self.shown, "staged file was replaced before commit");
@@ -902,7 +924,7 @@ impl Staged {
             f.write_all(contents)?;
             f.sync_all()?;
             let mine = fstat(&f).map_err(io::Error::from)?;
-            let named = statat(&self.dir.0, &self.tmp, AtFlags::SYMLINK_NOFOLLOW)
+            let named = statat(self.tmp_fd(), &self.tmp, AtFlags::SYMLINK_NOFOLLOW)
                 .map_err(io::Error::from)?;
             if !same_entry(&mine, &named) {
                 return Err(io::Error::new(
@@ -921,7 +943,7 @@ impl Staged {
             Err(Errno::NOENT) => {}
             Err(e) => return Err(os_err(&self.shown, e)),
         }
-        renameat(&self.dir.0, &self.tmp, &self.dir.0, &self.dest).map_err(io::Error::from)
+        renameat(self.tmp_fd(), &self.tmp, &self.dir.0, &self.dest).map_err(io::Error::from)
     }
 }
 
@@ -930,10 +952,10 @@ impl Drop for Staged {
         if self.done {
             return;
         }
-        let ours = statat(&self.dir.0, &self.tmp, AtFlags::SYMLINK_NOFOLLOW)
+        let ours = statat(self.tmp_fd(), &self.tmp, AtFlags::SYMLINK_NOFOLLOW)
             .is_ok_and(|now| same_entry(&now, &self.ident));
         if ours {
-            let _ = unlinkat(&self.dir.0, &self.tmp, AtFlags::empty());
+            let _ = unlinkat(self.tmp_fd(), &self.tmp, AtFlags::empty());
         }
     }
 }

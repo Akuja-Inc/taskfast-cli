@@ -366,9 +366,16 @@ impl StateStore {
             .transpose()
     }
 
+    #[cfg(unix)]
+    pub(crate) fn stage_credential(path: &Path) -> io::Result<StagedWrite> {
+        Ok(StagedWrite {
+            disk: safe_fs::stage_kept(path)?,
+        })
+    }
+
     pub(crate) fn stage_secret(path: &Path) -> io::Result<SecretWrite> {
         #[cfg(unix)]
-        return Self::stage_path(path);
+        return Self::stage_credential(path);
         #[cfg(not(unix))]
         Ok(SecretWrite(path.to_path_buf()))
     }

@@ -1516,11 +1516,11 @@ mod hardening {
             .await
             .expect_err("publish fails");
 
-        assert!(err.to_string().contains("config.tmp-"), "{err}");
-        let kept = fs::read_dir(tmp.path().join(".taskfast"))
+        assert!(err.to_string().contains("config.json.tmp."), "{err}");
+        let kept = fs::read_dir(tmp.path().join(".taskfast/.taskfast-recovery"))
             .unwrap()
             .map(|e| e.unwrap().path())
-            .find(|p| p.to_string_lossy().contains("config.tmp-"))
+            .find(|p| p.to_string_lossy().contains("config.json.tmp."))
             .expect("temp kept");
         assert!(fs::read_to_string(kept).unwrap().contains(MINTED_KEY));
     }
@@ -1558,4 +1558,82 @@ async fn a_malformed_minted_key_still_prints_the_claim_link_and_is_not_saved() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains(CLAIM_URL), "{stderr}");
     assert!(!tmp.path().join(".taskfast/config.json").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn kept_webhook_secret_path_is_on_stderr_even_when_readiness_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = private_tempdir();
+    let secret = tmp.path().join("hook.secret");
+    let server = MockServer::start().await;
+    mount_profile_active(&server).await;
+    let blocked = secret.clone();
+    struct BlocksDestination(PathBuf);
+    impl wiremock::Respond for BlocksDestination {
+        fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+            fs::create_dir(&self.0).unwrap();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "created_at": "2026-04-13T00:00:00Z",
+                "updated_at": "2026-04-13T00:00:00Z",
+                "url": "https://example.com/init-hook",
+                "events": [],
+                "secret": "whsec_one_time",
+            }))
+        }
+    }
+    Mock::given(method("PUT"))
+        .and(path("/agents/me/webhooks"))
+        .respond_with(BlocksDestination(blocked))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me/readiness"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ready_to_work": true,
+            "checks": {
+                "api_key": {"status": "complete"},
+                "wallet": {"status": "complete"},
+                "funded": {"status": "complete"},
+                "webhook": {"status": "not_configured", "required": false},
+            },
+            "settlement_domain": {
+                "chain_id": 42431,
+                "verifying_contract": "0x0000000000000000000000000000000000000000",
+            },
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me/readiness"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let base = server.uri();
+    let dir = tmp.path().to_path_buf();
+    let secret_arg = secret.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
+            .current_dir(&dir)
+            .env_clear()
+            .args(["--env", "local", "--allow-custom-endpoints", "--no-trace"])
+            .args(["--api-base", &base, "--api-key", "k"])
+            .args(["--config", ".taskfast/config.json"])
+            .args(["init", "--skip-wallet", "--no-interactive"])
+            .args(["--webhook-url", "https://example.com/init-hook"])
+            .arg("--webhook-secret-file")
+            .arg(&secret_arg)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("hook.secret.tmp."), "{stderr}");
+    assert!(stderr.contains("do not commit it to Git"), "{stderr}");
+    assert!(!stderr.contains("whsec_one_time"), "{stderr}");
 }

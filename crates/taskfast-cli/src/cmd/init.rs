@@ -249,7 +249,7 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
     let mut staged = if ctx.dry_run {
         None
     } else {
-        Some(Config::stage(&cfg_path)?)
+        Some(Config::stage_credential(&cfg_path)?)
     };
 
     // 1a. Resolve the agent API key. If none is available, mint one:
@@ -324,7 +324,7 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
         cfg.claim_expires_at = unclaimed.expires_at.map(|t| t.to_string());
         let stage = match staged.take() {
             Some(stage) => stage,
-            None => Config::stage(&cfg_path)?,
+            None => Config::stage_credential(&cfg_path)?,
         };
         cfg.commit_staged_or_keep(stage)?;
     }
@@ -444,7 +444,7 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
     } else {
         let stage = match staged.take() {
             Some(stage) => stage,
-            None => Config::stage(&cfg_path)?,
+            None => Config::stage_credential(&cfg_path)?,
         };
         if matches!(agent_outcome, AgentOutcome::Minted(_)) {
             cfg.commit_staged_or_keep(stage)?
@@ -478,6 +478,9 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
     //     so orchestrators can tell the step ran and found nothing to do
     //     (vs. the CLI not supporting webhooks at all).
     let webhook_outcome = maybe_configure_webhook(&client, &args, ctx.dry_run).await;
+    if let WebhookOutcome::Failed { error } = &webhook_outcome {
+        eprintln!("warning: webhook registration did not finish: {error}");
+    }
 
     // 5. Final readiness check — surfaces any remaining gates (webhook,
     //    funding) the caller still has to clear.

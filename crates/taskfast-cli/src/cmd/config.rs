@@ -189,8 +189,7 @@ fn migrate(ctx: &Ctx) -> CmdResult {
     let written = if ctx.dry_run {
         false
     } else {
-        cfg.save(path)?;
-        true
+        cfg.save_reporting(path)?
     };
     Ok(Envelope::success(
         ctx.environment,
@@ -555,6 +554,28 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
             r#"{"agent_id": "old"}"#
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn migrate_through_a_stream_path_reports_written_false() {
+        use std::os::fd::AsRawFd;
+        let tmp = crate::state_store::private_tempdir();
+        let file = tmp.path().join("config.json");
+        std::fs::write(&file, r#"{"schema_version": 1, "network": "mainnet"}"#).unwrap();
+        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        let open = std::fs::File::open(&file).unwrap();
+        let path = PathBuf::from(format!("/dev/fd/{}", open.as_raw_fd()));
+
+        let env = run(&ctx_with(path, false), Command::Migrate).await.unwrap();
+
+        let v = serde_json::to_value(&env).unwrap();
+        assert_eq!(v["data"]["written"], false);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            r#"{"schema_version": 1, "network": "mainnet"}"#
         );
     }
 

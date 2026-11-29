@@ -424,15 +424,17 @@ mod hardening {
             .expect_err("commit fails");
 
         let msg = err.to_string();
-        assert!(msg.contains("hook.tmp-"), "{msg}");
+        assert!(msg.contains("hook.secret.tmp."), "{msg}");
         assert!(msg.contains("do not commit it to Git"), "{msg}");
-        let kept = fs::read_dir(tmp.path())
+        let recovery = tmp.path().join(".taskfast-recovery");
+        assert_eq!(
+            fs::read_to_string(recovery.join(".gitignore")).unwrap(),
+            "*\n"
+        );
+        let kept = fs::read_dir(&recovery)
             .unwrap()
             .map(|e| e.unwrap().path())
-            .find(|p| {
-                p.to_string_lossy().contains("hook.tmp-")
-                    && p.to_string_lossy().ends_with(".secret")
-            })
+            .find(|p| p.to_string_lossy().contains("hook.secret.tmp."))
             .expect("temp kept");
         assert_eq!(fs::read_to_string(&kept).unwrap(), "whsec_one_time");
         assert_eq!(
@@ -459,7 +461,13 @@ mod hardening {
             .expect("registers");
 
         assert_eq!(fs::read_to_string(&secret).unwrap(), "old");
-        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+        assert_eq!(
+            fs::read_dir(tmp.path().join(".taskfast-recovery"))
+                .unwrap()
+                .filter(|e| e.as_ref().unwrap().file_name() != ".gitignore")
+                .count(),
+            0
+        );
     }
 
     struct Runs(Box<dyn Fn() + Send + Sync>);
@@ -494,6 +502,6 @@ mod hardening {
 
         fs::set_permissions(&mid, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(!secret.exists());
-        assert!(err.to_string().contains("hook.tmp-"), "{err}");
+        assert!(err.to_string().contains("hook.secret.tmp."), "{err}");
     }
 }
