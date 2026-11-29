@@ -571,7 +571,7 @@ mod tests {
         let kept = secret_files(&b);
         assert_eq!(kept.len(), 1);
         assert!(fs::read_to_string(&kept[0]).unwrap().contains("secret-b"));
-        assert!(secret_files(&a).is_empty());
+        assert_eq!(secret_files(&a), Vec::<PathBuf>::new());
     }
 
     #[test]
@@ -651,7 +651,7 @@ mod tests {
         assert_eq!(dir.2.as_ref().unwrap().created.len(), 3);
         sync_created(&dir).unwrap();
         let again = open_dir_pinned(&nested).unwrap();
-        assert!(again.2.as_ref().unwrap().created.is_empty());
+        assert_eq!(again.2.as_ref().unwrap().created, Vec::<usize>::new());
     }
 
     #[test]
@@ -666,7 +666,7 @@ mod tests {
             fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        assert!(secret_files(&root).is_empty());
+        assert_eq!(secret_files(&root), Vec::<PathBuf>::new());
     }
 
     #[test]
@@ -688,7 +688,7 @@ mod tests {
         let root = root_in(tmp.path(), "root");
         let dest = tmp.path().join("hook.secret");
         drop(reserve(&root, Some(&dest)).unwrap());
-        assert!(secret_files(&root).is_empty());
+        assert_eq!(secret_files(&root), Vec::<PathBuf>::new());
         assert!(!dest.exists());
         let leftovers: Vec<_> = fs::read_dir(tmp.path()).unwrap().collect();
         assert_eq!(leftovers.len(), 1);
@@ -754,7 +754,7 @@ mod tests {
             );
         }
         assert_eq!(fs::read(pending.join(".gitignore")).unwrap(), b"*\n");
-        assert!(secret_files(&root).is_empty());
+        assert_eq!(secret_files(&root), Vec::<PathBuf>::new());
     }
 
     #[test]

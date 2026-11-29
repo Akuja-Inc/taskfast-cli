@@ -133,7 +133,7 @@ async fn a_returned_secret_is_published_and_the_pending_copy_is_removed() {
     assert!(env["data"].get("secret_pending").is_none());
     assert_eq!(fs::read_to_string(&dest).unwrap(), "whsec_one_time");
     assert_eq!(mode(&dest), 0o600);
-    assert!(fx.pending().is_empty());
+    assert_eq!(fx.pending(), Vec::<PathBuf>::new());
     assert_eq!(
         fs::read(fx.root.join(".taskfast-pending/.gitignore")).unwrap(),
         b"*\n"
@@ -150,7 +150,7 @@ async fn a_secret_into_new_nested_directories_is_published() {
 
     assert_eq!(env["data"]["secret_persisted"], true);
     assert_eq!(fs::read_to_string(&dest).unwrap(), "whsec_one_time");
-    assert!(fx.pending().is_empty());
+    assert_eq!(fx.pending(), Vec::<PathBuf>::new());
 }
 
 #[tokio::test]
@@ -164,7 +164,11 @@ async fn no_secret_file_flag_keeps_the_pending_file_and_reports_its_path() {
     assert_eq!(env["data"]["secret_persisted"], false);
     let kept = fx.pending();
     assert_eq!(kept.len(), 1);
-    assert_eq!(env["data"]["secret_pending"], kept[0].display().to_string());
+    let reported = PathBuf::from(env["data"]["secret_pending"].as_str().unwrap());
+    assert_eq!(
+        fs::canonicalize(&reported).unwrap(),
+        fs::canonicalize(&kept[0]).unwrap()
+    );
     assert!(fs::read_to_string(&kept[0])
         .unwrap()
         .contains("whsec_one_time"));
@@ -184,7 +188,7 @@ async fn a_null_secret_leaves_the_existing_file_and_removes_the_reservation() {
 
     assert_eq!(env["data"]["secret_persisted"], false);
     assert_eq!(fs::read_to_string(&dest).unwrap(), "kept");
-    assert!(fx.pending().is_empty());
+    assert_eq!(fx.pending(), Vec::<PathBuf>::new());
     assert_eq!(fs::read_dir(fx.tmp.path()).unwrap().count(), 2);
 }
 
@@ -210,7 +214,7 @@ async fn a_destination_inside_the_pending_directory_sends_no_request() {
 
     assert_eq!(fx.puts().await, 0);
     assert_eq!(fs::read(pending.join(".gitignore")).unwrap(), b"*\n");
-    assert!(fx.pending().is_empty());
+    assert_eq!(fx.pending(), Vec::<PathBuf>::new());
 }
 
 #[tokio::test]
@@ -268,7 +272,7 @@ async fn a_failed_request_leaves_no_pending_file() {
 
     assert!(fx.register(Some(&dest)).await.is_err());
 
-    assert!(fx.pending().is_empty());
+    assert_eq!(fx.pending(), Vec::<PathBuf>::new());
     assert!(!dest.exists());
     assert_eq!(fs::read_dir(fx.tmp.path()).unwrap().count(), 1);
 }
