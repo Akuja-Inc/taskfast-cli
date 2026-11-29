@@ -27,10 +27,9 @@
 //! referenced by the surviving `GET /tasks/{task_id}/artifacts` operation.
 //! The removed operationIds are reported via [`Report::stripped_operations`]
 //! so callers can verify nothing unexpected disappeared. Operations are
-//! visited under the seven methods progenitor generates (`get`, `put`, `post`,
-//! `delete`, `patch`, `options`, `head`); the multipart strip, the media-type
-//! collapse and the non-2xx strip share that scope. The response-reachability
-//! walk behind the enum strip and the required relax also visits `trace`.
+//! visited under the eight methods progenitor generates (`get`, `put`, `post`,
+//! `delete`, `patch`, `options`, `head`, `trace`); every pass shares that
+//! list.
 //!
 //! ## Multi-media-type request collapse
 //!
@@ -89,9 +88,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{bail, Context, Result};
-use serde_yaml::Value;
+use serde_yaml::{Mapping, Value};
 
-const HTTP_VERBS: &[&str] = &["get", "put", "post", "delete", "patch", "options", "head"];
+const HTTP_VERBS: &[&str] = &[
+    "get", "put", "post", "delete", "patch", "options", "head", "trace",
+];
 
 const NULL_VARIANT_SCHEMA_KEYS: &[&str] = &["oneOf", "anyOf"];
 
@@ -368,9 +369,7 @@ fn response_schema_paths(doc: &Value) -> BTreeSet<Vec<String>> {
                 continue;
             }
             let Some(path) = path.as_str() else { continue };
-            for verb in [
-                "get", "put", "post", "delete", "patch", "options", "head", "trace",
-            ] {
+            for verb in HTTP_VERBS {
                 let Some(responses) = item
                     .get(verb)
                     .and_then(|op| op.get("responses"))
@@ -419,6 +418,13 @@ fn local_ref_path(node: &Value) -> Option<Vec<String>> {
     )
 }
 
+fn selected_media(content: &Mapping) -> Option<String> {
+    if content.contains_key("application/json") {
+        return Some("application/json".to_owned());
+    }
+    content.keys().find_map(Value::as_str).map(str::to_owned)
+}
+
 fn collect_response_schemas(
     doc: &Value,
     path: &[String],
@@ -434,12 +440,14 @@ fn collect_response_schemas(
     if let Some(target) = local_ref_path(response) {
         collect_response_schemas(doc, &target, visited, schemas);
     }
-    if let Some(content) = response.get("content").and_then(Value::as_mapping) {
-        for media in content.keys().filter_map(Value::as_str) {
-            let mut schema_path = path.to_vec();
-            schema_path.extend(["content".to_owned(), media.to_owned(), "schema".to_owned()]);
-            collect_schemas(doc, &schema_path, visited, schemas);
-        }
+    if let Some(media) = response
+        .get("content")
+        .and_then(Value::as_mapping)
+        .and_then(selected_media)
+    {
+        let mut schema_path = path.to_vec();
+        schema_path.extend(["content".to_owned(), media, "schema".to_owned()]);
+        collect_schemas(doc, &schema_path, visited, schemas);
     }
 }
 
@@ -1278,9 +1286,7 @@ components:
         assert_eq!(report.request_media_collapsed, 0);
     }
 
-    #[test]
-    fn keep_required_key_resolving_to_two_schemas_is_an_error() {
-        let spec = r#"
+    const COLLIDING_KEYS_SPEC: &str = r#"
 openapi: 3.0.0
 info: { title: test, version: 0.0.0 }
 paths:
@@ -1317,6 +1323,10 @@ components:
       properties:
         id: { type: string }
 "#;
+
+    #[test]
+    fn keep_required_key_resolving_to_two_schemas_is_an_error() {
+        let spec = COLLIDING_KEYS_SPEC;
         let err = normalize_spec(spec, &[("Reply.detail", "id")]).unwrap_err();
         assert!(
             format!("{err:#}").contains("\"Reply.detail\""),
@@ -1355,15 +1365,26 @@ components:
 
     #[test]
     fn best_effort_still_rejects_an_ambiguous_pair() {
-        let spec = RELAX_SPEC.replacen(
-            "              schema: { $ref: '#/components/schemas/Reply' }\n",
-            "              schema: { $ref: '#/components/schemas/Reply' }\n          application/vnd.alt+json:\n            schema: { $ref: '#/components/schemas/Reply' }\n",
-            1,
-        );
-        assert!(normalize_spec_best_effort(&spec, &[("Reply", "id")]).is_ok());
-        let inline = "openapi: 3.0.0\ninfo: { title: t, version: 0.0.0 }\npaths:\n  /q:\n    get:\n      operationId: getQuote\n      responses:\n        '200':\n          description: ok\n          content:\n            application/json:\n              schema: { type: object, required: [n], properties: { n: { type: integer } } }\n            application/vnd.alt+json:\n              schema: { type: object, required: [n], properties: { n: { type: integer } } }\ncomponents:\n  schemas:\n    Error: { type: object }\n";
-        let err = normalize_spec_best_effort(inline, &[("getQuote.200", "n")]).unwrap_err();
+        let err =
+            normalize_spec_best_effort(COLLIDING_KEYS_SPEC, &[("Reply.detail", "id")]).unwrap_err();
         assert!(format!("{err:#}").contains("more than one"), "got: {err:#}");
+    }
+
+    const TWO_JSON_MEDIA: &str = "openapi: 3.0.0\ninfo: { title: t, version: 0.0.0 }\npaths:\n  /q:\n    get:\n      operationId: getQuote\n      responses:\n        '200':\n          description: ok\n          content:\n            application/json:\n              schema: { type: object, required: [n], properties: { n: { type: integer } } }\n            application/vnd.alt+json:\n              schema: { type: object, required: [n], properties: { n: { type: integer } } }\ncomponents:\n  schemas:\n    Error: { type: object }\n";
+
+    #[test]
+    fn only_the_selected_media_entry_counts_for_an_inline_keep_pair() {
+        let (out, _) = normalize_spec(TWO_JSON_MEDIA, &[("getQuote.200", "n")]).unwrap();
+        let doc: Value = serde_yaml::from_str(&out).unwrap();
+        let content = &doc["paths"]["/q"]["get"]["responses"]["200"]["content"];
+        assert_eq!(content["application/json"]["schema"]["required"][0], "n");
+    }
+
+    #[test]
+    fn a_field_required_only_in_an_ignored_media_entry_is_not_kept() {
+        let spec = TWO_JSON_MEDIA.replacen("required: [n], ", "", 1);
+        let err = normalize_spec(&spec, &[("getQuote.200", "n")]).unwrap_err();
+        assert!(format!("{err:#}").contains("\"n\""), "got: {err:#}");
     }
 
     #[test]
@@ -1493,8 +1514,9 @@ components:
 
     #[test]
     fn trace_response_schemas_are_opened_and_relaxed() {
-        let spec = "openapi: 3.0.0\ninfo: { title: test, version: 0.0.0 }\npaths:\n  /probe:\n    trace:\n      operationId: traceProbe\n      responses:\n        '200':\n          description: ok\n          content:\n            application/json:\n              schema: { $ref: '#/components/schemas/Body' }\ncomponents:\n  schemas:\n    Error: { type: object }\n    Body:\n      type: object\n      required: [kind]\n      properties:\n        kind: { type: string, enum: [a, b] }\n";
+        let spec = "openapi: 3.0.0\ninfo: { title: test, version: 0.0.0 }\npaths:\n  /probe:\n    trace:\n      operationId: traceProbe\n      responses:\n        '404': { description: nf }\n        '200':\n          description: ok\n          content:\n            application/json:\n              schema: { $ref: '#/components/schemas/Body' }\ncomponents:\n  schemas:\n    Error: { type: object }\n    Body:\n      type: object\n      required: [kind]\n      properties:\n        kind: { type: string, enum: [a, b] }\n";
         let (out, report) = normalize_spec(spec, &[]).unwrap();
+        assert_eq!(report.error_responses_stripped, 1);
         assert_eq!(report.response_enums_stripped, 1);
         let doc: Value = serde_yaml::from_str(&out).unwrap();
         let body = &doc["components"]["schemas"]["Body"];

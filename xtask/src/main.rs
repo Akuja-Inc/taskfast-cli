@@ -32,7 +32,7 @@ enum Cmd {
         /// Path to write the normalized output (default: `spec/openapi.normalized.yaml`).
         #[arg(long, default_value = "spec/openapi.normalized.yaml")]
         output: PathBuf,
-        /// Don't write output; just report what would change. Exit 0.
+        /// Validate and report as usual but skip writing the output.
         #[arg(long)]
         dry_run: bool,
         /// Fail when a custom `--input` lacks a client keep-required pair. The
@@ -574,38 +574,48 @@ components:
         assert!(!is_bundled_spec(Path::new(GOLDEN_INPUT)));
     }
 
-    const TWO_MEDIA: &str = "openapi: 3.0.0
+    const COLLIDING: &str = "openapi: 3.0.0
 info: { title: t, version: 0.0.0 }
 paths:
-  /q:
+  /a:
     get:
-      operationId: getStakeQuote
       responses:
         '200':
           description: ok
           content:
             application/json:
-              schema:
-                type: object
-                required: [required_amount]
-                properties:
-                  required_amount: { type: integer }
-            application/vnd.alt+json:
-              schema:
-                type: object
-                required: [required_amount]
-                properties:
-                  required_amount: { type: integer }
+              schema: { $ref: '#/components/schemas/Reply' }
+  /b:
+    get:
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Reply.detail' }
 components:
   schemas:
     Error: { type: object }
+    Reply:
+      type: object
+      properties:
+        detail:
+          type: object
+          required: [id]
+          properties:
+            id: { type: string }
+    Reply.detail:
+      type: object
+      required: [id]
+      properties:
+        id: { type: string }
 ";
 
     #[test]
     fn an_ambiguous_keep_key_fails_in_best_effort_mode() {
-        let list: &[(&str, &str)] = &[("getStakeQuote.200", "required_amount")];
+        let list: &[(&str, &str)] = &[("Reply.detail", "id")];
         for best_effort in [true, false] {
-            let err = normalize_for_sync(TWO_MEDIA, list, best_effort).unwrap_err();
+            let err = normalize_for_sync(COLLIDING, list, best_effort).unwrap_err();
             assert!(format!("{err:#}").contains("more than one"), "got: {err:#}");
         }
     }
