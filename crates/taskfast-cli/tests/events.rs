@@ -878,7 +878,7 @@ impl wiremock::Respond for ListsStateDir {
             e.unwrap()
                 .file_name()
                 .to_string_lossy()
-                .starts_with("events.cursor.tmp.")
+                .starts_with(".tmp.")
         });
         self.saw_reservation
             .store(reserved, std::sync::atomic::Ordering::SeqCst);

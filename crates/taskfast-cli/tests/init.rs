@@ -9,7 +9,6 @@ use std::fs;
 use std::path::PathBuf;
 
 use serde_json::json;
-use tempfile::TempDir;
 use wiremock::matchers::{body_partial_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -17,6 +16,9 @@ use taskfast_cli::cmd::init::{run, Args};
 use taskfast_cli::cmd::{CmdError, Ctx};
 use taskfast_cli::config::Config;
 use taskfast_cli::{Envelope, Environment};
+
+mod common;
+use common::private_tempdir;
 
 const BYOW_ADDRESS: &str = "0xdEaDbEeF00000000000000000000000000000001";
 
@@ -129,7 +131,7 @@ async fn byow_happy_path_registers_wallet_and_writes_env_file() {
         .mount(&server)
         .await;
 
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let cfg_path = config_path_in(tmp.path());
     let mut args = base_args();
     args.wallet_address = Some(BYOW_ADDRESS.to_string());
@@ -174,7 +176,7 @@ async fn byow_409_already_configured_returns_validation_error() {
         .mount(&server)
         .await;
 
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let cfg_path = config_path_in(tmp.path());
     let mut args = base_args();
     args.wallet_address = Some(BYOW_ADDRESS.to_string());
@@ -209,7 +211,7 @@ async fn generate_wallet_409_already_configured_returns_validation_error_and_cle
         .mount(&server)
         .await;
 
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let cfg_path = config_path_in(tmp.path());
     let pw_path = tmp.path().join("pw");
     fs::write(&pw_path, "s3kret\n").unwrap();
@@ -272,7 +274,7 @@ async fn init_provisions_webhook_and_subscriptions_end_to_end() {
         .mount(&server)
         .await;
 
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let secret_file = tmp.path().join("hook.secret");
     let mut args = base_args();
     args.skip_wallet = true;
@@ -304,7 +306,7 @@ async fn skips_wallet_when_server_already_has_one() {
     mount_profile_active(&server).await;
     mount_readiness(&server, "complete", true).await;
 
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let args = base_args();
 
     let envelope = run(
@@ -325,7 +327,7 @@ async fn skip_wallet_flag_bypasses_provisioning_even_when_missing() {
     mount_profile_active(&server).await;
     mount_readiness(&server, "missing", false).await;
 
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let mut args = base_args();
     args.skip_wallet = true;
 
@@ -349,7 +351,7 @@ async fn dry_run_byow_skips_registration_and_env_write() {
     mount_readiness(&server, "missing", false).await;
     // Deliberately no /agents/me/wallet mock — a hit would 404 and fail the test.
 
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let cfg_path = config_path_in(tmp.path());
     let mut args = base_args();
     args.wallet_address = Some(BYOW_ADDRESS.to_string());
@@ -382,7 +384,7 @@ async fn inactive_agent_status_surfaces_validation_error() {
         .mount(&server)
         .await;
 
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let args = base_args();
 
     let err = run(
@@ -411,7 +413,7 @@ async fn init_rejects_unknown_agent_status_as_not_active() {
         .mount(&server)
         .await;
 
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let cfg_path = config_path_in(tmp.path());
     let err = run(
         &ctx_for(&server, Some("test-key"), cfg_path.clone(), false),
@@ -441,7 +443,7 @@ async fn api_key_falls_back_to_config_when_ctx_is_empty() {
     mount_profile_active(&server).await;
     mount_readiness(&server, "complete", true).await;
 
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let cfg_path = config_path_in(tmp.path());
     let seed = Config {
         api_key: Some("from-config".into()),
@@ -478,7 +480,7 @@ async fn missing_api_key_everywhere_errors_cleanly() {
         .expect(1)
         .mount(&server)
         .await;
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let cfg_path = config_path_in(tmp.path());
     let args = keyless_args();
 
@@ -497,7 +499,7 @@ async fn generate_wallet_without_password_errors_as_usage() {
     mount_profile_active(&server).await;
     mount_readiness(&server, "missing", false).await;
 
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let mut args = base_args();
     args.generate_wallet = true;
     // No wallet_password_file; no TASKFAST_WALLET_PASSWORD env var.
@@ -547,7 +549,7 @@ async fn generate_wallet_with_password_file_persists_keystore_and_registers() {
         .mount(&server)
         .await;
 
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let cfg_path = config_path_in(tmp.path());
     let pw_path = tmp.path().join("pw");
     fs::write(&pw_path, "s3kret\n").unwrap();
@@ -626,7 +628,7 @@ async fn human_api_key_mints_agent_then_continues_with_returned_key() {
     mount_profile_active(&server).await;
     mount_readiness(&server, "complete", true).await;
 
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let cfg_path = config_path_in(tmp.path());
     let mut args = base_args();
     args.human_api_key = Some("tf_user_test".into());
@@ -651,7 +653,7 @@ async fn human_api_key_mints_agent_then_continues_with_returned_key() {
 async fn dry_run_human_api_key_reports_would_mint_and_skips_post() {
     let server = MockServer::start().await;
     // Any HTTP hit would 404 and the envelope would be an error, not ok.
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let cfg_path = config_path_in(tmp.path());
     let mut args = base_args();
     args.human_api_key = Some("tf_user_test".into());
@@ -681,7 +683,7 @@ async fn existing_config_key_takes_precedence_over_human_api_key() {
     mount_readiness(&server, "complete", true).await;
     // Deliberately no POST /agents mock — a hit would 404.
 
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let cfg_path = config_path_in(tmp.path());
     let seed = Config {
         api_key: Some("am_live_already_have_one".into()),
@@ -765,7 +767,7 @@ async fn no_key_creates_an_unclaimed_agent_once_and_continues_with_its_key() {
         .await;
     mount_readiness(&server, "complete", true).await;
 
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let cfg_path = config_path_in(tmp.path());
 
     let envelope = run(
@@ -822,7 +824,7 @@ async fn no_key_daily_limit_429_is_rate_limited_and_saves_nothing() {
         .expect(1)
         .mount(&server)
         .await;
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let cfg_path = config_path_in(tmp.path());
 
     let err = run(
@@ -852,7 +854,7 @@ async fn no_key_terms_unpublished_503_is_a_server_error_and_saves_nothing() {
         .expect(1)
         .mount(&server)
         .await;
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let cfg_path = config_path_in(tmp.path());
 
     let err = run(
@@ -875,7 +877,7 @@ async fn no_key_terms_unpublished_503_is_a_server_error_and_saves_nothing() {
 async fn dry_run_without_a_key_previews_post_new_and_touches_nothing() {
     // No mocks at all: any HTTP hit would 404 and change the outcome.
     let server = MockServer::start().await;
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let cfg_path = config_path_in(tmp.path());
 
     let envelope = run(
@@ -909,7 +911,7 @@ async fn no_key_without_a_wallet_flag_stops_before_post_new() {
         .expect(0)
         .mount(&server)
         .await;
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let cfg_path = config_path_in(tmp.path());
 
     let err = run(
@@ -943,7 +945,7 @@ async fn no_key_generate_wallet_without_a_password_stops_before_post_new() {
         .expect(0)
         .mount(&server)
         .await;
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let cfg_path = config_path_in(tmp.path());
     let mut args = base_args();
     args.generate_wallet = true;
@@ -994,7 +996,7 @@ async fn unclaimed_key_and_claim_link_survive_a_later_failure_and_no_remint_happ
         .await;
     mount_readiness(&server, "complete", true).await;
 
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let cfg_path = config_path_in(tmp.path());
 
     let err = run(
@@ -1040,7 +1042,7 @@ async fn impossible_agent_name_fails_before_post_new_is_tried() {
         .expect(0)
         .mount(&server)
         .await;
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let cfg_path = config_path_in(tmp.path());
     let mut args = base_args();
     args.agent_name = String::new();
@@ -1072,7 +1074,7 @@ async fn minting_with_a_pat_clears_a_stale_claim_link() {
     mount_profile_active(&server).await;
     mount_readiness(&server, "complete", true).await;
 
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let cfg_path = config_path_in(tmp.path());
     Config {
         claim_url: Some("https://staging.taskfast.app/new/claim?claim_token=old".into()),
@@ -1100,7 +1102,7 @@ async fn key_from_flag_or_env_clears_the_config_claim_link_of_another_agent() {
     let server = MockServer::start().await;
     mount_profile_active(&server).await;
     mount_readiness(&server, "complete", true).await;
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let cfg_path = config_path_in(tmp.path());
     Config {
         api_key: Some("am_live_agent_A".into()),
@@ -1131,7 +1133,7 @@ async fn key_from_the_config_keeps_its_own_claim_link() {
     let server = MockServer::start().await;
     mount_profile_active(&server).await;
     mount_readiness(&server, "complete", true).await;
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let cfg_path = config_path_in(tmp.path());
     Config {
         api_key: Some(NEW_AGENT_KEY.into()),
@@ -1164,7 +1166,7 @@ async fn blank_agent_name_stops_before_post_new() {
         .expect(0)
         .mount(&server)
         .await;
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let cfg_path = config_path_in(tmp.path());
     let mut args = keyless_args();
     args.agent_name = "   ".into();
@@ -1200,7 +1202,7 @@ async fn created_201_without_an_api_key_is_a_server_error_and_saves_nothing() {
             .expect(1)
             .mount(&server)
             .await;
-        let tmp = TempDir::new().unwrap();
+        let tmp = private_tempdir();
         let cfg_path = config_path_in(tmp.path());
 
         let err = run(
@@ -1284,7 +1286,7 @@ async fn unfunded_wallet_at_init_end_surfaces_machine_signals_and_stays_ok() {
         .mount(&server)
         .await;
 
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let mut args = base_args();
     args.wallet_address = Some(BYOW_ADDRESS.to_string());
 
@@ -1309,6 +1311,287 @@ async fn unfunded_wallet_at_init_end_surfaces_machine_signals_and_stays_ok() {
     );
 }
 
+#[cfg(unix)]
+mod hardening {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::time::Duration;
+
+    fn mkdir(path: &std::path::Path, mode: u32) {
+        fs::create_dir_all(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn fixture(case: &str, tmp: &std::path::Path) -> PathBuf {
+        match case {
+            "symlinked_taskfast" => {
+                let outside = tmp.join("outside");
+                mkdir(&outside, 0o700);
+                symlink(&outside, tmp.join(".taskfast")).unwrap();
+                config_path_in(tmp)
+            }
+            "trailing_slash" => {
+                let mut p = tmp.join("config.json").into_os_string();
+                p.push("/");
+                PathBuf::from(p)
+            }
+            "nested_under_symlinked_outer" => {
+                let outside = tmp.join("outside");
+                mkdir(&outside.join("team/.taskfast"), 0o700);
+                symlink(&outside, tmp.join(".taskfast")).unwrap();
+                tmp.join(".taskfast/team/.taskfast/config.json")
+            }
+            "world_writable_parent" => {
+                let shared = tmp.join("shared");
+                mkdir(&shared, 0o777);
+                shared.join(".taskfast/config.json")
+            }
+            "directory_at_config" => {
+                mkdir(&tmp.join(".taskfast"), 0o700);
+                mkdir(&tmp.join(".taskfast/config.json"), 0o700);
+                config_path_in(tmp)
+            }
+            other => panic!("{other}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn init_keyless_refuses_bad_config_path_with_zero_requests() {
+        for case in [
+            "symlinked_taskfast",
+            "trailing_slash",
+            "nested_under_symlinked_outer",
+            "world_writable_parent",
+            "directory_at_config",
+        ] {
+            let tmp = private_tempdir();
+            let cfg_path = fixture(case, tmp.path());
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/new"))
+                .respond_with(ResponseTemplate::new(201).set_body_json(new_agent_body()))
+                .mount(&server)
+                .await;
+            let res = tokio::time::timeout(
+                Duration::from_secs(5),
+                run(&ctx_for(&server, None, cfg_path, false), keyless_args()),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{case}: init blocked"));
+            assert!(res.is_err(), "{case}: init must refuse");
+            assert_eq!(server.received_requests().await.unwrap().len(), 0, "{case}");
+        }
+    }
+
+    struct SwapsStateDir {
+        state: PathBuf,
+        attacker: PathBuf,
+    }
+
+    impl wiremock::Respond for SwapsStateDir {
+        fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+            let old = self.state.with_file_name(".taskfast.old");
+            fs::rename(&self.state, old).unwrap();
+            symlink(&self.attacker, &self.state).unwrap();
+            ResponseTemplate::new(201).set_body_json(new_agent_body())
+        }
+    }
+
+    #[tokio::test]
+    async fn init_mint_saves_through_the_stage_made_before_post() {
+        let tmp = private_tempdir();
+        let attacker = tmp.path().join("attacker");
+        mkdir(&attacker, 0o700);
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/new"))
+            .respond_with(SwapsStateDir {
+                state: tmp.path().join(".taskfast"),
+                attacker: attacker.clone(),
+            })
+            .mount(&server)
+            .await;
+
+        let res = run(
+            &ctx_for(&server, None, config_path_in(tmp.path()), false),
+            keyless_args(),
+        )
+        .await;
+
+        assert!(res.is_err());
+        assert_eq!(fs::read_dir(&attacker).unwrap().count(), 0);
+        let saved = fs::read_to_string(tmp.path().join(".taskfast.old/config.json")).unwrap();
+        assert!(saved.contains(NEW_AGENT_KEY), "{saved}");
+    }
+
+    #[tokio::test]
+    async fn init_dry_run_creates_nothing() {
+        let tmp = private_tempdir();
+        let server = MockServer::start().await;
+        let res = run(
+            &ctx_for(&server, None, config_path_in(tmp.path()), true),
+            keyless_args(),
+        )
+        .await;
+        assert!(res.is_ok());
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn init_webhook_bad_secret_path_reports_failed_with_zero_put() {
+        let tmp = private_tempdir();
+        let server = MockServer::start().await;
+        mount_profile_active(&server).await;
+        mount_readiness(&server, "complete", true).await;
+        let secret_dir = tmp.path().join("hook.secret");
+        mkdir(&secret_dir, 0o700);
+        let args = Args {
+            webhook_url: Some("https://example.com/init-hook".into()),
+            webhook_secret_file: Some(secret_dir),
+            skip_wallet: true,
+            ..base_args()
+        };
+
+        let env = run(
+            &ctx_for(&server, Some("k"), config_path_in(tmp.path()), false),
+            args,
+        )
+        .await
+        .expect("init continues");
+
+        let v = envelope_value(&env);
+        assert_eq!(v["data"]["webhook"]["status"], "failed", "{v}");
+        let puts = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "PUT")
+            .count();
+        assert_eq!(puts, 0);
+    }
+
+    struct PatMintBlocksConfig(PathBuf);
+
+    impl wiremock::Respond for PatMintBlocksConfig {
+        fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+            fs::create_dir(&self.0).unwrap();
+            ResponseTemplate::new(201).set_body_json(json!({
+                "id": MINTED_AGENT_ID,
+                "api_key": MINTED_KEY,
+                "name": "taskfast-agent",
+                "status": "active",
+                "capabilities": ["general"],
+            }))
+        }
+    }
+
+    struct BlocksFinalSave(PathBuf);
+
+    impl wiremock::Respond for BlocksFinalSave {
+        fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+            fs::remove_file(&self.0).unwrap();
+            fs::create_dir(&self.0).unwrap();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id": NEW_AGENT_ID,
+                "name": "taskfast-agent",
+                "status": "active",
+                "capabilities": [],
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_final_save_after_the_early_save_is_not_reported_as_a_lost_key() {
+        let tmp = private_tempdir();
+        let cfg_path = config_path_in(tmp.path());
+        let server = MockServer::start().await;
+        mount_post_new(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/agents/me"))
+            .respond_with(BlocksFinalSave(cfg_path.clone()))
+            .mount(&server)
+            .await;
+        mount_readiness(&server, "complete", true).await;
+
+        let err = run(
+            &ctx_for(&server, None, cfg_path.clone(), false),
+            keyless_args(),
+        )
+        .await
+        .expect_err("the final save fails");
+
+        let msg = err.to_string();
+        assert!(!msg.contains("was lost"), "{msg}");
+        assert!(msg.contains("config.json"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn pat_minted_key_is_reported_lost_and_the_temp_is_deleted_when_publishing_fails() {
+        let tmp = private_tempdir();
+        let cfg_path = config_path_in(tmp.path());
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/agents"))
+            .respond_with(PatMintBlocksConfig(cfg_path.clone()))
+            .mount(&server)
+            .await;
+        mount_profile_active(&server).await;
+        mount_readiness(&server, "complete", true).await;
+        let mut args = base_args();
+        args.human_api_key = Some("tf_user_test".into());
+
+        let err = run(&ctx_for(&server, None, cfg_path.clone(), false), args)
+            .await
+            .expect_err("publish fails");
+
+        let msg = err.to_string();
+        assert!(msg.contains("was lost and could not be saved"), "{msg}");
+        assert!(msg.contains(&cfg_path.display().to_string()), "{msg}");
+        assert!(!msg.contains(MINTED_KEY), "{msg}");
+        let names: Vec<_> = fs::read_dir(tmp.path().join(".taskfast"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().all(|n| !n.contains(".tmp.")), "{names:?}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_malformed_minted_key_still_prints_the_claim_link_and_is_not_saved() {
+    let tmp = private_tempdir();
+    let server = MockServer::start().await;
+    let mut body = new_agent_body();
+    body["api_key"] = json!("bad\nkey");
+    Mock::given(method("POST"))
+        .and(path("/new"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(body))
+        .mount(&server)
+        .await;
+    let base = server.uri();
+    let dir = tmp.path().to_path_buf();
+    let out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
+            .current_dir(&dir)
+            .env_clear()
+            .args(["--env", "local", "--allow-custom-endpoints", "--no-trace"])
+            .args(["--api-base", &base])
+            .args(["--config", ".taskfast/config.json"])
+            .args(["init", "--skip-wallet", "--no-interactive"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(CLAIM_URL), "{stderr}");
+    assert!(!tmp.path().join(".taskfast/config.json").exists());
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn a_new_agent_refusal_quoting_the_receipt_text_prints_no_bond_notice() {
     let hash = format!("0x{}", "ab".repeat(32));
@@ -1323,7 +1606,11 @@ async fn a_new_agent_refusal_quoting_the_receipt_text_prints_no_bond_notice() {
         .mount(&server)
         .await;
     let api_base = server.uri();
-    let home = TempDir::new().unwrap();
+    let home = tempfile::TempDir::new().unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let cwd = home.path().to_path_buf();
 
     let out = tokio::task::spawn_blocking(move || {
@@ -1339,7 +1626,7 @@ async fn a_new_agent_refusal_quoting_the_receipt_text_prints_no_bond_notice() {
             ])
             .args(["--api-base", &api_base])
             .args(["--config", &cwd.join("config.json").display().to_string()])
-            .args(["init", "--skip-wallet"])
+            .args(["init", "--skip-wallet", "--no-interactive"])
             .output()
             .unwrap()
     })
@@ -1347,7 +1634,12 @@ async fn a_new_agent_refusal_quoting_the_receipt_text_prints_no_bond_notice() {
     .unwrap();
 
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(6), "{stderr}");
+    assert_eq!(
+        out.status.code(),
+        Some(6),
+        "{stderr} {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
     assert!(!stderr.contains("report-only-bond-recovery"), "{stderr}");
     assert!(!stderr.contains("bond post"), "{stderr}");
 }

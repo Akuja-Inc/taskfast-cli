@@ -486,9 +486,7 @@ fn walk_dir(
         let parent = stack.last().expect("root is never popped");
         let shown = parent.shown.join(&seg);
 
-        let aliases_state = !item.in_state
-            && !state_mode
-            && !is_taskfast(&seg)
+        let aliases_state = !is_taskfast(&seg)
             && statat(&parent.fd, &seg, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|entry| {
                 names_the_state_dir(
                     &entry,
@@ -799,7 +797,7 @@ fn leaf_of(path: &Path) -> io::Result<&OsStr> {
 
 pub(super) fn stage(path: &Path) -> io::Result<Staged> {
     let leaf = leaf_of(path)?;
-    let dir = open_dir_creating(path.parent().unwrap_or(Path::new("")))?;
+    let dir = open_dir_pinned(path.parent().unwrap_or(Path::new("")))?;
     stage_in(Arc::new(dir), leaf)
 }
 
@@ -811,8 +809,7 @@ pub(super) fn stage_in(dir: Arc<VerifiedDir>, leaf: &OsStr) -> io::Result<Staged
         Err(Errno::NOENT) => {}
         Err(e) => return Err(os_err(path, e)),
     }
-    let mut tmp = leaf.to_os_string();
-    tmp.push(format!(".tmp.{}", uuid::Uuid::new_v4().simple()));
+    let tmp = OsString::from(format!(".tmp.{}", uuid::Uuid::new_v4().simple()));
     let fd = openat(
         &dir.0,
         &tmp,
@@ -835,6 +832,13 @@ pub(super) fn stage_in(dir: Arc<VerifiedDir>, leaf: &OsStr) -> io::Result<Staged
 
 impl Staged {
     pub(super) fn commit(mut self, contents: &[u8]) -> io::Result<()> {
+        self.write_contents(contents)?;
+        self.publish()?;
+        self.done = true;
+        Ok(())
+    }
+
+    fn write_contents(&mut self, contents: &[u8]) -> io::Result<()> {
         if let Some(mut f) = self.file.take() {
             let staged = fstat(&f).map_err(io::Error::from)?;
             let named_now = statat(&self.dir.0, &self.tmp, AtFlags::SYMLINK_NOFOLLOW)
@@ -861,14 +865,17 @@ impl Staged {
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn publish(&self) -> io::Result<()> {
+        recheck_dir(&self.dir)?;
         match statat(&self.dir.0, &self.dest, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(st) => trusted_leaf(&st, &self.shown)?,
             Err(Errno::NOENT) => {}
             Err(e) => return Err(os_err(&self.shown, e)),
         }
-        renameat(&self.dir.0, &self.tmp, &self.dir.0, &self.dest).map_err(io::Error::from)?;
-        self.done = true;
-        Ok(())
+        renameat(&self.dir.0, &self.tmp, &self.dir.0, &self.dest).map_err(io::Error::from)
     }
 }
 

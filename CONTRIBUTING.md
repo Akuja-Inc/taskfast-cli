@@ -133,71 +133,147 @@ catch this before CI.
 
 ## Release flow (maintainers only)
 
-Releases are triggered by pushing a git tag of the form `taskfast-cli-vX.Y.Z`.
-The tag push fires `.github/workflows/release.yml` (cargo-dist), which builds
-artifacts, pushes the Homebrew formula, and creates the GitHub Release.
+A release is a `taskfast-cli-vX.Y.Z` tag on `main`. The tag push starts
+`release.yml` (cargo-dist binaries, Homebrew, GitHub Release), `docker.yml` and
+`publish-crates.yml` (crates.io).
 
-`cargo xtask bump <level>` keeps every version site of four independent version
-lines in lockstep: the workspace version (`[workspace.package].version` and the
-inline `taskfast-agent` dep ref), and for each of `taskfast-client`,
-`taskfast-chains` and `taskfast-codegen` its own `[package].version` plus the
-matching inline `[workspace.dependencies]` ref. It also rolls `## Unreleased` in
-`CHANGELOG.md` and refreshes `Cargo.lock`.
+`cargo xtask release <patch|minor|major>` is the one entry point. It needs a
+clean checkout of `main` equal to `origin/main`, then:
 
-**Permission:** Pushing `main` and the tag needs the `main` ruleset bypass (organization admin), the only bypass actor. Maintainers without it can still run the gated checks, but the atomic push will be rejected; ask an authorized operator to run the gated release.
+1. bumps every version site and rolls `## Unreleased` in `CHANGELOG.md`
+   (the workspace version with `taskfast-agent`, and `taskfast-client`,
+   `taskfast-chains` and `taskfast-codegen` on their own lines) and refreshes
+   `Cargo.lock`;
+2. commits only those paths as `chore(release): vX.Y.Z`;
+3. runs `verify-publish` on that commit: the crates.io index lookup and one
+   `cargo publish --dry-run` of every unpublished crate together;
+4. tags the verified commit.
 
-### Option A — CI button (not recommended until it runs `verify-publish`)
+Add `--push` to push `main` and the tag in one atomic push. Without it, review
+`git show HEAD` and run the push command the tool prints (it pins the commit and
+the tag object). A failed run never resets or restores anything: it prints what
+it wrote and safe undo steps.
 
-The button commits, tags and pushes without `verify-publish`: it does not check the registry or dry-run the unpublished crates. Use Option B for every release, patch included, until the workflow runs `verify-publish`.
+Two ways to run it:
 
-Actions tab → **Release bump (patch)** → **Run workflow** on `main`.
-CI runs `cargo xtask bump patch`, commits `chore(release): vX.Y.Z`, tags
-`taskfast-cli-vX.Y.Z`, and pushes via `RELEASE_PLZ_TOKEN`. The tag push triggers
-cargo-dist. No local action required.
+- **CI:** Actions → **Release bump** → **Run workflow** on `main`, pick the level.
+  Job `release` runs `cargo xtask release <level>` with no token and hands the
+  verified commit SHA and annotated tag object ID to job `push` through a git
+  bundle. Job `push` runs no Cargo and no repo code. It unpacks the artifact into
+  its own empty directory (which must hold only `release.bundle`), imports the
+  bundle into a fresh repository under `RUNNER_TEMP` with system and global git
+  config off, and checks that `origin/main` is still the commit the run was dispatched for, that the commit is one commit on it, that the
+  tag object points at it, and that it only edits release files. A short
+  `python3 -I` verifier (never code from the bundle) parses every manifest and
+  `Cargo.lock` as TOML: every release version site (the workspace version, each
+  `taskfast-*` dependency pin, each crate's package version, each `taskfast-*` and
+  `xtask` lock entry) must be exactly the requested bump of its old value, the rest
+  of the parsed data must be identical, the tag must be `taskfast-cli-v<new
+  version>`, and `CHANGELOG.md` must only gain a dated `## [<new version>]` heading
+  right after `## Unreleased`. Only then does a separate final step, holding
+  `RELEASE_MAIN_PUSH_TOKEN`, push exactly those two
+  IDs. The job is bound to the `release-main` environment, which holds that token
+  and runs only from `main`. If `main` moves while a run waits for approval, the gate
+  refuses the stale commit and approving or retrying that run cannot fix it: reject it and
+  dispatch a fresh run from the current `main`.
+- **Local:** run the command yourself. Pushing needs the `main` ruleset bypass
+  (organization admin); without it, ask an authorized operator to run the CI
+  button.
 
-Prerequisites (one-time repo setup):
+Note that bare `vX.Y.Z` tags no longer publish crates, and a manual dispatch from `main` can only
+verify (`dry_run=true` is required there, `recover=true` is optional), never upload. `publish-crates.yml` then runs on the tag. Job `verify` has no secrets and
+re-runs `verify-publish --require-tag`. Job `upload` runs only for a
+`taskfast-cli-v*` tag, in the `crates-io` environment, and publishes exactly the
+pending crates with `cargo publish --locked --no-verify`.
 
-- **Secret `RELEASE_PLZ_TOKEN`** — Personal Access Token with
-  `Contents: Read and write` on this repo (reused from the prior release-plz
-  setup). Required instead of `GITHUB_TOKEN` because GitHub does not fire
-  dependent workflows for pushes authenticated by `GITHUB_TOKEN` (anti-loop
-  protection), so the release workflow would never trigger.
-- **Branch protection on `main`** — the token owner (or bot account) must be
-  permitted to push directly. Otherwise the CI commit will be rejected.
-
-### Option B — local, gated (recommended for every release level)
+**Recovery.** To resume a partly published release, dispatch the workflow on the
+release tag with recovery on (the GitHub UI branch picker does not offer tags, so use
+the CLI):
 
 ```bash
-cargo xtask release minor           # or: patch | major
-#   needs a clean `main` equal to origin/main; bumps, commits, verifies, tags.
-#   nothing is pushed.
-
-git show --stat HEAD                # review the full diff: every manifest,
-git show HEAD                       # Cargo.lock and CHANGELOG.md
+gh workflow run publish-crates.yml --ref taskfast-cli-vX.Y.Z -f recover=true
 ```
 
-`release` ends by printing the exact push for what it just made, pinned to the
-release commit and the annotated tag object:
+It verifies and uploads only the crates not yet on the registry. The rules for the
+two inputs, in one place:
 
-```bash
-git push --atomic --no-follow-tags origin <release-commit-sha>:refs/heads/main \
-  <tag-object-sha>:refs/tags/taskfast-cli-vX.Y.Z
-```
+- On the release tag, `recover=true` resumes the upload. `dry_run` is not needed.
+- On a branch such as `main`, `dry_run=true` is required (`recover` is optional): the
+  run only verifies and uploads nothing. `recover=true` on its own fails, because it
+  needs the release tag as its ref. A dry run with recovery goes green without
+  packaging anything when every crate is already published.
+- On an un-bumped commit a plain dry run fails by design, because every version is
+  already published.
 
-Run that printed command, not a rebuilt one; a commit made after review is not
-part of the verified release. `cargo xtask release <level> --push` does the same push itself. The atomic push
-means a rejected `main` push never leaves the tag on the remote, and the explicit destinations stop `remote.origin.push` from redirecting `main`. A failed `release` never resets or restores anything; it prints what it wrote and safe undo steps for those paths only.
+Runs are serialized per ref. `upload` re-checks the registry and the release tag right
+before it publishes, and it stops (it does not skip and continue) if the pending list
+changed since `verify` or the tag moved. So **Re-run failed jobs** after a partial upload
+keeps failing: start a fresh dispatch on the tag with `recover=true`, which verifies and
+uploads only what is still missing. The sparse index can lag an accepted upload, so after
+a run stopped right after an upload wait a few minutes before that dispatch, or it can try
+that crate again, be rejected as a duplicate, and stop before the remaining crates. GitHub replaces a
+queued run in the same concurrency group with a newer one, so start a recovery only
+when `gh run list --workflow publish-crates.yml` shows no other run for that tag
+queued or running. `cargo xtask verify-publish [--recover]` runs the same check
+locally but never uploads. `--github-output` is supported on Unix only.
 
-### Scope notes
+**One-time repository setup (an operator does these in order).** The workflows
+read two environment-only secrets, `CRATES_IO_PUBLISH_TOKEN` in `crates-io` and
+`RELEASE_MAIN_PUSH_TOKEN` in `release-main`. Neither name exists at repository
+level, so nothing outside those environments can resolve them. The order is:
+tag protection, then the environments, then the credentials.
 
-- `taskfast-cli` + `taskfast-agent` version in lockstep via
-  `version.workspace = true`. `xtask` also inherits, but `publish = false`.
-- `taskfast-client`, `taskfast-chains` and `taskfast-codegen` version
-  independently but are bumped by `cargo xtask bump` with every release; do not
-  bump them by hand.
-- The `taskfast-cli-v` prefix is a cargo-dist *Singular Announcement*: only the
-  `taskfast-cli` binary is built and published, even though `taskfast-agent`'s
-  Cargo version bumped in lockstep.
+1. Settings → Rules → Rulesets → New tag ruleset `release-tags`: Enforcement
+   Active, target `taskfast-cli-v*`, restrict creations, updates and deletions,
+   bypass for organization admin (the same actor as the `main` ruleset).
+2. Check the tags that already match, read-only, and investigate any you did not
+   create before going on:
+
+   ```bash
+   git ls-remote --tags https://github.com/Akuja-Inc/taskfast-cli 'refs/tags/taskfast-cli-v*'
+   ```
+
+3. Settings → Environments → New environment `crates-io`. Under Deployment
+   branches and tags choose Selected branches and tags, add a rule with ref type
+   Tag and pattern `taskfast-cli-v*`, and add no branch rules or reviewers.
+4. Settings → Environments → New environment `release-main`. Add one deployment
+   rule, ref type Branch and pattern `main`, add **required reviewers**, and turn on **Prevent administrators from bypassing** (disable
+   administrator bypass) so an administrator outside the reviewer list cannot skip the approval: the release
+   maintainers who may authorize a release. Anyone who can dispatch the workflow can
+   start it, so this approval is the only check on who may release; the job then uses
+   a token with bypass rights the dispatcher may not have.
+5. crates.io → Account Settings → API Tokens → New Token: name
+   `taskfast-cli-gha-publish`, scope publish-update only, crate pattern
+   `taskfast-*`, with an expiry. The crates.io account that owns the token needs a
+   verified email address, or every upload fails with HTTP 400 even though the dry run
+   passes. In `crates-io`, add the environment secret
+   `CRATES_IO_PUBLISH_TOKEN` with that token.
+6. In `release-main`, add the environment secret `RELEASE_MAIN_PUSH_TOKEN`: a
+   fine-grained PAT with `Contents: Read and write`, owned by an actor that may
+   push `main` and the release tag.
+7. At cutover, first finish any publish still running on the old workflow (a bare
+   `vX.Y.Z` tag or an earlier release whose crates are only partly on crates.io), because a
+   retry of a pre-cutover release uses the old workflow and its repository secret. Only then delete the repository-level secrets `CARGO_REGISTRY_TOKEN` and
+   `RELEASE_PLZ_TOKEN` (Settings → Secrets and variables → Actions), and revoke
+   the old crates.io token (API Tokens → Revoke).
+
+Before cutover, run one token-free dry run that uses the new workflow. `cargo xtask release`
+cannot do this before merge (it needs local `main` equal to `origin/main`, so its commit would
+carry the old workflow). Instead, on a temporary branch that contains this PR, run
+`cargo xtask bump patch`, commit the result, push the branch, and dispatch `publish-crates` on
+that branch with `dry_run=true`. Confirm in the `verify` log that Cargo packages and builds the
+siblings together (one multi-crate `cargo publish --dry-run`, not a no-op recovery) and that the
+run used the new `verify` job. This repository's tests replace Cargo with a recorder and cannot
+prove it. Delete the branch afterwards.
+
+Do steps 1 to 6 before the first release, and before merging the change that
+wires the workflows. Until step 6 the CI button cannot push (its `push` job fails
+with a clear message); until step 5 the crates.io upload fails closed. A local
+`cargo xtask release --push` still pushes a tag that starts the binary builds,
+so do not run it before step 5 either.
+
+The workflow tests in `xtask/tests/workflows.rs` that run shell blocks are
+Unix-only and need `bash`, `jq`, `git` and `python3` 3.11 or newer on `PATH`.
 
 ## Reporting bugs / requesting features
 

@@ -1,18 +1,3 @@
-# Manually-triggered release-bump workflow.
-#
-# This workflow does not run `cargo xtask verify-publish`. Until a later change
-# wires it in, cut releases with the gated local command instead:
-#   cargo xtask release <patch|minor|major> [--push]
-# (see CONTRIBUTING.md, "Release flow").
-#
-# The push uses the RELEASE_PLZ_TOKEN secret: the tag push re-triggers
-# release.yml (cargo-dist), and a default GITHUB_TOKEN push would not (GitHub
-# anti-loop).
-#
-# Required secret: RELEASE_PLZ_TOKEN
-#   Fine-grained PAT with `Contents: Read and write` on this repo, owned by a
-#   user/bot that is exempt from branch protection on `main`. Rotate periodically.
-
 name: Release bump
 
 on:
@@ -28,69 +13,277 @@ on:
           - minor
           - major
 
-# Prevent two clicks racing.
 concurrency:
   group: release-bump
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  bump:
-    # Guard against accidental dispatch from a feature branch: a bump from
-    # non-main would still tag+push, publishing a release off the wrong commit.
+  release:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.release.outputs.commit }}
+      tag: ${{ steps.release.outputs.tag }}
+      tag_object: ${{ steps.release.outputs.tag_object }}
     steps:
-      - uses: actions/checkout@v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          # PAT (not GITHUB_TOKEN) so the subsequent tag push fires release.yml.
-          token: ${{ secrets.RELEASE_PLZ_TOKEN }}
           fetch-depth: 0
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
 
       - name: Configure git identity
         run: |
           git config user.name 'taskfast-release-bot'
           git config user.email 'taskfast-release-bot@users.noreply.github.com'
 
-      - name: Bump version
+      - name: Release
+        id: release
         env:
-          # Passed via env to avoid direct `${{ inputs.* }}` interpolation in
-          # the shell script. The `choice` input is already constrained to
-          # patch/minor/major, but env-var indirection is the documented safe
-          # pattern for workflow inputs.
           LEVEL: ${{ inputs.level }}
-        run: cargo xtask bump "$LEVEL"
+        run: cargo xtask release "$LEVEL" --github-output "$GITHUB_OUTPUT"
 
-      - name: Read new version
-        id: version
-        run: |
-          V=$(cargo metadata --no-deps --format-version 1 \
-            | jq -r '.packages[] | select(.name == "taskfast-cli") | .version')
-          if [ -z "$V" ]; then
-            echo "failed to read taskfast-cli version from cargo metadata" >&2
-            exit 1
-          fi
-          echo "version=$V" >> "$GITHUB_OUTPUT"
-
-      - name: Commit, tag, push
+      - name: Bundle the release objects
         env:
-          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: git bundle create release.bundle refs/heads/main "refs/tags/$TAG" ^refs/remotes/origin/main
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-bundle
+          path: release.bundle
+          overwrite: true
+
+  push:
+    needs: release
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: release-main
+    permissions:
+      contents: read
+    env:
+      COMMIT: ${{ needs.release.outputs.commit }}
+      TAG: ${{ needs.release.outputs.tag }}
+      TAG_OBJECT: ${{ needs.release.outputs.tag_object }}
+      ORIGIN_URL: https://github.com/${{ github.repository }}.git
+      LEVEL: ${{ inputs.level }}
+      DISPATCH_SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-bundle
+          path: ${{ runner.temp }}/artifact
+
+      - name: Import and verify the release
         run: |
-          # CHANGELOG.md is included because `cargo xtask bump` rolls
-          # `## Unreleased` into the dated release section (gh#102) — the
-          # release commit must carry that roll or cargo-dist can't match the
-          # tagged version's Release notes.
-          git add Cargo.toml Cargo.lock 'crates/*/Cargo.toml' CHANGELOG.md
-          git commit -m "chore(release): v$VERSION"
-          # Annotated tag (-a) — `git push --follow-tags` silently skips
-          # lightweight tags, which previously caused release.yml to never
-          # fire and left an orphaned commit on main. See 0.2.2 postmortem.
-          git tag -a "taskfast-cli-v$VERSION" -m "Release $VERSION"
-          # Push branch + tag explicitly (belt and suspenders — the annotated
-          # tag would ride --follow-tags, but being explicit makes the intent
-          # obvious and survives future refactors).
-          git push origin main "taskfast-cli-v$VERSION"
+          set -euo pipefail
+          export HOME="$RUNNER_TEMP/home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1
+          mkdir -p "$HOME"
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || fail "bad commit id"
+          [[ "$TAG_OBJECT" =~ ^[0-9a-f]{40}$ ]] || fail "bad tag object id"
+          [[ "$TAG" =~ ^taskfast-cli-v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "bad tag name"
+          artifact="$RUNNER_TEMP/artifact"
+          [ "$(find "$artifact" -mindepth 1 | wc -l | tr -d ' ')" = "1" ] || fail "the artifact must hold only release.bundle"
+          [ -f "$artifact/release.bundle" ] && [ ! -L "$artifact/release.bundle" ] || fail "release.bundle is missing or not a regular file"
+          rm -rf "$RUNNER_TEMP/repo"
+          git init -q "$RUNNER_TEMP/repo"
+          cd "$RUNNER_TEMP/repo"
+          git remote add origin "$ORIGIN_URL"
+          git fetch -q --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+          git fetch -q --no-tags "$artifact/release.bundle" "refs/heads/main:refs/heads/release" "refs/tags/$TAG:refs/tags/$TAG"
+          [ "$(git rev-parse refs/heads/release)" = "$COMMIT" ] || fail "bundle commit differs from the verified commit"
+          [ "$(git rev-parse "refs/tags/$TAG")" = "$TAG_OBJECT" ] || fail "bundle tag differs from the verified tag object"
+          [ "$(git cat-file -t "$TAG_OBJECT")" = "tag" ] || fail "the tag is not annotated"
+          [ "$(git rev-parse "$TAG_OBJECT^{commit}")" = "$COMMIT" ] || fail "the tag does not point at the verified commit"
+          base="$(git rev-parse refs/remotes/origin/main)"
+          [[ "$DISPATCH_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "bad dispatched commit id"
+          [ "$base" = "$DISPATCH_SHA" ] || fail "origin/main ($base) is not the commit this run was dispatched for ($DISPATCH_SHA)"
+          [ "$(git rev-list --parents -n 1 "$COMMIT")" = "$COMMIT $base" ] || fail "the release commit is not a single commit on top of origin/main"
+          changes="$(git diff --no-renames --raw "$base" "$COMMIT")"
+          [ -n "$changes" ] || fail "the release commit changes nothing"
+          while IFS=$'\t' read -r meta path; do
+            read -r src_mode dst_mode _ _ status <<<"${meta#:}"
+            [ "$src_mode" = "100644" ] && [ "$dst_mode" = "100644" ] && [ "$status" = "M" ] || fail "the release commit has a change that is not a content edit of a regular file: $meta $path"
+            [[ "$path" =~ ^(Cargo\.toml|Cargo\.lock|CHANGELOG\.md|crates/[^/]+/Cargo\.toml)$ ]] || fail "the release commit edits $path, which is not a release file"
+          done <<<"$changes"
+          BASE="$base" python3 -I - <<'PY'
+          import json, os, re, subprocess, sys, tomllib
+
+          base, commit, level, tag = os.environ["BASE"], os.environ["COMMIT"], os.environ["LEVEL"], os.environ["TAG"]
+
+          def fail(message):
+              print(f"::error::{message}")
+              sys.exit(1)
+
+          def git_bytes(*args):
+              result = subprocess.run(["git", *args], capture_output=True)
+              if result.returncode != 0:
+                  fail(f"git {' '.join(args)} failed: {result.stderr.decode(errors='replace').strip()}")
+              return result.stdout
+
+          def git(*args):
+              return git_bytes(*args).decode()
+
+          def show(rev, path):
+              return git_bytes("show", f"{rev}:{path}")
+
+          def load(rev, path):
+              try:
+                  return tomllib.loads(show(rev, path).decode())
+              except (tomllib.TOMLDecodeError, UnicodeDecodeError) as error:
+                  fail(f"{path} at {rev} is not valid TOML: {error}")
+
+          def bump(version):
+              match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", version)
+              if not match:
+                  fail(f"unreadable version: {version}")
+              major, minor, patch = map(int, match.groups())
+              if level == "patch":
+                  return f"{major}.{minor}.{patch + 1}"
+              if level == "minor":
+                  return f"{major}.{minor + 1}.0"
+              if level == "major":
+                  return f"{major + 1}.0.0"
+              fail(f"unknown bump level: {level}")
+
+          def release_name(name):
+              return name.startswith("taskfast-") or name == "xtask"
+
+          def workspace_lock_entry(package):
+              return release_name(package["name"]) and "source" not in package
+
+          def crate_manifests(rev):
+              paths = git("ls-tree", "-r", "--name-only", rev).splitlines()
+              return sorted(p for p in paths if re.fullmatch(r"crates/[^/]+/Cargo\.toml", p))
+
+          def sites(rev):
+              found = {}
+              root = load(rev, "Cargo.toml")
+              found["workspace"] = root["workspace"]["package"]["version"]
+              for name, dep in root["workspace"].get("dependencies", {}).items():
+                  if name.startswith("taskfast-") and isinstance(dep, dict) and "version" in dep:
+                      found[f"dep:{name}"] = dep["version"]
+              for path in crate_manifests(rev):
+                  package = load(rev, path).get("package", {})
+                  if isinstance(package.get("version"), str):
+                      found[f"package:{path}"] = package["version"]
+              for package in load(rev, "Cargo.lock").get("package", []):
+                  if workspace_lock_entry(package):
+                      key = f"lock:{package['name']}"
+                      if key in found:
+                          fail(f"Cargo.lock has more than one workspace entry named {package['name']}")
+                      found[key] = package["version"]
+              return found
+
+          def canonical(data):
+              return json.dumps(data, sort_keys=True, default=lambda value: [type(value).__name__, str(value)])
+
+          def neutral(rev, path):
+              data = load(rev, path)
+              if path == "Cargo.lock":
+                  packages = data.get("package", [])
+                  workspace_versions = {
+                      (package["name"], package["version"])
+                      for package in packages
+                      if workspace_lock_entry(package)
+                  }
+                  for package in packages:
+                      package["dependencies"] = [
+                          f"{dep.split(' ')[0]} X"
+                          if len(dep.split(" ")) == 2 and (dep.split(" ")[0], dep.split(" ")[1]) in workspace_versions
+                          else dep
+                          for dep in package.get("dependencies", [])
+                      ] if "dependencies" in package else package.get("dependencies")
+                      if package["dependencies"] is None:
+                          del package["dependencies"]
+                  for package in packages:
+                      if workspace_lock_entry(package):
+                          package["version"] = "X"
+              elif path == "Cargo.toml":
+                  data["workspace"]["package"]["version"] = "X"
+                  for name, dep in data["workspace"].get("dependencies", {}).items():
+                      if name.startswith("taskfast-") and isinstance(dep, dict) and "version" in dep:
+                          dep["version"] = "X"
+              elif isinstance(data.get("package", {}).get("version"), str):
+                  data["package"]["version"] = "X"
+              return data
+
+          old_sites, new_sites = sites(base), sites(commit)
+          if "workspace" not in old_sites:
+              fail("the workspace version is missing")
+          if set(old_sites) != set(new_sites):
+              fail("the set of version sites changed")
+          for key, value in old_sites.items():
+              if new_sites[key] != bump(value):
+                  fail(f"version site {key} is {new_sites[key]}, expected {bump(value)} (a {level} bump of {value})")
+          version = bump(old_sites["workspace"])
+          if tag != f"taskfast-cli-v{version}":
+              fail(f"the tag {tag} does not match the released version {version}")
+
+          commit_object = git_bytes("cat-file", "commit", commit)
+          message = commit_object.split(b"\n\n", 1)[1] if b"\n\n" in commit_object else b""
+          if message != f"chore(release): v{version}\n".encode():
+              fail(f"the release commit message must be exactly 'chore(release): v{version}'")
+
+          changed = git("diff", "--no-renames", "--name-only", base, commit).splitlines()
+          for path in changed:
+              if path == "CHANGELOG.md":
+                  continue
+              if canonical(neutral(base, path)) != canonical(neutral(commit, path)):
+                  fail(f"{path} changes more than its release versions")
+
+          if "CHANGELOG.md" not in changed:
+              fail("CHANGELOG.md was not rolled")
+          def is_unreleased(line):
+              try:
+                  return line.decode().rstrip() == "## Unreleased"
+              except UnicodeDecodeError:
+                  return False
+
+          def split_lines(text):
+              return re.findall(rb"[^\n]*\n|[^\n]+", text)
+
+          old_text = show(base, "CHANGELOG.md")
+          new_text = show(commit, "CHANGELOG.md")
+          old_lines = split_lines(old_text)
+          index = next((i for i, line in enumerate(old_lines) if is_unreleased(line)), None)
+          if index is None:
+              fail("CHANGELOG.md has no Unreleased heading")
+          newline = b"\r\n" if b"\r\n" in old_text else b"\n"
+          head = b"".join(old_lines[: index + 1])
+          if not head.endswith(b"\n"):
+              head += newline
+          head += newline
+          rest = b"".join(old_lines[index + 1 :])
+          if not new_text.startswith(head):
+              fail(f"CHANGELOG.md must only gain a dated '## [{version}]' heading right after '## Unreleased'")
+          heading = re.match(rb"## \[" + re.escape(version.encode()) + rb"\] - \d{4}-\d{2}-\d{2}" + re.escape(newline), new_text[len(head) :])
+          if heading is None or new_text[len(head) + heading.end() :] != rest:
+              fail(f"CHANGELOG.md must only gain a dated '## [{version}]' heading right after '## Unreleased'")
+          PY
+
+      - name: Push the verified release
+        env:
+          RELEASE_MAIN_PUSH_TOKEN: ${{ secrets.RELEASE_MAIN_PUSH_TOKEN }}
+        run: |
+          set -euo pipefail
+          export HOME="$RUNNER_TEMP/home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1
+          fail() { echo "::error::$1"; exit 1; }
+          [ -n "${RELEASE_MAIN_PUSH_TOKEN:-}" ] || fail "RELEASE_MAIN_PUSH_TOKEN is empty: add it as an environment secret in release-main"
+          cd "$RUNNER_TEMP/repo"
+          [ "$(git rev-parse refs/heads/release)" = "$COMMIT" ] || fail "the imported commit changed"
+          [ "$(git rev-parse "refs/tags/$TAG")" = "$TAG_OBJECT" ] || fail "the imported tag changed"
+          auth="$(printf 'x-access-token:%s' "$RELEASE_MAIN_PUSH_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::$auth"
+          export GIT_AUTH_HEADER="AUTHORIZATION: basic $auth"
+          base="$(git rev-parse refs/remotes/origin/main)"
+          git --config-env=http.https://github.com/.extraheader=GIT_AUTH_HEADER \
+            push --atomic --no-follow-tags "--force-with-lease=refs/heads/main:$base" origin \
+            "$COMMIT:refs/heads/main" "$TAG_OBJECT:refs/tags/$TAG"

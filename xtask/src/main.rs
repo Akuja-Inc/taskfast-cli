@@ -81,6 +81,8 @@ enum Cmd {
         level: BumpLevel,
         #[arg(long)]
         push: bool,
+        #[arg(long, conflicts_with = "push")]
+        github_output: Option<PathBuf>,
     },
 }
 
@@ -124,9 +126,13 @@ fn run(cli: Cli) -> Result<()> {
                 github_output.as_deref(),
             )
         }
-        Cmd::Release { level, push } => {
+        Cmd::Release {
+            level,
+            push,
+            github_output,
+        } => {
             let root = find_workspace_root().context("locate workspace root")?;
-            release::run_release(&root, level, push)
+            release::run_release(&root, level, push, github_output.as_deref())
         }
     }
 }
@@ -565,6 +571,22 @@ mod tests {
         let mut argv = vec!["xtask", "sync-spec", "--dry-run", "--input"];
         argv.extend_from_slice(args);
         run(Cli::try_parse_from(argv).unwrap())
+    }
+
+    #[test]
+    fn release_output_conflicts_with_push() {
+        let parsed = Cli::try_parse_from([
+            "xtask",
+            "release",
+            "patch",
+            "--push",
+            "--github-output",
+            "out",
+        ]);
+        assert!(parsed.is_err());
+        assert!(
+            Cli::try_parse_from(["xtask", "release", "patch", "--github-output", "out"]).is_ok()
+        );
     }
 
     #[test]

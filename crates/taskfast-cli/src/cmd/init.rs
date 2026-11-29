@@ -73,6 +73,7 @@
 //! but its signer is dropped at the end of the function. Readiness and
 //! profile reads pass through.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -246,6 +247,11 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
     // The key as it was on disk when the run started, for step 4's check
     // that a claim link saved earlier still belongs to the key in use.
     let config_api_key_on_start = cfg.api_key.clone();
+    let mut staged = if ctx.dry_run {
+        None
+    } else {
+        Some(Config::stage(&cfg_path)?)
+    };
 
     // 1a. Resolve the agent API key. If none is available, mint one:
     //     from a user PAT when the caller supplied one (or, on a TTY, typed
@@ -282,6 +288,15 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
         Err(e) => return Err(e),
     };
 
+    if let Some(note) = unclaimed_announcement(&agent_outcome) {
+        let _ = writeln!(std::io::stderr(), "{note}");
+    }
+    let effective_ctx = Ctx {
+        api_key: Some(api_key.clone()),
+        ..ctx.clone()
+    };
+    let client = effective_ctx.client()?;
+
     // 1a'. An unclaimed agent exists the moment `POST /new` answered 201,
     //      and its key and claim link exist nowhere else. Save both before
     //      anything else can fail and tell the human now (gh#238 review,
@@ -295,15 +310,13 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
     //      needs to claim the agent, and a save can fail (an unwritable
     //      working directory is enough) — the note must not go down with
     //      it.
+    let mut key_on_disk = false;
     if let AgentOutcome::Minted(MintedAgent::Live {
         id,
         unclaimed: Some(unclaimed),
         ..
     }) = &agent_outcome
     {
-        if let Some(note) = unclaimed_announcement(&agent_outcome) {
-            eprintln!("{note}");
-        }
         cfg.environment = Some(ctx.environment);
         cfg.api_key = Some(api_key.clone());
         if let Some(id) = id {
@@ -311,7 +324,12 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
         }
         cfg.claim_url = unclaimed.claim_url.clone();
         cfg.claim_expires_at = unclaimed.expires_at.map(|t| t.to_string());
-        cfg.save(&cfg_path)?;
+        let stage = match staged.take() {
+            Some(stage) => stage,
+            None => Config::stage(&cfg_path)?,
+        };
+        cfg.commit_staged_minted(stage)?;
+        key_on_disk = true;
     }
 
     // 1b. Interactive wallet-mode prompt. Only fires when this run just
@@ -328,12 +346,6 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
     {
         apply_wallet_mode_prompt(&mut args, prompter)?;
     }
-
-    let effective_ctx = Ctx {
-        api_key: Some(api_key.clone()),
-        ..ctx.clone()
-    };
-    let client = effective_ctx.client()?;
 
     // 2. Validate auth + fetch readiness.
     //    On Auth failure with a PreExisting key, rewrite the error with a
@@ -433,8 +445,15 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
     let config_written = if ctx.dry_run {
         false
     } else {
-        cfg.save(&cfg_path)?;
-        true
+        let stage = match staged.take() {
+            Some(stage) => stage,
+            None => Config::stage(&cfg_path)?,
+        };
+        if matches!(agent_outcome, AgentOutcome::Minted(_)) && !key_on_disk {
+            cfg.commit_staged_minted(stage)?
+        } else {
+            cfg.commit_staged(stage)?
+        }
     };
 
     // 4b. Testnet funding. When a wallet was just generated on `--network
