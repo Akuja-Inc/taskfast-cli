@@ -134,7 +134,12 @@ fn search_flags() -> OFlags {
     OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn search_flags() -> OFlags {
+    OFlags::from_bits_retain(libc::O_SEARCH.cast_unsigned()) | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn search_flags() -> OFlags {
     dir_flags()
 }

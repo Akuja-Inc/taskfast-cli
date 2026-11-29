@@ -24,7 +24,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   parent is refused before it is read, so a custom state directory can no longer be
   redirected through one. Nothing is created under a parent that is refused. The
   error names the directory and the property to fix, and gives no shell command.
-  On Linux, read access is not needed on parent directories, only search.
+  On Linux and macOS, read access is not needed on parent directories, only search.
 - A directory or file that is writable by its group is always refused, even when
   the group is your own: another account can be a member of it. macOS ACLs are not
   checked yet (S4).

@@ -1536,7 +1536,7 @@ mod tests {
             );
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         #[test]
         fn ancestor_with_search_only_permission_is_walked() {
             let tmp = private_tempdir();
