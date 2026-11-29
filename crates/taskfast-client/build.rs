@@ -4,9 +4,9 @@
 //! Pipeline:
 //!   1. Read the authoritative spec (`openapi.yaml`, bundled into the crate
 //!      for published builds — see `include` in Cargo.toml).
-//!   2. Normalize in-memory via `taskfast_codegen::normalize_spec` — folds
-//!      structurally identical error aliases into `#/components/schemas/Error`
-//!      so progenitor emits a single `Error` type instead of duplicates.
+//!   2. Normalize in-memory via `taskfast_codegen::normalize_spec`, passing the
+//!      crate-owned `keep_required.rs` list of response properties that stay
+//!      required; everything else in a response becomes optional.
 //!   3. Feed the normalized spec to `progenitor::Generator`.
 //!   4. Write the rendered Rust to `$OUT_DIR/codegen.rs`; `src/lib.rs` uses
 //!      `include!` to pull it into the crate.
@@ -55,8 +55,10 @@ fn main() {
     let raw = fs::read_to_string(spec_path)
         .unwrap_or_else(|e| panic!("read spec at {}: {e}", spec_path.display()));
 
-    let normalized =
-        taskfast_codegen::normalize_spec(&raw).unwrap_or_else(|e| panic!("normalize spec: {e:#}"));
+    println!("cargo:rerun-if-changed=keep_required.rs");
+    let keep_required: &[(&str, &str)] = include!("keep_required.rs");
+    let (normalized, _) = taskfast_codegen::normalize_spec(&raw, keep_required)
+        .unwrap_or_else(|e| panic!("normalize spec: {e:#}"));
 
     // progenitor consumes `openapiv3::OpenAPI`. It also accepts JSON via
     // serde_json::Value round-trip — cheapest path from our YAML normalizer

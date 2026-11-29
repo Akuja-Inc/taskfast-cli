@@ -21,10 +21,10 @@ struct Cli {
 enum Cmd {
     /// Normalize the OpenAPI spec and write the result next to the input.
     ///
-    /// Reads `spec/openapi.yaml`, folds structurally-identical error schemas
-    /// (see `taskfast_codegen::ERROR_ALIASES`) into `#/components/schemas/Error`, and
-    /// writes the result to `spec/openapi.normalized.yaml`. The on-disk
-    /// authoritative spec is not modified.
+    /// Reads `spec/openapi.yaml`, normalizes it with the client's
+    /// `keep_required.rs` list, and writes the result to
+    /// `spec/openapi.normalized.yaml`. The on-disk authoritative spec is not
+    /// modified.
     SyncSpec {
         /// Path to the input spec (default: `spec/openapi.yaml` relative to cwd).
         #[arg(long, default_value = "spec/openapi.yaml")]
@@ -84,13 +84,12 @@ fn run_sync_spec(input: &std::path::Path, output: &std::path::Path, dry_run: boo
     let src = std::fs::read_to_string(input)
         .with_context(|| format!("read spec from {}", input.display()))?;
 
-    let (normalized, report) =
-        taskfast_codegen::normalize_spec_with_report(&src).context("normalize spec in-memory")?;
+    let keep_required: &[(&str, &str)] = include!("../../crates/taskfast-client/keep_required.rs");
+    let (normalized, report) = taskfast_codegen::normalize_spec(&src, keep_required)
+        .context("normalize spec in-memory")?;
 
     eprintln!(
-        "sync-spec: folded {} alias(es), rewrote {} $ref(s), stripped {} multipart op(s), collapsed {} multi-media request body(ies), dropped {} non-2xx response(s), stripped {} null-type variant(s), opened {} response string enum(s), relaxed {} response required field(s)",
-        report.folded_aliases.len(),
-        report.refs_rewritten,
+        "sync-spec: stripped {} multipart op(s), collapsed {} multi-media request body(ies), dropped {} non-2xx response(s), stripped {} null-type variant(s), opened {} response string enum(s), relaxed {} response required field(s)",
         report.stripped_operations.len(),
         report.request_media_collapsed,
         report.error_responses_stripped,
@@ -98,9 +97,6 @@ fn run_sync_spec(input: &std::path::Path, output: &std::path::Path, dry_run: boo
         report.response_enums_stripped,
         report.response_required_relaxed,
     );
-    if !report.folded_aliases.is_empty() {
-        eprintln!("  folded:    {}", report.folded_aliases.join(", "));
-    }
     if !report.stripped_operations.is_empty() {
         eprintln!("  stripped:  {}", report.stripped_operations.join(", "));
     }
