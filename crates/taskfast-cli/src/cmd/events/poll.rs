@@ -38,8 +38,8 @@ pub struct PollArgs {
 
 pub async fn run(ctx: &Ctx, args: PollArgs) -> CmdResult {
     let client = ctx.client()?;
-    let mut intake = EventIntake::from_ctx(ctx, args.cursor.as_deref());
-    intake.verify_state_dir()?;
+    let mut intake = EventIntake::for_poll(ctx, args.cursor.as_deref())?;
+    intake.reserve_state()?;
     let effective_cursor = intake.effective_cursor().map(str::to_string);
 
     let page = list_events_page_tolerant(&client, effective_cursor.as_deref(), Some(args.limit))
