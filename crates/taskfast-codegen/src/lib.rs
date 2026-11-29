@@ -1222,7 +1222,7 @@ components:
         let before: Value = serde_yaml::from_str(&spec).unwrap();
         let after: Value = serde_yaml::from_str(&out).unwrap();
         assert_eq!(before["paths"]["x-example"], after["paths"]["x-example"]);
-        assert!(report.stripped_operations.is_empty());
+        assert_eq!(report.stripped_operations, Vec::<String>::new());
         assert_eq!(report.error_responses_stripped, 0);
         assert_eq!(report.request_media_collapsed, 0);
     }
