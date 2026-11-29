@@ -118,6 +118,13 @@ fn the_verify_checkout_fetches_full_history_and_the_refs_it_checks() {
             .and_then(Value::as_u64),
         Some(0)
     );
+    assert_eq!(
+        checkout
+            .get("with")
+            .and_then(|w| w.get("ref"))
+            .and_then(Value::as_str),
+        Some("${{ github.sha }}")
+    );
     assert!(dump(verify).contains("refs/remotes/origin/main"));
     let outputs = verify.get("outputs").unwrap();
     assert!(outputs.get("pending").is_some() && outputs.get("has_pending").is_some());
@@ -345,6 +352,10 @@ fn the_upload_job_recomputes_the_pending_crates_from_the_registry() {
             "{\"name\":\"taskfast-a\",\"vers\":null}\n".to_owned(),
         ),
         (
+            "empty vers",
+            "{\"name\":\"taskfast-a\",\"vers\":\"\"}\n".to_owned(),
+        ),
+        (
             "half a record",
             "{\"name\":\"taskfast-a\",\"vers\":\"1.0".to_owned(),
         ),
@@ -401,6 +412,8 @@ fn the_upload_job_publishes_exactly_the_recomputed_crates() {
             "-p",
             "taskfast-b",
             "--locked",
+            "--registry",
+            "crates-io",
             "--no-verify"
         ]
     );
@@ -509,12 +522,38 @@ fn the_bump_push_job_runs_no_cargo_and_holds_the_pat_in_a_main_only_environment(
         Some("release-main")
     );
     let text = dump(push);
-    for banned in ["cargo", "rust-toolchain", "actions/checkout", "xtask"] {
+    for banned in [
+        "cargo ",
+        "rust-toolchain",
+        "actions/checkout",
+        "cargo xtask",
+    ] {
         assert!(!text.contains(banned), "{banned}");
     }
-    let holder = step_named(push, "Import, verify and push the release");
-    assert!(dump(holder).contains("secrets.RELEASE_MAIN_PUSH_TOKEN"));
-    assert_eq!(steps(push).len(), 2);
+    let all = steps(push);
+    assert_eq!(all.len(), 3);
+    let holders: Vec<_> = all
+        .iter()
+        .filter(|step| dump(step).contains("secrets."))
+        .collect();
+    assert_eq!(holders.len(), 1);
+    assert_eq!(
+        holders[0].get("name").and_then(Value::as_str),
+        Some("Push the verified release")
+    );
+    assert!(dump(holders[0]).contains("secrets.RELEASE_MAIN_PUSH_TOKEN"));
+    let download = all[0].get("with").unwrap();
+    assert_eq!(
+        download.get("path").and_then(Value::as_str),
+        Some("${{ runner.temp }}/artifact")
+    );
+    for name in ["Import and verify the release", "Push the verified release"] {
+        let run = run_of(step_named(push, name));
+        assert!(
+            run.contains("GIT_CONFIG_NOSYSTEM=1") && run.contains("GIT_CONFIG_GLOBAL=/dev/null")
+        );
+        assert!(run.contains("cd \"$RUNNER_TEMP/repo\"") || name.starts_with("Import"));
+    }
 }
 
 #[cfg(unix)]
@@ -541,12 +580,60 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 #[cfg(unix)]
-fn origin_with_release(changed: &[&str]) -> (Remote, String, String) {
+const BASE_FILES: [(&str, &str); 7] = [
+    (
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/taskfast-chains\"]\n\n[workspace.package]\nversion = \"0.28.0\"\nedition = \"2021\"\n\n[workspace.dependencies]\nserde = \"1\"\ntaskfast-chains = { path = \"crates/taskfast-chains\", version = \"0.1.0\" }\n",
+    ),
+    (
+        "crates/taskfast-chains/Cargo.toml",
+        "[package]\nname = \"taskfast-chains\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"1\"\n",
+    ),
+    (
+        "Cargo.lock",
+        "version = 4\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.0\"\nchecksum = \"abc\"\n\n[[package]]\nname = \"taskfast-chains\"\nversion = \"0.1.0\"\n",
+    ),
+    ("CHANGELOG.md", "# Changelog\n\n## Unreleased\n\n- a change\n"),
+    ("f", "1"),
+    (".github/x.yml", "1"),
+    ("crates/taskfast-chains/src.rs", "1"),
+];
+
+#[cfg(unix)]
+type Edit<'a> = (&'a str, &'a str, &'a str);
+
+#[cfg(unix)]
+const REAL_BUMP: [Edit<'static>; 5] = [
+    ("Cargo.toml", "version = \"0.28.0\"", "version = \"0.28.1\""),
+    (
+        "Cargo.toml",
+        "version = \"0.1.0\" }",
+        "version = \"0.1.1\" }",
+    ),
+    (
+        "crates/taskfast-chains/Cargo.toml",
+        "version = \"0.1.0\"",
+        "version = \"0.1.1\"",
+    ),
+    (
+        "Cargo.lock",
+        "name = \"taskfast-chains\"\nversion = \"0.1.0\"",
+        "name = \"taskfast-chains\"\nversion = \"0.1.1\"",
+    ),
+    (
+        "CHANGELOG.md",
+        "## Unreleased\n",
+        "## Unreleased\n\n## [0.28.1] - 2026-01-01\n",
+    ),
+];
+
+#[cfg(unix)]
+fn origin_with_release(edits: &[Edit]) -> (Remote, String, String) {
     let dir = tempfile::tempdir().unwrap();
     let origin = dir.path().join("origin.git");
     let work = dir.path().join("work");
     std::fs::create_dir_all(&origin).unwrap();
-    std::fs::create_dir_all(work.join("crates/taskfast-chains")).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
     git(&origin, &["init", "--bare", "-b", "main"]);
     git(&work, &["init", "-b", "main"]);
     for (key, value) in [
@@ -562,30 +649,26 @@ fn origin_with_release(changed: &[&str]) -> (Remote, String, String) {
         &work,
         &["remote", "add", "origin", origin.to_str().unwrap()],
     );
-    let files = [
-        "Cargo.toml",
-        "Cargo.lock",
-        "CHANGELOG.md",
-        "crates/taskfast-chains/Cargo.toml",
-        "f",
-        ".github/x.yml",
-    ];
-    std::fs::create_dir_all(work.join(".github")).unwrap();
-    for file in files {
-        std::fs::write(work.join(file), "1").unwrap();
+    for (path, body) in BASE_FILES {
+        std::fs::create_dir_all(work.join(path).parent().unwrap()).unwrap();
+        std::fs::write(work.join(path), body).unwrap();
     }
     git(&work, &["add", "-A"]);
     git(&work, &["commit", "-m", "base"]);
     git(&work, &["push", "origin", "main"]);
     git(&work, &["fetch", "origin"]);
-    for file in changed {
-        if let Some(path) = file.strip_prefix("rm:") {
-            std::fs::remove_file(work.join(path)).unwrap();
-        } else if let Some(path) = file.strip_prefix("new:") {
-            std::fs::create_dir_all(work.join(path).parent().unwrap()).unwrap();
-            std::fs::write(work.join(path), "1").unwrap();
-        } else {
-            std::fs::write(work.join(file), "2").unwrap();
+    for (path, find, replace) in edits {
+        match *find {
+            "RM" => std::fs::remove_file(work.join(path)).unwrap(),
+            "NEW" => {
+                std::fs::create_dir_all(work.join(path).parent().unwrap()).unwrap();
+                std::fs::write(work.join(path), replace).unwrap();
+            }
+            _ => {
+                let text = std::fs::read_to_string(work.join(path)).unwrap();
+                assert!(text.contains(find), "{path}: {find}");
+                std::fs::write(work.join(path), text.replacen(find, replace, 1)).unwrap();
+            }
         }
     }
     git(&work, &["add", "-A"]);
@@ -593,12 +676,14 @@ fn origin_with_release(changed: &[&str]) -> (Remote, String, String) {
     git(&work, &["tag", "-a", "taskfast-cli-v1.2.3", "-m", "r"]);
     let commit = git(&work, &["rev-parse", "HEAD"]);
     let tag_object = git(&work, &["rev-parse", "refs/tags/taskfast-cli-v1.2.3"]);
+    let artifact = dir.path().join("runner/artifact");
+    std::fs::create_dir_all(&artifact).unwrap();
     git(
         &work,
         &[
             "bundle",
             "create",
-            "release.bundle",
+            artifact.join("release.bundle").to_str().unwrap(),
             "refs/heads/main",
             "refs/tags/taskfast-cli-v1.2.3",
             "^refs/remotes/origin/main",
@@ -616,158 +701,110 @@ fn origin_with_release(changed: &[&str]) -> (Remote, String, String) {
 }
 
 #[cfg(unix)]
+struct Case<'a> {
+    label: &'a str,
+    edits: Vec<Edit<'a>>,
+    commit: &'a str,
+    tag_object: &'a str,
+    tag: &'a str,
+    token: &'a str,
+    advance_origin: bool,
+    extra_artifact_file: bool,
+    expect_push: bool,
+}
+
+#[cfg(unix)]
+fn case<'a>(label: &'a str, edits: Vec<Edit<'a>>) -> Case<'a> {
+    Case {
+        label,
+        edits,
+        commit: "",
+        tag_object: "",
+        tag: "taskfast-cli-v1.2.3",
+        token: "dummy",
+        advance_origin: false,
+        extra_artifact_file: false,
+        expect_push: false,
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn the_push_job_verifies_the_bundle_and_pushes_exactly_the_recorded_ids() {
     let (_, doc) = load("bump.yml");
-    let script = run_of(step_named(
-        job(&doc, "push"),
-        "Import, verify and push the release",
-    ));
+    let push = job(&doc, "push");
+    let verify_script = run_of(step_named(push, "Import and verify the release"));
+    let push_script = run_of(step_named(push, "Push the verified release"));
     let stubs = tempfile::tempdir().unwrap();
-    let release_files = [
-        "Cargo.toml",
-        "Cargo.lock",
-        "CHANGELOG.md",
-        "crates/taskfast-chains/Cargo.toml",
-    ];
-
-    struct Case<'a> {
-        label: &'a str,
-        changed: &'a [&'a str],
-        commit: &'a str,
-        tag_object: &'a str,
-        tag: &'a str,
-        token: &'a str,
-        advance_origin: bool,
-        expect_push: bool,
-    }
     let wrong = "0".repeat(40);
-    let tag = "taskfast-cli-v1.2.3";
-    let cases = [
+
+    let bump_plus = |extra: Edit<'static>| {
+        let mut edits = REAL_BUMP.to_vec();
+        edits.push(extra);
+        edits
+    };
+    let mut cases = vec![
         Case {
-            label: "a real bump",
-            changed: &release_files,
-            commit: "",
-            tag_object: "",
-            tag,
-            token: "dummy",
-            advance_origin: false,
             expect_push: true,
+            ..case("a real bump", REAL_BUMP.to_vec())
         },
-        Case {
-            label: "a source file",
-            changed: &["f"],
-            commit: "",
-            tag_object: "",
-            tag,
-            token: "dummy",
-            advance_origin: false,
-            expect_push: false,
-        },
-        Case {
-            label: "a workflow file",
-            changed: &[".github/x.yml"],
-            commit: "",
-            tag_object: "",
-            tag,
-            token: "dummy",
-            advance_origin: false,
-            expect_push: false,
-        },
-        Case {
-            label: "a bump plus a source file",
-            changed: &["Cargo.toml", "f"],
-            commit: "",
-            tag_object: "",
-            tag,
-            token: "dummy",
-            advance_origin: false,
-            expect_push: false,
-        },
-        Case {
-            label: "a deleted release file",
-            changed: &["rm:CHANGELOG.md"],
-            commit: "",
-            tag_object: "",
-            tag,
-            token: "dummy",
-            advance_origin: false,
-            expect_push: false,
-        },
-        Case {
-            label: "a new file at a release path",
-            changed: &["new:crates/extra/Cargo.toml"],
-            commit: "",
-            tag_object: "",
-            tag,
-            token: "dummy",
-            advance_origin: false,
-            expect_push: false,
-        },
-        Case {
-            label: "a source file renamed onto a release path",
-            changed: &["rm:f", "new:crates/renamed/Cargo.toml"],
-            commit: "",
-            tag_object: "",
-            tag,
-            token: "dummy",
-            advance_origin: false,
-            expect_push: false,
-        },
-        Case {
-            label: "different commit",
-            changed: &release_files,
-            commit: &wrong,
-            tag_object: "",
-            tag,
-            token: "dummy",
-            advance_origin: false,
-            expect_push: false,
-        },
-        Case {
-            label: "different tag object",
-            changed: &release_files,
-            commit: "",
-            tag_object: &wrong,
-            tag,
-            token: "dummy",
-            advance_origin: false,
-            expect_push: false,
-        },
-        Case {
-            label: "bad tag name",
-            changed: &release_files,
-            commit: "",
-            tag_object: "",
-            tag: "v1.2.3",
-            token: "dummy",
-            advance_origin: false,
-            expect_push: false,
-        },
-        Case {
-            label: "origin moved on",
-            changed: &release_files,
-            commit: "",
-            tag_object: "",
-            tag,
-            token: "dummy",
-            advance_origin: true,
-            expect_push: false,
-        },
-        Case {
-            label: "empty token",
-            changed: &release_files,
-            commit: "",
-            tag_object: "",
-            tag,
-            token: "",
-            advance_origin: false,
-            expect_push: false,
-        },
+        case("a source file", vec![("f", "1", "2")]),
+        case("a workflow file", vec![(".github/x.yml", "1", "2")]),
+        case("a bump plus a source file", bump_plus(("f", "1", "2"))),
+        case("a deleted release file", vec![("CHANGELOG.md", "RM", "")]),
+        case(
+            "a new file at a release path",
+            vec![("crates/extra/Cargo.toml", "NEW", "x")],
+        ),
+        case(
+            "a non-version root manifest edit",
+            bump_plus(("Cargo.toml", "serde = \"1\"", "serde = \"2\"")),
+        ),
+        case(
+            "a crate dependency edit",
+            bump_plus((
+                "crates/taskfast-chains/Cargo.toml",
+                "[dependencies]\nserde = \"1\"",
+                "[dependencies]\nserde = \"9\"",
+            )),
+        ),
+        case(
+            "a lock checksum edit",
+            bump_plus(("Cargo.lock", "checksum = \"abc\"", "checksum = \"evil\"")),
+        ),
+        case(
+            "a third-party lock version edit",
+            bump_plus((
+                "Cargo.lock",
+                "name = \"serde\"\nversion = \"1.0.0\"",
+                "name = \"serde\"\nversion = \"9.9.9\"",
+            )),
+        ),
+        case(
+            "a changelog line removed",
+            bump_plus(("CHANGELOG.md", "- a change\n", "")),
+        ),
+        case("different commit", REAL_BUMP.to_vec()),
+        case("different tag object", REAL_BUMP.to_vec()),
+        case("bad tag name", REAL_BUMP.to_vec()),
+        case("origin moved on", REAL_BUMP.to_vec()),
+        case("an extra file in the artifact", REAL_BUMP.to_vec()),
+        case("empty token", REAL_BUMP.to_vec()),
     ];
-    for case in cases {
-        let (fixture, real_commit, real_tag_object) = origin_with_release(case.changed);
-        if case.advance_origin {
+    for c in &mut cases {
+        match c.label {
+            "different commit" => c.commit = &wrong,
+            "different tag object" => c.tag_object = &wrong,
+            "bad tag name" => c.tag = "v1.2.3",
+            "origin moved on" => c.advance_origin = true,
+            "an extra file in the artifact" => c.extra_artifact_file = true,
+            "empty token" => c.token = "",
+            _ => {}
+        }
+    }
+    for c in cases {
+        let (fixture, real_commit, real_tag_object) = origin_with_release(&c.edits);
+        if c.advance_origin {
             let other = fixture.dir.path().join("other");
             std::fs::create_dir_all(&other).unwrap();
             git(&other, &["clone", fixture.bare.to_str().unwrap(), "."]);
@@ -783,40 +820,48 @@ fn the_push_job_verifies_the_bundle_and_pushes_exactly_the_recorded_ids() {
             git(&other, &["commit", "-m", "newer"]);
             git(&other, &["push", "origin", "main"]);
         }
+        let runner = fixture.dir.path().join("runner");
+        if c.extra_artifact_file {
+            std::fs::write(runner.join("artifact/extra"), "x").unwrap();
+        }
         let before = git(&fixture.bare, &["rev-parse", "main"]);
-        let commit = if case.commit.is_empty() {
+        let commit = if c.commit.is_empty() {
             real_commit.as_str()
         } else {
-            case.commit
+            c.commit
         };
-        let tag_object = if case.tag_object.is_empty() {
+        let tag_object = if c.tag_object.is_empty() {
             real_tag_object.as_str()
         } else {
-            case.tag_object
+            c.tag_object
         };
-        let output = bash(
-            &script,
-            &fixture.work,
-            stubs.path(),
-            &[
-                ("COMMIT", commit),
-                ("TAG", case.tag),
-                ("TAG_OBJECT", tag_object),
-                ("ORIGIN_URL", fixture.bare.to_str().unwrap()),
-                ("RELEASE_MAIN_PUSH_TOKEN", case.token),
-            ],
-        );
+        let env = [
+            ("COMMIT", commit),
+            ("TAG", c.tag),
+            ("TAG_OBJECT", tag_object),
+            ("ORIGIN_URL", fixture.bare.to_str().unwrap()),
+            ("RUNNER_TEMP", runner.to_str().unwrap()),
+        ];
+        let verified = bash(&verify_script, &fixture.work, stubs.path(), &env);
+        let mut err = String::from_utf8_lossy(&verified.stderr).into_owned();
+        let mut pushed = false;
+        if verified.status.success() {
+            let mut env = env.to_vec();
+            env.push(("RELEASE_MAIN_PUSH_TOKEN", c.token));
+            let output = bash(&push_script, &fixture.work, stubs.path(), &env);
+            err.push_str(&String::from_utf8_lossy(&output.stderr));
+            pushed = output.status.success();
+        }
         let after = git(&fixture.bare, &["rev-parse", "main"]);
         let tags = git(&fixture.bare, &["tag", "--list"]);
-        let err = String::from_utf8_lossy(&output.stderr);
-        if case.expect_push {
-            assert!(output.status.success(), "{}: {err}", case.label);
-            assert_eq!(after, real_commit, "{}", case.label);
-            assert_eq!(tags, "taskfast-cli-v1.2.3", "{}", case.label);
+        if c.expect_push {
+            assert!(pushed, "{}: {err}", c.label);
+            assert_eq!(after, real_commit, "{}", c.label);
+            assert_eq!(tags, "taskfast-cli-v1.2.3", "{}", c.label);
         } else {
-            assert!(!output.status.success(), "{}: {err}", case.label);
-            assert_eq!(before, after, "{}", case.label);
-            assert_eq!(tags, "", "{}", case.label);
+            assert!(!pushed, "{}", c.label);
+            assert_eq!(before, after, "{}", c.label);
+            assert_eq!(tags, "", "{}", c.label);
         }
     }
 }

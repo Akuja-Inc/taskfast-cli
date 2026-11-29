@@ -67,42 +67,90 @@ jobs:
     environment: release-main
     permissions:
       contents: read
+    env:
+      COMMIT: ${{ needs.release.outputs.commit }}
+      TAG: ${{ needs.release.outputs.tag }}
+      TAG_OBJECT: ${{ needs.release.outputs.tag_object }}
+      ORIGIN_URL: https://github.com/${{ github.repository }}.git
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release-bundle
+          path: ${{ runner.temp }}/artifact
 
-      - name: Import, verify and push the release
-        env:
-          COMMIT: ${{ needs.release.outputs.commit }}
-          TAG: ${{ needs.release.outputs.tag }}
-          TAG_OBJECT: ${{ needs.release.outputs.tag_object }}
-          ORIGIN_URL: https://github.com/${{ github.repository }}.git
-          RELEASE_MAIN_PUSH_TOKEN: ${{ secrets.RELEASE_MAIN_PUSH_TOKEN }}
+      - name: Import and verify the release
         run: |
           set -euo pipefail
-          export GIT_NO_REPLACE_OBJECTS=1
+          export HOME="$RUNNER_TEMP/home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1
+          mkdir -p "$HOME"
           fail() { echo "::error::$1"; exit 1; }
-          [ -n "${RELEASE_MAIN_PUSH_TOKEN:-}" ] || fail "RELEASE_MAIN_PUSH_TOKEN is empty: add it as an environment secret in release-main"
           [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || fail "bad commit id"
           [[ "$TAG_OBJECT" =~ ^[0-9a-f]{40}$ ]] || fail "bad tag object id"
           [[ "$TAG" =~ ^taskfast-cli-v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "bad tag name"
-          bundle="$PWD/release.bundle"
-          git init -q repo
-          cd repo
+          artifact="$RUNNER_TEMP/artifact"
+          [ "$(find "$artifact" -mindepth 1 | wc -l | tr -d ' ')" = "1" ] || fail "the artifact must hold only release.bundle"
+          [ -f "$artifact/release.bundle" ] && [ ! -L "$artifact/release.bundle" ] || fail "release.bundle is missing or not a regular file"
+          rm -rf "$RUNNER_TEMP/repo"
+          git init -q "$RUNNER_TEMP/repo"
+          cd "$RUNNER_TEMP/repo"
           git remote add origin "$ORIGIN_URL"
           git fetch -q --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
-          git fetch -q --no-tags "$bundle" "refs/heads/main:refs/heads/release" "refs/tags/$TAG:refs/tags/$TAG"
+          git fetch -q --no-tags "$artifact/release.bundle" "refs/heads/main:refs/heads/release" "refs/tags/$TAG:refs/tags/$TAG"
           [ "$(git rev-parse refs/heads/release)" = "$COMMIT" ] || fail "bundle commit differs from the verified commit"
           [ "$(git rev-parse "refs/tags/$TAG")" = "$TAG_OBJECT" ] || fail "bundle tag differs from the verified tag object"
           [ "$(git cat-file -t "$TAG_OBJECT")" = "tag" ] || fail "the tag is not annotated"
           [ "$(git rev-parse "$TAG_OBJECT^{commit}")" = "$COMMIT" ] || fail "the tag does not point at the verified commit"
-          [ "$(git rev-list --parents -n 1 "$COMMIT")" = "$COMMIT $(git rev-parse refs/remotes/origin/main)" ] || fail "the release commit is not a single commit on top of origin/main"
-          changes="$(git diff --no-renames --name-status "refs/remotes/origin/main" "$COMMIT")"
+          base="$(git rev-parse refs/remotes/origin/main)"
+          [ "$(git rev-list --parents -n 1 "$COMMIT")" = "$COMMIT $base" ] || fail "the release commit is not a single commit on top of origin/main"
+          changes="$(git diff --no-renames --name-status "$base" "$COMMIT")"
           [ -n "$changes" ] || fail "the release commit changes nothing"
           while IFS= read -r change; do
             [[ "$change" =~ ^M[[:space:]](Cargo\.toml|Cargo\.lock|CHANGELOG\.md|crates/[^/]+/Cargo\.toml)$ ]] || fail "the release commit has a change that is not an edit of a release file: $change"
           done <<<"$changes"
+          norm_manifest() {
+            awk '/^\[/ { section = $0 }
+              (section == "[package]" || section == "[workspace.package]") && /^version = "/ { print "version = \"X\""; next }
+              section == "[workspace.dependencies]" && /^taskfast-[a-z-]+ = \{/ { sub(/version = "[^"]*"/, "version = \"X\"") }
+              { print }'
+          }
+          norm_lock() {
+            awk '/^\[\[package\]\]/ { mask = 0 }
+              /^name = "(taskfast-[a-z-]+|xtask)"$/ { mask = 1 }
+              mask && /^version = "/ { print "version = \"X\""; next }
+              { print }'
+          }
+          while IFS= read -r change; do
+            path="${change#M}"
+            path="${path#[[:space:]]}"
+            case "$path" in
+              CHANGELOG.md)
+                deleted="$(git diff --numstat --no-renames "$base" "$COMMIT" -- CHANGELOG.md | awk '{ print $2 }')"
+                [ "$deleted" = "0" ] || fail "CHANGELOG.md loses lines"
+                ;;
+              Cargo.lock)
+                old="$(git show "$base:$path" | norm_lock)"
+                new="$(git show "$COMMIT:$path" | norm_lock)"
+                [ "$old" = "$new" ] || fail "Cargo.lock changes more than the workspace package versions"
+                ;;
+              *)
+                old="$(git show "$base:$path" | norm_manifest)"
+                new="$(git show "$COMMIT:$path" | norm_manifest)"
+                [ "$old" = "$new" ] || fail "$path changes more than its version keys"
+                ;;
+            esac
+          done <<<"$changes"
+
+      - name: Push the verified release
+        env:
+          RELEASE_MAIN_PUSH_TOKEN: ${{ secrets.RELEASE_MAIN_PUSH_TOKEN }}
+        run: |
+          set -euo pipefail
+          export HOME="$RUNNER_TEMP/home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1
+          fail() { echo "::error::$1"; exit 1; }
+          [ -n "${RELEASE_MAIN_PUSH_TOKEN:-}" ] || fail "RELEASE_MAIN_PUSH_TOKEN is empty: add it as an environment secret in release-main"
+          cd "$RUNNER_TEMP/repo"
+          [ "$(git rev-parse refs/heads/release)" = "$COMMIT" ] || fail "the imported commit changed"
+          [ "$(git rev-parse "refs/tags/$TAG")" = "$TAG_OBJECT" ] || fail "the imported tag changed"
           auth="$(printf 'x-access-token:%s' "$RELEASE_MAIN_PUSH_TOKEN" | base64 | tr -d '\n')"
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
             push --atomic --no-follow-tags origin \

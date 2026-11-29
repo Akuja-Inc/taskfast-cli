@@ -33,6 +33,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -100,7 +101,7 @@ jobs:
             case "$code" in
               404) still+=("$name") ;;
               200)
-                published="$(jq -s --arg n "$name" --arg v "$version" 'if length > 0 and all(.[]; .name == $n and (.vers | type) == "string") then (map(.vers) | index($v) != null) else error("malformed index record") end' index.json)"
+                published="$(jq -s --arg n "$name" --arg v "$version" 'if length > 0 and all(.[]; .name == $n and (.vers | type) == "string" and (.vers | length) > 0) then (map(.vers) | index($v) != null) else error("malformed index record") end' index.json)"
                 case "$published" in
                   true) ;;
                   false) still+=("$name") ;;
@@ -132,4 +133,4 @@ jobs:
             echo "::notice::every crate is already published"
             exit 0
           fi
-          cargo publish "${args[@]}" --locked --no-verify
+          cargo publish "${args[@]}" --locked --registry crates-io --no-verify

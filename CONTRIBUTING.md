@@ -159,10 +159,16 @@ Two ways to run it:
 - **CI:** Actions → **Release bump** → **Run workflow** on `main`, pick the level.
   Job `release` runs `cargo xtask release <level>` with no token and hands the
   verified commit SHA and annotated tag object ID to job `push` through a git
-  bundle. Job `push` runs no Cargo: it imports the bundle, checks that the commit
-  is one commit on `origin/main` and that the tag object points at it, then pushes
-  exactly those two IDs with `RELEASE_MAIN_PUSH_TOKEN`, after checking that the commit changes only version manifests, `Cargo.lock` and `CHANGELOG.md`. It is bound to the `release-main`
-  environment, which holds that token and runs only from `main`.
+  bundle. Job `push` runs no Cargo and no repo code. It unpacks the artifact into
+  its own empty directory (which must hold only `release.bundle`), imports the
+  bundle into a fresh repository under `RUNNER_TEMP` with system and global git
+  config off, and checks that the commit is one commit on `origin/main`, that the
+  tag object points at it, and that it only edits release files: each `Cargo.toml`
+  differs only in the version keys `xtask` writes, `Cargo.lock` only in the
+  workspace packages' versions, and `CHANGELOG.md` only gains lines. Only then does
+  a separate final step, holding `RELEASE_MAIN_PUSH_TOKEN`, push exactly those two
+  IDs. The job is bound to the `release-main` environment, which holds that token
+  and runs only from `main`.
 - **Local:** run the command yourself. Pushing needs the `main` ruleset bypass
   (organization admin); without it, ask an authorized operator to run the CI
   button.

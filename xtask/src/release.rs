@@ -711,6 +711,7 @@ pub(crate) fn run_release(
     github_output: Option<&Path>,
 ) -> Result<()> {
     if let Some(path) = github_output {
+        reject_output_inside_worktree(root, path)?;
         std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -727,6 +728,29 @@ pub(crate) fn run_release(
     })?;
     if let Some(path) = github_output {
         write_release_output(path, &outcome)?;
+    }
+    Ok(())
+}
+
+fn reject_output_inside_worktree(root: &Path, path: &Path) -> Result<()> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("current directory")?
+            .join(path)
+    };
+    let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) else {
+        return Ok(());
+    };
+    let (Ok(parent), Ok(top)) = (parent.canonicalize(), root.canonicalize()) else {
+        return Ok(());
+    };
+    if parent.join(name).starts_with(&top) {
+        bail!(
+            "--github-output {} is inside the working tree; use a path outside it, such as $GITHUB_OUTPUT",
+            path.display()
+        );
     }
     Ok(())
 }
@@ -1806,6 +1830,24 @@ mod tests {
         let err = run_release(&repo.work, BumpLevel::Patch, false, Some(&bad)).unwrap_err();
         assert!(format!("{err:#}").contains("before releasing"), "{err:#}");
         assert_untouched(&repo, &before, &head);
+    }
+
+    #[test]
+    fn an_output_path_inside_the_worktree_is_refused_without_creating_it() {
+        let repo = release_repo();
+        let before = snapshot(&repo.work);
+        let head = git(&repo.work, &["rev-parse", "HEAD"]).unwrap();
+        let inside = repo.work.join("out");
+        let err = run_release(&repo.work, BumpLevel::Patch, false, Some(&inside)).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("inside the working tree"),
+            "{err:#}"
+        );
+        assert!(!inside.exists());
+        assert_untouched(&repo, &before, &head);
+        let nested = repo.work.join("crates/out");
+        assert!(run_release(&repo.work, BumpLevel::Patch, false, Some(&nested)).is_err());
+        assert!(!nested.exists());
     }
 
     #[test]
