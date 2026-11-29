@@ -306,12 +306,13 @@ async fn main() -> std::process::ExitCode {
     // `events stream` early-returns above and is intentionally untraced (it is
     // a long-lived stream, not a single request/response).
     if trace::enabled(no_trace) {
-        trace::emit(
+        trace::emit_reporting(
             &ctx.config_path,
             cfg.agent_id.as_deref(),
             &op,
             &result,
             corr.as_deref(),
+            ctx.quiet,
         );
     }
 

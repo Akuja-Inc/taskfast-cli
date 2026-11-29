@@ -131,7 +131,7 @@ mod tests {
 
     #[test]
     fn duplicate_is_dropped_and_survives_restart() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::state_store::private_tempdir();
         let store = store_in(dir.path());
         let mut a = SeenIds::new(store.clone(), true);
         assert!(record_id(&mut a, "e1"));
@@ -143,7 +143,7 @@ mod tests {
 
     #[test]
     fn keeps_only_newest_cap_ids() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::state_store::private_tempdir();
         let store = store_in(dir.path());
         let mut s = SeenIds::new(store.clone(), true);
         for i in 0..CAP + 5 {
@@ -156,7 +156,7 @@ mod tests {
 
     #[test]
     fn unwritable_file_warns_once_and_still_reports_first_time() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::state_store::private_tempdir();
         let store = store_in(dir.path());
         // A directory where the file should be makes read and write fail.
         std::fs::create_dir(dir.path().join(StateAsset::EventsSeen.filename())).unwrap();

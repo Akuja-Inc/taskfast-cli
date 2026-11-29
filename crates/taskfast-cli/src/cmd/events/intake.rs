@@ -14,8 +14,8 @@ use taskfast_agent::events::{decode_event_item, TolerantEventPage, UnparseableEv
 use taskfast_client::api::types::{AgentEvent, PaginatedMeta};
 
 use super::seen::SeenIds;
-use crate::cmd::Ctx;
-use crate::state_store::StateStore;
+use crate::cmd::{CmdError, Ctx};
+use crate::state_store::{StateAsset, StateStore};
 
 /// Sentinel passed via `--cursor -` to bypass the file completely.
 pub const DISABLE_SENTINEL: &str = "-";
@@ -68,6 +68,7 @@ pub struct EventIntake {
     request_cursor: Option<String>,
     persistence_enabled: bool,
     replay_mode: bool,
+    state_error: Option<String>,
     metrics: IntakeMetrics,
     pending_seen: Vec<String>,
     pending_cursor: PendingCursor,
@@ -90,19 +91,36 @@ impl EventIntake {
 
         let replay_mode = cursor_arg.is_some();
 
+        let mut state_error = None;
         let request_cursor = match cursor_arg {
             Some(s) if s == DISABLE_SENTINEL => None,
-            Some(s) => Some(s.to_string()),
+            Some(s) => {
+                if persistence_enabled {
+                    state_error = store.verify_leaf(StateAsset::EventsCursor).err();
+                }
+                Some(s.to_string())
+            }
             None => {
                 if persistence_enabled {
-                    store.read_cursor()
+                    match store.read_cursor_strict() {
+                        Ok(cursor) => cursor,
+                        Err(e) => {
+                            state_error = Some(e);
+                            None
+                        }
+                    }
                 } else {
                     None
                 }
             }
         };
 
-        let seen = SeenIds::new(store.clone(), quiet);
+        let seen_store = if persistence_enabled {
+            store.clone()
+        } else {
+            StateStore::ephemeral()
+        };
+        let seen = SeenIds::new(seen_store, quiet);
 
         Self {
             store,
@@ -110,11 +128,31 @@ impl EventIntake {
             request_cursor,
             persistence_enabled,
             replay_mode,
+            state_error: state_error.map(|e| e.to_string()),
             metrics: IntakeMetrics::default(),
             pending_seen: Vec::new(),
             pending_cursor: PendingCursor::None,
             quiet,
             warned: false,
+        }
+    }
+
+    /// Refuse an unusable state directory before any request is sent.
+    pub fn verify_state_dir(&self) -> Result<(), CmdError> {
+        if !self.persistence_enabled {
+            return Ok(());
+        }
+        let refused = |e: String| {
+            CmdError::Usage(format!(
+                "events state directory is not usable: {e}; pass `--cursor -` to run without persistence"
+            ))
+        };
+        self.store
+            .verify_dir()
+            .map_err(|e| refused(e.to_string()))?;
+        match &self.state_error {
+            Some(e) => Err(refused(e.clone())),
+            None => Ok(()),
         }
     }
 
@@ -274,7 +312,6 @@ impl EventIntake {
 mod tests {
     use super::*;
     use serde_json::json;
-    use tempfile::TempDir;
 
     fn sample_event(id: &str, name: &str) -> AgentEvent {
         serde_json::from_value(json!({
@@ -288,7 +325,7 @@ mod tests {
 
     #[test]
     fn in_memory_cursor_and_seen_deduplication() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let store = StateStore::from_config_path(&tmp.path().join("config.json"));
         let mut intake = EventIntake::new(store.clone(), None, true);
 
@@ -370,7 +407,7 @@ mod tests {
 
     #[test]
     fn dash_sentinel_replays_all_seen_events() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let store = StateStore::from_config_path(&tmp.path().join("config.json"));
 
         let mut init_intake = EventIntake::new(store.clone(), None, true);
@@ -410,7 +447,7 @@ mod tests {
 
     #[test]
     fn uncommitted_batch_preserves_previous_state() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let store = StateStore::from_config_path(&tmp.path().join("config.json"));
         store.write_cursor(Some("initial_cursor")).unwrap();
 
@@ -439,7 +476,7 @@ mod tests {
 
     #[test]
     fn stream_payload_deduplication_and_drift_handling() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let store = StateStore::from_config_path(&tmp.path().join("config.json"));
         let mut intake = EventIntake::new(store, None, true);
 
@@ -473,7 +510,7 @@ mod tests {
 
     #[test]
     fn dash_sentinel_disables_persistence() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let store = StateStore::from_config_path(&tmp.path().join("config.json"));
         let intake = EventIntake::new(store, Some(DISABLE_SENTINEL), true);
 
@@ -516,7 +553,7 @@ mod tests {
 
     #[test]
     fn commit_cursor_write_failure_preserves_pending_state() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let store = StateStore::from_config_path(&tmp.path().join("config.json"));
         // Make the cursor path a directory so writing fails
         std::fs::create_dir_all(

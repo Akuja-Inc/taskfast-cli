@@ -12,6 +12,26 @@ use std::path::{Path, PathBuf};
 
 use crate::config::DEFAULT_CONFIG_PATH;
 
+#[cfg(unix)]
+mod safe_fs;
+
+/// A destination file reserved before the action that produces its contents.
+#[cfg(unix)]
+pub(crate) struct StagedWrite {
+    disk: Option<safe_fs::Staged>,
+}
+
+#[cfg(unix)]
+impl StagedWrite {
+    /// Write `contents` to the reserved destination. `Ok(false)` when ephemeral.
+    pub(crate) fn commit(self, contents: &[u8]) -> io::Result<bool> {
+        match self.disk {
+            Some(disk) => disk.commit(contents).map(|()| true),
+            None => Ok(false),
+        }
+    }
+}
+
 /// Typed assets managed within the local `.taskfast/` state directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StateAsset {
@@ -88,10 +108,16 @@ impl StateStore {
 
     /// Ensure the root directory exists with 0700 permissions and automatic `.gitignore`.
     pub fn ensure_dir(&self) -> io::Result<()> {
-        if let Some(dir) = &self.root_dir {
-            Self::ensure_dir_path(dir)?;
+        let Some(dir) = &self.root_dir else {
+            return Ok(());
+        };
+        #[cfg(unix)]
+        {
+            safe_fs::open_dir_creating(dir)?;
+            Ok(())
         }
-        Ok(())
+        #[cfg(not(unix))]
+        Self::ensure_dir_path(dir)
     }
 
     /// Ensure a directory exists. When the directory is named `.taskfast`, tightens
@@ -163,15 +189,123 @@ impl StateStore {
         write_res
     }
 
+    /// Stage a write to the path of `asset`; ephemeral stores stage nothing.
+    #[cfg(unix)]
+    pub(crate) fn stage_asset(&self, asset: StateAsset) -> io::Result<StagedWrite> {
+        match self.path_for(asset) {
+            Some(path) => Self::stage_path(&path),
+            None => Ok(StagedWrite { disk: None }),
+        }
+    }
+
+    /// Reserve `path` for a later atomic write, always on disk.
+    #[cfg(unix)]
+    pub(crate) fn stage_path(path: &Path) -> io::Result<StagedWrite> {
+        Ok(StagedWrite {
+            disk: Some(safe_fs::stage(path)?),
+        })
+    }
+
+    fn write_asset(&self, asset: StateAsset, contents: &[u8]) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            self.stage_asset(asset)?.commit(contents).map(|_| ())
+        }
+        #[cfg(not(unix))]
+        match self.path_for(asset) {
+            Some(path) => Self::atomic_write_file(&path, contents),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn verify_leaf(&self, asset: StateAsset) -> io::Result<()> {
+        #[cfg(unix)]
+        if let Some(dir) = self.root_dir() {
+            safe_fs::check_leaf(dir, asset.filename())?;
+        }
+        #[cfg(not(unix))]
+        let _ = asset;
+        Ok(())
+    }
+
+    pub(crate) fn read_regular_optional(&self, asset: StateAsset) -> io::Result<Option<Vec<u8>>> {
+        let Some(dir) = self.root_dir() else {
+            return Ok(None);
+        };
+        #[cfg(unix)]
+        return safe_fs::read_regular(dir, asset.filename());
+        #[cfg(not(unix))]
+        match fs::read(dir.join(asset.filename())) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(crate) fn append_private_line(&self, asset: StateAsset, line: &str) -> io::Result<()> {
+        let Some(dir) = self.root_dir() else {
+            return Ok(());
+        };
+        #[cfg(unix)]
+        return safe_fs::append_line(dir, asset.filename(), line);
+        #[cfg(not(unix))]
+        {
+            let open = || {
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join(asset.filename()))
+            };
+            let mut f = match open() {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    self.ensure_dir()?;
+                    open()?
+                }
+                Err(e) => return Err(e),
+            };
+            writeln!(f, "{line}")
+        }
+    }
+
+    pub(crate) fn verify_dir(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        if let Some(dir) = self.root_dir() {
+            safe_fs::open_dir_creating(dir)?;
+        }
+        Ok(())
+    }
+
     /// Read the pagination cursor if present and non-empty.
     pub fn read_cursor(&self) -> Option<String> {
-        let path = self.path_for(StateAsset::EventsCursor)?;
-        let raw = fs::read_to_string(path).ok()?;
-        let trimmed = raw.trim().to_string();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed)
+        self.read_cursor_strict().ok().flatten()
+    }
+
+    pub(crate) fn read_cursor_strict(&self) -> io::Result<Option<String>> {
+        let Some(raw) = self.read_regular_optional(StateAsset::EventsCursor)? else {
+            return Ok(None);
+        };
+        let text =
+            String::from_utf8(raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let trimmed = text.trim();
+        Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+    }
+
+    pub(crate) fn append_trace_line(&self, file_name: &str, line: &str) -> io::Result<()> {
+        let Some(dir) = self.root_dir() else {
+            return Ok(());
+        };
+        #[cfg(unix)]
+        return safe_fs::append_trace(dir, file_name, line);
+        #[cfg(not(unix))]
+        {
+            let traces = dir.join("traces");
+            fs::create_dir_all(&traces)?;
+            let mut f = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(traces.join(file_name))?;
+            writeln!(f, "{line}")
         }
     }
 
@@ -180,74 +314,36 @@ impl StateStore {
         let Some(payload) = next_cursor else {
             return Ok(());
         };
-        let Some(path) = self.path_for(StateAsset::EventsCursor) else {
-            return Ok(());
-        };
-        Self::atomic_write_file(&path, payload.as_bytes())
+        self.write_asset(StateAsset::EventsCursor, payload.as_bytes())
     }
 
     /// Load seen event IDs from `events.seen`.
     pub fn load_seen_lines(&self) -> io::Result<Vec<String>> {
-        let Some(path) = self.path_for(StateAsset::EventsSeen) else {
+        let Some(raw) = self.read_regular_optional(StateAsset::EventsSeen)? else {
             return Ok(Vec::new());
         };
-        match fs::read_to_string(path) {
-            Ok(raw) => Ok(raw
-                .lines()
-                .filter(|l| !l.is_empty())
-                .map(str::to_string)
-                .collect()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(e) => Err(e),
-        }
+        let raw =
+            String::from_utf8(raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok(raw
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect())
     }
 
     /// Append a single seen ID to `events.seen`.
     pub fn append_seen_line(&self, id: &str) -> io::Result<()> {
-        let Some(path) = self.path_for(StateAsset::EventsSeen) else {
-            return Ok(());
-        };
-
-        let open_append = || {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .mode(0o600)
-                    .open(&path)
-            }
-            #[cfg(not(unix))]
-            {
-                fs::OpenOptions::new().create(true).append(true).open(&path)
-            }
-        };
-
-        let mut f = match open_append() {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                self.ensure_dir()?;
-                open_append()?
-            }
-            Err(e) => return Err(e),
-        };
-
-        writeln!(f, "{id}")?;
-        Ok(())
+        self.append_private_line(StateAsset::EventsSeen, id)
     }
 
     /// Rewrite `events.seen` with the given IDs, separated by newlines.
     pub fn rewrite_seen_lines(&self, ids: &VecDeque<String>) -> io::Result<()> {
-        let Some(path) = self.path_for(StateAsset::EventsSeen) else {
-            return Ok(());
-        };
         let mut body = String::new();
         for id in ids {
             body.push_str(id);
             body.push('\n');
         }
-        Self::atomic_write_file(&path, body.as_bytes())
+        self.write_asset(StateAsset::EventsSeen, body.as_bytes())
     }
 
     /// Read any pending fee retry transaction hash for `task_id`.
@@ -299,11 +395,14 @@ impl StateStore {
 
 fn ensure_dir_gitignore(dir: &Path) {
     let gitignore = dir.join(".gitignore");
-    match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&gitignore)
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(&gitignore) {
         Ok(mut f) => {
             if let Err(e) = f.write_all(b"*\n") {
                 tracing::warn!(path = %gitignore.display(), error = %e, "could not write .taskfast/.gitignore");
@@ -317,9 +416,19 @@ fn ensure_dir_gitignore(dir: &Path) {
 }
 
 #[cfg(test)]
+pub(crate) fn private_tempdir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    dir
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
 
     #[test]
     fn ephemeral_mode_skips_disk() {
@@ -334,7 +443,7 @@ mod tests {
 
     #[test]
     fn disk_mode_creates_0700_dir_and_gitignore() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = private_tempdir();
         let config_path = tmp.path().join(".taskfast").join("config.json");
         let store = StateStore::from_config_path(&config_path);
         assert!(!store.is_ephemeral());
@@ -361,7 +470,7 @@ mod tests {
 
     #[test]
     fn atomic_write_file_sets_0600_from_creation_without_chmod_parent() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = private_tempdir();
         let parent = tmp.path().join("sub");
         let target = parent.join("secret.file");
         StateStore::atomic_write_file(&target, b"secret-data").unwrap();
@@ -381,7 +490,7 @@ mod tests {
 
     #[test]
     fn cursor_and_seen_roundtrip() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = private_tempdir();
         let config_path = tmp.path().join("config.json");
         let store = StateStore::from_config_path(&config_path);
 
@@ -405,7 +514,7 @@ mod tests {
 
     #[test]
     fn pending_fee_retry_roundtrip() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = private_tempdir();
         let config_path = tmp.path().join("config.json");
         let store = StateStore::from_config_path(&config_path);
         let task_id = uuid::Uuid::new_v4();
@@ -421,5 +530,642 @@ mod tests {
 
         store.clear_pending_fee_retry(&task_id).unwrap();
         assert_eq!(store.get_pending_fee_retry(&task_id), None);
+    }
+
+    #[cfg(unix)]
+    mod hardening {
+        use super::*;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        fn mode_of(p: &Path) -> u32 {
+            fs::metadata(p).unwrap().permissions().mode() & 0o777
+        }
+
+        fn mkfifo(p: &Path) {
+            assert!(std::process::Command::new("mkfifo")
+                .arg(p)
+                .status()
+                .unwrap()
+                .success());
+        }
+
+        fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(f());
+            });
+            rx.recv_timeout(Duration::from_secs(2))
+                .expect("operation blocked")
+        }
+
+        fn assert_hardened_fresh_dir(dir: &Path, file: &Path) {
+            assert_eq!(mode_of(dir), 0o700);
+            assert_eq!(fs::read_to_string(dir.join(".gitignore")).unwrap(), "*\n");
+            assert_eq!(mode_of(file), 0o600);
+        }
+
+        fn names(dir: &Path) -> Vec<String> {
+            let mut v: Vec<String> = fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Op {
+            WriteCursor,
+            AppendSeen,
+            RewriteSeen,
+        }
+
+        impl Op {
+            fn file(self) -> &'static str {
+                match self {
+                    Op::WriteCursor => "events.cursor",
+                    Op::AppendSeen | Op::RewriteSeen => "events.seen",
+                }
+            }
+
+            fn run(self, store: &StateStore) -> io::Result<()> {
+                match self {
+                    Op::WriteCursor => store.write_cursor(Some("c1")),
+                    Op::AppendSeen => store.append_seen_line("e1"),
+                    Op::RewriteSeen => {
+                        store.rewrite_seen_lines(&VecDeque::from(["e1".to_string()]))
+                    }
+                }
+            }
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum State {
+            Missing,
+            Loose,
+            Symlink,
+            RegularFile,
+            Fifo,
+        }
+
+        fn is_valid(s: State) -> bool {
+            matches!(s, State::Missing | State::Loose)
+        }
+
+        #[test]
+        fn topology_table() {
+            let roots: [&[&str]; 3] = [
+                &[".taskfast"],
+                &[".taskfast", "team"],
+                &[".taskfast", "team", ".taskfast"],
+            ];
+            let states = [
+                State::Missing,
+                State::Loose,
+                State::Symlink,
+                State::RegularFile,
+                State::Fifo,
+            ];
+            let ops = [Op::WriteCursor, Op::AppendSeen, Op::RewriteSeen];
+            for root in roots {
+                let taskfast_at: Vec<usize> = root
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| **c == ".taskfast")
+                    .map(|(i, _)| i)
+                    .collect();
+                for &k in &taskfast_at {
+                    for state in states {
+                        for op in ops {
+                            let tmp = private_tempdir();
+                            let outside = tmp.path().join("outside");
+                            fs::create_dir(&outside).unwrap();
+                            fs::set_permissions(&outside, fs::Permissions::from_mode(0o755))
+                                .unwrap();
+                            let mut cur = tmp.path().join("home");
+                            fs::create_dir(&cur).unwrap();
+                            for comp in &root[..k] {
+                                cur.push(comp);
+                                fs::create_dir(&cur).unwrap();
+                                fs::set_permissions(&cur, fs::Permissions::from_mode(0o700))
+                                    .unwrap();
+                            }
+                            cur.push(root[k]);
+                            match state {
+                                State::Missing => {}
+                                State::Loose => {
+                                    fs::create_dir(&cur).unwrap();
+                                    fs::set_permissions(&cur, fs::Permissions::from_mode(0o755))
+                                        .unwrap();
+                                }
+                                State::Symlink => symlink(&outside, &cur).unwrap(),
+                                State::RegularFile => fs::write(&cur, "x").unwrap(),
+                                State::Fifo => mkfifo(&cur),
+                            }
+                            let mut leaf_dir = tmp.path().join("home");
+                            for comp in root {
+                                leaf_dir.push(comp);
+                            }
+                            let cfg = leaf_dir.join("config.json");
+                            let label = format!("{root:?} k={k} {state:?} {op:?}");
+                            let res = within(move || op.run(&StateStore::from_config_path(&cfg)));
+                            if is_valid(state) {
+                                res.unwrap_or_else(|e| panic!("{label}: {e}"));
+                                let mut d = tmp.path().join("home");
+                                for comp in root {
+                                    d.push(comp);
+                                    if *comp == ".taskfast" {
+                                        assert_eq!(mode_of(&d), 0o700, "{label}");
+                                        assert_eq!(
+                                            fs::read_to_string(d.join(".gitignore")).unwrap(),
+                                            "*\n",
+                                            "{label}"
+                                        );
+                                    }
+                                }
+                                assert_eq!(mode_of(&leaf_dir.join(op.file())), 0o600, "{label}");
+                            } else {
+                                assert!(res.is_err(), "{label}: expected refusal");
+                                assert_eq!(mode_of(&outside), 0o755, "{label}");
+                                assert_eq!(names(&outside).len(), 0, "{label}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn staged_write_survives_dir_swap() {
+            let tmp = private_tempdir();
+            let store = StateStore::from_config_path(&tmp.path().join(".taskfast/config.json"));
+            let staged = store.stage_asset(StateAsset::EventsCursor).unwrap();
+            let attacker = tmp.path().join("attacker");
+            fs::create_dir(&attacker).unwrap();
+            fs::rename(
+                tmp.path().join(".taskfast"),
+                tmp.path().join(".taskfast.old"),
+            )
+            .unwrap();
+            symlink(&attacker, tmp.path().join(".taskfast")).unwrap();
+            assert!(staged.commit(b"x").unwrap());
+            assert_eq!(
+                fs::read(tmp.path().join(".taskfast.old/events.cursor")).unwrap(),
+                b"x"
+            );
+            assert_eq!(names(&attacker).len(), 0);
+        }
+
+        #[test]
+        fn seen_append_refuses_symlink_and_tightens_loose_file() {
+            let tmp = private_tempdir();
+            let store = StateStore::from_config_path(&tmp.path().join("config.json"));
+            let target = tmp.path().join("target");
+            fs::write(&target, "keep\n").unwrap();
+            symlink(&target, tmp.path().join("events.seen")).unwrap();
+            assert!(store.append_seen_line("e1").is_err());
+            assert_eq!(fs::read_to_string(&target).unwrap(), "keep\n");
+
+            let tmp = private_tempdir();
+            let store = StateStore::from_config_path(&tmp.path().join("config.json"));
+            let seen = tmp.path().join("events.seen");
+            fs::write(&seen, "a\n").unwrap();
+            fs::set_permissions(&seen, fs::Permissions::from_mode(0o644)).unwrap();
+            store.append_seen_line("b").unwrap();
+            assert_eq!(mode_of(&seen), 0o600);
+            assert_eq!(store.load_seen_lines().unwrap(), vec!["a", "b"]);
+        }
+
+        #[test]
+        fn concurrent_first_writes_one_gitignore() {
+            let tmp = private_tempdir();
+            let store = StateStore::from_config_path(&tmp.path().join(".taskfast/config.json"));
+            let handles: Vec<_> = (0..16)
+                .map(|i| {
+                    let store = store.clone();
+                    std::thread::spawn(move || store.write_cursor(Some(&format!("c{i}"))))
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap().unwrap();
+            }
+            let dir = tmp.path().join(".taskfast");
+            assert_eq!(fs::read_to_string(dir.join(".gitignore")).unwrap(), "*\n");
+            assert!(names(&dir).iter().all(|n| !n.contains(".tmp.")));
+
+            let tmp = private_tempdir();
+            let dir = tmp.path().join(".taskfast");
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::write(dir.join(".gitignore"), "mine\n").unwrap();
+            fs::set_permissions(dir.join(".gitignore"), fs::Permissions::from_mode(0o644)).unwrap();
+            let store = StateStore::from_config_path(&dir.join("config.json"));
+            store.write_cursor(Some("c")).unwrap();
+            assert_eq!(
+                fs::read_to_string(dir.join(".gitignore")).unwrap(),
+                "mine\n"
+            );
+        }
+
+        #[test]
+        fn gitignore_that_is_a_directory_is_refused() {
+            let tmp = private_tempdir();
+            let dir = tmp.path().join(".taskfast");
+            fs::create_dir_all(dir.join(".gitignore")).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let store = StateStore::from_config_path(&dir.join("config.json"));
+            assert!(store.write_cursor(Some("c")).is_err());
+        }
+
+        #[test]
+        fn gitignore_that_is_a_symlink_is_refused() {
+            let tmp = private_tempdir();
+            let dir = tmp.path().join(".taskfast");
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            symlink("/nonexistent", dir.join(".gitignore")).unwrap();
+            let store = StateStore::from_config_path(&dir.join("config.json"));
+            assert!(store.write_cursor(Some("c")).is_err());
+        }
+
+        #[test]
+        fn fifo_state_files_do_not_block() {
+            let tmp = private_tempdir();
+            mkfifo(&tmp.path().join("events.cursor"));
+            mkfifo(&tmp.path().join("events.seen"));
+            let store = StateStore::from_config_path(&tmp.path().join("config.json"));
+            let (cursor, load, append, write, rewrite) = within(move || {
+                (
+                    store.read_cursor(),
+                    store.load_seen_lines().is_err(),
+                    store.append_seen_line("e").is_err(),
+                    store.write_cursor(Some("c")).is_err(),
+                    store
+                        .rewrite_seen_lines(&VecDeque::from(["e".to_string()]))
+                        .is_err(),
+                )
+            });
+            assert_eq!(cursor, None);
+            assert!(load && append && write && rewrite);
+        }
+
+        #[test]
+        fn symlinked_ancestor_above_taskfast_is_followed() {
+            let tmp = private_tempdir();
+            let real = tmp.path().join("real");
+            fs::create_dir(&real).unwrap();
+            let link = tmp.path().join("link");
+            symlink(&real, &link).unwrap();
+            let store = StateStore::from_config_path(&link.join(".taskfast/config.json"));
+            store.write_cursor(Some("c1")).unwrap();
+            assert_hardened_fresh_dir(
+                &real.join(".taskfast"),
+                &real.join(".taskfast/events.cursor"),
+            );
+        }
+
+        #[test]
+        fn reads_create_nothing() {
+            let tmp = private_tempdir();
+            let store = StateStore::from_config_path(&tmp.path().join(".taskfast/config.json"));
+            assert_eq!(store.read_cursor(), None);
+            assert_eq!(store.load_seen_lines().unwrap(), Vec::<String>::new());
+            assert_eq!(
+                store
+                    .read_regular_optional(StateAsset::EventsCursor)
+                    .unwrap(),
+                None
+            );
+            assert_eq!(names(tmp.path()).len(), 0);
+        }
+
+        #[test]
+        fn stage_path_rejection_table() {
+            let tmp = private_tempdir();
+            let dir_leaf = tmp.path().join("d");
+            fs::create_dir(&dir_leaf).unwrap();
+            let fifo_leaf = tmp.path().join("f");
+            mkfifo(&fifo_leaf);
+            let cases = [
+                dir_leaf,
+                fifo_leaf,
+                tmp.path().join("hook.secret/"),
+                tmp.path().join("."),
+                tmp.path().join(".."),
+                PathBuf::from("/dev/null"),
+            ];
+            for case in &cases {
+                assert!(StateStore::stage_path(case).is_err(), "{case:?}");
+            }
+            assert_eq!(names(tmp.path()), vec!["d", "f"]);
+            let ok = StateStore::stage_path(&tmp.path().join("ok")).unwrap();
+            drop(ok);
+            assert_eq!(names(tmp.path()), vec!["d", "f"]);
+        }
+
+        #[test]
+        fn stage_path_commits_and_drop_cleans_up() {
+            let tmp = private_tempdir();
+            let dest = tmp.path().join("secret");
+            let staged = StateStore::stage_path(&dest).unwrap();
+            assert_eq!(names(tmp.path()).len(), 1);
+            drop(staged);
+            assert_eq!(names(tmp.path()).len(), 0);
+
+            let staged = StateStore::stage_path(&dest).unwrap();
+            assert!(staged.commit(b"s3").unwrap());
+            assert_eq!(fs::read(&dest).unwrap(), b"s3");
+            assert_eq!(mode_of(&dest), 0o600);
+            assert_eq!(names(tmp.path()), vec!["secret"]);
+        }
+
+        #[test]
+        fn ephemeral_stage_commits_nothing() {
+            let staged = StateStore::ephemeral()
+                .stage_asset(StateAsset::EventsCursor)
+                .unwrap();
+            assert!(!staged.commit(b"x").unwrap());
+        }
+
+        #[test]
+        fn staged_write_refuses_replaced_temp_entry() {
+            let tmp = private_tempdir();
+            let dest = tmp.path().join("secret");
+            let staged = StateStore::stage_path(&dest).unwrap();
+            let tmp_name = names(tmp.path()).pop().unwrap();
+            assert!(tmp_name.contains(".tmp."));
+            fs::remove_file(tmp.path().join(&tmp_name)).unwrap();
+            fs::write(tmp.path().join(&tmp_name), "attacker").unwrap();
+            assert!(staged.commit(b"s3").is_err());
+            assert!(!dest.exists());
+        }
+
+        #[test]
+        fn hard_linked_state_files_are_refused() {
+            let tmp = private_tempdir();
+            let store = StateStore::from_config_path(&tmp.path().join("config.json"));
+            let other = tmp.path().join("other");
+            fs::write(&other, "keep\n").unwrap();
+            fs::set_permissions(&other, fs::Permissions::from_mode(0o644)).unwrap();
+            fs::hard_link(&other, tmp.path().join("events.seen")).unwrap();
+            fs::hard_link(&other, tmp.path().join("events.cursor")).unwrap();
+            assert!(store.append_seen_line("e1").is_err());
+            assert!(store.write_cursor(Some("c")).is_err());
+            assert!(store
+                .rewrite_seen_lines(&VecDeque::from(["e".to_string()]))
+                .is_err());
+            assert_eq!(fs::read_to_string(&other).unwrap(), "keep\n");
+            assert_eq!(mode_of(&other), 0o644);
+            assert!(store.load_seen_lines().is_err());
+            assert!(store
+                .read_regular_optional(StateAsset::EventsCursor)
+                .is_err());
+            assert_eq!(store.read_cursor(), None);
+        }
+
+        #[test]
+        fn verify_dir_refuses_bad_gitignore_without_creating() {
+            let tmp = private_tempdir();
+            let dir = tmp.path().join(".taskfast");
+            fs::create_dir_all(dir.join(".gitignore")).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let store = StateStore::from_config_path(&dir.join("config.json"));
+            assert!(store.verify_dir().is_err());
+
+            let tmp = private_tempdir();
+            let dir = tmp.path().join(".taskfast");
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            symlink("/nonexistent", dir.join(".gitignore")).unwrap();
+            let store = StateStore::from_config_path(&dir.join("config.json"));
+            assert!(store.verify_dir().is_err());
+        }
+
+        #[test]
+        fn stage_refuses_parent_other_users_can_write() {
+            for bits in [0o770, 0o707, 0o777] {
+                let tmp = private_tempdir();
+                fs::set_permissions(tmp.path(), fs::Permissions::from_mode(bits)).unwrap();
+                assert!(
+                    StateStore::stage_path(&tmp.path().join("secret")).is_err(),
+                    "{bits:o}"
+                );
+                assert_eq!(names(tmp.path()).len(), 0);
+            }
+        }
+
+        #[test]
+        fn drop_leaves_a_replaced_temp_entry_alone() {
+            let tmp = private_tempdir();
+            let staged = StateStore::stage_path(&tmp.path().join("secret")).unwrap();
+            let tmp_name = names(tmp.path()).pop().unwrap();
+            fs::remove_file(tmp.path().join(&tmp_name)).unwrap();
+            fs::write(tmp.path().join(&tmp_name), "theirs").unwrap();
+            drop(staged);
+            assert_eq!(
+                fs::read_to_string(tmp.path().join(&tmp_name)).unwrap(),
+                "theirs"
+            );
+        }
+
+        #[test]
+        fn nested_gitignore_error_names_the_checked_component() {
+            let tmp = private_tempdir();
+            let dir = tmp.path().join(".taskfast");
+            fs::create_dir_all(dir.join(".gitignore")).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let store = StateStore::from_config_path(&dir.join("team/config.json"));
+            let msg = store.verify_dir().unwrap_err().to_string();
+            assert!(
+                msg.contains(dir.join(".gitignore").to_str().unwrap())
+                    && !msg.contains("team/.gitignore"),
+                "{msg}"
+            );
+        }
+
+        #[test]
+        fn stage_refuses_symlink_and_untrusted_leaf() {
+            let tmp = private_tempdir();
+            let target = tmp.path().join("target");
+            fs::write(&target, "keep").unwrap();
+            symlink(&target, tmp.path().join("linked")).unwrap();
+            assert!(StateStore::stage_path(&tmp.path().join("linked")).is_err());
+            let loose = tmp.path().join("loose");
+            fs::write(&loose, "x").unwrap();
+            fs::set_permissions(&loose, fs::Permissions::from_mode(0o666)).unwrap();
+            assert!(StateStore::stage_path(&loose).is_err());
+            assert!(
+                StateStore::from_config_path(&tmp.path().join("config.json"))
+                    .read_regular_optional(StateAsset::EventsCursor)
+                    .unwrap()
+                    .is_none()
+            );
+            fs::write(tmp.path().join("events.seen"), "a\n").unwrap();
+            fs::set_permissions(
+                tmp.path().join("events.seen"),
+                fs::Permissions::from_mode(0o662),
+            )
+            .unwrap();
+            let store = StateStore::from_config_path(&tmp.path().join("config.json"));
+            assert!(store.load_seen_lines().is_err());
+            assert!(store.append_seen_line("b").is_err());
+            assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+        }
+
+        #[test]
+        fn strict_cursor_read_reports_undecodable_cursor() {
+            let tmp = private_tempdir();
+            fs::write(tmp.path().join("events.cursor"), [0xff, 0xfe]).unwrap();
+            let store = StateStore::from_config_path(&tmp.path().join("config.json"));
+            assert!(store.read_cursor_strict().is_err());
+            assert_eq!(store.read_cursor(), None);
+        }
+
+        #[test]
+        fn trace_refuses_symlinked_traces_dir() {
+            let tmp = private_tempdir();
+            let dir = tmp.path().join(".taskfast");
+            let outside = tmp.path().join("outside");
+            fs::create_dir(&outside).unwrap();
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            symlink(&outside, dir.join("traces")).unwrap();
+            let store = StateStore::from_config_path(&dir.join("config.json"));
+            assert!(store.append_trace_line("t.jsonl", "{}").is_err());
+            assert_eq!(names(&outside).len(), 0);
+
+            let tmp = private_tempdir();
+            let store = StateStore::from_config_path(&tmp.path().join("config.json"));
+            store.append_trace_line("t.jsonl", "{}").unwrap();
+            assert_eq!(
+                fs::read_to_string(tmp.path().join("traces/t.jsonl")).unwrap(),
+                "{}\n"
+            );
+        }
+
+        #[test]
+        fn group_writable_intermediate_dir_is_refused_before_any_chmod() {
+            let tmp = private_tempdir();
+            let taskfast = tmp.path().join(".taskfast");
+            let team = taskfast.join("team");
+            fs::create_dir_all(team.join("state")).unwrap();
+            fs::set_permissions(&taskfast, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&team, fs::Permissions::from_mode(0o775)).unwrap();
+            fs::set_permissions(team.join("state"), fs::Permissions::from_mode(0o700)).unwrap();
+            let store = StateStore::from_config_path(&team.join("state/config.json"));
+            assert!(store.write_cursor(Some("c")).is_err());
+            assert!(store.verify_dir().is_err());
+            assert_eq!(mode_of(&taskfast), 0o755);
+            assert_eq!(mode_of(&team), 0o775);
+            assert_eq!(names(&taskfast), vec!["team"]);
+            assert_eq!(names(&team.join("state")).len(), 0);
+        }
+
+        #[test]
+        fn new_custom_state_dir_is_created_private() {
+            let tmp = private_tempdir();
+            let state = tmp.path().join("new/sub");
+            let store = StateStore::from_config_path(&state.join("config.json"));
+            store.write_cursor(Some("c")).unwrap();
+            assert_eq!(mode_of(&state), 0o700);
+            assert_eq!(mode_of(&state.join("events.cursor")), 0o600);
+        }
+
+        #[test]
+        fn trace_refuses_untrusted_traces_dir_and_file() {
+            let tmp = private_tempdir();
+            let traces = tmp.path().join("traces");
+            fs::create_dir(&traces).unwrap();
+            fs::set_permissions(&traces, fs::Permissions::from_mode(0o775)).unwrap();
+            let store = StateStore::from_config_path(&tmp.path().join("config.json"));
+            assert!(store.append_trace_line("t.jsonl", "{}").is_err());
+            assert_eq!(names(&traces).len(), 0);
+
+            fs::set_permissions(&traces, fs::Permissions::from_mode(0o700)).unwrap();
+            let file = traces.join("t.jsonl");
+            fs::write(&file, "old\n").unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o664)).unwrap();
+            assert!(store.append_trace_line("t.jsonl", "{}").is_err());
+            assert_eq!(fs::read_to_string(&file).unwrap(), "old\n");
+
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+            store.append_trace_line("t.jsonl", "{}").unwrap();
+            assert_eq!(fs::read_to_string(&file).unwrap(), "old\n{}\n");
+            assert_eq!(mode_of(&file), 0o600);
+        }
+
+        #[test]
+        fn legacy_gitignore_is_tightened_and_unsafe_ones_refused() {
+            let tmp = private_tempdir();
+            let dir = tmp.path().join(".taskfast");
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let gitignore = dir.join(".gitignore");
+            fs::write(&gitignore, "mine\n").unwrap();
+            fs::set_permissions(&gitignore, fs::Permissions::from_mode(0o664)).unwrap();
+            let store = StateStore::from_config_path(&dir.join("config.json"));
+            store.write_cursor(Some("c")).unwrap();
+            assert_eq!(fs::read_to_string(&gitignore).unwrap(), "mine\n");
+            assert_eq!(mode_of(&gitignore), 0o600);
+            store.verify_dir().unwrap();
+
+            let other = tmp.path().join("other");
+            fs::hard_link(&gitignore, &other).unwrap();
+            assert!(store.write_cursor(Some("d")).is_err());
+            assert!(store.verify_dir().is_err());
+            fs::remove_file(&other).unwrap();
+
+            fs::set_permissions(&gitignore, fs::Permissions::from_mode(0o664)).unwrap();
+            assert!(store
+                .read_regular_optional(StateAsset::EventsCursor)
+                .is_ok());
+            assert_eq!(mode_of(&gitignore), 0o664);
+            assert_eq!(fs::read_to_string(dir.join("events.cursor")).unwrap(), "c");
+        }
+
+        #[test]
+        fn upgrade_reads_state_behind_a_legacy_gitignore() {
+            let tmp = private_tempdir();
+            let dir = tmp.path().join(".taskfast");
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::write(dir.join(".gitignore"), "*\n").unwrap();
+            fs::set_permissions(dir.join(".gitignore"), fs::Permissions::from_mode(0o664)).unwrap();
+            fs::write(dir.join("events.cursor"), "c").unwrap();
+            fs::set_permissions(dir.join("events.cursor"), fs::Permissions::from_mode(0o600))
+                .unwrap();
+            fs::write(dir.join("events.seen"), "a\n").unwrap();
+            fs::set_permissions(dir.join("events.seen"), fs::Permissions::from_mode(0o600))
+                .unwrap();
+            let store = StateStore::from_config_path(&dir.join("config.json"));
+            assert_eq!(store.read_cursor_strict().unwrap(), Some("c".to_string()));
+            assert_eq!(store.load_seen_lines().unwrap(), vec!["a"]);
+            store.verify_leaf(StateAsset::EventsCursor).unwrap();
+            assert_eq!(mode_of(&dir.join(".gitignore")), 0o664);
+        }
+
+        #[test]
+        fn verify_leaf_checks_metadata_without_reading() {
+            let tmp = private_tempdir();
+            let store = StateStore::from_config_path(&tmp.path().join("config.json"));
+            store.verify_leaf(StateAsset::EventsCursor).unwrap();
+            let cursor = tmp.path().join("events.cursor");
+            fs::write(&cursor, "c").unwrap();
+            fs::set_permissions(&cursor, fs::Permissions::from_mode(0o200)).unwrap();
+            store.verify_leaf(StateAsset::EventsCursor).unwrap();
+            fs::set_permissions(&cursor, fs::Permissions::from_mode(0o620)).unwrap();
+            assert!(store.verify_leaf(StateAsset::EventsCursor).is_err());
+            fs::remove_file(&cursor).unwrap();
+            symlink(tmp.path(), &cursor).unwrap();
+            assert!(store.verify_leaf(StateAsset::EventsCursor).is_err());
+        }
+
+        #[test]
+        fn staged_write_is_send() {
+            fn assert_send<T: Send>() {}
+            assert_send::<StagedWrite>();
+        }
     }
 }

@@ -14,7 +14,7 @@ fn emit_appends_redaction_safe_jsonl_lines() {
     std::env::remove_var("TASKFAST_TRACE");
     std::env::remove_var("TASKFAST_AGENT");
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = private_tempdir();
     let config_path = tmp.path().join("config.json");
 
     // Response data deliberately includes secret-looking keys; only the
@@ -67,4 +67,14 @@ fn emit_appends_redaction_safe_jsonl_lines() {
     assert!(!body.contains("leak-me"), "leaked a secret value");
     assert!(!body.contains("api_key"), "leaked api_key");
     assert!(body.ends_with('\n'), "lines are newline-terminated");
+}
+
+fn private_tempdir() -> tempfile::TempDir {
+    let mut b = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        b.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    b.tempdir().unwrap()
 }
