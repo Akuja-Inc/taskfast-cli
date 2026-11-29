@@ -363,6 +363,12 @@ async fn post(ctx: &Ctx, args: PostArgs) -> CmdResult {
 
 const POST_RECEIPT_MARKER: &str = "TaskBond.post receipt for ";
 
+/// Whether `err` is the `bond post` failure where the post transaction was
+/// sent but its receipt was not observed.
+pub fn is_unconfirmed_post(err: &CmdError) -> bool {
+    matches!(err, CmdError::Server(message) if message.starts_with(POST_RECEIPT_MARKER))
+}
+
 fn unconfirmed_post_guidance(err: CmdError) -> CmdError {
     match err {
         CmdError::Server(message) if message.starts_with(POST_RECEIPT_MARKER) => {
@@ -552,37 +558,6 @@ mod tests {
             unconfirmed_post_guidance(CmdError::Server(text.into())).to_string(),
             format!("server: {text}")
         );
-    }
-
-    #[test]
-    fn the_documented_stake_sources_match_the_spec_enum() {
-        const SPEC: &str = include_str!("../../../taskfast-client/spec/openapi.yaml");
-        const README: &str = include_str!("../../../../README.md");
-        let enum_line = SPEC
-            .split("hash of the submitted `TaskBond.post` transaction.")
-            .nth(1)
-            .and_then(|rest| rest.lines().find(|l| l.contains("enum: [")))
-            .expect("spec enum");
-        let values: Vec<&str> = enum_line
-            .split(['[', ']'])
-            .nth(1)
-            .unwrap()
-            .split(", ")
-            .collect();
-        assert_eq!(values, ["operator_self", "external_backer"]);
-        let section = README
-            .split("### Report-only bond recovery")
-            .nth(1)
-            .expect("report-only section");
-        for value in &values {
-            assert!(section.contains(value), "{value}");
-        }
-        for line in README.lines().filter(|l| l.contains("\"stake_source\"")) {
-            let used = line.split("\"stake_source\":\"").nth(1).unwrap();
-            let used = used.split('"').next().unwrap();
-            assert!(values.contains(&used), "{used}");
-        }
-        assert!(section.contains("Content-Type: application/json"));
     }
 
     #[test]

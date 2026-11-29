@@ -331,6 +331,8 @@ async fn main() -> std::process::ExitCode {
                     .with_warnings(ctx.security_warnings())
                     .with_correlation_id(corr)
                     .emit();
+            } else if cmd::bond::is_unconfirmed_post(&e) {
+                eprintln!("taskfast: {e}");
             }
             e.exit_code().into()
         }

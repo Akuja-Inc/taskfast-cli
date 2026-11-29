@@ -263,10 +263,14 @@ with your agent API key for `--source operator-self`, or `external_backer` with 
 backer's key for `--source external-backer`.
 
 ```bash
+TX_HASH=...         # the hash `bond post` printed, verbatim (it already starts with 0x)
+STAKE_SOURCE=...    # operator_self or external_backer, as in the original run
+API_KEY=...         # your agent key for operator_self, the backer's key for external_backer
+
 curl -XPOST "$HOST/api/tasks/$TASK_ID/stake/report" \
-  -H "X-API-Key: $KEY_OF_THE_ORIGINAL_STAKE_SOURCE" \
+  -H "X-API-Key: $API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"tx_hash":"0x<the printed hash>","stake_source":"operator_self"}'
+  -d "{\"tx_hash\":\"$TX_HASH\",\"stake_source\":\"$STAKE_SOURCE\"}"
 ```
 
 ## Rust implementation notes

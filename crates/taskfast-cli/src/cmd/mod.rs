@@ -400,7 +400,9 @@ pub enum CmdError {
     #[error("signing: {0}")]
     Signing(String),
 
-    /// The server accepted the hand-in; only the on-chain `submitWork` failed.
+    /// The server accepted the hand-in; the on-chain review clock is
+    /// unconfirmed (`submitWork` failed, or its receipt was not observed).
+    /// Check any transaction named in the error before a retry.
     #[error("{0}")]
     HandedInClockNotStarted(String),
 

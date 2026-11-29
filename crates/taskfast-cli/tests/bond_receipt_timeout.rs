@@ -77,8 +77,15 @@ async fn node_without_receipts() -> String {
     url
 }
 
-#[tokio::test]
-async fn an_unobserved_post_receipt_reports_the_hash_and_sends_no_stake_report() {
+struct Setup {
+    server: MockServer,
+    _tmp: tempfile::TempDir,
+    keystore: PathBuf,
+    password: PathBuf,
+    node: String,
+}
+
+async fn setup() -> Setup {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path(format!("/tasks/{TASK_ID}/stake/quote")))
@@ -112,13 +119,35 @@ async fn an_unobserved_post_receipt_reports_the_hash_and_sends_no_stake_report()
     let tmp = tempfile::tempdir().unwrap();
     let keystore = tmp.path().join("wallet.json");
     taskfast_agent::keystore::save_signer(&signer, &keystore, "pw").unwrap();
-    let password: PathBuf = tmp.path().join("pw");
+    let password = tmp.path().join("pw");
     std::fs::write(&password, b"pw").unwrap();
     let node = node_without_receipts().await;
+    Setup {
+        server,
+        _tmp: tmp,
+        keystore,
+        password,
+        node,
+    }
+}
+
+async fn stake_reports(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path().ends_with("/stake/report"))
+        .count()
+}
+
+#[tokio::test]
+async fn an_unobserved_post_receipt_reports_the_hash_and_sends_no_stake_report() {
+    let setup = setup().await;
     let ctx = Ctx {
         api_key: Some("k".into()),
         environment: Environment::Local,
-        api_base: Some(server.uri()),
+        api_base: Some(setup.server.uri()),
         config_path: PathBuf::from("/dev/null"),
         quiet: true,
         allow_custom_endpoints: true,
@@ -130,10 +159,10 @@ async fn an_unobserved_post_receipt_reports_the_hash_and_sends_no_stake_report()
         token: None,
         amount: None,
         source: BondStakeSource::OperatorSelf,
-        keystore: Some(keystore.display().to_string()),
-        wallet_password_file: Some(password),
+        keystore: Some(setup.keystore.display().to_string()),
+        wallet_password_file: Some(setup.password.clone()),
         wallet_address: None,
-        rpc_url: Some(node),
+        rpc_url: Some(setup.node.clone()),
         skip_allowance_check: true,
         receipt_timeout: Some(Duration::from_secs(3)),
         verify_timeout: Some(Duration::ZERO),
@@ -148,12 +177,51 @@ async fn an_unobserved_post_receipt_reports_the_hash_and_sends_no_stake_report()
     assert!(message.contains(HASH), "{message}");
     assert!(message.contains("report that same hash"), "{message}");
     assert!(message.contains("#report-only-bond-recovery"), "{message}");
-    let reports = server
-        .received_requests()
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|r| r.url.path().ends_with("/stake/report"))
-        .count();
-    assert_eq!(reports, 0);
+    assert_eq!(stake_reports(&setup.server).await, 0);
+}
+
+#[tokio::test]
+async fn under_quiet_the_binary_keeps_stdout_empty_and_prints_the_hash_to_stderr() {
+    let setup = setup().await;
+    let (api_base, keystore, password, node) = (
+        setup.server.uri(),
+        setup.keystore.clone(),
+        setup.password.clone(),
+        setup.node.clone(),
+    );
+    let home = tempfile::tempdir().unwrap();
+
+    let out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
+            .current_dir(home.path())
+            .env_clear()
+            .args([
+                "--quiet",
+                "--no-trace",
+                "--env",
+                "local",
+                "--allow-custom-endpoints",
+            ])
+            .args(["--api-base", &api_base, "--api-key", "k"])
+            .args(["bond", "post", TASK_ID, "--task-bond", TASK_BOND])
+            .args(["--keystore", &keystore.display().to_string()])
+            .args(["--wallet-password-file", &password.display().to_string()])
+            .args(["--rpc-url", &node, "--skip-allowance-check"])
+            .args(["--receipt-timeout", "3s", "--verify-timeout", "0s"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(6), "{stderr}");
+    assert!(
+        out.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(stderr.contains(HASH), "{stderr}");
+    assert!(stderr.contains("#report-only-bond-recovery"), "{stderr}");
+    assert_eq!(stake_reports(&setup.server).await, 0);
 }

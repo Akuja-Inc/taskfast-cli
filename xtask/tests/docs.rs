@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: MIT
+//! Docs that quote the API must agree with the vendored spec.
+
+use std::path::Path;
+
+fn read(relative: &str) -> String {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    std::fs::read_to_string(root.join(relative)).unwrap()
+}
+
+fn stake_source_enum(spec: &str) -> Vec<String> {
+    let line = spec
+        .split("hash of the submitted `TaskBond.post` transaction.")
+        .nth(1)
+        .and_then(|rest| rest.lines().find(|l| l.contains("enum: [")))
+        .expect("stake report enum in the spec");
+    line.split(['[', ']'])
+        .nth(1)
+        .unwrap()
+        .split(", ")
+        .map(str::to_string)
+        .collect()
+}
+
+fn recovery_section(readme: &str) -> String {
+    let rest = readme
+        .split("### Report-only bond recovery")
+        .nth(1)
+        .expect("report-only recovery section");
+    rest.split("\n## ").next().unwrap().to_string()
+}
+
+#[test]
+fn the_report_only_recovery_uses_the_spec_stake_sources_and_a_verbatim_hash() {
+    let values = stake_source_enum(&read("crates/taskfast-client/spec/openapi.yaml"));
+    assert_eq!(values, ["operator_self", "external_backer"]);
+    let section = recovery_section(&read("README.md"));
+
+    for value in &values {
+        assert!(section.contains(value.as_str()), "{value}");
+    }
+    assert!(section.contains("Content-Type: application/json"));
+    assert!(!section.contains("0x0x"));
+    assert!(
+        !section.contains("0x<"),
+        "the printed hash already starts with 0x"
+    );
+    for value in &values {
+        assert!(
+            !section.contains(&format!("\\\"stake_source\\\":\\\"{value}\\\"")),
+            "the stake source must be a placeholder, not a hardcoded {value}"
+        );
+        assert!(
+            !section.contains(&format!("\"stake_source\":\"{value}\"")),
+            "the stake source must be a placeholder, not a hardcoded {value}"
+        );
+    }
+    assert!(section.contains("\"$STAKE_SOURCE\"") || section.contains("$STAKE_SOURCE"));
+    assert!(section.contains("$TX_HASH"));
+}
