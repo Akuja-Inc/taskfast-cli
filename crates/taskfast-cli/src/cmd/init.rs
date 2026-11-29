@@ -85,7 +85,7 @@ use crate::envelope::Envelope;
 
 use alloy_signer_local::PrivateKeySigner;
 use taskfast_agent::bootstrap::create_agent_headless;
-use taskfast_agent::faucet::{request_testnet_funds_at, FaucetDrop, TEMPO_TESTNET_FAUCET_URL};
+use taskfast_agent::faucet::{request_testnet_funds_from, FaucetDrop, TEMPO_TESTNET_FAUCET_URL};
 use taskfast_agent::keystore;
 use taskfast_agent::wallet;
 use taskfast_client::api::types::{
@@ -1132,17 +1132,12 @@ async fn maybe_request_faucet(
             };
         }
     };
-    match fund_from(TEMPO_TESTNET_FAUCET_URL, &address).await {
+    match request_testnet_funds_from(TEMPO_TESTNET_FAUCET_URL, &address).await {
         Ok(drops) => FaucetOutcome::Requested { drops },
-        Err(error) => FaucetOutcome::Failed { error },
+        Err(e) => FaucetOutcome::Failed {
+            error: e.to_string(),
+        },
     }
-}
-
-async fn fund_from(url: &str, address: &str) -> Result<Vec<FaucetDrop>, String> {
-    let http = taskfast_client::keyless_http_client().map_err(|e| e.to_string())?;
-    request_testnet_funds_at(&http, url, address)
-        .await
-        .map_err(|e| e.to_string())
 }
 
 /// Parse the server's hex-encoded wei balance string (`"0x0"` = zero,
@@ -2188,11 +2183,11 @@ mod tests {
             .mount(&faucet)
             .await;
 
-        let err = fund_from(&faucet.uri(), "0xabc")
+        let err = request_testnet_funds_from(&faucet.uri(), "0xabc")
             .await
             .expect_err("a 3xx is a failure");
 
-        assert!(err.contains("308"), "{err}");
+        assert!(err.to_string().contains("308"), "{err}");
         assert!(target.received_requests().await.unwrap().is_empty());
     }
 
@@ -2211,11 +2206,18 @@ mod tests {
             std::future::pending::<()>().await;
         });
 
-        let err = tokio::time::timeout(std::time::Duration::from_mins(1), fund_from(&url, "0xabc"))
-            .await
-            .expect("the client deadline fires before the outer guard")
-            .expect_err("a stalled body is a failure");
+        let err = tokio::time::timeout(
+            std::time::Duration::from_mins(1),
+            request_testnet_funds_from(&url, "0xabc"),
+        )
+        .await
+        .expect("the client deadline fires before the outer guard")
+        .expect_err("a stalled body is a failure");
 
-        assert!(err.contains("faucet http request failed"), "{err}");
+        let source = std::error::Error::source(&err).expect("source kept");
+        let cause = source
+            .downcast_ref::<reqwest::Error>()
+            .expect("reqwest error");
+        assert!(cause.is_timeout() && cause.is_decode(), "{cause:?}");
     }
 }

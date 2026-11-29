@@ -22,6 +22,8 @@ pub enum FaucetError {
     Http(#[source] reqwest::Error),
     #[error("faucet returned status {status}: {body}")]
     Status { status: u16, body: String },
+    #[error("faucet http client could not be built: {0}")]
+    Client(#[source] taskfast_client::Error),
     #[error("faucet response missing data array")]
     MalformedResponse,
 }
@@ -71,8 +73,17 @@ pub async fn request_testnet_funds(
     request_testnet_funds_at(http, TEMPO_TESTNET_FAUCET_URL, address).await
 }
 
-/// [`request_testnet_funds`] against a caller-chosen faucet `url`.
-pub async fn request_testnet_funds_at(
+/// [`request_testnet_funds`] against a caller-chosen faucet `url`, with the
+/// shared keyless client (timeouts, no redirects, no `X-API-Key`).
+pub async fn request_testnet_funds_from(
+    url: &str,
+    address: &str,
+) -> Result<Vec<FaucetDrop>, FaucetError> {
+    let http = taskfast_client::keyless_http_client().map_err(FaucetError::Client)?;
+    request_testnet_funds_at(&http, url, address).await
+}
+
+async fn request_testnet_funds_at(
     http: &reqwest::Client,
     url: &str,
     address: &str,
