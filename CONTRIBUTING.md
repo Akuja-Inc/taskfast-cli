@@ -144,7 +144,9 @@ inline `taskfast-agent` dep ref), and for each of `taskfast-client`,
 matching inline `[workspace.dependencies]` ref. It also rolls `## Unreleased` in
 `CHANGELOG.md` and refreshes `Cargo.lock`.
 
-### Option A — CI button (patch releases, recommended)
+### Option A — CI button (not recommended until it runs `verify-publish`)
+
+The button commits, tags and pushes without `verify-publish`: it does not check the registry or dry-run the unpublished crates. Use Option B for every release, patch included, until the workflow runs `verify-publish`.
 
 Actions tab → **Release bump (patch)** → **Run workflow** on `main`.
 CI runs `cargo xtask bump patch`, commits `chore(release): vX.Y.Z`, tags
@@ -161,7 +163,7 @@ Prerequisites (one-time repo setup):
 - **Branch protection on `main`** — the token owner (or bot account) must be
   permitted to push directly. Otherwise the CI commit will be rejected.
 
-### Option B — local (minor / major releases, or full manual control)
+### Option B — local, gated (recommended for every release level)
 
 ```bash
 cargo xtask release minor           # or: patch | major

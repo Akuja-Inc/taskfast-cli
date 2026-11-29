@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
-use toml_edit::DocumentMut;
 
 use crate::{version_groups, BumpLevel};
 
@@ -174,71 +173,6 @@ impl WorkspaceMeta {
         Self::from_json(root, &String::from_utf8_lossy(&output.stdout))
     }
 
-    pub(crate) fn load_at(root: &Path, rev: &str) -> Result<Self> {
-        let show = |path: &str| -> Result<DocumentMut> {
-            git(root, &["show", &format!("{rev}:{path}")])?
-                .parse()
-                .with_context(|| format!("parse {path} at {rev}"))
-        };
-        let top = show("Cargo.toml")?;
-        let workspace = top.get("workspace").context("no [workspace] table")?;
-        let ws_package = workspace.get("package");
-        let ws_field = |key: &str| ws_package.and_then(|p| p.get(key));
-        let paths: Vec<String> = workspace
-            .get("members")
-            .and_then(|m| m.as_array())
-            .context("workspace has no `members` array")?
-            .iter()
-            .filter_map(|m| m.as_str().map(str::to_owned))
-            .collect();
-        let mut members = Vec::new();
-        for path in paths {
-            if path.contains('*') {
-                bail!("workspace member glob `{path}` is not supported at {rev}");
-            }
-            let doc = show(&format!("{path}/Cargo.toml"))?;
-            let package = doc
-                .get("package")
-                .with_context(|| format!("{path} has no [package]"))?;
-            let name = package
-                .get("name")
-                .and_then(|n| n.as_str())
-                .with_context(|| format!("{path} has no package name"))?
-                .to_owned();
-            let field = |key: &str| {
-                let own = package.get(key)?;
-                if own.get("workspace").and_then(toml_edit::Item::as_bool) == Some(true) {
-                    ws_field(key)
-                } else {
-                    Some(own)
-                }
-            };
-            let version = field("version")
-                .and_then(|v| v.as_str())
-                .with_context(|| format!("{name} has no version at {rev}"))?
-                .to_owned();
-            let publishable = match field("publish") {
-                None => true,
-                Some(publish) => match (publish.as_bool(), publish.as_array()) {
-                    (Some(allowed), _) => allowed,
-                    (_, Some(registries)) => registries
-                        .iter()
-                        .any(|registry| registry.as_str() == Some("crates-io")),
-                    _ => true,
-                },
-            };
-            members.push(Member {
-                name,
-                version,
-                publishable,
-            });
-        }
-        Ok(Self {
-            root: root.to_path_buf(),
-            members,
-        })
-    }
-
     fn cli_version(&self) -> Result<&str> {
         self.members
             .iter()
@@ -364,19 +298,59 @@ fn write_github_output(path: &Path, plan: &VerifyPlan) -> Result<()> {
     .with_context(|| format!("write {}", path.display()))
 }
 
-fn cargo_runner(root: &Path) -> impl FnMut(&[String]) -> Result<()> + '_ {
-    move |args| {
-        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-        let status = Command::new(&cargo)
-            .args(args)
-            .current_dir(root)
-            .status()
-            .with_context(|| format!("spawn {}", cargo.to_string_lossy()))?;
-        if !status.success() {
-            bail!("`cargo {}` failed with {status}", args.join(" "));
-        }
-        Ok(())
+fn run_cargo_in(dir: &Path, target_dir: &Path, args: &[String]) -> Result<()> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let status = Command::new(&cargo)
+        .args(args)
+        .current_dir(dir)
+        .env("CARGO_TARGET_DIR", target_dir)
+        .status()
+        .with_context(|| format!("spawn {}", cargo.to_string_lossy()))?;
+    if !status.success() {
+        bail!("`cargo {}` failed with {status}", args.join(" "));
     }
+    Ok(())
+}
+
+fn with_pinned_checkout<T>(root: &Path, f: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    let sha = git(root, &["rev-parse", "HEAD^{commit}"])?;
+    let dir = tempfile::Builder::new()
+        .prefix("xtask-verify-")
+        .tempdir()
+        .context("create a temporary checkout directory")?;
+    let checkout = dir.path().join("checkout");
+    let checkout_arg = checkout.to_string_lossy().into_owned();
+    git(root, &["worktree", "add", "--detach", &checkout_arg, &sha])
+        .context("check out the verified commit")?;
+    let result = f(&checkout);
+    let removed = git(root, &["worktree", "remove", "--force", &checkout_arg]);
+    let value = result?;
+    removed.context("remove the temporary checkout")?;
+    Ok(value)
+}
+
+pub(crate) fn verify_pinned(
+    root: &Path,
+    index: &dyn RegistryIndex,
+    recover: bool,
+    required_tag_ref: Option<&str>,
+    run_cargo: &mut dyn FnMut(&Path, &[String]) -> Result<()>,
+) -> Result<VerifyPlan> {
+    with_pinned_checkout(root, |checkout| {
+        let meta = WorkspaceMeta::load(checkout)?;
+        verify_publish(
+            &meta,
+            index,
+            recover,
+            required_tag_ref,
+            required_tag_ref.is_some(),
+            &mut |args| run_cargo(checkout, args),
+        )
+    })
+}
+
+fn default_target_dir(root: &Path) -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from)
 }
 
 pub(crate) fn run_verify_publish(
@@ -385,19 +359,11 @@ pub(crate) fn run_verify_publish(
     require_tag: Option<&str>,
     github_output: Option<&Path>,
 ) -> Result<()> {
-    let meta = match require_tag.or(recover.then_some("HEAD")) {
-        Some(rev) => WorkspaceMeta::load_at(root, rev)?,
-        None => WorkspaceMeta::load(root)?,
-    };
     let index = SparseHttpIndex::new(CRATES_IO_INDEX)?;
-    let plan = verify_publish(
-        &meta,
-        &index,
-        recover,
-        require_tag,
-        require_tag.is_some(),
-        &mut cargo_runner(root),
-    )?;
+    let target = default_target_dir(root);
+    let plan = verify_pinned(root, &index, recover, require_tag, &mut |dir, args| {
+        run_cargo_in(dir, &target, args)
+    })?;
     eprintln!(
         "verify-publish: taskfast-cli {} pending: [{}]",
         plan.cli_version,
@@ -460,29 +426,55 @@ fn release_files(lock: bool) -> Vec<&'static str> {
     files.into_iter().collect()
 }
 
+fn ensure_clean(root: &Path) -> Result<()> {
+    if !git(root, &["status", "--porcelain", "--untracked-files=all"])?.is_empty() {
+        bail!("working tree is not clean");
+    }
+    Ok(())
+}
+
 fn check_release_preconditions(root: &Path) -> Result<String> {
     let head_ref = git(root, &["symbolic-ref", "HEAD"]).context("HEAD is not on a branch")?;
     if head_ref != "refs/heads/main" {
         bail!("release must run on main, HEAD is {head_ref}");
     }
-    if !git(root, &["status", "--porcelain"])?.is_empty() {
-        bail!("working tree is not clean");
-    }
+    ensure_clean(root)?;
     git(
         root,
         &[
             "fetch",
+            "--no-tags",
+            "--no-prune",
             "origin",
             "+refs/heads/main:refs/remotes/origin/main",
         ],
     )
     .context("fetch origin main")?;
+    ensure_clean(root)?;
     let head = git(root, &["rev-parse", "HEAD"])?;
     let remote = git(root, &["rev-parse", "refs/remotes/origin/main"])?;
     if head != remote {
         bail!("main ({head}) is not at origin/main ({remote})");
     }
     Ok(head)
+}
+
+fn check_commit_contents(root: &Path, files: &[&str]) -> Result<()> {
+    let changed = git(
+        root,
+        &["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
+    )?;
+    let extra: Vec<&str> = changed
+        .lines()
+        .filter(|path| !files.contains(path))
+        .collect();
+    if !extra.is_empty() {
+        bail!(
+            "the release commit contains files outside the release paths: {}",
+            extra.join(", ")
+        );
+    }
+    Ok(())
 }
 
 fn push_args(sha: &str, tag_object: &str, version: &str) -> Vec<String> {
@@ -538,11 +530,13 @@ pub(crate) fn release(
     let mut tagged: Option<String> = None;
 
     let outcome = (|| -> Result<(String, String, String)> {
+        ensure_clean(root)?;
         let version = crate::run_bump(root, level, !lock, false)?;
         let mut add = vec!["add", "--"];
         add.extend(files.iter().copied());
         git(root, &add)?;
         commit_release(root, &files, &version)?;
+        check_commit_contents(root, &files)?;
         let sha = git(root, &["rev-parse", "HEAD"])?;
         release_commit = Some(sha.clone());
         verify()?;
@@ -590,10 +584,13 @@ pub(crate) fn release(
 }
 
 pub(crate) fn run_release(root: &Path, level: BumpLevel, push: bool) -> Result<()> {
+    let index = SparseHttpIndex::new(CRATES_IO_INDEX)?;
+    let target = default_target_dir(root);
     release(root, level, true, push, &mut || {
-        let meta = WorkspaceMeta::load(root)?;
-        let index = SparseHttpIndex::new(CRATES_IO_INDEX)?;
-        verify_publish(&meta, &index, false, None, false, &mut cargo_runner(root)).map(|_| ())
+        verify_pinned(root, &index, false, None, &mut |dir, args| {
+            run_cargo_in(dir, &target, args)
+        })
+        .map(|_| ())
     })
     .map(|_| ())
 }
@@ -1510,84 +1507,6 @@ mod tests {
     }
 
     #[test]
-    fn tagged_recovery_reads_versions_from_the_tag_not_the_working_tree() {
-        let repo = repo();
-        let work = &repo.work;
-        std::fs::create_dir_all(work.join("crates/cli")).unwrap();
-        std::fs::create_dir_all(work.join("crates/client")).unwrap();
-        std::fs::write(
-            work.join("Cargo.toml"),
-            "[workspace]\nmembers = [\"crates/cli\", \"crates/client\"]\n[workspace.package]\nversion = \"1.2.3\"\n",
-        )
-        .unwrap();
-        std::fs::write(
-            work.join("crates/cli/Cargo.toml"),
-            "[package]\nname = \"taskfast-cli\"\nversion.workspace = true\n",
-        )
-        .unwrap();
-        let client = work.join("crates/client/Cargo.toml");
-        std::fs::write(
-            &client,
-            "[package]\nname = \"taskfast-client\"\nversion = \"0.3.0\"\n",
-        )
-        .unwrap();
-        git(work, &["add", "-A"]).unwrap();
-        git(work, &["commit", "-m", "tree"]).unwrap();
-        git(work, &["tag", "-a", "taskfast-cli-v1.2.3", "-m", "r"]).unwrap();
-        std::fs::write(
-            &client,
-            "[package]\nname = \"taskfast-client\"\nversion = \"0.2.0\"\n",
-        )
-        .unwrap();
-
-        let meta = WorkspaceMeta::load_at(work, "refs/tags/taskfast-cli-v1.2.3").unwrap();
-        let versions: Vec<(&str, &str)> = meta
-            .members
-            .iter()
-            .map(|m| (m.name.as_str(), m.version.as_str()))
-            .collect();
-        assert_eq!(
-            versions,
-            [("taskfast-cli", "1.2.3"), ("taskfast-client", "0.3.0")]
-        );
-
-        let index = FakeIndex::new(&[
-            ("taskfast-cli", "1.2.3", IndexStatus::Published),
-            ("taskfast-client", "0.3.0", IndexStatus::New),
-        ]);
-        let plan = plan_publish(&meta, &index, true, None, false).unwrap();
-        assert_eq!(plan.pending, ["taskfast-client"]);
-    }
-
-    #[test]
-    fn load_at_honours_publish_settings_and_inheritance() {
-        let repo = repo();
-        let work = &repo.work;
-        std::fs::create_dir_all(work.join("a")).unwrap();
-        std::fs::create_dir_all(work.join("b")).unwrap();
-        std::fs::write(
-            work.join("Cargo.toml"),
-            "[workspace]\nmembers = [\"a\", \"b\"]\n[workspace.package]\nversion = \"1.0.0\"\npublish = false\n",
-        )
-        .unwrap();
-        std::fs::write(
-            work.join("a/Cargo.toml"),
-            "[package]\nname = \"a\"\nversion.workspace = true\npublish.workspace = true\n",
-        )
-        .unwrap();
-        std::fs::write(
-            work.join("b/Cargo.toml"),
-            "[package]\nname = \"b\"\nversion = \"2.0.0\"\npublish = [\"crates-io\"]\n",
-        )
-        .unwrap();
-        git(work, &["add", "-A"]).unwrap();
-        git(work, &["commit", "-m", "tree"]).unwrap();
-        let meta = WorkspaceMeta::load_at(work, "HEAD").unwrap();
-        let flags: Vec<bool> = meta.members.iter().map(|m| m.publishable).collect();
-        assert_eq!(flags, [false, true]);
-    }
-
-    #[test]
     fn sparse_index_does_not_follow_redirects() {
         let base = serve(|path| {
             if path == "/gone" {
@@ -1604,6 +1523,165 @@ mod tests {
         });
         let index = SparseHttpIndex::new(&base).unwrap();
         assert!(index.status("taskfast-cli", "1.0.0").is_err());
+    }
+
+    struct MovingIndex {
+        root: PathBuf,
+        moved: std::cell::Cell<bool>,
+    }
+
+    impl RegistryIndex for MovingIndex {
+        fn status(&self, krate: &str, _version: &str) -> Result<IndexStatus> {
+            if !self.moved.replace(true) {
+                commit_file(&self.root, "moved", "moved");
+            }
+            Ok(if krate == "taskfast-cli" {
+                IndexStatus::Published
+            } else {
+                IndexStatus::New
+            })
+        }
+    }
+
+    fn cargo_fixture(work: &Path) {
+        for (dir, name, version) in [
+            ("crates/cli", "taskfast-cli", "version.workspace = true"),
+            ("crates/client", "taskfast-client", "version = \"0.3.0\""),
+        ] {
+            std::fs::create_dir_all(work.join(dir).join("src")).unwrap();
+            std::fs::write(work.join(dir).join("src/lib.rs"), "").unwrap();
+            std::fs::write(
+                work.join(dir).join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\n{version}\nedition = \"2021\"\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            work.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/cli\", \"crates/client\"]\n[workspace.package]\nversion = \"1.2.3\"\n",
+        )
+        .unwrap();
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let status = Command::new(cargo)
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(work)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        git(work, &["add", "-A"]).unwrap();
+        git(work, &["commit", "-m", "fixture"]).unwrap();
+        git(work, &["tag", "-a", "taskfast-cli-v1.2.3", "-m", "r"]).unwrap();
+        git(work, &["push", "origin", "main"]).unwrap();
+    }
+
+    #[test]
+    fn tagged_recovery_dry_runs_the_pinned_commit_even_if_the_checkout_changes() {
+        let repo = repo();
+        let work = &repo.work;
+        cargo_fixture(work);
+        let pinned = git(work, &["rev-parse", "HEAD"]).unwrap();
+        let client = work.join("crates/client/Cargo.toml");
+        std::fs::write(
+            &client,
+            "[package]\nname = \"taskfast-client\"\nversion = \"0.2.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let index = MovingIndex {
+            root: work.clone(),
+            moved: std::cell::Cell::new(false),
+        };
+        let mut runs = Vec::new();
+        let plan = verify_pinned(work, &index, true, Some(TAG), &mut |dir, args| {
+            runs.push((
+                dir.to_path_buf(),
+                args.to_vec(),
+                std::fs::read_to_string(dir.join("crates/client/Cargo.toml")).unwrap(),
+                git(dir, &["rev-parse", "HEAD"]).unwrap(),
+            ));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(plan.pending, ["taskfast-client"]);
+        assert!(index.moved.get());
+        assert_ne!(git(work, &["rev-parse", "HEAD"]).unwrap(), pinned);
+        let [(dir, args, manifest, head)] = runs.as_slice() else {
+            panic!("expected one dry run, got {runs:?}");
+        };
+        assert_ne!(dir, work);
+        assert!(manifest.contains("0.3.0"), "{manifest}");
+        assert_eq!(head, &pinned);
+        assert_eq!(
+            args,
+            &[
+                "publish",
+                "-p",
+                "taskfast-client",
+                "--locked",
+                "--registry",
+                "crates-io",
+                "--dry-run"
+            ]
+        );
+        assert_eq!(git(work, &["worktree", "list"]).unwrap().lines().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_that_stages_an_unrelated_file_is_refused_before_verify_or_tag() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = release_repo();
+        let hooks = repo.work.with_file_name("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\necho x > stray\ngit add stray\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git(
+            &repo.work,
+            &["config", "core.hooksPath", hooks.to_str().unwrap()],
+        )
+        .unwrap();
+        let err = run(&repo.work, true, &mut || panic!("verify must not run")).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("outside the release paths") && msg.contains("stray"),
+            "{msg}"
+        );
+        assert_eq!(git(&repo.work, &["tag", "--list"]).unwrap(), "");
+        assert_eq!(git(&repo.origin, &["tag", "--list"]).unwrap(), "");
+    }
+
+    #[test]
+    fn the_preflight_fetch_cannot_prune_local_tags_or_branches() {
+        let repo = release_repo();
+        let work = &repo.work;
+        git(work, &["config", "fetch.prune", "true"]).unwrap();
+        git(work, &["config", "fetch.pruneTags", "true"]).unwrap();
+        git(
+            work,
+            &[
+                "config",
+                "--add",
+                "remote.origin.fetch",
+                "+refs/tags/*:refs/tags/*",
+            ],
+        )
+        .unwrap();
+        git(work, &["tag", "-a", "unpublished", "-m", "local only"]).unwrap();
+        run(work, false, &mut || Ok(())).unwrap();
+        assert!(git(work, &["tag", "--list"])
+            .unwrap()
+            .contains("unpublished"));
+    }
+
+    #[test]
+    fn untracked_files_block_a_release_even_when_status_hides_them() {
+        let repo = release_repo();
+        let work = &repo.work;
+        git(work, &["config", "status.showUntrackedFiles", "no"]).unwrap();
+        std::fs::write(work.join("stray"), "x").unwrap();
+        let err = run(work, false, &mut || panic!("verify must not run")).unwrap_err();
+        assert!(format!("{err:#}").contains("not clean"), "{err:#}");
     }
 
     fn doc_of(work: &Path, file: &str) -> toml_edit::DocumentMut {

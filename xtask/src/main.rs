@@ -63,7 +63,7 @@ enum Cmd {
     },
     #[command(
         about = "Check every release invariant before anything is published.",
-        long_about = "Fails when no member is publishable, when a crate version is already in the registry (unless --recover), or when the multi-package `cargo publish --dry-run` of the unpublished crates fails. With --require-tag, the ref must be refs/tags/taskfast-cli-v<version> and HEAD must be an ancestor of origin/main. With --require-tag or --recover, versions are read from that tag (or HEAD), not the working tree."
+        long_about = "Fails when no member is publishable, when a crate version is already in the registry (unless --recover), or when the multi-package `cargo publish --dry-run` of the unpublished crates fails. With --require-tag, the ref must be refs/tags/taskfast-cli-v<version> and HEAD must be an ancestor of origin/main. Package versions and the dry run come from a temporary checkout pinned to HEAD, not the working tree."
     )]
     VerifyPublish {
         #[arg(long)]

@@ -46,8 +46,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   and safe undo steps for those paths. It commits only the release paths, and
   tags and pushes the recorded release commit and tag object with
   `--atomic --no-follow-tags`, printing that push when run without `--push`.
-  With `--require-tag` or `--recover`, `verify-publish` reads versions from the
-  tag or `HEAD`, not the working tree, and does not follow index redirects. `verify-publish --require-tag` needs an annotated tag at
+  `verify-publish` runs `cargo metadata` and the dry run from a temporary
+  checkout pinned to `HEAD`, and does not follow index redirects. `release`
+  refuses a release commit that holds files outside the release paths, and its
+  preflight fetch neither prunes nor fetches tags. `verify-publish --require-tag` needs an annotated tag at
   `HEAD`, and the dry run targets crates.io. `bump.yml` stages every crate
   manifest. The workflows are otherwise unchanged.
 

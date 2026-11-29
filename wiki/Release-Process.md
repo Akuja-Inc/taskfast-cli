@@ -6,7 +6,9 @@ Releases are triggered by pushing a git tag of the form `taskfast-cli-vX.Y.Z`. T
 
 `cargo xtask bump <level>` keeps every version site of four independent version lines in lockstep: the workspace version (`[workspace.package].version` and the inline `taskfast-agent` dep ref), and for each of `taskfast-client`, `taskfast-chains` and `taskfast-codegen` its own `[package].version` plus the matching inline `[workspace.dependencies]` ref. It also rolls `## Unreleased` in `CHANGELOG.md` and refreshes `Cargo.lock`.
 
-## Option A — CI button (patch releases, recommended)
+## Option A — CI button (not recommended until it runs `verify-publish`)
+
+The button commits, tags and pushes without `verify-publish`: it does not check the registry or dry-run the unpublished crates. Use Option B for every release, patch included, until the workflow runs `verify-publish`.
 
 Actions tab → **Release bump (patch)** → **Run workflow** on `main`. CI runs `cargo xtask bump patch`, commits `chore(release): vX.Y.Z`, tags `taskfast-cli-vX.Y.Z`, and pushes via `RELEASE_PLZ_TOKEN`. The tag push triggers cargo-dist. No local action required.
 
@@ -15,7 +17,7 @@ Actions tab → **Release bump (patch)** → **Run workflow** on `main`. CI runs
 - **Secret `RELEASE_PLZ_TOKEN`** — Personal Access Token with `Contents: Read and write` on this repo. Required instead of `GITHUB_TOKEN` because GitHub does not fire dependent workflows for pushes authenticated by `GITHUB_TOKEN` (anti-loop protection), so the release workflow would never trigger.
 - **Branch protection on `main`** — the token owner (or bot account) must be permitted to push directly. Otherwise the CI commit will be rejected.
 
-## Option B — local (minor / major releases, or full manual control)
+## Option B — local, gated (recommended for every release level)
 
 ```bash
 cargo xtask release minor           # or: patch | major
