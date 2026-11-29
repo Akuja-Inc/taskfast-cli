@@ -25,10 +25,9 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   redirected through one. Nothing is created under a parent that is refused. The
   error names the directory and the property to fix, and gives no shell command.
   On Linux, read access is not needed on parent directories, only search.
-- A group-writable directory or file whose group is your own private group (group id
-  equal to your user id and primary group id, and on Linux no POSIX ACL) is
-  accepted, so a stock Ubuntu `mkdir` under umask 002 keeps working. With an ACL,
-  or with any other group, it is refused. macOS ACLs are not checked yet.
+- A directory or file that is writable by its group is always refused, even when
+  the group is your own: another account can be a member of it. macOS ACLs are not
+  checked yet (S4).
 - Moving a staged file into place checks the destination again and refuses a
   symlink, a file that is not yours, or one writable by others.
 - `taskfast events schema` always fetches `/asyncapi.json` without the API key,
@@ -73,8 +72,8 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 - **BREAKING (containers):** a process running as root is refused under a directory
   owned by another uid, such as `docker run -v "$PWD":/w` as root over a directory
   owned by the host user. Run as that user (`--user "$(id -u)"`) or change the
-  owner. In a user namespace the kernel overflow uid (usually 65534) counts as
-  root, so `/` there is accepted.
+  owner. The kernel overflow uid (usually 65534) is not treated as root, so inside
+  a user namespace whose `/` shows that uid the state is refused too.
 - **BREAKING (exit code):** `events stream` exits through the shared exit-code
   table; update supervisors that branch on `2` or `1`. Details in
   `wiki/Commands-Events.md`.
@@ -161,7 +160,12 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   warning. Failures that happen
   while the config loads, or while the context is built, print the warning too
   unless `--quiet` is set.
-- `.taskfast/.gitignore` is published atomically, so it is never seen empty.
+- `.taskfast/.gitignore` is published atomically (a temp file moved into place
+  with no-replace rename, else a hard link, else a rename), so it is never seen
+  empty. An existing one is checked and tightened without writing a temp file.
+- New parent directories are created 0700 for a custom state path and at most
+  0755 above `.taskfast`, whatever the umask. `..` in a state path now needs search
+  permission on the directory it leaves.
 - `events poll` and `events stream` treat event state as belonging to the current
   user. `events poll` fails with a usage error before the `GET` when the state
   directory (and every `.taskfast` component below the first, checked before any is

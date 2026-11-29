@@ -540,23 +540,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn host_probe() {
-        use std::io::Write;
-        use std::os::unix::fs::MetadataExt;
-        let probe = tempfile::tempdir().unwrap();
-        let meta = fs::metadata(probe.path()).unwrap();
-        let _ = writeln!(
-            io::stderr(),
-            "host-probe: euid={} egid={} fresh-tempdir gid={} mode={:o}",
-            rustix::process::geteuid().as_raw(),
-            rustix::process::getegid().as_raw(),
-            meta.gid(),
-            meta.mode() & 0o7777
-        );
-    }
-
-    #[cfg(unix)]
     mod hardening {
         use super::*;
         use std::os::unix::fs::{symlink, PermissionsExt};
@@ -670,6 +653,7 @@ mod tests {
                                 .unwrap();
                             let mut cur = tmp.path().join("home");
                             fs::create_dir(&cur).unwrap();
+                            fs::set_permissions(&cur, fs::Permissions::from_mode(0o700)).unwrap();
                             for comp in &root[..k] {
                                 cur.push(comp);
                                 fs::create_dir(&cur).unwrap();
@@ -840,6 +824,7 @@ mod tests {
             let tmp = private_tempdir();
             let real = tmp.path().join("real");
             fs::create_dir(&real).unwrap();
+            fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
             let link = tmp.path().join("link");
             symlink(&real, &link).unwrap();
             let store = StateStore::from_config_path(&link.join(".taskfast/config.json"));
@@ -1186,25 +1171,6 @@ mod tests {
             assert!(store.verify_leaf(StateAsset::EventsCursor).is_err());
         }
 
-        fn skip(why: &str, probe: &Path) {
-            let st = fs::metadata(probe).unwrap();
-            use std::os::unix::fs::MetadataExt;
-            let _ = writeln!(
-                io::stderr(),
-                "skip: {why}; euid={} egid={} probe gid={} mode={:o}",
-                rustix::process::geteuid().as_raw(),
-                rustix::process::getegid().as_raw(),
-                st.gid(),
-                st.mode() & 0o7777
-            );
-        }
-
-        fn private_group(probe: &Path) -> bool {
-            use std::os::unix::fs::MetadataExt;
-            let gid = fs::metadata(probe).unwrap().gid();
-            gid == rustix::process::geteuid().as_raw() && gid == rustix::process::getegid().as_raw()
-        }
-
         fn shared_dir(tmp: &Path, mode: u32) -> PathBuf {
             let shared = tmp.join("shared");
             fs::create_dir(&shared).unwrap();
@@ -1296,6 +1262,9 @@ mod tests {
             let tmp = private_tempdir();
             let real = tmp.path().join("real");
             fs::create_dir_all(real.join("deep")).unwrap();
+            for d in [real.clone(), real.join("deep")] {
+                fs::set_permissions(&d, fs::Permissions::from_mode(0o700)).unwrap();
+            }
             symlink("real/deep", tmp.path().join("hop")).unwrap();
             let store =
                 StateStore::from_config_path(&tmp.path().join("hop/../deep/.taskfast/config.json"));
@@ -1304,6 +1273,25 @@ mod tests {
                 fs::read_to_string(real.join("deep/.taskfast/events.cursor")).unwrap(),
                 "c"
             );
+        }
+
+        #[test]
+        fn dotdot_through_a_directory_without_search_is_refused() {
+            if rustix::process::geteuid().is_root() {
+                return;
+            }
+            let tmp = private_tempdir();
+            let blocked = tmp.path().join("b");
+            fs::create_dir_all(tmp.path().join("c")).unwrap();
+            fs::create_dir(&blocked).unwrap();
+            fs::set_permissions(tmp.path().join("c"), fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&blocked, fs::Permissions::from_mode(0o600)).unwrap();
+            let store =
+                StateStore::from_config_path(&tmp.path().join("b/../c/.taskfast/config.json"));
+            let res = store.write_cursor(Some("x"));
+            fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(res.is_err());
+            assert_eq!(names(&tmp.path().join("c")).len(), 0);
         }
 
         #[test]
@@ -1316,45 +1304,40 @@ mod tests {
         }
 
         #[test]
-        fn private_group_writable_parent_is_allowed() {
+        fn group_writable_parent_is_refused_even_in_own_group() {
             let tmp = private_tempdir();
-            if !private_group(tmp.path()) {
-                return skip("tempdir group is not the private group", tmp.path());
+            let shared = shared_dir(tmp.path(), 0o770);
+            for config in [".taskfast/config.json", "config.json"] {
+                let store = StateStore::from_config_path(&shared.join(config));
+                let msg = store.write_cursor(Some("c")).unwrap_err().to_string();
+                assert!(msg.contains("group"), "{msg}");
+                assert!(store.append_seen_line("e").is_err());
             }
-            let shared = shared_dir(tmp.path(), 0o775);
-            StateStore::from_config_path(&shared.join(".taskfast/config.json"))
-                .write_cursor(Some("c"))
-                .unwrap();
-            assert_eq!(mode_of(&shared.join(".taskfast")), 0o700);
-            StateStore::from_config_path(&shared.join("config.json"))
-                .write_cursor(Some("d"))
-                .unwrap();
-            assert_eq!(
-                fs::read_to_string(shared.join("events.cursor")).unwrap(),
-                "d"
-            );
+            assert_eq!(names(&shared).len(), 0);
         }
 
-        #[cfg(target_os = "linux")]
         #[test]
-        fn acl_on_private_group_parent_is_refused() {
+        fn group_writable_state_files_are_refused() {
             let tmp = private_tempdir();
-            if !private_group(tmp.path()) {
-                return skip("tempdir group is not the private group", tmp.path());
+            let store = StateStore::from_config_path(&tmp.path().join("config.json"));
+            for (file, mode) in [("events.cursor", 0o660), ("events.seen", 0o660)] {
+                let path = tmp.path().join(file);
+                fs::write(&path, "old\n").unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
             }
-            let shared = shared_dir(tmp.path(), 0o775);
-            let set = std::process::Command::new("setfacl")
-                .args(["-m", "u:65534:rwx"])
-                .arg(&shared)
-                .status();
-            if !set.is_ok_and(|s| s.success()) {
-                return skip("setfacl unavailable or unsupported here", &shared);
-            }
-            let store = StateStore::from_config_path(&shared.join(".taskfast/config.json"));
-            assert!(store.write_cursor(Some("c")).is_err());
-            let store = StateStore::from_config_path(&shared.join("config.json"));
-            assert!(store.write_cursor(Some("c")).is_err());
-            assert_eq!(names(&shared).len(), 0);
+            assert!(store.read_cursor_strict().is_err());
+            assert!(store.write_cursor(Some("new")).is_err());
+            assert!(store.verify_leaf(StateAsset::EventsCursor).is_err());
+            assert!(store.load_seen_lines().is_err());
+            assert!(store.append_seen_line("b").is_err());
+            assert_eq!(
+                fs::read_to_string(tmp.path().join("events.cursor")).unwrap(),
+                "old\n"
+            );
+            assert_eq!(
+                fs::read_to_string(tmp.path().join("events.seen")).unwrap(),
+                "old\n"
+            );
         }
 
         #[cfg(target_os = "linux")]
@@ -1422,22 +1405,6 @@ mod tests {
                 assert_eq!(fs::read_to_string(&gitignore).unwrap(), "*\n");
                 assert_eq!(names(&dir), vec![".gitignore", "events.cursor"]);
             }
-        }
-
-        #[test]
-        fn group_writable_leaf_in_private_group_is_accepted() {
-            let tmp = private_tempdir();
-            if !private_group(tmp.path()) {
-                return skip("tempdir group is not the private group", tmp.path());
-            }
-            let cursor = tmp.path().join("events.cursor");
-            fs::write(&cursor, "old").unwrap();
-            fs::set_permissions(&cursor, fs::Permissions::from_mode(0o664)).unwrap();
-            let store = StateStore::from_config_path(&tmp.path().join("config.json"));
-            assert_eq!(store.read_cursor_strict().unwrap(), Some("old".into()));
-            store.write_cursor(Some("new")).unwrap();
-            assert_eq!(fs::read_to_string(&cursor).unwrap(), "new");
-            assert_eq!(mode_of(&cursor), 0o600);
         }
     }
 }

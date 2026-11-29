@@ -1123,3 +1123,31 @@ fn startup_error_trace_warns_unless_quiet() {
     assert!(!stderr.contains("trace not written"), "{stderr}");
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn new_ancestors_ignore_a_permissive_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: std::path::PathBuf| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let tmp = private_tempdir();
+    let run = |config: &str| {
+        std::process::Command::new("sh")
+            .current_dir(tmp.path())
+            .env_clear()
+            .args(["-c", "umask 000; exec \"$0\" \"$@\""])
+            .arg(env!("CARGO_BIN_EXE_taskfast"))
+            .args(["--env", "local", "--allow-custom-endpoints", "--no-trace"])
+            .args(["--api-base", "http://127.0.0.1:1", "--api-key", "k"])
+            .args(["--config", config])
+            .args(["events", "poll"])
+            .output()
+            .unwrap()
+    };
+    run("custom/mid/config.json");
+    assert_eq!(mode(tmp.path().join("custom")), 0o700);
+    assert_eq!(mode(tmp.path().join("custom/mid")), 0o700);
+    run("plain/mid/.taskfast/config.json");
+    assert_eq!(mode(tmp.path().join("plain")), 0o755);
+    assert_eq!(mode(tmp.path().join("plain/mid")), 0o755);
+    assert_eq!(mode(tmp.path().join("plain/mid/.taskfast")), 0o700);
+}
