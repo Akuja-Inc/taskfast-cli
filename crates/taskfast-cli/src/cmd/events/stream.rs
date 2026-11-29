@@ -557,6 +557,7 @@ fn is_auth_error(e: &tokio_tungstenite::tungstenite::Error) -> bool {
         TE::Protocol(ProtocolError::SecWebSocketSubProtocolError(
             SubProtocolError::NoSubProtocol | SubProtocolError::InvalidSubProtocol,
         )) => true,
+        TE::Utf8(_) => true,
         _ => false,
     }
 }
@@ -1068,8 +1069,8 @@ mod tests {
             return;
         };
         let join_status = match how {
-            Rejection::DuplicateSubprotocol | Rejection::ListSubprotocol => "ok",
-            _ => "error",
+            Rejection::JoinError => "error",
+            _ => "ok",
         };
         while let Some(Ok(msg)) = ws.next().await {
             let Message::Text(raw) = msg else { continue };
@@ -1126,6 +1127,62 @@ mod tests {
                 how as u8
             );
             assert_eq!(code, crate::exit::ExitCode::Auth.into());
+            assert!(lines(&out).contains(&json!({ "sentinel": "auth_failed" })));
+        }
+    }
+
+    async fn raw_non_ascii_upgrade(listener: TcpListener) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = tcp.read(&mut buf).await.unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+        let key = req
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix("sec-websocket-key: ")
+                    .or_else(|| l.strip_prefix("Sec-WebSocket-Key: "))
+            })
+            .unwrap()
+            .trim()
+            .to_string();
+        let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+        let mut resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: taskfast.v1"
+        )
+        .into_bytes();
+        resp.extend_from_slice(b"\xff\r\n\r\n");
+        tcp.write_all(&resp).await.unwrap();
+        let _ = tcp.read(&mut buf).await;
+    }
+
+    #[tokio::test]
+    async fn non_ascii_subprotocol_in_the_upgrade_response_is_an_auth_failure() {
+        for no_reconnect in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(raw_non_ascii_upgrade(listener));
+            let cfg = tempfile::tempdir().unwrap();
+            let ctx = ctx_for(port, cfg.path());
+            let mut out: Vec<u8> = Vec::new();
+
+            let code = tokio::time::timeout(
+                Duration::from_secs(5),
+                run_with(
+                    &ctx,
+                    StreamArgs {
+                        once: false,
+                        no_reconnect,
+                        ack_stdin: false,
+                    },
+                    &mut out,
+                    || (None, ShutdownToken::new()),
+                ),
+            )
+            .await
+            .expect("stream did not finish");
+
+            assert_eq!(code, ExitCode::from(3), "no_reconnect {no_reconnect}");
             assert!(lines(&out).contains(&json!({ "sentinel": "auth_failed" })));
         }
     }

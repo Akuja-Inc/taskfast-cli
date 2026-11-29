@@ -44,12 +44,15 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   connection under `--no-reconnect` exits `6` instead of `1`. The
   `auth_failed` sentinel is unchanged. Update supervisors that branch on `2`
   or `1`. Documented in `wiki/Commands-Events.md`.
-  Behavior change: a handshake whose `Sec-WebSocket-Protocol` is missing
-  or unoffered used to be retried by default (or exit
-  `1` with `--no-reconnect`). It now stops with `3` even when reconnect is on,
-  so a supervisor must restart those streams. An API key that cannot be sent
-  as a subprotocol (empty, or with a space, comma or non-ASCII byte) is a
-  usage error (`2`) before any connection.
+  Behavior change: the upgrade response must carry exactly one
+  `Sec-WebSocket-Protocol` value, `taskfast.v1`. A response with that header
+  missing, unoffered or with non-ASCII bytes used to be retried by default (or
+  exit `1` with `--no-reconnect`); a response with two protocol headers whose
+  first is `taskfast.v1` used to connect and stream. All of them now stop with
+  `3` and the `auth_failed` sentinel even when reconnect is on, so a supervisor
+  must restart those streams. An API key that cannot be sent as a subprotocol
+  (empty, or with a space, comma or non-ASCII byte) is a usage error (`2`)
+  before any connection.
 - `events stream` rejects an empty WebSocket host and a bracketed host that is
   not an IPv6 literal before connecting (usage error, exit `2`).
 - `Prompter::pat` documents that an empty Accounts URL (a custom API base)
