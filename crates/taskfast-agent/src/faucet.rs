@@ -233,6 +233,19 @@ mod tests {
         assert!(!err.to_string().contains("body-secret-token"));
     }
 
+    async fn drive<F: std::future::Future>(fut: F) -> F::Output {
+        tokio::pin!(fut);
+        loop {
+            tokio::select! {
+                out = &mut fut => return out,
+                () = async {
+                    tokio::time::advance(std::time::Duration::from_millis(10)).await;
+                    tokio::task::yield_now().await;
+                } => {}
+            }
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_stalled_success_body_times_out_as_a_decode_error() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -250,7 +263,7 @@ mod tests {
 
         let err = tokio::time::timeout(
             std::time::Duration::from_mins(2),
-            request_testnet_funds_from(&url, "0xabc"),
+            drive(request_testnet_funds_from(&url, "0xabc")),
         )
         .await
         .expect("the client deadline fires before the outer guard")

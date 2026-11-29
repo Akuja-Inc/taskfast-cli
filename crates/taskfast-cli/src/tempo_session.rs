@@ -2090,6 +2090,19 @@ mod tests {
         assert_redirect_refused_without_key(&target, &upstream, result).await;
     }
 
+    async fn drive<F: std::future::Future>(fut: F) -> F::Output {
+        tokio::pin!(fut);
+        loop {
+            tokio::select! {
+                out = &mut fut => return out,
+                () = async {
+                    tokio::time::advance(Duration::from_millis(10)).await;
+                    tokio::task::yield_now().await;
+                } => {}
+            }
+        }
+    }
+
     enum Reply {
         Result(&'static str),
         After(Duration, &'static str),
@@ -2221,10 +2234,13 @@ mod tests {
         .await;
         let ctx = upstream_ctx();
 
-        let result = ChainConnection::open_override(&ctx, &node.url)
-            .unwrap()
-            .verify_node()
-            .await;
+        let result = drive(async {
+            ChainConnection::open_override(&ctx, &node.url)
+                .unwrap()
+                .verify_node()
+                .await
+        })
+        .await;
 
         assert!(result.is_err(), "a 45 s read must hit the 30 s deadline");
         assert_eq!(node.heads_of("eth_chainid").len(), 1);
@@ -2245,11 +2261,14 @@ mod tests {
             .send_transaction(to, data)
             .await
             .expect("typed route");
-        let raw = ChainConnection::open_override(&ctx, &node.url)
-            .unwrap()
-            .raw_call("eth_sendRawTransaction", serde_json::json!(["0x01"]))
-            .await
-            .expect("raw route");
+        let raw = drive(async {
+            ChainConnection::open_override(&ctx, &node.url)
+                .unwrap()
+                .raw_call("eth_sendRawTransaction", serde_json::json!(["0x01"]))
+                .await
+        })
+        .await
+        .expect("raw route");
 
         assert_eq!(format!("{hash:#x}"), HASH.trim_matches('"'));
         assert_eq!(raw, serde_json::json!(HASH.trim_matches('"')));
@@ -2271,7 +2290,7 @@ mod tests {
         let session = upstream_session(&ctx, &node.url, Duration::from_mins(1));
         let (to, data) = to_and_data();
 
-        let result = session.send_transaction(to, data).await;
+        let result = drive(session.send_transaction(to, data)).await;
 
         assert!(result.is_err(), "a 307 is not a broadcast acknowledgement");
         assert!(target.received_requests().await.unwrap().is_empty());
@@ -2293,8 +2312,7 @@ mod tests {
         let session = upstream_session(&ctx, &node.url, Duration::from_mins(5));
         let (to, data) = to_and_data();
 
-        let hash = session
-            .send_transaction_and_wait(to, data, "escrow sign", None)
+        let hash = drive(session.send_transaction_and_wait(to, data, "escrow sign", None))
             .await
             .expect("the second receipt poll finalizes");
 
@@ -2314,8 +2332,7 @@ mod tests {
         let session = upstream_session(&ctx, &node.url, Duration::from_secs(10));
         let (to, data) = to_and_data();
 
-        let err = session
-            .send_transaction_and_wait(to, data, "escrow sign", None)
+        let err = drive(session.send_transaction_and_wait(to, data, "escrow sign", None))
             .await
             .expect_err("never mined");
 
