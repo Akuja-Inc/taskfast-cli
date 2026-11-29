@@ -1632,7 +1632,7 @@ mod tests {
         intake.lock().unwrap().stream_pending(EVENT_A);
         tx.send(EVENT_A.to_string()).unwrap();
         wait_until(|| input.has(EVENT_A)).await;
-        assert!(acked_files(cfg.path()).is_empty());
+        assert_eq!(acked_files(cfg.path()).len(), 0);
 
         {
             let mut guard = intake.lock().unwrap();
