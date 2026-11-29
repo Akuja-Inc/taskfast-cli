@@ -20,7 +20,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   that another user could use to replace the next entry is refused: one owned by
   another non-root user, or one writable by group or others without the sticky bit.
   A sticky directory is accepted when the next entry is yours or root's. A symlink
-  is followed only when its parent directory passes and its target exists; a symlink in an untrusted
+  is followed only when its parent directory passes and its target exists (a target that is `.taskfast` gets the usual 0700 and `.gitignore` treatment); a symlink in an untrusted
   parent is refused before it is read, so a custom state directory can no longer be
   redirected through one. Nothing is created under a parent that is refused. The
   error names the directory and the property to fix, and gives no shell command.
@@ -156,9 +156,9 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 - On Unix, `events poll` reserves the cursor file before it sends the request, so an
   unwritable state directory is refused with no request sent, and the cursor is
-  saved, with the seen IDs, into the directory that was verified (a state symlink switched during the request cannot split them). A poll that is killed leaves an
+  saved, with the seen IDs, into the directory that was verified, which is also where the saved cursor and seen IDs are read from. It is checked again after the request, so a directory made group-writable meanwhile is not written. A state symlink switched meanwhile cannot split the files. A poll that is killed leaves an
   `events.cursor.tmp.*` file behind.
-- A refused default trace no longer crashes when stderr is a broken pipe (a closed
+- The events seen-ID and poll warnings no longer crash on a broken stderr pipe either. A refused default trace no longer crashes when stderr is a broken pipe (a closed
   descriptor was already tolerated), and a symlinked trace file now prints the
   warning. Failures that happen
   while the config loads, or while the context is built, print the warning too

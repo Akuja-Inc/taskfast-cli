@@ -307,7 +307,8 @@ pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDi
             other => pieces(Path::new(other.as_os_str()), false, &mut items),
         }
     }
-    let custom = !in_state;
+    let mut custom = !in_state;
+    let mut state_mode = false;
     let me = who();
 
     let root = rustix::fs::open("/", search_flags(), Mode::empty()).map_err(|e| os_err(dir, e))?;
@@ -329,6 +330,9 @@ pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDi
                 continue;
             }
             Piece::Cur => continue,
+            Piece::Parent if state_mode => {
+                return refuse(dir, "`..` inside a .taskfast path").map(|()| None);
+            }
             Piece::Parent => {
                 if stack.len() > 1 {
                     let top = stack.last().expect("root is never popped");
@@ -343,10 +347,19 @@ pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDi
         let parent = stack.last().expect("root is never popped");
         let shown = parent.shown.join(&seg);
 
-        if item.in_state {
+        if item.in_state || state_mode || (item.spliced && seg == TASKFAST_DIR) {
+            state_mode = true;
+            custom = false;
             let fd = match openat(&parent.fd, &seg, dir_flags(), Mode::empty()) {
                 Ok(fd) => fd,
                 Err(Errno::NOENT) if !create => return Ok(None),
+                Err(Errno::NOENT) if item.spliced => {
+                    return refuse(
+                        dir,
+                        &format!("{} is a dangling symlink target", shown.display()),
+                    )
+                    .map(|()| None);
+                }
                 Err(Errno::NOENT) => {
                     if first_state {
                         check_edge(parent, me.euid, dir, &seg)?;
@@ -558,14 +571,23 @@ fn tighten_gitignore(dir: &OwnedFd, gitignore: &Path) -> io::Result<()> {
 }
 
 pub(super) fn check_leaf(dir: &Path, leaf: &str) -> io::Result<()> {
-    let Some(dir_fd) = open_dir(dir, false)? else {
-        return Ok(());
-    };
-    match statat(&dir_fd.0, leaf, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(st) => trusted_leaf(&st, &dir.join(leaf)),
-        Err(Errno::NOENT) => Ok(()),
-        Err(e) => Err(os_err(&dir.join(leaf), e)),
+    match open_dir(dir, false)? {
+        Some(dir_fd) => check_leaf_in(&dir_fd, leaf),
+        None => Ok(()),
     }
+}
+
+pub(super) fn check_leaf_in(dir_fd: &VerifiedDir, leaf: &str) -> io::Result<()> {
+    let path = dir_fd.1.join(leaf);
+    match statat(&dir_fd.0, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => trusted_leaf(&st, &path),
+        Err(Errno::NOENT) => Ok(()),
+        Err(e) => Err(os_err(&path, e)),
+    }
+}
+
+pub(super) fn recheck_dir(dir_fd: &VerifiedDir) -> io::Result<()> {
+    trusted_state_dir(&dir_fd.0, &dir_fd.1)
 }
 
 fn leaf_of(path: &Path) -> io::Result<&OsStr> {
@@ -653,10 +675,14 @@ impl Drop for Staged {
 }
 
 pub(super) fn read_regular(dir: &Path, leaf: &str) -> io::Result<Option<Vec<u8>>> {
-    let Some(dir_fd) = open_dir(dir, false)? else {
-        return Ok(None);
-    };
-    let path = dir.join(leaf);
+    match open_dir(dir, false)? {
+        Some(dir_fd) => read_regular_in(&dir_fd, leaf),
+        None => Ok(None),
+    }
+}
+
+pub(super) fn read_regular_in(dir_fd: &VerifiedDir, leaf: &str) -> io::Result<Option<Vec<u8>>> {
+    let path = dir_fd.1.join(leaf);
     let fd = match openat(
         &dir_fd.0,
         leaf,
@@ -911,5 +937,28 @@ mod tests {
             std::fs::read_to_string(tmp.path().join(".gitignore")).unwrap(),
             "mine\n"
         );
+    }
+
+    fn inspecting(dir: &OwnedFd, tmp: &str) -> io::Result<Published> {
+        assert_eq!(
+            statat(dir, ".gitignore", AtFlags::SYMLINK_NOFOLLOW).unwrap_err(),
+            Errno::NOENT
+        );
+        let fd = openat(dir, tmp, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
+        let mut body = String::new();
+        File::from(fd).read_to_string(&mut body)?;
+        assert_eq!(body, "*\n");
+        rename_no_replace(dir, tmp)
+    }
+
+    #[test]
+    fn gitignore_is_complete_before_it_is_published() {
+        let (tmp, fd) = state_dir();
+        provision_gitignore_with(&fd, tmp.path(), inspecting).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join(".gitignore")).unwrap(),
+            "*\n"
+        );
+        assert_eq!(names(tmp.path()), vec![".gitignore"]);
     }
 }

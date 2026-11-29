@@ -7,7 +7,7 @@
 //! - Coordinated cursor progression and seen-id commitment after successful batch processing (integrating with [`StateStore`]).
 //! - A clean seam accepting incoming event batches from both HTTP polling and WebSocket streaming transports.
 
-use std::io;
+use std::io::{self, Write};
 
 use serde_json::Value;
 use taskfast_agent::events::{decode_event_item, TolerantEventPage, UnparseableEvent};
@@ -15,7 +15,7 @@ use taskfast_client::api::types::{AgentEvent, PaginatedMeta};
 
 use super::seen::SeenIds;
 use crate::cmd::{CmdError, Ctx};
-use crate::state_store::{StagedWrite, StateAsset, StateStore};
+use crate::state_store::{PinnedDir, StagedWrite, StateAsset, StateStore};
 
 /// Sentinel passed via `--cursor -` to bypass the file completely.
 pub const DISABLE_SENTINEL: &str = "-";
@@ -79,6 +79,7 @@ pub struct EventIntake {
     pending_seen: Vec<String>,
     pending_cursor: PendingCursor,
     staged_cursor: Option<StagedWrite>,
+    pinned: Option<PinnedDir>,
     quiet: bool,
     warned: bool,
 }
@@ -98,28 +99,40 @@ impl EventIntake {
 
         let replay_mode = cursor_arg.is_some();
 
-        let mut state_error = None;
+        let (pinned, mut state_error) = if persistence_enabled {
+            match store.pin_existing() {
+                Ok(pinned) => (pinned, None),
+                Err(e) => (None, Some(e)),
+            }
+        } else {
+            (None, None)
+        };
+        let readable = persistence_enabled && state_error.is_none();
         let request_cursor = match cursor_arg {
             Some(s) if s == DISABLE_SENTINEL => None,
             Some(s) => {
-                if persistence_enabled {
-                    state_error = store.verify_leaf(StateAsset::EventsCursor).err();
+                if readable {
+                    state_error = match &pinned {
+                        Some(pinned) => pinned.verify_leaf(StateAsset::EventsCursor),
+                        None => store.verify_leaf(StateAsset::EventsCursor),
+                    }
+                    .err();
                 }
                 Some(s.to_string())
             }
-            None => {
-                if persistence_enabled {
-                    match store.read_cursor_strict() {
-                        Ok(cursor) => cursor,
-                        Err(e) => {
-                            state_error = Some(e);
-                            None
-                        }
+            None if readable => {
+                match match &pinned {
+                    Some(pinned) => pinned.read_cursor_strict(),
+                    None => store.read_cursor_strict(),
+                } {
+                    Ok(cursor) => cursor,
+                    Err(e) => {
+                        state_error = Some(e);
+                        None
                     }
-                } else {
-                    None
                 }
             }
+            None => None,
         };
 
         let seen_store = if persistence_enabled {
@@ -127,7 +140,7 @@ impl EventIntake {
         } else {
             StateStore::ephemeral()
         };
-        let seen = SeenIds::new(seen_store, quiet);
+        let seen = SeenIds::with_pinned(seen_store, pinned.clone().filter(|_| readable), quiet);
 
         Self {
             store,
@@ -140,6 +153,7 @@ impl EventIntake {
             pending_seen: Vec::new(),
             pending_cursor: PendingCursor::None,
             staged_cursor: None,
+            pinned,
             quiet,
             warned: false,
         }
@@ -150,30 +164,33 @@ impl EventIntake {
         if !self.persistence_enabled {
             return Ok(());
         }
-        self.store
-            .verify_dir()
-            .map_err(|e| unusable(&e.to_string()))?;
+        match &self.pinned {
+            Some(pinned) => pinned.recheck(),
+            None => self.store.verify_dir(),
+        }
+        .map_err(|e| unusable(&e.to_string()))?;
         match &self.state_error {
             Some(e) => Err(unusable(e)),
             None => Ok(()),
         }
     }
 
-    /// Verify the state directory, then pin it and reserve the cursor file, before any request is sent.
-    ///
-    /// The cursor and seen-ID writes of this run go through the pinned directory. On non-Unix
-    /// platforms nothing is opened here, so an unwritable destination is found after the request.
     pub(super) fn reserve_state(&mut self) -> Result<(), CmdError> {
         self.verify_state_dir()?;
         if self.persistence_enabled {
             let unusable = |e: std::io::Error| unusable(&e.to_string());
-            if let Some(pinned) = self.store.pin().map_err(unusable)? {
+            if self.pinned.is_none() {
+                self.pinned = self.store.pin().map_err(unusable)?;
+                if let Some(pinned) = &self.pinned {
+                    self.seen.pin(pinned.clone());
+                }
+            }
+            if let Some(pinned) = &self.pinned {
                 self.staged_cursor = Some(
                     pinned
                         .stage_asset(StateAsset::EventsCursor)
                         .map_err(unusable)?,
                 );
-                self.seen.pin(pinned);
             }
         }
         Ok(())
@@ -304,6 +321,9 @@ impl EventIntake {
     /// Commit cursor progression and seen-id deduplication state to StateStore.
     pub fn commit(&mut self) -> io::Result<()> {
         if self.persistence_enabled {
+            if let Some(pinned) = &self.pinned {
+                pinned.recheck()?;
+            }
             if let PendingCursor::Update(ref cursor_opt) = self.pending_cursor {
                 match (cursor_opt, self.staged_cursor.take()) {
                     (Some(cursor), Some(staged)) => staged.commit(cursor.as_bytes()).map(drop)?,
@@ -330,7 +350,7 @@ impl EventIntake {
             return;
         }
         self.warned = true;
-        eprintln!("warning: {msg}");
+        let _ = writeln!(std::io::stderr(), "warning: {msg}");
     }
 }
 
@@ -347,6 +367,86 @@ mod tests {
             "data": {},
         }))
         .unwrap()
+    }
+
+    #[cfg(unix)]
+    fn private_dir(path: &std::path::Path) {
+        std::fs::create_dir(path).unwrap();
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    fn page_with_next(cursor: &str) -> TolerantEventPage {
+        TolerantEventPage {
+            events: Vec::new(),
+            unparseable: Vec::new(),
+            meta: serde_json::from_value(json!({
+                "next_cursor": cursor, "has_more": false, "total_count": 0
+            }))
+            .unwrap(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn alias_switched_during_setup_does_not_split_reads_and_writes() {
+        let tmp = crate::state_store::private_tempdir();
+        let (first, second) = (tmp.path().join("first"), tmp.path().join("second"));
+        private_dir(&first);
+        private_dir(&second);
+        std::fs::write(first.join("events.cursor"), "from-first").unwrap();
+        std::fs::write(second.join("events.cursor"), "from-second").unwrap();
+        for dir in [&first, &second] {
+            std::fs::set_permissions(
+                dir.join("events.cursor"),
+                std::os::unix::fs::PermissionsExt::from_mode(0o600),
+            )
+            .unwrap();
+        }
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&first, &alias).unwrap();
+
+        let store = StateStore::from_config_path(&alias.join("config.json"));
+        let mut intake = EventIntake::new(store, None, true);
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&second, &alias).unwrap();
+        intake.reserve_state().unwrap();
+        assert_eq!(intake.effective_cursor(), Some("from-first"));
+        intake.ingest_poll_page(page_with_next("next"));
+        intake.commit().unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(first.join("events.cursor")).unwrap(),
+            "next"
+        );
+        assert_eq!(
+            std::fs::read_to_string(second.join("events.cursor")).unwrap(),
+            "from-second"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_made_group_writable_during_the_request_is_not_written() {
+        let tmp = crate::state_store::private_tempdir();
+        let state = tmp.path().join("state");
+        private_dir(&state);
+        let store = StateStore::from_config_path(&state.join("config.json"));
+        let mut intake = EventIntake::new(store, None, true);
+        intake.reserve_state().unwrap();
+        std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o770))
+            .unwrap();
+        intake.ingest_poll_page(page_with_next("next"));
+        assert!(intake.commit().is_err());
+        std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        assert!(!state.join("events.cursor").exists());
+        assert!(std::fs::read_dir(&state).unwrap().all(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("events.cursor.tmp.")));
     }
 
     #[test]

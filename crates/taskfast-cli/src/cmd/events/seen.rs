@@ -10,6 +10,7 @@
 //! whatever is in memory (at-least-once beats losing an event).
 
 use std::collections::{HashSet, VecDeque};
+use std::io::Write;
 
 use crate::state_store::{PinnedDir, StateAsset, StateStore};
 
@@ -28,16 +29,23 @@ pub struct SeenIds {
 
 impl SeenIds {
     pub fn new(store: StateStore, quiet: bool) -> Self {
+        Self::with_pinned(store, None, quiet)
+    }
+
+    pub(super) fn with_pinned(store: StateStore, pinned: Option<PinnedDir>, quiet: bool) -> Self {
         let mut s = Self {
             store: store.clone(),
-            pinned: None,
+            pinned: pinned.clone(),
             order: VecDeque::new(),
             set: HashSet::new(),
             file_lines: 0,
             quiet,
             warned: false,
         };
-        match store.load_seen_lines() {
+        match match &pinned {
+            Some(pinned) => pinned.load_seen_lines(),
+            None => store.load_seen_lines(),
+        } {
             Ok(lines) => {
                 for id in lines {
                     s.remember(&id);
@@ -122,7 +130,10 @@ impl SeenIds {
             return;
         }
         self.warned = true;
-        eprintln!("warning: events seen-id file unusable ({msg}); duplicates may be printed");
+        let _ = writeln!(
+            std::io::stderr(),
+            "warning: events seen-id file unusable ({msg}); duplicates may be printed"
+        );
     }
 }
 

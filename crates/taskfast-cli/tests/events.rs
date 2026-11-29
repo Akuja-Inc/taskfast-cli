@@ -1270,3 +1270,28 @@ async fn schema_body_over_the_cap_is_refused() {
 
     assert!(err.to_string().contains("safety cap"), "{err}");
 }
+
+#[cfg(unix)]
+#[test]
+fn refused_seen_file_warning_survives_a_broken_stderr() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = private_tempdir();
+    let state = tmp.path().join(".taskfast");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let seen = state.join("events.seen");
+    std::fs::write(&seen, "a\n").unwrap();
+    std::fs::set_permissions(&seen, std::fs::Permissions::from_mode(0o666)).unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+
+    let out = taskfast_in(tmp.path())
+        .args(["--no-trace", "events", "poll"])
+        .stderr(writer)
+        .output()
+        .unwrap();
+
+    assert_ne!(out.status.code(), Some(101), "{:?}", out.status);
+    let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(envelope["ok"], false);
+}

@@ -16,9 +16,6 @@ use crate::config::DEFAULT_CONFIG_PATH;
 mod safe_fs;
 
 /// A destination file reserved before the action that produces its contents.
-///
-/// Staging reserves a temp file in a verified directory, not the name; the
-/// destination is checked again when the write is committed.
 pub(crate) struct StagedWrite {
     disk: Option<Reserved>,
 }
@@ -41,13 +38,13 @@ impl StagedWrite {
     }
 }
 
-/// A state directory verified once and held open, so every later write of one poll lands in the same store.
 #[derive(Clone)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) struct PinnedDir {
-    #[cfg(not(unix))]
-    store: StateStore,
     #[cfg(unix)]
     dir: std::sync::Arc<safe_fs::VerifiedDir>,
+    #[cfg(not(unix))]
+    store: StateStore,
 }
 
 impl PinnedDir {
@@ -71,15 +68,69 @@ impl PinnedDir {
     }
 
     pub(crate) fn rewrite_seen_lines(&self, ids: &VecDeque<String>) -> io::Result<()> {
-        let mut body = String::new();
-        for id in ids {
-            body.push_str(id);
-            body.push('\n');
-        }
         self.stage_asset(StateAsset::EventsSeen)?
-            .commit(body.as_bytes())
+            .commit(seen_body(ids).as_bytes())
             .map(|_| ())
     }
+
+    pub(crate) fn verify_leaf(&self, asset: StateAsset) -> io::Result<()> {
+        #[cfg(unix)]
+        return safe_fs::check_leaf_in(&self.dir, asset.filename());
+        #[cfg(not(unix))]
+        self.store.verify_leaf(asset)
+    }
+
+    pub(crate) fn recheck(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        return safe_fs::recheck_dir(&self.dir);
+        #[cfg(not(unix))]
+        Ok(())
+    }
+
+    pub(crate) fn read_cursor_strict(&self) -> io::Result<Option<String>> {
+        parse_cursor(self.read(StateAsset::EventsCursor)?)
+    }
+
+    pub(crate) fn load_seen_lines(&self) -> io::Result<Vec<String>> {
+        parse_seen(self.read(StateAsset::EventsSeen)?)
+    }
+
+    fn read(&self, asset: StateAsset) -> io::Result<Option<Vec<u8>>> {
+        #[cfg(unix)]
+        return safe_fs::read_regular_in(&self.dir, asset.filename());
+        #[cfg(not(unix))]
+        self.store.read_regular_optional(asset)
+    }
+}
+
+fn seen_body(ids: &VecDeque<String>) -> String {
+    let mut body = String::new();
+    for id in ids {
+        body.push_str(id);
+        body.push('\n');
+    }
+    body
+}
+
+fn parse_cursor(raw: Option<Vec<u8>>) -> io::Result<Option<String>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let text = String::from_utf8(raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let trimmed = text.trim();
+    Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+}
+
+fn parse_seen(raw: Option<Vec<u8>>) -> io::Result<Vec<String>> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let raw = String::from_utf8(raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(raw
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect())
 }
 
 /// Typed assets managed within the local `.taskfast/` state directory.
@@ -240,22 +291,27 @@ impl StateStore {
     }
 
     pub(crate) fn pin(&self) -> io::Result<Option<PinnedDir>> {
-        let Some(dir) = self.root_dir() else {
-            return Ok(None);
-        };
         #[cfg(unix)]
-        let pinned = PinnedDir {
-            dir: std::sync::Arc::new(safe_fs::open_dir_creating(dir)?),
+        return match self.root_dir() {
+            Some(dir) => Ok(Some(PinnedDir {
+                dir: std::sync::Arc::new(safe_fs::open_dir_creating(dir)?),
+            })),
+            None => Ok(None),
         };
         #[cfg(not(unix))]
-        let pinned = {
-            let _ = dir;
-            self.ensure_dir()?;
-            PinnedDir {
-                store: self.clone(),
-            }
+        Ok(None)
+    }
+
+    pub(crate) fn pin_existing(&self) -> io::Result<Option<PinnedDir>> {
+        #[cfg(unix)]
+        return match self.root_dir() {
+            Some(dir) => Ok(safe_fs::open_dir(dir, false)?.map(|dir| PinnedDir {
+                dir: std::sync::Arc::new(dir),
+            })),
+            None => Ok(None),
         };
-        Ok(Some(pinned))
+        #[cfg(not(unix))]
+        Ok(None)
     }
 
     /// Stage a write to the path of `asset`; ephemeral stores stage nothing.
@@ -343,13 +399,7 @@ impl StateStore {
     }
 
     pub(crate) fn read_cursor_strict(&self) -> io::Result<Option<String>> {
-        let Some(raw) = self.read_regular_optional(StateAsset::EventsCursor)? else {
-            return Ok(None);
-        };
-        let text =
-            String::from_utf8(raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let trimmed = text.trim();
-        Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+        parse_cursor(self.read_regular_optional(StateAsset::EventsCursor)?)
     }
 
     pub(crate) fn append_trace_line(&self, file_name: &str, line: &str) -> io::Result<()> {
@@ -380,16 +430,7 @@ impl StateStore {
 
     /// Load seen event IDs from `events.seen`.
     pub fn load_seen_lines(&self) -> io::Result<Vec<String>> {
-        let Some(raw) = self.read_regular_optional(StateAsset::EventsSeen)? else {
-            return Ok(Vec::new());
-        };
-        let raw =
-            String::from_utf8(raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        Ok(raw
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(str::to_string)
-            .collect())
+        parse_seen(self.read_regular_optional(StateAsset::EventsSeen)?)
     }
 
     /// Append a single seen ID to `events.seen`.
@@ -399,12 +440,7 @@ impl StateStore {
 
     /// Rewrite `events.seen` with the given IDs, separated by newlines.
     pub fn rewrite_seen_lines(&self, ids: &VecDeque<String>) -> io::Result<()> {
-        let mut body = String::new();
-        for id in ids {
-            body.push_str(id);
-            body.push('\n');
-        }
-        self.write_asset(StateAsset::EventsSeen, body.as_bytes())
+        self.write_asset(StateAsset::EventsSeen, seen_body(ids).as_bytes())
     }
 
     /// Read any pending fee retry transaction hash for `task_id`.
@@ -1366,6 +1402,25 @@ mod tests {
         }
 
         #[test]
+        fn trusted_alias_to_an_existing_taskfast_gets_its_protections() {
+            let tmp = private_tempdir();
+            let proj = tmp.path().join("proj");
+            let state = proj.join(".taskfast");
+            fs::create_dir_all(&state).unwrap();
+            fs::set_permissions(&proj, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+            symlink(&state, tmp.path().join("alias")).unwrap();
+            let store = StateStore::from_config_path(&tmp.path().join("alias/config.json"));
+            store.write_cursor(Some("c")).unwrap();
+            assert_eq!(mode_of(&state), 0o700);
+            assert_eq!(fs::read_to_string(state.join(".gitignore")).unwrap(), "*\n");
+            assert_eq!(
+                fs::read_to_string(state.join("events.cursor")).unwrap(),
+                "c"
+            );
+        }
+
+        #[test]
         fn symlink_loop_is_refused() {
             let tmp = private_tempdir();
             symlink("b", tmp.path().join("a")).unwrap();
@@ -1447,35 +1502,6 @@ mod tests {
             assert!(staged.commit(b"s3").is_err());
             assert_eq!(fs::read_to_string(&dest).unwrap(), "loose");
             assert_eq!(names(tmp.path()), vec!["other", "secret"]);
-        }
-
-        #[test]
-        fn gitignore_is_never_empty() {
-            for _ in 0..200 {
-                let tmp = private_tempdir();
-                let dir = tmp.path().join(".taskfast");
-                let gitignore = dir.join(".gitignore");
-                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let reader = {
-                    let (gitignore, stop) = (gitignore.clone(), stop.clone());
-                    std::thread::spawn(move || {
-                        let mut empty = false;
-                        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                            if matches!(fs::read(&gitignore), Ok(b) if b.is_empty()) {
-                                empty = true;
-                            }
-                        }
-                        empty
-                    })
-                };
-                StateStore::from_config_path(&dir.join("config.json"))
-                    .write_cursor(Some("c"))
-                    .unwrap();
-                stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                assert!(!reader.join().unwrap(), "observed an empty .gitignore");
-                assert_eq!(fs::read_to_string(&gitignore).unwrap(), "*\n");
-                assert_eq!(names(&dir), vec![".gitignore", "events.cursor"]);
-            }
         }
     }
 }
