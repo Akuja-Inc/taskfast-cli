@@ -30,6 +30,19 @@ pub struct PartialError {
     pub recovery: Recovery,
 }
 
+impl PartialError {
+    /// The underlying error's text, plus the recovery instruction when that
+    /// text does not already contain it (a rate-limit error carries no prose).
+    pub fn message(&self) -> String {
+        let source = self.source.to_string();
+        if source.contains(&self.recovery.text) {
+            source
+        } else {
+            format!("{source}. {}", self.recovery.text)
+        }
+    }
+}
+
 /// Slug of a send's action name, for [`Recovery::operation`].
 pub fn operation_slug(action: &str) -> String {
     match action {

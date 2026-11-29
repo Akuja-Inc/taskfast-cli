@@ -406,6 +406,12 @@ async fn a_rate_limited_stake_report_marks_a_partial_failure_in_the_json_error()
     let error = &envelope["error"];
     assert_eq!(error["code"], "rate_limited", "{stdout}");
     assert!(error["retry_after_seconds"].is_u64(), "{stdout}");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("report that same hash"), "{message}");
+    assert!(
+        message.contains("Do not run `bond post` again"),
+        "{message}"
+    );
     assert_eq!(
         error["partial"]["state"], "confirmed_report_failed",
         "{stdout}"

@@ -140,8 +140,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   the stake report fails. A receipt status must be exactly `0x0` or `0x1`.
 - **BREAKING (Rust):** `taskfast_cli::cmd::CmdError` gained a `Partial` variant (the
   underlying error plus recovery facts), so exhaustive matches need an arm; its code,
-  exit code and retry delay are the underlying error's. `ErrorPayload` is unchanged:
-  `error.partial` is added when the envelope is written.
+  exit code and retry delay are the underlying error's. Callers matching
+  `HandedInClockNotStarted` directly no longer catch every exit-8 result: use
+  `exit_code()` and `code()`, and read recovery facts with `recovery()`. `ErrorPayload` is
+  unchanged: `error.partial` is added when the envelope is written.
 - **BREAKING (Rust):** removed `taskfast_cli::cmd::Ctx::rpc_http_client`. Use
   `TaskFastClient::http_client()` for the deployment's own `/rpc/{network}`
   proxy URL. For any other node, `taskfast_client::keyless_http_client()` times

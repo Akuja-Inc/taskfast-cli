@@ -297,6 +297,8 @@ Do not retry 4xx errors (except 429).
 
 Override the generic table when the command sits in a known risk class. CLI defaults: `max_attempts=3`, `base_delay=500ms`, doubling backoff (see `crates/taskfast-client/src/retry.rs`).
 
+> An error with `error.partial` means a transaction was already signed. Its recovery steps take precedence over every retry row below, including 429 and 5xx.
+
 | Command / endpoint class | Retryable codes | Max attempts | Base backoff | Notes |
 |---|---|:---:|:---:|---|
 | Read-only (`me`, `ping`, all `list`/`get`/`discover`) | 429, 500-503, network | 3 | 500ms | Safe to retry freely. |
@@ -307,7 +309,7 @@ Override the generic table when the command sits in a known risk class. CLI defa
 | `taskfast task submit` | 429, 500-503 | 1 (then verify) | 500ms | **Do not blind-retry** — re-read task status + artifact list. If `under_review`, submit succeeded despite timeout. |
 | `taskfast artifact upload` | 429, 500-503 | 1 (then verify) | 1s | **No server dedupe** — re-list before retry; delete partial duplicate if present. |
 | `taskfast message send` | 429, 500-503 | 1 (then verify) | 500ms | **No server dedupe** — re-list thread before retry. |
-| `taskfast post` (draft submit) | 429, 500-503 | 2 | 1s | Draft id stable within GC window; 404 `draft_not_found` after long retry → re-post from scratch. |
+| `taskfast post` (draft submit) | 429, 500-503 | 2 | 1s | If the error has `error.partial`, it takes precedence: retry only the submission of the same draft, using `error.partial.draft_id` and `error.partial.signed_tx_hash` as the voucher, and never rerun `taskfast post` (it would pay a second fee). Otherwise the draft id is stable within the GC window; 404 `draft_not_found` after long retry → re-post from scratch. |
 | `taskfast events poll` | 429, 500-503, network | 5 | 1s | Pure pagination — cursor only advances on subsequent success. |
 | `taskfast events stream --ack-stdin` | WebSocket drop | Reconnects until stopped | 1s, 30s cap | Ids written while the socket is down are sent after rejoin. An event printed but not yet acked is not printed or acked again when the server re-sends it, so the server waits for your ack; a restart before your ack prints it again (keep handlers idempotent). After you wrote the id, a lost ack is repeated by the stream itself, so do not ack again. `taskfast events ack` is retired (no HTTP ack route). |
 | Rate-limit-sensitive bulk poll | 429 | ∞ with jitter | per group table above | When 429s stack, increase interval (10s → 30s → 60s) rather than hammering. |

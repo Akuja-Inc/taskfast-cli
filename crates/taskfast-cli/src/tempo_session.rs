@@ -166,16 +166,16 @@ pub(crate) fn validate_override_rpc_url(
     Ok(url)
 }
 
-fn unconfirmed_broadcast(operation: &str, tx_hash: TxHash, next: &str) -> CmdError {
+fn unconfirmed_broadcast(label: &str, operation: &str, tx_hash: TxHash, next: &str) -> CmdError {
     let text = format!(
-        "{operation}: the signed transaction {tx_hash:#x} may have been sent but the broadcast \
+        "{label}: the signed transaction {tx_hash:#x} may have been sent but the broadcast \
          was not confirmed. Check that transaction before retrying: if it is pending, wait; if \
          it succeeded, do not send it again. {next}"
     );
     CmdError::partial(
         CmdError::Server(text.clone()),
         crate::partial::Recovery {
-            operation: crate::partial::operation_slug(operation),
+            operation: operation.to_string(),
             state: "broadcast_unconfirmed",
             signed_tx_hash: format!("{tx_hash:#x}"),
             draft_id: None,
@@ -193,7 +193,7 @@ fn unobserved_receipt(receipt_msg: &str, operation: &str, tx_hash: TxHash) -> Cm
     CmdError::partial(
         CmdError::Server(text.clone()),
         crate::partial::Recovery {
-            operation: crate::partial::operation_slug(operation),
+            operation: operation.to_string(),
             state: "receipt_unobserved",
             signed_tx_hash: format!("{tx_hash:#x}"),
             draft_id: None,
@@ -215,7 +215,11 @@ enum BroadcastError {
 pub(crate) enum WaitFailure {
     /// The signed transaction may have reached the chain even though no
     /// acknowledgement arrived.
-    BroadcastUnconfirmed { tx_hash: TxHash, action: String },
+    BroadcastUnconfirmed {
+        tx_hash: TxHash,
+        label: String,
+        operation: String,
+    },
     /// The transaction was broadcast, but its receipt was not observed.
     ReceiptUnobserved {
         tx_hash: TxHash,
@@ -798,7 +802,7 @@ impl TempoSession {
     /// Send a mutating transaction under the exclusive wallet lock without
     /// waiting for receipt, signed for the pinned chain id.
     pub async fn send_transaction(&self, to: Address, calldata: Bytes) -> Result<TxHash, CmdError> {
-        self.send_transaction_for(self.chain.chain_id, to, calldata, "")
+        self.send_transaction_for(self.chain.chain_id, to, calldata, "transaction", "")
             .await
     }
 
@@ -809,6 +813,7 @@ impl TempoSession {
         chain_id: Option<u64>,
         to: Address,
         calldata: Bytes,
+        operation: &str,
         next: &str,
     ) -> Result<TxHash, CmdError> {
         let _guard = self.acquire_lock()?;
@@ -816,7 +821,7 @@ impl TempoSession {
             .await
             .map_err(|e| match e {
                 BroadcastError::Unconfirmed(tx_hash) => {
-                    unconfirmed_broadcast("fee_transfer", tx_hash, next)
+                    unconfirmed_broadcast("tempo rpc", operation, tx_hash, next)
                 }
                 BroadcastError::BeforeSend(error) => {
                     CmdError::Server(format!("tempo rpc: {}", rpc_failure(&error)))
@@ -839,9 +844,11 @@ impl TempoSession {
 
     fn render(failure: WaitFailure) -> CmdError {
         match failure {
-            WaitFailure::BroadcastUnconfirmed { tx_hash, action } => {
-                unconfirmed_broadcast(&action, tx_hash, "")
-            }
+            WaitFailure::BroadcastUnconfirmed {
+                tx_hash,
+                label,
+                operation,
+            } => unconfirmed_broadcast(&label, &operation, tx_hash, ""),
             WaitFailure::ReceiptUnobserved {
                 tx_hash,
                 receipt_msg,
@@ -880,7 +887,8 @@ impl TempoSession {
                 .map_err(|e| match e {
                     BroadcastError::Unconfirmed(tx_hash) => WaitFailure::BroadcastUnconfirmed {
                         tx_hash,
-                        action: broadcast_msg.clone(),
+                        label: broadcast_msg.clone(),
+                        operation: crate::partial::operation_slug(action),
                     },
                     BroadcastError::BeforeSend(error) => WaitFailure::Other(CmdError::Server(
                         format!("{broadcast_msg}: {}", rpc_failure(&error)),
@@ -892,7 +900,7 @@ impl TempoSession {
                 .map_err(|_| WaitFailure::ReceiptUnobserved {
                     tx_hash,
                     receipt_msg: receipt_msg.clone(),
-                    operation: action.to_string(),
+                    operation: crate::partial::operation_slug(action),
                 })?;
         if !ok {
             let suffix = revert_suffix.unwrap_or("");
@@ -996,8 +1004,14 @@ impl TempoSession {
 
         // Signed for the chain id the allowlist was checked against, even on
         // the unpinned (`TempoSession::new`) path.
-        self.send_transaction_for(Some(chain_id), token_address, calldata, recovery)
-            .await
+        self.send_transaction_for(
+            Some(chain_id),
+            token_address,
+            calldata,
+            "fee_transfer",
+            recovery,
+        )
+        .await
     }
 
     /// Acquire the exclusive wallet lock for the keystore path, if configured.
@@ -2525,7 +2539,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_malformed_receipt_error_names_the_transaction_and_the_decode_failure() {
+    async fn a_malformed_receipt_gives_the_signed_hash_and_fixed_recovery_guidance() {
         let node = spawn_node(|method, _| match method {
             "eth_sendRawTransaction" => Reply::Ack(None),
             "eth_getTransactionReceipt" => Reply::Receipt(None),
@@ -2648,6 +2662,7 @@ mod tests {
             1,
             "only the signed hash: {message}"
         );
+        assert_eq!(err.recovery().unwrap().operation, "submit_work");
     }
 
     #[tokio::test(start_paused = true)]
@@ -2669,6 +2684,7 @@ mod tests {
         assert!(message.contains(&node.sent_tx_hashes()[0]), "{message}");
         assert!(message.contains("may have been sent"), "{message}");
         assert!(!message.contains(HASH.trim_matches('"')), "{message}");
+        assert_eq!(err.recovery().unwrap().operation, "transaction");
     }
 
     #[tokio::test(start_paused = true)]
@@ -2737,5 +2753,28 @@ mod tests {
         assert_eq!(recovery.operation, "token_approval");
         assert_eq!(recovery.state, "receipt_unobserved");
         assert_eq!(recovery.signed_tx_hash, node.sent_tx_hashes()[0]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_approval_acknowledgement_is_still_a_token_approval() {
+        let node = spawn_node(|method, _| match method {
+            "eth_sendRawTransaction" => Reply::Status(504),
+            other => chain_script(other).unwrap(),
+        })
+        .await;
+        let ctx = upstream_ctx();
+        let session = upstream_session(&ctx, &node.url, Duration::from_secs(5));
+
+        let err = drive(session.ensure_allowance(
+            Address::repeat_byte(0x01),
+            Address::repeat_byte(0x02),
+            U256::from(100),
+        ))
+        .await
+        .expect_err("the approval acknowledgement is lost");
+
+        let recovery = err.recovery().expect("recovery facts");
+        assert_eq!(recovery.operation, "token_approval");
+        assert_eq!(recovery.state, "broadcast_unconfirmed");
     }
 }

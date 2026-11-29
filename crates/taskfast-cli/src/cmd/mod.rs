@@ -419,7 +419,7 @@ pub enum CmdError {
     /// The command already signed a transaction whose outcome is unconfirmed:
     /// the underlying error plus the facts a retry needs. Code, exit code and
     /// retry delay are the underlying error's.
-    #[error("{}", .0.source)]
+    #[error("{}", .0.message())]
     Partial(Box<crate::partial::PartialError>),
 }
 
