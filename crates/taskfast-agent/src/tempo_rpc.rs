@@ -274,12 +274,15 @@ impl TempoRpcClient {
         timeout: std::time::Duration,
         interval: std::time::Duration,
     ) -> Result<bool, RpcError> {
-        let deadline = std::time::Instant::now() + timeout;
+        let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            if let Some(ok) = self.transaction_receipt_status(tx_hash).await? {
-                return Ok(ok);
+            match self.transaction_receipt_status(tx_hash).await {
+                Ok(Some(ok)) => return Ok(ok),
+                Ok(None) => {}
+                Err(RpcError::Transport(e)) if e.is_timeout() => {}
+                Err(e) => return Err(e),
             }
-            if std::time::Instant::now() >= deadline {
+            if tokio::time::Instant::now() >= deadline {
                 return Err(RpcError::Decode(format!(
                     "receipt for {tx_hash:#x} not mined within {:?}",
                     timeout
@@ -292,9 +295,8 @@ impl TempoRpcClient {
     /// `eth_sendRawTransaction(0x<rlp>)` → tx hash.
     pub async fn send_raw_transaction(&self, raw_tx: &[u8]) -> Result<TxHash, RpcError> {
         let hex_str = format!("0x{}", hex::encode(raw_tx));
-        let http = self.broadcast_http.as_ref().unwrap_or(&self.http);
         let raw: String = self
-            .call_via(http, "eth_sendRawTransaction", json!([hex_str]))
+            .call("eth_sendRawTransaction", json!([hex_str]))
             .await?;
         let bytes = decode_0x(&raw)?;
         if bytes.len() != 32 {
@@ -320,18 +322,10 @@ impl TempoRpcClient {
     where
         R: for<'de> Deserialize<'de>,
     {
-        self.call_via(&self.http, method, params).await
-    }
-
-    async fn call_via<R>(
-        &self,
-        http: &reqwest::Client,
-        method: &str,
-        params: Value,
-    ) -> Result<R, RpcError>
-    where
-        R: for<'de> Deserialize<'de>,
-    {
+        let http = match (&self.broadcast_http, method) {
+            (Some(broadcast), "eth_sendRawTransaction") => broadcast,
+            _ => &self.http,
+        };
         taskfast_client::clear_last_corr();
         let req = RpcRequest {
             jsonrpc: "2.0",

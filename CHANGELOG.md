@@ -50,14 +50,15 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Changed
 
-- `taskfast fee retry`, `task`, `escrow`, `bond` and `settle` call the API
-  through `TaskFastClient::call`. The JSON-RPC client for a non-proxy
-  (`--rpc-url` or upstream) endpoint is now the keyless safe client: 15 s
-  connect and 30 s total timeouts, and a 3xx is no longer followed.
-  `bond post --verify-timeout` also bounds a quote request that stalls.
-  Wallet-backed `eth_sendRawTransaction` to such a node keeps no total timeout, so a
-  slow answer cannot hide a sent payment; `taskfast_agent::tempo_rpc::TempoRpcClient`
-  gained `with_broadcast_client`.
+- `taskfast fee retry` calls the API through `TaskFastClient::call`, and
+  `bond post --verify-timeout` bounds a quote request that stalls. The
+  JSON-RPC client for a non-proxy (`--rpc-url` or upstream) endpoint is now the
+  keyless safe client: 15 s connect and 30 s total timeouts, and a 3xx is no
+  longer followed. `eth_sendRawTransaction` to such a node, from the signing
+  commands and from `cast rpc`, keeps no total timeout, so a slow answer cannot
+  hide a sent payment. A receipt request that times out no longer ends the
+  receipt wait, and a receipt error names the transaction hash.
+  `taskfast_agent::tempo_rpc::TempoRpcClient` gained `with_broadcast_client`.
 - **BREAKING (Rust):** removed `taskfast_cli::cmd::Ctx::rpc_http_client`. Use
   `TaskFastClient::http_client()` for the deployment's own `/rpc/{network}`
   proxy URL and `taskfast_client::keyless_http_client()` for any other node.

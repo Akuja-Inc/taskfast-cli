@@ -164,31 +164,6 @@ pub(crate) fn validate_override_rpc_url(
     Ok(url)
 }
 
-/// The reqwest client for a JSON-RPC URL: this deployment's authenticated
-/// client (carrying `X-API-Key`) when the URL's origin is `api_base`'s, a
-/// keyless safe client otherwise, so the key never leaves the deployment. Selected
-/// by origin, not by how the URL was resolved.
-pub(crate) fn rpc_http_client(
-    ctx: &Ctx,
-    client: &TaskFastClient,
-    rpc_url: &str,
-) -> Result<reqwest::Client, CmdError> {
-    if is_proxy_rpc_url(rpc_url, ctx.base_url()) {
-        Ok(client.http_client())
-    } else {
-        taskfast_client::keyless_http_client().map_err(CmdError::from)
-    }
-}
-
-fn upstream_rpc(rpc: TempoRpcClient) -> Result<TempoRpcClient, CmdError> {
-    let broadcast = reqwest::ClientBuilder::new()
-        .connect_timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| CmdError::Server(format!("rpc client: {}", e.without_url())))?;
-    Ok(rpc.with_broadcast_client(broadcast))
-}
-
 /// One entry of `GET /config/network`, selected for a [`ChainTarget`].
 struct Selected {
     entry: NetworkConfigEntry,
@@ -808,7 +783,7 @@ impl TempoSession {
         let ok = self
             .wait_for_receipt(tx_hash)
             .await
-            .map_err(|e| CmdError::Server(format!("{receipt_msg}: {e}")))?;
+            .map_err(|e| CmdError::Server(format!("{receipt_msg} for {tx_hash:#x}: {e}")))?;
         if !ok {
             let suffix = revert_suffix.unwrap_or("");
             return Err(CmdError::Server(format!(
@@ -960,13 +935,7 @@ impl TempoRpcBackend {
         if let Some(mock) = registered_mock(rpc_url) {
             return Ok(Self::Mock(mock));
         }
-        let rpc = TempoRpcClient::new(rpc_http_client(ctx, client, rpc_url)?, rpc_url)
-            .without_error_bodies();
-        Ok(Self::Client(if is_proxy_rpc_url(rpc_url, ctx.base_url()) {
-            rpc
-        } else {
-            upstream_rpc(rpc)?
-        }))
+        Self::client_for(ctx, Some(client), rpc_url)
     }
 
     /// [`Self::for_url`] for an explicit `--rpc-url` with no deployment
@@ -977,14 +946,26 @@ impl TempoRpcBackend {
         if let Some(mock) = registered_mock(url) {
             return Ok(Self::Mock(mock));
         }
-        let proxy = is_proxy_rpc_url(url, ctx.base_url());
-        let http = if proxy {
-            ctx.client()?.http_client()
+        Self::client_for(ctx, None, url)
+    }
+
+    fn client_for(ctx: &Ctx, api: Option<&TaskFastClient>, url: &str) -> Result<Self, CmdError> {
+        let rpc = if is_proxy_rpc_url(url, ctx.base_url()) {
+            let http = match api {
+                Some(api) => api.http_client(),
+                None => ctx.client()?.http_client(),
+            };
+            TempoRpcClient::new(http, url)
         } else {
-            taskfast_client::keyless_http_client().map_err(CmdError::from)?
+            let broadcast = reqwest::ClientBuilder::new()
+                .connect_timeout(Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|e| CmdError::Server(format!("rpc client: {}", e.without_url())))?;
+            TempoRpcClient::new(taskfast_client::keyless_http_client()?, url)
+                .with_broadcast_client(broadcast)
         };
-        let rpc = TempoRpcClient::new(http, url).without_error_bodies();
-        Ok(Self::Client(if proxy { rpc } else { upstream_rpc(rpc)? }))
+        Ok(Self::Client(rpc.without_error_bodies()))
     }
 
     async fn chain_id(&self) -> Result<u64, RpcError> {
@@ -2109,60 +2090,235 @@ mod tests {
         assert_redirect_refused_without_key(&target, &upstream, result).await;
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_broadcast_the_node_answers_after_the_read_deadline_still_returns_its_hash() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    enum Reply {
+        Result(&'static str),
+        After(Duration, &'static str),
+        Redirect(String),
+    }
+
+    struct Node {
+        url: String,
+        heads: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    }
+
+    impl Node {
+        fn heads_of(&self, method: &str) -> Vec<String> {
+            self.heads
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, _)| m.eq_ignore_ascii_case(method))
+                .map(|(_, h)| h.to_ascii_lowercase())
+                .collect()
+        }
+    }
+
+    async fn read_http_request(tcp: &mut tokio::net::TcpStream) -> (String, String) {
+        use tokio::io::AsyncReadExt;
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = tcp.read(&mut chunk).await.unwrap();
+            raw.extend_from_slice(&chunk[..n]);
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            if let Some(end) = text.find("\r\n\r\n") {
+                let head = text[..end].to_string();
+                let want = head
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|l| {
+                        l.strip_prefix("content-length:")
+                            .map(|v| v.trim().parse().unwrap())
+                    })
+                    .unwrap_or(0usize);
+                if raw.len() >= end + 4 + want {
+                    return (head, text[end + 4..].to_string());
+                }
+            }
+            assert!(n > 0, "connection closed mid-request");
+        }
+    }
+
+    async fn spawn_node(script: impl Fn(&str, usize) -> Reply + Send + Sync + 'static) -> Node {
+        use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
+        let heads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = heads.clone();
+        let script = std::sync::Arc::new(script);
         tokio::spawn(async move {
             loop {
                 let (mut tcp, _) = listener.accept().await.unwrap();
+                let (heads, script) = (seen.clone(), script.clone());
                 tokio::spawn(async move {
-                    let mut buf = vec![0u8; 16384];
-                    let n = tcp.read(&mut buf).await.unwrap();
-                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-                    let result = if req.contains("eth_sendRawTransaction") {
-                        tokio::time::sleep(Duration::from_secs(45)).await;
-                        format!("0x{}", "11".repeat(32))
-                    } else if req.contains("eth_chainId") {
-                        "0x1".into()
-                    } else if req.contains("eth_estimateGas") {
-                        "0x5208".into()
-                    } else {
-                        "0x1".into()
+                    let (head, body) = read_http_request(&mut tcp).await;
+                    let method = serde_json::from_str::<serde_json::Value>(&body).unwrap()
+                        ["method"]
+                        .as_str()
+                        .unwrap()
+                        .to_string();
+                    let nth = {
+                        let mut seen = heads.lock().unwrap();
+                        seen.push((method.clone(), head));
+                        seen.iter().filter(|(m, _)| *m == method).count()
                     };
-                    let body = format!(r#"{{"jsonrpc":"2.0","id":1,"result":"{result}"}}"#);
-                    let _ = tcp
-                        .write_all(
-                            format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-                                body.len()
-                            )
-                            .as_bytes(),
-                        )
-                        .await;
+                    let response = match script(&method, nth) {
+                        Reply::Result(result) => ok_json(result),
+                        Reply::After(delay, result) => {
+                            tokio::time::sleep(delay).await;
+                            ok_json(result)
+                        }
+                        Reply::Redirect(to) => format!(
+                            "HTTP/1.1 307 Temporary Redirect\r\nLocation: {to}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                        ),
+                    };
+                    let _ = tcp.write_all(response.as_bytes()).await;
                 });
             }
         });
-        let ctx = Ctx {
-            api_key: Some("k".into()),
-            environment: Environment::Local,
-            api_base: Some("http://127.0.0.1:9".into()),
-            allow_custom_endpoints: true,
-            ..Default::default()
-        };
-        let session = TempoSession {
-            chain: ChainConnection::open_override(&ctx, &url).unwrap(),
+        Node { url, heads }
+    }
+
+    fn ok_json(result: &str) -> String {
+        let body = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{result}}}"#);
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    const HASH: &str = "\"0x1111111111111111111111111111111111111111111111111111111111111111\"";
+
+    fn chain_script(method: &str) -> Option<Reply> {
+        match method {
+            "eth_chainId" | "eth_getTransactionCount" | "eth_gasPrice" => {
+                Some(Reply::Result("\"0x1\""))
+            }
+            "eth_estimateGas" => Some(Reply::Result("\"0x5208\"")),
+            _ => None,
+        }
+    }
+
+    fn upstream_session(ctx: &Ctx, url: &str, receipt_timeout: Duration) -> TempoSession {
+        TempoSession {
+            chain: ChainConnection::open_override(ctx, url).unwrap(),
             signer: PrivateKeySigner::random(),
             keystore_path: None,
-            receipt_timeout: Duration::from_mins(1),
-        };
+            receipt_timeout,
+        }
+    }
+
+    fn to_and_data() -> (Address, Bytes) {
+        (Address::repeat_byte(0x22), Bytes::from_static(b"\x01"))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_slower_than_the_deadline_times_out() {
+        let node = spawn_node(|method, _| match method {
+            "eth_chainId" => Reply::After(Duration::from_secs(45), "\"0x1\""),
+            _ => Reply::Result("\"0x1\""),
+        })
+        .await;
+        let ctx = upstream_ctx();
+
+        let result = ChainConnection::open_override(&ctx, &node.url)
+            .unwrap()
+            .verify_node()
+            .await;
+
+        assert!(result.is_err(), "a 45 s read must hit the 30 s deadline");
+        assert_eq!(node.heads_of("eth_chainid").len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_broadcast_acknowledgement_succeeds_on_the_typed_and_raw_routes() {
+        let node = spawn_node(|method, _| match method {
+            "eth_sendRawTransaction" => Reply::After(Duration::from_secs(45), HASH),
+            other => chain_script(other).unwrap(),
+        })
+        .await;
+        let ctx = upstream_ctx();
+        let session = upstream_session(&ctx, &node.url, Duration::from_mins(1));
+        let (to, data) = to_and_data();
 
         let hash = session
-            .send_transaction(Address::repeat_byte(0x22), Bytes::from_static(b"\x01"))
+            .send_transaction(to, data)
             .await
-            .expect("a late broadcast answer is not cut off");
+            .expect("typed route");
+        let raw = ChainConnection::open_override(&ctx, &node.url)
+            .unwrap()
+            .raw_call("eth_sendRawTransaction", serde_json::json!(["0x01"]))
+            .await
+            .expect("raw route");
 
-        assert_eq!(format!("{hash:#x}"), format!("0x{}", "11".repeat(32)));
+        assert_eq!(format!("{hash:#x}"), HASH.trim_matches('"'));
+        assert_eq!(raw, serde_json::json!(HASH.trim_matches('"')));
+        let sends = node.heads_of("eth_sendrawtransaction");
+        assert_eq!(sends.len(), 2);
+        assert!(sends.iter().all(|h| !h.contains("x-api-key")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_broadcast_does_not_follow_a_redirect() {
+        let target = wiremock::MockServer::start().await;
+        let to_target = target.uri();
+        let node = spawn_node(move |method, _| match method {
+            "eth_sendRawTransaction" => Reply::Redirect(to_target.clone()),
+            other => chain_script(other).unwrap(),
+        })
+        .await;
+        let ctx = upstream_ctx();
+        let session = upstream_session(&ctx, &node.url, Duration::from_mins(1));
+        let (to, data) = to_and_data();
+
+        let result = session.send_transaction(to, data).await;
+
+        assert!(result.is_err(), "a 307 is not a broadcast acknowledgement");
+        assert!(target.received_requests().await.unwrap().is_empty());
+        let sends = node.heads_of("eth_sendrawtransaction");
+        assert_eq!(sends.len(), 1);
+        assert!(!sends[0].contains("x-api-key"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_receipt_request_timeout_does_not_end_the_receipt_wait() {
+        let node = spawn_node(|method, nth| match (method, nth) {
+            ("eth_sendRawTransaction", _) => Reply::Result(HASH),
+            ("eth_getTransactionReceipt", 1) => Reply::After(Duration::from_secs(45), "null"),
+            ("eth_getTransactionReceipt", _) => Reply::Result(r#"{"status":"0x1"}"#),
+            (other, _) => chain_script(other).unwrap(),
+        })
+        .await;
+        let ctx = upstream_ctx();
+        let session = upstream_session(&ctx, &node.url, Duration::from_mins(5));
+        let (to, data) = to_and_data();
+
+        let hash = session
+            .send_transaction_and_wait(to, data, "escrow sign", None)
+            .await
+            .expect("the second receipt poll finalizes");
+
+        assert_eq!(format!("{hash:#x}"), HASH.trim_matches('"'));
+        assert_eq!(node.heads_of("eth_gettransactionreceipt").len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_receipt_that_never_arrives_names_the_transaction() {
+        let node = spawn_node(|method, _| match method {
+            "eth_sendRawTransaction" => Reply::Result(HASH),
+            "eth_getTransactionReceipt" => Reply::Result("null"),
+            other => chain_script(other).unwrap(),
+        })
+        .await;
+        let ctx = upstream_ctx();
+        let session = upstream_session(&ctx, &node.url, Duration::from_secs(10));
+        let (to, data) = to_and_data();
+
+        let err = session
+            .send_transaction_and_wait(to, data, "escrow sign", None)
+            .await
+            .expect_err("never mined");
+
+        assert!(err.to_string().contains(HASH.trim_matches('"')), "{err}");
     }
 }

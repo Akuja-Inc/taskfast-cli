@@ -374,13 +374,15 @@ async fn poll_until_posted(
     loop {
         let quote = tokio::time::timeout_at(
             deadline,
-            client.call(|c| c.get_stake_quote(task_id, Some(source.to_quote()))),
+            client
+                .inner()
+                .get_stake_quote(task_id, Some(source.to_quote())),
         )
         .await;
         match quote {
             Err(_) => return last,
             Ok(Ok(v)) => {
-                last = v.bond_status;
+                last = v.into_inner().bond_status;
                 if last.as_deref() == Some("posted") {
                     return last;
                 }
@@ -430,29 +432,56 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    #[tokio::test]
-    async fn poll_stops_at_the_verify_timeout_when_a_503_body_stalls() {
+    async fn quote_server(
+        later_status: Option<&'static str>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let sent_by_server = sent.clone();
+        let stalled = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = stalled.clone();
         tokio::spawn(async move {
+            let mut seen = 0usize;
             loop {
                 let (mut tcp, _) = listener.accept().await.unwrap();
-                let sent = sent_by_server.clone();
+                seen += 1;
+                let counter = counter.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 8192];
                     let _ = tcp.read(&mut buf).await;
-                    tcp.write_all(
-                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 100\r\n\r\n{",
-                    )
-                    .await
-                    .unwrap();
-                    sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    std::future::pending::<()>().await;
+                    match (seen, later_status) {
+                        (n, Some(status)) if n > 1 => {
+                            let body = format!(
+                                r#"{{"required_amount":5000000,"bond_status":"{status}","tier":"high_assurance"}}"#
+                            );
+                            tcp.write_all(
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                                    body.len()
+                                )
+                                .as_bytes(),
+                            )
+                            .await
+                            .unwrap();
+                        }
+                        _ => {
+                            tcp.write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 100\r\n\r\n{",
+                            )
+                            .await
+                            .unwrap();
+                            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            std::future::pending::<()>().await;
+                        }
+                    }
                 });
             }
         });
+        (base, stalled)
+    }
+
+    #[tokio::test]
+    async fn poll_stops_at_the_verify_timeout_when_a_503_body_stalls() {
+        let (base, stalled) = quote_server(None).await;
         let client = taskfast_client::TaskFastClient::from_api_key(&base, "k").unwrap();
         let started = std::time::Instant::now();
 
@@ -469,7 +498,28 @@ mod tests {
         .expect("the poll must stop at its own deadline");
 
         assert_eq!(last, None);
-        assert!(sent.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        assert!(stalled.load(std::sync::atomic::Ordering::SeqCst) >= 1);
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn poll_sees_posted_on_the_next_quote_after_a_stalled_503() {
+        let (base, stalled) = quote_server(Some("posted")).await;
+        let client = taskfast_client::TaskFastClient::from_api_key(&base, "k").unwrap();
+
+        let last = tokio::time::timeout(
+            Duration::from_secs(20),
+            poll_until_posted(
+                &client,
+                &Uuid::nil(),
+                BondStakeSource::OperatorSelf,
+                Duration::from_secs(5),
+            ),
+        )
+        .await
+        .expect("the poll must finish");
+
+        assert_eq!(last.as_deref(), Some("posted"));
+        assert_eq!(stalled.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
