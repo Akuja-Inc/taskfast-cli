@@ -37,7 +37,9 @@ reached the server.
   is on the pending dir. The **destination pin** is on the destination's parent. A webhook secret can live
   outside the config tree, even on another filesystem, so one handle cannot serve both.
 - **Endpoint E**: the API base the saved config will send the key to on the next run.
-- **Baseline**: the exact bytes of `config.json` read at load, or "absent".
+- **Baseline**: the exact bytes of the credential's own destination, or "absent". For a key that is
+  `config.json` as read at load. For a webhook secret it is the secret file as read at R. An edit to any
+  other file never blocks the publish.
 - **Verified path**: a path that, reopened from `/` when it is printed, names the same file
   (device and inode) the CLI wrote.
 
@@ -75,7 +77,7 @@ Each row is one test row (section 5). "Key" is `init`; "Secret" is the webhook s
 | # | From | Event | To | Files after | Output |
 |---|---|---|---|---|---|
 | T1 | I | Reserve succeeds | R | empty stage, empty pending | none |
-| T2 | I | Reserve refused: bad path, unusable pending dir, destination named `.taskfast-pending` | Refused | unchanged | refusal; 0 requests |
+| T2 | I | Reserve refused: bad path, unusable pending dir, or a destination that resolves to a reserved name in the state root (`.taskfast-pending`, `.taskfast-config.lock`) | Refused | unchanged | refusal; 0 requests |
 | T3 | R | Mint or PUT returns 2xx with a credential | M | as R | none |
 | T4 | R | Server refuses (4xx known refusal) | Refused | own empty files removed | the server's error |
 | T5 | R | Transport error after the request was sent | Uncertain | own empty files removed | "the server may have created it; no key or secret was received" |
@@ -89,13 +91,13 @@ Each row is one test row (section 5). "Key" is `init`; "Secret" is the webhook s
 | T13 | P | Key: the record's endpoint matches the effective endpoint (checked before any authenticated request), then profile, active and network check pass for E | V | as P | none |
 | T14 | P | Key: 401, inactive, 5xx, network mismatch, wallet error | Kept | pending kept | verified path; retry resumes (T23) |
 | T15 | P | Crash | (next run) | non-empty, unlocked pending | next run: T23 (key) or T24 (secret) |
-| T16 | V (key) or P (secret) | Baseline matches, under the lock, rename (no-replace if absent) succeeds | A | destination written | none |
-| T17 | V or P | Baseline changed (another writer) | Kept | destination untouched | "config changed while init ran" plus path |
+| T16 | V (key) or P (secret) | Under the lock, the destination still equals its own baseline, and the rename (no-replace if absent) succeeds | A | destination written | none |
+| T17 | V or P | The destination no longer equals its baseline, or appeared after the check began (another writer) | Kept | destination untouched | "<destination> changed while the command ran" plus path |
 | T18 | V or P | Lock busy past its timeout, rename fails, or the destination pin moved, was replaced or is no longer trusted | Kept or Unverified | destination untouched | path, or "could not be verified" |
 | T19 | A | Destination dir `fsync` succeeds, then own pending removed (matched by device and inode) | C | destination only | success envelope |
 | T20 | M (secret) | Server returned `secret: null` | C | stage and own pending removed; existing secret file untouched | `secret_persisted: false` |
 | T21 | A | Removing own pending fails | C | destination plus a stale pending | warning names the stale pending path |
-| T22 | I (next run) | Empty, unlocked pending found | I | that pending removed | "an earlier run may have created an agent whose key was lost" |
+| T22 | I (next run) | Empty, unlocked pending found | I | that pending removed | by prefix. `key-`: "an earlier `init` may have created an agent whose key was lost". `secret-`: "an earlier registration may have created a webhook whose secret was lost; run `taskfast webhook delete`, then register again to get a new secret" |
 | T23 | I (next run, key) | Normal key resolution (flag, env var, config) finds no key, and exactly one non-empty, unlocked key record names this exact config path | P | as found | resumes at T13 with 0 mint requests |
 | T24 | I (next run, secret) | Non-empty, unlocked secret pending found | I | kept | path printed before the PUT |
 | T25 | I (next run) | Locked pending found (another run is live) | I | untouched | none |
@@ -105,6 +107,7 @@ Each row is one test row (section 5). "Key" is `init`; "Secret" is the webhook s
 | T29 | M (secret) | Secret returned and no secret-file flag | Kept | pending holds the secret | verified path |
 | T30 | P (resumed key) | The record's endpoint differs from the effective endpoint, also with `--allow-custom-endpoints` | Kept | pending kept | usage error with `<redacted endpoint>`; no request to either API |
 | T31 | A | Destination dir `fsync` fails | Kept | destination and pending kept | pending path plus "final copy may not be durable" |
+| T32 | I (`config set api_key --unset`, or an empty value) | Key records name this config path | I | each renamed in place to `retired-key-<uuid>.json`, contents kept | each retired path, "kept for manual recovery; `init` will not resume it" |
 
 The dry run never leaves I and writes nothing (PR 307 behaviour, unchanged).
 
@@ -137,10 +140,13 @@ Each one can be checked from outside: requests seen by the mock server, bytes on
   one that minted it. A later run with a different effective endpoint sends 0 requests and fails with a usage
   error that prints `<redacted endpoint>` (ADR 0003). A resumed pending key is checked against its record's
   endpoint before any authenticated request, also with `--allow-custom-endpoints`. On a mismatch the record
-  stays, and neither API receives a request. (T16, T30)
-- **I7. No lost update [D2].** Activation publishes only if `config.json` still equals the baseline, and
-  the check and the rename run under the config lock that every CLI config writer takes. Otherwise
-  `config.json` keeps the other writer's bytes. (T16, T17)
+  stays, and neither API receives a request. A key bound to a non-default endpoint is stored in a form that
+  an older CLI (v2 loader) refuses to parse, so a rollback sends 0 requests. (T16, T30)
+- **I7. No lost update [D2].** Activation publishes only if its own destination still equals its baseline:
+  `config.json` for a key, the secret file for a secret. The check and the rename run under the state-root
+  lock. Every CLI writer of either file takes that lock and compares its own baseline. Otherwise the
+  destination keeps the other writer's bytes, and the pending copy stays. A CLI writer that reports success
+  has its change in the final bytes. (T16, T17)
 - **I8. No-replace when absent.** If the destination was absent at load, the rename is no-replace. A file
   created there meanwhile is not replaced. (T16, T17)
 - **I9. Two pins, each checked.** Writes to the pending dir go through the pending pin. Writes to the
@@ -154,11 +160,14 @@ Each one can be checked from outside: requests seen by the mock server, bytes on
   resolution (flag, env var, config) finds no key, and exactly one readable, unlocked record names the same
   config path. It then validates and activates it with 0 mint requests. With two or more matches it prints
   every path and resumes none. A record for another config in the same dir is never used. The run counts as
-  a fresh mint for the wallet prompt. A dry run never prompts and writes nothing. (T23, T28)
+  a fresh mint for the wallet prompt. A dry run never prompts and writes nothing. Clearing `api_key` with
+  `config set` retires the key records for that config: they are kept for manual recovery, and `init` never
+  resumes them. (T23, T28, T32)
 - **I12. Pending files are ignored and never take a requested name [D3].** The pending dir is 0700. Its
   `.gitignore` is created with a no-replace rename, and its content is checked to be exactly `*`.
-  `git check-ignore` matches every pending file. A config or secret path whose file name is `.taskfast-pending`
-  is refused before any request. (T2, T7)
+  `git check-ignore` matches every pending file. A config or secret destination that resolves (through the
+  destination pin) to `.taskfast-pending` or `.taskfast-config.lock` in the state root is refused before any
+  request. (T2, T7)
 - **I13. Report before the next fallible step.** Once a pending file holds a credential that this run will
   not activate, its path is on stderr before any later request. A failed stderr write never panics and never
   changes the envelope. (T14, T24, T26)
@@ -253,7 +262,7 @@ The endpoint guard in `cmd/mod.rs` explains why `api_base` is not persisted: a c
 |---|---|---|
 | a. Persist `api_base` as the route | Custom-endpoint runs just work next time | Reopens the cloned-repo redirect. Anyone who sets `TASKFAST_ALLOW_CUSTOM_ENDPOINTS=1` once is exposed for good |
 | b. Never activate a key minted against a non-default endpoint | No new config field. Smallest change | Breaks local and dev flows that use `--api-base` with `--env staging`. The key stays pending for good |
-| c. (added) Bind, do not route: store a hash of the mint endpoint next to the key. Send the key only when the effective endpoint matches it | No redirect: a hostile config can cause only a refusal. Closes r5 F2, r6 F2, r7 F1. Prints nothing (ADR 0003) | New field and a schema bump. A custom-endpoint user must pass the same `--api-base` every run. An old config without the field counts as bound to the environment default |
+| c. (added) Bind, do not route: store the key with a hash of its mint endpoint. Send the key only when the effective endpoint matches it | No redirect: a hostile config can cause only a refusal. Closes r5 F2, r6 F2, r7 F1. Prints nothing (ADR 0003) | Schema bump. A custom-endpoint user must pass the same `--api-base` every run. An older CLI refuses a config holding a bound key |
 
 **Decided: c** (operator, 2026-11-29, via the Inbox). It fixes the wrong deployment without reopening the redirect.
 
@@ -261,12 +270,19 @@ Under every option, a pending key record stores its mint endpoint, and a resume 
 request (I6, T30). The key exists before activation, so D1 decides only what `config.json` stores.
 This fix does not change the recommendation.
 
+**Storage (Sol round 2, F4).** The v2 loader warns about a newer `schema_version` but still reads a plain
+`api_key` string, so a hash in a separate field would be ignored by an older CLI. A key bound to a
+non-default endpoint is therefore stored as one value, `"api_key": {"key": "…", "endpoint": "<hash>"}`. The v2
+loader expects a string there, fails to parse, and sends no request. A key minted at the environment default
+stays a plain string, because v2 sends it to the right place; that string counts as bound to the default.
+This refines option c and does not change the decision.
+
 ### D2. `flock` on a lock file for cooperating writers?
 
 | Option | Pros | Cons |
 |---|---|---|
 | a. No lock: compare with the baseline, then rename | No new file or syscall | Two CLI writers can still race between the check and the rename (r6 F3) |
-| b. `rustix::fs::flock` on `<state root>/.taskfast-config.lock`, held only around the check and the rename, by every config writer (`init`, `config set`, `config migrate`) | Closes the race for every CLI writer. Short hold, no network call under the lock. `rustix` 1.1.6 already has `flock` under the enabled `fs` feature | One more file. Advisory only (L2). Weak on some network filesystems |
+| b. `rustix::fs::flock` on `<state root>/.taskfast-config.lock`, held only around the check and the rename, by every config writer (`init`, `config set`, `config migrate`) | Closes the race for every CLI writer. Short hold, no network call under the lock. `rustix` 1.1.6 already has `flock` under the enabled `fs` feature | One more file, whose name is reserved (T2). Advisory only (L2). Weak on some network filesystems |
 | c. (added) Hold the lock for the whole `init` run | Simplest reasoning | Blocks `config set` for the length of network calls and prompts |
 
 **Decided: b** (operator, 2026-11-29), with a short busy timeout that ends in T18.
@@ -308,14 +324,22 @@ wherever #272 puts wallet setup.
    existing pattern from `tests/webhook.rs` (`Runs`) and `tests/init.rs` (`SwapsStateDir`): a responder
    that changes the filesystem while the request is in flight. Crash rows (T6, T15, T22–T26) seed the pending
    dir before the run, so no process has to be killed. It uses `tests/common::private_tempdir`.
+3. **Two writers (I7).** `two_writers_never_publish_from_a_stale_copy` in the same file. A `#[cfg(test)]`
+   pause hook stops the first writer (`init`) after its baseline comparison, with the lock held. A second
+   writer (`config set agent_id`) loads the old config and tries to save. After the release, the test asserts
+   that the second writer either saw the first writer's bytes or failed, and that any writer that reported
+   success has its change in the final bytes. Without the lock, the second writer reports success and its
+   change is overwritten, so the test fails.
 
 **Invariant to rows.** I1: T1, T2, T29. I2: T7, T9, T10. I3: T8–T11, T14, T17, T18, T28–T31. I4: T9, T14,
 T18, T29. I5: T13, T14. I6: T16 plus a second run without `--api-base`; T30 with two mock servers, the mint
 one and the default one, each asserting 0 requests. I7: T16, T17 (final bytes equal the other writer's
-bytes, and the pending file still holds the minted key). I8: T16, T17 with the destination absent. I9: T10,
-T11, T18 (destination parent swapped, pending dir untouched). I10: T4, T19, T21, T25. I11: T23 (two rows:
+bytes, and the pending file still holds the minted key; for a secret, a `config set` during the PUT does not
+block the publish), the two-writer test. I8: T16, T17 with the destination absent. I9: T10,
+T11, T18 (destination parent swapped, pending dir untouched). I10: T4, T19, T21, T25. I11: T32 then `init` (1 mint request, retired file unchanged), T23 (two rows:
 `team/a.json` resumes its own record; a keyless `team/b.json` in the same dir mints fresh and leaves the
-`a` record untouched), T28. I12: T2, T7. I13: T14, T24, T26. I14: T27. I15: every row greps the output for
+`a` record untouched), T28. I12: T2 (one row each for `.taskfast-pending` and `.taskfast-config.lock`), T7. I3 also covers T22 (one
+row per prefix). I13: T14, T24, T26. I14: T27. I15: every row greps the output for
 the key, the secret and the mock URL. I16: T20. I17: T19, T31 (fault hook on the directory `fsync`).
 
 **CI.** Both layers run in the existing `cargo test --workspace --locked` job on `ubuntu-22.04` and
@@ -420,7 +444,7 @@ fn table_covers_every_move_once() {
     assert_eq!(ids.len(), ROWS.len(), "duplicate row");
     let moves: std::collections::BTreeSet<_> =
         ROWS.iter().map(|r| r.id.split('-').next().unwrap()).collect();
-    for n in 1..=31 { assert!(moves.contains(format!("T{n}").as_str()), "T{n} has no row"); }
+    for n in 1..=32 { assert!(moves.contains(format!("T{n}").as_str()), "T{n} has no row"); }
 }
 ```
 
