@@ -456,8 +456,9 @@ fn voucher_submit_failed(draft_id: &str, tx_hash: &str, err: CmdError) -> CmdErr
          failed or its response was lost. Retry the submission of the same draft only on a \
          transient failure (429, 5xx, network): `POST /task_drafts/{draft_id}/submit`, signature \
          set to {tx_hash}; it is idempotent on the draft. If the draft is gone (404 \
-         `draft_not_found`), escalate with the draft id and the hash. Do not run `taskfast post` again: it would create a new draft and pay \
-         a second fee"
+         `draft_not_found`), escalate with the draft id and the hash. Do not run `taskfast post` again while the transfer or the draft outcome is \
+         unknown: it would create a new draft and pay a second fee. Only if the transfer is \
+         confirmed reverted on chain and the API created no task is a fresh `taskfast post` safe"
     );
     CmdError::partial(
         err,

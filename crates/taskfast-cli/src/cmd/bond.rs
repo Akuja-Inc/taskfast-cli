@@ -387,7 +387,8 @@ fn bond_recovery(
 fn report_failed(tx_hash: &str, err: CmdError) -> CmdError {
     let note = format!(
         "TaskBond.post {tx_hash} succeeded on chain but reporting it failed. If the report \
-         response may have been lost, check the stake quote before reporting again; then report \
+         response may have been lost, check the stake quote before reporting again; if it shows `posted`, stop and do \
+         not report again; otherwise report \
          that same hash (steps: \
          https://github.com/Akuja-Inc/taskfast-cli#report-only-bond-recovery). Do not run \
          `bond post` again: it would send a new transaction with a new salt. Any retry delay \

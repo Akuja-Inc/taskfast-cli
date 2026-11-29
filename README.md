@@ -262,6 +262,9 @@ Reuse the original run's stake source and its matching credential: `operator_sel
 with your agent API key for `--source operator-self`, or `external_backer` with the
 backer's key for `--source external-backer`.
 
+If the report response was lost, check the stake quote first: if `bond_status` is
+`posted`, stop and do not report again (the API answers `409 bond_not_pending`).
+
 ```bash
 TASKFAST_API=https://...  # the API base URL of the original run (the same value as --api-base), without a trailing slash
 TASK_ID=...         # the task UUID of the original run

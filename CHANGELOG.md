@@ -176,7 +176,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   failures print fixed text, never node text. `taskfast post` points to the draft, not
   `fee retry`, and keeps the voucher and draft if `/submit` fails afterwards. The 60 s
   deadline after signing applies to each HTTP attempt of a locally signed CLI send, so a
-  429 retry gets a fresh one; `cast rpc
+  429 retry gets a fresh one, and a refused send shows its numeric HTTP status next to the signed hash; `cast rpc
   eth_sendRawTransaction` against an upstream node keeps no total timeout. Under
   `--quiet` the same recovery text goes to stderr and stdout stays empty, including for
   `fee retry` (which points to `--submission-fee-voucher`). Quiet stderr prints only locally

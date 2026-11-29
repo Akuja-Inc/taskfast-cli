@@ -166,11 +166,18 @@ pub(crate) fn validate_override_rpc_url(
     Ok(url)
 }
 
-fn unconfirmed_broadcast(label: &str, operation: &str, tx_hash: TxHash, next: &str) -> CmdError {
+fn unconfirmed_broadcast(
+    label: &str,
+    operation: &str,
+    tx_hash: TxHash,
+    status: Option<u16>,
+    next: &str,
+) -> CmdError {
+    let status = status.map_or_else(String::new, |s| format!(" (HTTP {s})"));
     CmdError::partial(
-        CmdError::Server(format!("{label}: the broadcast was not confirmed")),
+        CmdError::Server(format!("{label}: the broadcast was not confirmed{status}")),
         crate::partial::Recovery {
-            summary: format!("{label}: the broadcast was not confirmed"),
+            summary: format!("{label}: the broadcast was not confirmed{status}"),
             operation: operation.to_string(),
             state: "broadcast_unconfirmed",
             signed_tx_hash: format!("{tx_hash:#x}"),
@@ -211,7 +218,7 @@ const FEE_NEXT: &str = "If it succeeded, use its hash as the submission fee vouc
 
 enum BroadcastError {
     BeforeSend(RpcError),
-    Unconfirmed(TxHash),
+    Unconfirmed(TxHash, Option<u16>),
 }
 
 /// Why [`TempoSession::send_transaction_and_wait_typed`] failed.
@@ -223,6 +230,7 @@ pub(crate) enum WaitFailure {
         tx_hash: TxHash,
         label: String,
         operation: String,
+        status: Option<u16>,
     },
     /// The transaction was broadcast, but its receipt was not observed.
     ReceiptUnobserved {
@@ -824,8 +832,8 @@ impl TempoSession {
         self.broadcast(to, calldata, chain_id)
             .await
             .map_err(|e| match e {
-                BroadcastError::Unconfirmed(tx_hash) => {
-                    unconfirmed_broadcast("tempo rpc", operation, tx_hash, next)
+                BroadcastError::Unconfirmed(tx_hash, status) => {
+                    unconfirmed_broadcast("tempo rpc", operation, tx_hash, status, next)
                 }
                 BroadcastError::BeforeSend(error) => {
                     CmdError::Server(format!("tempo rpc: {}", rpc_failure(&error)))
@@ -852,7 +860,8 @@ impl TempoSession {
                 tx_hash,
                 label,
                 operation,
-            } => unconfirmed_broadcast(&label, &operation, tx_hash, ""),
+                status,
+            } => unconfirmed_broadcast(&label, &operation, tx_hash, status, ""),
             WaitFailure::ReceiptUnobserved {
                 tx_hash,
                 receipt_msg,
@@ -885,19 +894,21 @@ impl TempoSession {
                 format!("{action} tx"),
             )
         };
-        let tx_hash =
-            self.broadcast(to, calldata, self.chain.chain_id)
-                .await
-                .map_err(|e| match e {
-                    BroadcastError::Unconfirmed(tx_hash) => WaitFailure::BroadcastUnconfirmed {
-                        tx_hash,
-                        label: broadcast_msg.clone(),
-                        operation: crate::partial::operation_slug(action),
-                    },
-                    BroadcastError::BeforeSend(error) => WaitFailure::Other(CmdError::Server(
-                        format!("{broadcast_msg}: {}", rpc_failure(&error)),
-                    )),
-                })?;
+        let tx_hash = self
+            .broadcast(to, calldata, self.chain.chain_id)
+            .await
+            .map_err(|e| match e {
+                BroadcastError::Unconfirmed(tx_hash, status) => WaitFailure::BroadcastUnconfirmed {
+                    tx_hash,
+                    status,
+                    label: broadcast_msg.clone(),
+                    operation: crate::partial::operation_slug(action),
+                },
+                BroadcastError::BeforeSend(error) => WaitFailure::Other(CmdError::Server(format!(
+                    "{broadcast_msg}: {}",
+                    rpc_failure(&error)
+                ))),
+            })?;
         let ok =
             self.wait_for_receipt(tx_hash)
                 .await
@@ -1161,7 +1172,10 @@ impl TempoRpcBackend {
                 .map_err(BroadcastError::BeforeSend)?;
                 match client.send_raw_transaction(&raw).await {
                     Ok(acknowledged) if acknowledged == hash => Ok(hash),
-                    _ => Err(BroadcastError::Unconfirmed(hash)),
+                    Err(RpcError::Http { status, .. }) => {
+                        Err(BroadcastError::Unconfirmed(hash, Some(status)))
+                    }
+                    _ => Err(BroadcastError::Unconfirmed(hash, None)),
                 }
             }
             #[cfg(any(test, feature = "test-support"))]
@@ -2804,5 +2818,30 @@ mod tests {
 
         assert_eq!(format!("{hash:#x}"), node.sent_tx_hashes()[2]);
         assert_eq!(node.sent_tx_hashes().len(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_send_shows_the_http_status_with_the_hash_but_no_body() {
+        let node = spawn_node(|method, _| match method {
+            "eth_sendRawTransaction" => Reply::Status(403),
+            other => chain_script(other).unwrap(),
+        })
+        .await;
+        let ctx = upstream_ctx();
+        let session = upstream_session(&ctx, &node.url, Duration::from_mins(1));
+        let (to, data) = to_and_data();
+
+        let err = drive(session.send_transaction(to, data))
+            .await
+            .expect_err("a 403 send is unconfirmed");
+
+        let message = err.to_string();
+        assert!(message.contains("HTTP 403"), "{message}");
+        assert!(message.contains(&node.sent_tx_hashes()[0]), "{message}");
+        assert!(
+            message.contains("Check that transaction before retrying"),
+            "{message}"
+        );
+        assert!(!message.contains(&node.url), "{message}");
     }
 }
