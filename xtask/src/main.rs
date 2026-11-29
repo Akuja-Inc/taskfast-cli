@@ -6,6 +6,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod release;
+
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use toml_edit::{value, DocumentMut};
@@ -43,12 +45,12 @@ enum Cmd {
     /// Bump every version group (see `version_groups()`) by `level`, then
     /// refresh `Cargo.lock`.
     ///
-    /// Bumps the workspace version (`taskfast-cli` + `taskfast-agent` + `xtask`,
-    /// all `version.workspace = true`) and, on its own version line,
-    /// `taskfast-client` — its public API is consumed by `taskfast-cli`, so it
-    /// must bump in lockstep or the crates.io publish fails (gh#85). Other
-    /// independent crates (`taskfast-chains`, `taskfast-codegen`) are not bumped;
-    /// add them to `version_groups()` if they ever gain consumed public API.
+    /// Each group is on its own version line and bumps by the same level:
+    /// the workspace (`taskfast-cli` + `taskfast-agent` + `xtask`), plus
+    /// `taskfast-client`, `taskfast-chains` and `taskfast-codegen`, each with
+    /// the workspace dependency requirement that pins it. A published crate
+    /// left at a stale version makes the next `taskfast-cli` publish verify
+    /// against the old registry copy (gh#85).
     Bump {
         /// Which semver component to increment.
         level: BumpLevel,
@@ -58,6 +60,27 @@ enum Cmd {
         /// Print what would change without writing any file.
         #[arg(long)]
         dry_run: bool,
+    },
+    #[command(
+        about = "Check every release invariant before anything is published.",
+        long_about = "Fails when no member is publishable, when a crate version is already in the registry (unless --recover), or when the multi-package `cargo publish --dry-run` of the unpublished crates fails. With --require-tag, the ref must be refs/tags/taskfast-cli-v<version> and HEAD must be an ancestor of origin/main."
+    )]
+    VerifyPublish {
+        #[arg(long)]
+        recover: bool,
+        #[arg(long)]
+        require_tag: Option<String>,
+        #[arg(long)]
+        github_output: Option<PathBuf>,
+    },
+    #[command(
+        about = "Bump, commit, verify and tag a release from a clean main.",
+        long_about = "Requires a clean checkout of main at origin/main. Bumps every version group, commits, runs verify-publish, then tags taskfast-cli-v<version>. Any failure before the tag restores the starting commit. With --push, main and the tag are pushed in one atomic push."
+    )]
+    Release {
+        level: BumpLevel,
+        #[arg(long)]
+        push: bool,
     },
 }
 
@@ -84,7 +107,27 @@ fn run(cli: Cli) -> Result<()> {
             level,
             no_lock,
             dry_run,
-        } => run_bump(level, no_lock, dry_run),
+        } => {
+            let root = find_workspace_root().context("locate workspace root")?;
+            run_bump(&root, level, no_lock, dry_run).map(|_| ())
+        }
+        Cmd::VerifyPublish {
+            recover,
+            require_tag,
+            github_output,
+        } => {
+            let root = find_workspace_root().context("locate workspace root")?;
+            release::run_verify_publish(
+                &root,
+                recover,
+                require_tag.as_deref(),
+                github_output.as_deref(),
+            )
+        }
+        Cmd::Release { level, push } => {
+            let root = find_workspace_root().context("locate workspace root")?;
+            release::run_release(&root, level, push)
+        }
     }
 }
 
@@ -220,11 +263,35 @@ fn version_groups() -> &'static [&'static [SyncedSite]] {
                 toml_path: &["workspace", "dependencies", "taskfast-client", "version"],
             },
         ],
+        &[
+            SyncedSite {
+                file: "crates/taskfast-chains/Cargo.toml",
+                toml_path: &["package", "version"],
+            },
+            SyncedSite {
+                file: "Cargo.toml",
+                toml_path: &["workspace", "dependencies", "taskfast-chains", "version"],
+            },
+        ],
+        &[
+            SyncedSite {
+                file: "crates/taskfast-codegen/Cargo.toml",
+                toml_path: &["package", "version"],
+            },
+            SyncedSite {
+                file: "Cargo.toml",
+                toml_path: &["workspace", "dependencies", "taskfast-codegen", "version"],
+            },
+        ],
     ]
 }
 
-fn run_bump(level: BumpLevel, no_lock: bool, dry_run: bool) -> Result<()> {
-    let workspace_root = find_workspace_root().context("locate workspace root")?;
+fn run_bump(
+    workspace_root: &Path,
+    level: BumpLevel,
+    no_lock: bool,
+    dry_run: bool,
+) -> Result<String> {
     let groups = version_groups();
 
     // Load each distinct file once across ALL groups. Multiple sites in the
@@ -299,7 +366,7 @@ fn run_bump(level: BumpLevel, no_lock: bool, dry_run: bool) -> Result<()> {
 
     if dry_run {
         eprintln!("bump: --dry-run, no files written");
-        return Ok(());
+        return Ok(release_version);
     }
 
     // Apply all edits in-memory, then flush each distinct doc once.
@@ -321,11 +388,11 @@ fn run_bump(level: BumpLevel, no_lock: bool, dry_run: bool) -> Result<()> {
     if no_lock {
         eprintln!("bump: --no-lock, skipping `cargo check`");
     } else {
-        refresh_lockfile(&workspace_root).context("refresh Cargo.lock via `cargo check`")?;
+        refresh_lockfile(workspace_root).context("refresh Cargo.lock via `cargo check`")?;
     }
 
     eprintln!("bump: done. review: git diff");
-    Ok(())
+    Ok(release_version)
 }
 
 fn read_toml_string<'a>(doc: &'a DocumentMut, path: &[&str]) -> Result<&'a str> {
@@ -594,7 +661,11 @@ mod tests {
         // bump alongside every release so its published version always carries
         // the API that taskfast-cli depends on.
         let groups = version_groups();
-        assert_eq!(groups.len(), 2, "workspace group + taskfast-client group");
+        assert_eq!(
+            groups.len(),
+            4,
+            "workspace, client, chains and codegen groups"
+        );
         let client = groups
             .iter()
             .find(|g| {
@@ -610,6 +681,53 @@ mod tests {
         assert!(client.iter().any(|s| s.file == "Cargo.toml"
             && s.toml_path
                 == ["workspace", "dependencies", "taskfast-client", "version"].as_slice()));
+    }
+
+    fn workspace_manifest() -> DocumentMut {
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../Cargo.toml"))
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    #[test]
+    fn every_independently_versioned_path_dependency_has_a_bump_group() {
+        let manifest = workspace_manifest();
+        let deps = manifest["workspace"]["dependencies"].as_table().unwrap();
+        let mut checked = 0;
+        for (name, dep) in deps {
+            let Some(path) = dep.get("path").and_then(|p| p.as_str()) else {
+                continue;
+            };
+            assert!(dep.get("version").is_some(), "{name} has no version");
+            let group_has = |file: &str, toml_path: &[&str]| {
+                version_groups()
+                    .iter()
+                    .any(|g| g.iter().any(|s| s.file == file && s.toml_path == toml_path))
+            };
+            assert!(
+                group_has(
+                    "Cargo.toml",
+                    &["workspace", "dependencies", name, "version"]
+                ),
+                "{name}: workspace requirement is in no bump group"
+            );
+            let crate_manifest: DocumentMut = std::fs::read_to_string(format!(
+                "{}/../{path}/Cargo.toml",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap()
+            .parse()
+            .unwrap();
+            if crate_manifest["package"]["version"].is_str() {
+                assert!(
+                    group_has(&format!("{path}/Cargo.toml"), &["package", "version"]),
+                    "{name}: own package.version is in no bump group"
+                );
+            }
+            checked += 1;
+        }
+        assert!(checked >= 4, "only {checked} path dependencies seen");
     }
 
     #[test]

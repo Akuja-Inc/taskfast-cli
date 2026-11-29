@@ -1376,13 +1376,16 @@ components:
     }
 
     fn media_spec(entries: &[(&str, bool)]) -> String {
-        let mut content = String::new();
-        for (media, required) in entries {
-            let req = if *required { "required: [n], " } else { "" };
-            content.push_str(&format!(
-                "            {media}:\n              schema: {{ type: object, {req}properties: {{ n: {{ type: integer }} }} }}\n"
-            ));
-        }
+        let content = entries
+            .iter()
+            .map(|(media, required)| {
+                let req = if *required { "required: [n], " } else { "" };
+                format!(
+                    "            {media}:\n              schema: {{ type: object, {req}properties: {{ n: {{ type: integer }} }} }}\n"
+                )
+            })
+            .collect::<Vec<_>>()
+            .concat();
         format!("openapi: 3.0.0\ninfo: {{ title: t, version: 0.0.0 }}\npaths:\n  /q:\n    get:\n      operationId: getQuote\n      responses:\n        '200':\n          description: ok\n          content:\n{content}components:\n  schemas:\n    Error: {{ type: object }}\n")
     }
 
