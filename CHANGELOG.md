@@ -15,6 +15,41 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Security
 
+- `init`, `webhook register` and `init --webhook-url` reserve the config file or the
+  secret file before they mint an agent, call the server or register a webhook, and
+  refuse first if the path is unusable (a symlinked `.taskfast`, a directory or FIFO
+  in the way, a trailing slash, a parent that others can write). The key from a
+  `POST /new` and the one-time webhook secret are written into the reserved file, in
+  the directory that was verified, whose directory chain is checked again before the
+  move. If the final move fails, the temp file is deleted and the error says the key or
+  secret was lost and could not be saved, naming the destination (a lost webhook
+  secret cannot be fetched again: fix the path, run `taskfast webhook delete`, then register again). `config set` and every other config save go
+  through the same checks, and `.taskfast` is hardened at every level of the path.
+- Local state (the events cursor and seen IDs, and the default traces) is checked
+  along its whole path from `/`, not only from `.taskfast`. A directory on the path
+  that another user could use to replace the next entry is refused: one owned by
+  another non-root user, or one writable by group or others. The one exception is a
+  sticky directory above the state directory when the next entry is yours or root's;
+  the state directory itself and everything below it get no such exception. A symlink
+  is followed only when its parent directory passes and its target exists (a target
+  that is `.taskfast` gets the usual 0700 and `.gitignore` treatment); a symlink in an
+  untrusted parent is refused before it is read, so a custom state directory can no
+  longer be redirected through one. Nothing is created under a parent that is
+  refused. The error names the directory and the property to fix, and gives no shell
+  command. On Linux and macOS 13 or later, read access is not needed on the
+  directories above the state directory, only search; the state directory and
+  everything below `.taskfast` need read access too, and on macOS 12 and older a
+  search-only ancestor is refused with a permission error.
+- State files (the events cursor, seen IDs, ack IDs and traces) that are writable by
+  group or others are refused, even when the group is your own: another account can
+  be a member of it. An existing `.taskfast/.gitignore` that is group- or
+  other-writable is not refused; it is tightened to 0600 and its contents are kept.
+- On macOS, poll trusts ownership and mode bits and does not read ACLs, so do not
+  keep state under a folder with ACLs that grant others write (see
+  `docs/adr/0004-state-store-does-not-read-acls.md`).
+- Moving a staged file into place checks the destination again and refuses a
+  symlink, a file that is not yours, or one writable by others, and the staged file
+  itself must still be exactly 0600.
 - `taskfast events schema` always fetches `/asyncapi.json` without the API key,
   with the client's 15 s connect and 30 s total timeouts and a 16 MiB body cap, and
   does not follow redirects; a missing key no longer falls back to an untimed
@@ -50,6 +85,57 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Changed
 
+- **BREAKING (refusals):** `init`, `config set`, `webhook register` and every other
+  config or secret write now refuse a symlinked `config.json` or secret file (it was
+  silently replaced by a regular file), an existing config or secret file that group
+  or others can write, and a path under a directory another user can write or own.
+  Keep the file private (`chmod 600`) or point `--config` / `--secret-file` into a
+  directory only you can write.
+- **BREAKING:** `--config` paths that are direct children of `/dev` other than `/dev/null`,
+  `/dev/stdin` and `/dev/fd/N` (for example `/dev/tty`) now use `/dev` as their state
+  directory instead of keeping state in memory; `/dev/stdin`, `/dev/fd/N` and `/proc/self/fd/N` keep event state
+  and traces in memory only, like `/dev/null`. Nested paths such as `/dev/shm/config.json`
+  are unchanged. A config save to these ephemeral paths writes nothing, and `config set`,
+  `config migrate` and `init` report `written: false`.
+- To update a webhook URL without rewriting a read-only secret file, omit
+  `--secret-file`.
+- Releases run through `cargo xtask release`. `bump.yml` runs it in a token-free `release` job and a
+  separate `push` job (no Cargo, `release-main` environment, secret `RELEASE_MAIN_PUSH_TOKEN`, runner
+  `ubuntu-24.04`) pushes the exact verified commit and tag object with `--atomic`, a lease on `main` and
+  the credential passed through `--config-env`. Before pushing it parses the manifests and lockfile as
+  TOML and requires every release version site to be the requested bump, the rest of the data to be
+  identical, the tag to match, and a dated heading right after `## Unreleased`. `publish-crates.yml` is
+  serialized per tag: `verify` only dry-runs, `upload` fails if the live release tag no longer points at the verified tag object or if the pending set changed since `verify`, re-checks the registry and then publishes with
+  `cargo publish --locked --registry crates-io --no-verify`, using the environment-only secret
+  `CRATES_IO_PUBLISH_TOKEN`. `release --github-output` and `verify-publish --github-output` refuse symlinks, non-regular and
+  hard-linked files and paths inside the working tree or any git directory (and refuse when a git
+  directory cannot be resolved), open the output file relative to a directory handle they checked, never following a symlink, and refuse any file named `.git` (any letter case), and start a new line when appending (failing if the previous byte cannot be read). The push gate also requires `origin/main` to be the commit the run was dispatched for. `--github-output` is refused on non-Unix platforms. The push gate also requires
+  unchanged regular-file modes and byte-exact line endings in `CHANGELOG.md`.
+  Actions are pinned to commit SHAs, the CI test and coverage jobs install Python 3.12 for the workflow
+  tests, and CONTRIBUTING.md is the one release guide.
+- **Caller changes for the crates.io publish:** a bare `vX.Y.Z` tag no longer publishes crates (only
+  `taskfast-cli-v*` does, though a bare tag can still start the binary release), and a manual
+  `publish-crates` dispatch from `main` can no longer upload: it only verifies (`dry_run=true`, with `recover` optional),
+  and uploads need the release tag. The push gate also requires the release commit message to be exactly
+  `chore(release): v<version>`. Dry runs queue separately from real runs.
+- **BREAKING (refusals):** `events poll` (exit 2 before the `GET`) and the default
+  traces (a warning, the trace is dropped) now refuse state under a directory that
+  another user can write or own, where they used to work. Examples: a directory
+  that its group can write (also when that group is your own), a world-writable
+  directory without the sticky bit, and a directory owned by another non-root user.
+  The whole path from `/` is checked, so a private `.taskfast` can be refused
+  because of an ancestor. Use `--cursor -` for
+  `events poll`, or keep the state in a directory only you can write (for example
+  `--config ~/.config/taskfast/config.json`).
+  `events stream` is affected too: under such a directory it refuses to persist
+  seen IDs and ack IDs, warns and keeps running, so events can be replayed
+  after a restart. Keep the state in a private directory, or set
+  `TASKFAST_NO_CURSOR_STATE=1` to run without persistence.
+- **BREAKING (containers):** a process running as root is refused under a directory
+  owned by another uid, such as `docker run -v "$PWD":/w` as root over a directory
+  owned by the host user. Run as that user (`--user "$(id -u)"`) or change the
+  owner. The kernel overflow uid (usually 65534) is not treated as root, so inside
+  a user namespace whose `/` shows that uid the state is refused too.
 - `taskfast fee retry` calls the API through `TaskFastClient::call`, and
   `bond post --verify-timeout` bounds a quote request that stalls. The
   JSON-RPC client for a non-proxy (`--rpc-url` or upstream) endpoint is now a
@@ -86,8 +172,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   checkout created without git hooks. The preflight fetch updates only
   `refs/remotes/origin/main`, and a release commit with unexpected files is
   reported by SHA for inspection. It also refuses a release commit whose parent is not the starting commit, and after a failed push it tells the operator to check both remote refs before retrying. `release` also refuses release paths hidden by `assume-unchanged` or `skip-worktree`, an `origin` whose push URL is not its single fetch URL, and never reads replacement objects. `verify-publish --require-tag` needs an annotated tag at
-  `HEAD`, and the dry run targets crates.io. `bump.yml` stages every crate
-  manifest. The workflows are otherwise unchanged.
+  `HEAD`, and the dry run targets crates.io.
 - `events stream` no longer reads `events.cursor` at startup, so an unreadable cursor file cannot affect it.
 - **BREAKING (exit code):** `events stream` exits through the shared exit-code
   table; update supervisors that branch on `2` or `1`. Details in
@@ -171,6 +256,47 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 - `taskfast init --generate-wallet` no longer overwrites an existing keystore file at `--keystore-path` (and no longer deletes it when the wallet registration then fails); it stops with a usage error before the agent is minted. The keystore is written to a temporary file and moved into place without replacing, through the kernel's no-replace rename where it exists (hard link otherwise) from a short staging name, so two runs racing for one path leave one winner, a dangling symlink at the path counts as taken, and a failed registration removes only the file that run created. `--keystore-path` may not be the same file as `--config`.
 - The stale-key hint printed by `taskfast init` now names `--env prod` (it printed `--env production`, which clap rejects); `staging` and `local` are unchanged. The hint no longer tells you to delete the whole config file: it says to mint a replacement into a fresh `--config` path and to re-run with the same environment, `--api-base` and `--allow-custom-endpoints` (or their env vars), so the PAT goes to the deployment you meant. When the rejected key came from `--api-key` or `TASKFAST_API_KEY` and differs from the stored one, the hint says to replace the override with a valid key for the intended agent and deployment, and to fall back to the stored key only after checking that it belongs to that agent and deployment. The original config and keystore are left untouched when a replacement is minted into a fresh `--config` with `--keystore-path` omitted or pointing at a new unused path. When the rejected key is an override, the hint also says to retry with a separate `--config` path unless the replacement key is verified to belong to the same stored agent and deployment. The PAT is passed through `TASKFAST_HUMAN_API_KEY`, not argv.
 - `taskfast init` and `taskfast skills` prompt only when stdin, stdout and stderr are all terminals. Before, stdout and stdin were enough, so a redirected stderr turned the PAT prompt into a "stderr is not a terminal" usage error. Now `taskfast init` with only stderr redirected and no key stops with a usage error that names `TASKFAST_HUMAN_API_KEY` and `--no-interactive`, instead of silently creating an unclaimed agent through `POST /new`. A live PAT mint with no way to prompt for a wallet now needs a wallet option (`--wallet-address`, `--generate-wallet` or `--skip-wallet`) up front, so the agent is not created and then lost to a usage error before its key is saved. The preflight also rejects a malformed `--wallet-address`, reads a `--generate-wallet` password once and reuses it, and does nothing when `--skip-wallet` is set. At a terminal, the wallet-mode prompt (and the keystore password prompt) now runs before the agent is minted, so cancelling it no longer strands a minted key. A prompted password is validated like a file or env password before the mint.
+- A FIFO at an ordinary config path no longer hangs every command: it is refused with an
+  I/O error before it is read. `/dev/stdin`, `/dev/fd/N` and `/proc/self/fd/N` are read as streams as before, and a terminal such as `/dev/tty` still waits for input.
+- On Unix, `events poll` reserves the cursor file before it sends the request, so an
+  unwritable state directory is refused with no request sent, and the cursor is
+  saved, with the seen IDs, into the directory that was verified, which is also where the saved cursor and seen IDs are read from. The retained directory chain (every ancestor on its path and the state directory) is checked again through the held handles after the request, so a directory made group-writable meanwhile is not written. A state symlink switched meanwhile cannot split the files. A poll that is killed leaves an
+  `events.cursor.tmp.*` file behind.
+- The events seen-ID and poll warnings no longer crash on a broken stderr pipe either. A refused default trace no longer crashes when stderr is a broken pipe (a closed
+  descriptor was already tolerated), and a symlinked trace file now prints the
+  warning. Failures that happen
+  while the config loads, or while the context is built, print the warning too
+  unless `--quiet` is set.
+- For event state and default traces, `.taskfast/.gitignore` is published atomically
+  (a temp file moved into place with no-replace rename), so it is never seen empty
+  and an existing one is never overwritten. Where the platform or filesystem has no
+  no-replace rename, creating it fails with a clear error instead. An existing one is
+  checked and tightened without writing a temp file. `config set` and `init` still
+  create it in place.
+- `events poll` opens or creates its state directory once, hardens a `.taskfast`
+  directory (0700 and `.gitignore`) through that handle before any read (a custom
+  state directory with another name is checked, not hardened), and reads and writes the cursor
+  and seen IDs through the same handle. After the request it restores a missing
+  `.gitignore` or a loosened mode through the held handles, and refuses a directory
+  that became group- or other-writable, before it writes. `events stream` keeps
+  validating each write by path. A relative `--config` path finds the `.taskfast`
+  boundary the same way an absolute one does.
+- The `.taskfast` directory name is matched without regard to ASCII case, so a
+  case-insensitive volume cannot reach it under another spelling and skip its
+  `0700` mode, `.gitignore` and no-symlink rules (a directory named `.TaskFast` on a
+  case-sensitive volume gets the same treatment).
+- On Linux, symlinks under procfs (such as `/proc/<pid>/root`) are refused, and a
+  symlink is read through a descriptor opened on the link itself so it cannot change
+  between the ownership check and the read (macOS reads it by name and then checks
+  the entry again), an entry with the same identity as a sibling `.taskfast`, of any
+  type, counts as the state directory whatever its spelling, and after a poll's
+  request every directory of the retained chain from the first `.taskfast` down is
+  checked again under the stricter state-directory rule (a sticky, group-writable intermediate
+  directory is refused). Poll refuses to write the cursor if it was not reserved
+  before the request.
+- New parent directories are requested with mode 0700 for a custom state path and
+  0755 above `.taskfast`, then narrowed by the umask, so never looser than that. `..` in a state path now needs search
+  permission on the directory it leaves.
 - `taskfast-codegen` now picks a response's schema the way Progenitor 0.17
   does: the first `application/json` or `application/json;…` entry, with no
   fallback to a non-JSON entry. The bundled spec normalizes to the same bytes.

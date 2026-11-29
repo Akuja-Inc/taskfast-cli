@@ -208,7 +208,7 @@ async fn main() -> std::process::ExitCode {
             if trace::enabled(no_trace) {
                 // Config failed to load, so there is no agent id to attribute
                 // and no HTTP call could have happened yet.
-                trace::emit(&cfg_path, None, &op, &result, None);
+                trace::emit_reporting(&cfg_path, None, &op, &result, None, cli.quiet);
             }
             if !cli.quiet {
                 let env = cli.env.unwrap_or(cmd::DEFAULT_ENVIRONMENT);
@@ -238,7 +238,14 @@ async fn main() -> std::process::ExitCode {
             let result: cmd::CmdResult = Err(e);
             if trace::enabled(no_trace) {
                 // Ctx construction is still pre-flight; no HTTP call has run.
-                trace::emit(&cfg_path, cfg.agent_id.as_deref(), &op, &result, None);
+                trace::emit_reporting(
+                    &cfg_path,
+                    cfg.agent_id.as_deref(),
+                    &op,
+                    &result,
+                    None,
+                    cli.quiet,
+                );
             }
             if !cli.quiet {
                 let env = cli.env.unwrap_or(cmd::DEFAULT_ENVIRONMENT);

@@ -126,7 +126,7 @@ fn set(ctx: &Ctx, args: SetArgs) -> CmdResult {
         ));
     }
 
-    cfg.save(&ctx.config_path)?;
+    let written = cfg.save_reporting(&ctx.config_path)?;
     Ok(Envelope::success(
         ctx.environment,
         ctx.dry_run,
@@ -134,7 +134,7 @@ fn set(ctx: &Ctx, args: SetArgs) -> CmdResult {
             "key": args.key,
             "before": before,
             "after": after,
-            "written": true,
+            "written": written,
             "path": ctx.config_path.display().to_string(),
         }),
     ))
@@ -189,8 +189,7 @@ fn migrate(ctx: &Ctx) -> CmdResult {
     let written = if ctx.dry_run {
         false
     } else {
-        cfg.save(path)?;
-        true
+        cfg.save_reporting(path)?
     };
     Ok(Envelope::success(
         ctx.environment,
@@ -322,7 +321,6 @@ fn redact(s: &str) -> String {
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use tempfile::TempDir;
 
     fn ctx_with(path: PathBuf, dry_run: bool) -> Ctx {
         Ctx {
@@ -420,7 +418,7 @@ mod tests {
 
     #[tokio::test]
     async fn show_redacts_api_key_by_default() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let path = tmp.path().join("config.json");
         Config {
             api_key: Some("am_live_secret0123".into()),
@@ -443,7 +441,7 @@ mod tests {
     async fn show_redacts_claim_token_by_default() {
         // gh#238 review: the claim link is a bearer capability; `config
         // show` output must not hand the agent to whoever reads it.
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let path = tmp.path().join("config.json");
         Config {
             api_key: Some("am_live_secret0123".into()),
@@ -471,7 +469,7 @@ mod tests {
 
     #[tokio::test]
     async fn show_reveal_prints_api_key_in_full() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let path = tmp.path().join("config.json");
         Config {
             api_key: Some("am_live_secret0123".into()),
@@ -492,7 +490,7 @@ mod tests {
 
     #[tokio::test]
     async fn show_reveal_prints_claim_url_in_full() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let path = tmp.path().join("config.json");
         let full = "https://staging.taskfast.app/new/claim?claim_token=abcdefghijklmnop";
         Config {
@@ -514,7 +512,7 @@ mod tests {
 
     #[tokio::test]
     async fn path_reports_existence() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let missing = tmp.path().join("config.json");
         let env = run(&ctx_with(missing.clone(), false), Command::Path)
             .await
@@ -528,9 +526,62 @@ mod tests {
         assert_eq!(v["data"]["exists"], true);
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn set_through_a_stream_path_reports_written_false() {
+        use std::os::fd::AsRawFd;
+        let tmp = crate::state_store::private_tempdir();
+        let file = tmp.path().join("config.json");
+        std::fs::write(&file, r#"{"agent_id": "old"}"#).unwrap();
+        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        let open = std::fs::File::open(&file).unwrap();
+        let path = PathBuf::from(format!("/dev/fd/{}", open.as_raw_fd()));
+
+        let env = run(
+            &ctx_with(path, false),
+            Command::Set(SetArgs {
+                key: "wallet_address".into(),
+                value: Some("0xabc".into()),
+                unset: false,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let v = serde_json::to_value(&env).unwrap();
+        assert_eq!(v["data"]["written"], false);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            r#"{"agent_id": "old"}"#
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn migrate_through_a_stream_path_reports_written_false() {
+        use std::os::fd::AsRawFd;
+        let tmp = crate::state_store::private_tempdir();
+        let file = tmp.path().join("config.json");
+        std::fs::write(&file, r#"{"schema_version": 1, "network": "mainnet"}"#).unwrap();
+        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        let open = std::fs::File::open(&file).unwrap();
+        let path = PathBuf::from(format!("/dev/fd/{}", open.as_raw_fd()));
+
+        let env = run(&ctx_with(path, false), Command::Migrate).await.unwrap();
+
+        let v = serde_json::to_value(&env).unwrap();
+        assert_eq!(v["data"]["written"], false);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            r#"{"schema_version": 1, "network": "mainnet"}"#
+        );
+    }
+
     #[tokio::test]
     async fn set_writes_and_persists() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let path = tmp.path().join(".taskfast").join("config.json");
         let env = run(
             &ctx_with(path.clone(), false),
@@ -552,7 +603,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_dry_run_does_not_persist() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let path = tmp.path().join(".taskfast").join("config.json");
         let env = run(
             &ctx_with(path.clone(), true),
@@ -572,7 +623,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_unset_clears_the_field() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let path = tmp.path().join("config.json");
         Config {
             wallet_address: Some("0xabc".into()),
@@ -598,9 +649,15 @@ mod tests {
 
     #[tokio::test]
     async fn migrate_strips_legacy_keys_and_bumps_schema() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let path = tmp.path().join(".taskfast").join("config.json");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            path.parent().unwrap(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
         let body = r#"{
             "schema_version": 1,
             "api_base": "https://api.taskfast.app",
@@ -608,6 +665,9 @@ mod tests {
             "wallet_address": "0xabc"
         }"#;
         std::fs::write(&path, body).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
 
         let env = run(&ctx_with(path.clone(), false), Command::Migrate)
             .await
@@ -625,7 +685,7 @@ mod tests {
 
     #[tokio::test]
     async fn migrate_is_idempotent() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let path = tmp.path().join("config.json");
         Config {
             wallet_address: Some("0xabc".into()),
@@ -642,7 +702,7 @@ mod tests {
 
     #[tokio::test]
     async fn migrate_no_config_file_is_noop() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let path = tmp.path().join("nonexistent.json");
         let env = run(&ctx_with(path, false), Command::Migrate).await.unwrap();
         let v = serde_json::to_value(&env).unwrap();
@@ -652,7 +712,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_api_key_shows_redacted_after_in_envelope() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let path = tmp.path().join("config.json");
         let env = run(
             &ctx_with(path, false),

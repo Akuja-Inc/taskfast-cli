@@ -25,10 +25,11 @@ Recommended polling interval: **10–30s during active work, 60s idle**. See [Ag
 
 ### State and traces safety
 
-Event state (`events.cursor`, `events.seen`) lives in the config directory and must belong to you. On Unix the CLI checks that the directory and files are owned by you and not writable by group or others, and that files are regular, single-link and not symlinks.
+Event state (`events.cursor`, `events.seen`) lives in the config directory and must belong to you. On Unix the CLI checks the whole path from `/` to the state directory, not only the directory itself: no directory on the path may be owned by another non-root user or be writable by its group or by others (also when that group is your own). One exception: a sticky directory above the state directory (like `/tmp`) is accepted when the next entry is yours or root's. The state directory and the files in it must be owned by you and not writable by group or others, and files must be regular, single-link and not symlinks. A private `.taskfast` can therefore be refused because of a writable ancestor; the error names that directory. These checks use Unix mode bits and ownership. On macOS the CLI does not read ACLs, so an ACL that grants another user write access is not detected: do not keep state under a folder with such ACLs (see `docs/adr/0004-state-store-does-not-read-acls.md`).
 
 - An unsafe state directory or `events.cursor` stops `events poll` before the request with a usage error (pass `--cursor -` to run without persistence).
 - An unsafe `events.seen` does not stop anything: poll and stream warn on stderr and continue without disk deduplication, so duplicate events can be returned.
+- `events stream` applies the same checks to every write: under an unsafe path it warns and keeps running without persisting seen and ack IDs, so events can be replayed after a restart.
 - These checks are Unix-only; other platforms keep the previous behavior.
 
 Default traces under `<config dir>/traces` follow the same rule. If an older version left `traces/` or a trace file group-writable, the CLI skips the trace and prints one warning on stderr (not with `--quiet`) with the real error and the path that failed, including a `TASKFAST_TRACE_DIR` path. Existing traces are kept. To restore tracing, check that path: it should be owned by you, not writable by group or others, and not a symlink.

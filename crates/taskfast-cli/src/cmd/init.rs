@@ -73,6 +73,7 @@
 //! but its signer is dropped at the end of the function. Readiness and
 //! profile reads pass through.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -271,6 +272,11 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
     // The key as it was on disk when the run started, for step 4's check
     // that a claim link saved earlier still belongs to the key in use.
     let config_api_key_on_start = cfg.api_key.clone();
+    let mut staged = if ctx.dry_run {
+        None
+    } else {
+        Some(Config::stage(&cfg_path)?)
+    };
 
     // 1a. Resolve the agent API key. If none is available, mint one:
     //     from a user PAT when the caller supplied one (or, on a TTY, typed
@@ -285,7 +291,6 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
     let mut preflight_password: Option<zeroize::Zeroizing<String>> = None;
     let mut prompted_password: Option<zeroize::Zeroizing<String>> = None;
     let mut network_checked = false;
-    let mut staged_config: Option<StagedConfig> = None;
     let (api_key, agent_outcome) = match resolve_api_key(ctx, &cfg) {
         Ok(k) => (k, AgentOutcome::PreExisting),
         Err(CmdError::MissingApiKey) => {
@@ -320,20 +325,12 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
                         }
                         preflight_password =
                             preflight_wallet_args(&args, prompted_password.take(), &cfg_path)?;
-                        staged_config = stage_config(&cfg_path)?;
                     }
                     mint_agent(ctx, &args, &pat).await?
                 }
                 // No PAT and no prompt possible: last resort, no login.
                 Err(CmdError::MissingApiKey) => {
-                    create_unclaimed(
-                        ctx,
-                        &args,
-                        &mut preflight_password,
-                        &cfg_path,
-                        &mut staged_config,
-                    )
-                    .await?
+                    create_unclaimed(ctx, &args, &mut preflight_password, &cfg_path).await?
                 }
                 Err(e) => return Err(e),
             };
@@ -353,6 +350,15 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
         Err(e) => return Err(e),
     };
 
+    if let Some(note) = unclaimed_announcement(&agent_outcome) {
+        let _ = writeln!(std::io::stderr(), "{note}");
+    }
+    let effective_ctx = Ctx {
+        api_key: Some(api_key.clone()),
+        ..ctx.clone()
+    };
+    let client = effective_ctx.client()?;
+
     // 1a'. An unclaimed agent exists the moment `POST /new` answered 201,
     //      and its key and claim link exist nowhere else. Save both before
     //      anything else can fail and tell the human now (gh#238 review,
@@ -366,10 +372,8 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
     //      needs to claim the agent, and a save can fail (an unwritable
     //      working directory is enough) — the note must not go down with
     //      it.
+    let mut key_on_disk = false;
     if let AgentOutcome::Minted(MintedAgent::Live { id, unclaimed, .. }) = &agent_outcome {
-        if let Some(note) = unclaimed_announcement(&agent_outcome) {
-            eprintln!("{note}");
-        }
         cfg.environment = Some(ctx.environment);
         cfg.api_key = Some(api_key.clone());
         cfg.agent_id = id.clone();
@@ -379,14 +383,13 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
         cfg.claim_expires_at = unclaimed
             .as_ref()
             .and_then(|u| u.expires_at.map(|t| t.to_string()));
-        save_config(&cfg, &cfg_path, staged_config.take())?;
+        let stage = match staged.take() {
+            Some(stage) => stage,
+            None => Config::stage(&cfg_path)?,
+        };
+        cfg.commit_staged_minted(stage)?;
+        key_on_disk = true;
     }
-
-    let effective_ctx = Ctx {
-        api_key: Some(api_key.clone()),
-        ..ctx.clone()
-    };
-    let client = effective_ctx.client()?;
 
     // 2. Validate auth + fetch readiness.
     //    On Auth failure with a PreExisting key, rewrite the error with a
@@ -493,8 +496,15 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
     let config_written = if ctx.dry_run {
         false
     } else {
-        cfg.save(&cfg_path)?;
-        true
+        let stage = match staged.take() {
+            Some(stage) => stage,
+            None => Config::stage(&cfg_path)?,
+        };
+        if matches!(agent_outcome, AgentOutcome::Minted(_)) && !key_on_disk {
+            cfg.commit_staged_minted(stage)?
+        } else {
+            cfg.commit_staged(stage)?
+        }
     };
 
     // 4b. Testnet funding. When a wallet was just generated on `--network
@@ -778,7 +788,6 @@ async fn create_unclaimed(
     args: &Args,
     password_out: &mut Option<zeroize::Zeroizing<String>>,
     config_path: &Path,
-    staged_out: &mut Option<StagedConfig>,
 ) -> Result<MintedAgent, CmdError> {
     // The generated types carry the spec's length limits; the server also
     // rejects a value that is blank after trimming, and only after its
@@ -813,7 +822,6 @@ async fn create_unclaimed(
         });
     }
 
-    *staged_out = stage_config(config_path)?;
     let client = TaskFastClient::anonymous(ctx.base_url()).map_err(CmdError::from)?;
     let body = NewAgentRequest {
         name: Some(name),
@@ -1090,45 +1098,6 @@ fn stale_key_hint(msg: &str, cfg_path: &Path, cfg: &Config, ctx: &Ctx, args: &Ar
          refuses to overwrite an existing keystore file). Add a wallet option (--wallet-address <0x...>, --generate-wallet or \
          --skip-wallet) unless init can prompt for one.{pat_note}"
     )
-}
-
-#[cfg(unix)]
-type StagedConfig = crate::state_store::StagedWrite;
-#[cfg(not(unix))]
-type StagedConfig = ();
-
-fn stage_config(path: &Path) -> Result<Option<StagedConfig>, CmdError> {
-    #[cfg(unix)]
-    {
-        crate::state_store::StateStore::stage_path(path)
-            .map(Some)
-            .map_err(|e| {
-                CmdError::Usage(format!(
-                    "cannot prepare the config file {}: {e}",
-                    path.display()
-                ))
-            })
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Ok(None)
-    }
-}
-
-fn save_config(cfg: &Config, path: &Path, staged: Option<StagedConfig>) -> Result<(), CmdError> {
-    #[cfg(unix)]
-    if let Some(staged) = staged {
-        let body = cfg.to_body(path)?;
-        staged.commit(&body).map_err(|e| {
-            CmdError::Usage(format!("cannot save the config {}: {e}", path.display()))
-        })?;
-        return Ok(());
-    }
-    #[cfg(not(unix))]
-    let _ = staged;
-    cfg.save(path)?;
-    Ok(())
 }
 
 struct ConfigLock {
@@ -2357,7 +2326,6 @@ mod tests {
             &args,
             &mut None,
             Path::new("/nonexistent/config.json"),
-            &mut None,
         )
         .await
         .expect_err("blank name");
@@ -2372,7 +2340,6 @@ mod tests {
             &args,
             &mut None,
             Path::new("/nonexistent/config.json"),
-            &mut None,
         )
         .await
         .expect_err("blank description");
@@ -2699,7 +2666,7 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let cfg_path = tmp.path().join(".taskfast").join("config.json");
         let args = Args {
             skip_wallet: true,
@@ -2758,7 +2725,7 @@ mod tests {
             .expect(0)
             .mount(&server)
             .await;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let cfg_path = tmp.path().join(".taskfast").join("config.json");
         let args = Args {
             human_api_key: Some("tf_user_retry".into()),
@@ -2794,7 +2761,7 @@ mod tests {
             .expect(0)
             .mount(&server)
             .await;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let cfg_path = tmp.path().join(".taskfast").join("config.json");
         let args = Args {
             human_api_key: Some("tf_user_retry".into()),
@@ -2846,7 +2813,7 @@ mod tests {
             .expect(0)
             .mount(&server)
             .await;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let cfg_path = tmp.path().join(".taskfast").join("config.json");
         let args = Args {
             human_api_key: Some("tf_user_prompted".into()),
@@ -2943,7 +2910,7 @@ mod tests {
             .expect(0)
             .mount(&server)
             .await;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let cfg_path = tmp.path().join(".taskfast").join("config.json");
         let args = Args {
             human_api_key: Some("tf_user_prompted".into()),
@@ -2980,7 +2947,7 @@ mod tests {
             .expect(0)
             .mount(&server)
             .await;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let keystore_path = tmp.path().join("wallet.json");
         std::fs::write(&keystore_path, "old keystore").unwrap();
         let args = Args {
@@ -3016,7 +2983,7 @@ mod tests {
     async fn provisioning_leaves_an_existing_keystore_alone_even_when_registration_would_fail() {
         use wiremock::MockServer;
         let server = MockServer::start().await;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let keystore_path = tmp.path().join("wallet.json");
         std::fs::write(&keystore_path, "old keystore").unwrap();
         let args = Args {
@@ -3047,7 +3014,7 @@ mod tests {
 
     #[test]
     fn two_writers_on_one_keystore_path_leave_exactly_one_winner() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let path = tmp.path().join("wallet.json");
         let barrier = std::sync::Barrier::new(2);
         let results: Vec<_> = std::thread::scope(|scope| {
@@ -3091,7 +3058,7 @@ mod tests {
     async fn a_keystore_path_that_is_the_config_path_stops_before_any_request() {
         use wiremock::MockServer;
         let server = MockServer::start().await;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let dir = tmp.path().join(".taskfast");
         std::fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("config.json");
@@ -3126,7 +3093,7 @@ mod tests {
     async fn a_keystore_that_turns_out_to_be_the_config_file_is_removed_before_registration() {
         use wiremock::MockServer;
         let server = MockServer::start().await;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let real = tmp.path().join("real");
         std::fs::create_dir(&real).unwrap();
         std::os::unix::fs::symlink(&real, tmp.path().join("alias")).unwrap();
@@ -3158,7 +3125,7 @@ mod tests {
 
     #[test]
     fn a_240_byte_destination_name_still_stages_and_installs() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let name = format!("{}.json", "k".repeat(235));
         assert_eq!(name.len(), 240);
         let path = tmp.path().join(&name);
@@ -3186,7 +3153,7 @@ mod tests {
             .expect(0)
             .mount(&server)
             .await;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let link = tmp.path().join("wallet.json");
         std::os::unix::fs::symlink(tmp.path().join("nowhere"), &link).unwrap();
         let args = Args {
@@ -3248,7 +3215,7 @@ mod tests {
             .expect(0)
             .mount(&server)
             .await;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let cfg_path = tmp.path().join(".taskfast").join("config.json");
         let ctx = Ctx {
             environment: Environment::Staging,
@@ -3332,7 +3299,7 @@ mod tests {
         let server = MockServer::start().await;
         mount_mint(&server, 1).await;
         mount_active_agent(&server, "complete").await;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let cfg_path = tmp.path().join(".taskfast").join("config.json");
         let args = || Args {
             human_api_key: Some("tf_user_race".into()),
@@ -3365,7 +3332,7 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let keystore_path = tmp.path().join("wallet.json");
         let args = Args {
             generate_wallet: true,
@@ -3401,7 +3368,7 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let keystore_path = tmp.path().join("wallet.json");
         let args = Args {
             generate_wallet: true,
@@ -3431,7 +3398,7 @@ mod tests {
         use wiremock::MockServer;
         let server = MockServer::start().await;
         mount_mint(&server, 0).await;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let locked = tmp.path().join("locked");
         std::fs::create_dir(&locked).unwrap();
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
@@ -3471,7 +3438,7 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let dir = tmp.path().join(".taskfast");
         let args = Args {
             human_api_key: Some("tf_user_bad".into()),
@@ -3501,17 +3468,23 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_newer_schema_config_is_refused_before_a_mint() {
         use wiremock::MockServer;
         let server = MockServer::start().await;
         mount_mint(&server, 0).await;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let dir = tmp.path().join(".taskfast");
         std::fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("config.json");
         let original = r#"{"schema_version": 99, "future_field": "keep me"}"#;
         std::fs::write(&cfg_path, original).unwrap();
+        std::fs::set_permissions(
+            &cfg_path,
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .unwrap();
         let args = Args {
             human_api_key: Some("tf_user_retry".into()),
             skip_wallet: true,
@@ -3592,7 +3565,7 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let ctx = Ctx {
             environment: Environment::Staging,
             ..local_ctx(&server, tmp.path().join(".taskfast").join("config.json"))
@@ -3626,7 +3599,7 @@ mod tests {
         use wiremock::MockServer;
         let server = MockServer::start().await;
         mount_active_agent(&server, "complete").await;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let cfg_path = tmp.path().join(".taskfast").join("config.json");
         let ctx = Ctx {
             api_key: Some("am_live_existing".into()),
