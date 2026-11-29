@@ -23,7 +23,8 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   the faucet answers with a 3xx, the request fails and `init` reports it as a
   funding failure with the usual warning. Added
   `taskfast_client::keyless_http_client`, `TaskFastClient::get_asyncapi_raw` and
-  `taskfast_agent::faucet::request_testnet_funds_from`; `request_testnet_funds`
+  `taskfast_agent::faucet::request_testnet_funds_from`, which builds the keyless
+  client itself; faucet response bodies are capped at 64 KiB. `request_testnet_funds`
   now documents that SDK callers must pass the keyless client.
 
 - Endpoint values are no longer printed in the errors and warnings the CLI

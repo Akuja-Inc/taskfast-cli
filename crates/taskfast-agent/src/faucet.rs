@@ -22,10 +22,35 @@ pub enum FaucetError {
     Http(#[source] reqwest::Error),
     #[error("faucet returned status {status}: {body}")]
     Status { status: u16, body: String },
-    #[error("faucet http client could not be built: {0}")]
-    Client(#[source] taskfast_client::Error),
     #[error("faucet response missing data array")]
     MalformedResponse,
+}
+
+/// Error of [`request_testnet_funds_from`].
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum FaucetFromError {
+    #[error("faucet http client could not be built: {0}")]
+    Client(#[source] taskfast_client::Error),
+    #[error(transparent)]
+    Faucet(#[from] FaucetError),
+}
+
+const MAX_FAUCET_BODY_BYTES: usize = 64 * 1024;
+
+async fn read_capped(mut resp: reqwest::Response, truncate: bool) -> Result<Vec<u8>, FaucetError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if body.len() + chunk.len() > MAX_FAUCET_BODY_BYTES {
+            if truncate {
+                body.extend_from_slice(&chunk[..MAX_FAUCET_BODY_BYTES - body.len()]);
+                return Ok(body);
+            }
+            return Err(FaucetError::MalformedResponse);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 impl From<reqwest::Error> for FaucetError {
@@ -78,9 +103,9 @@ pub async fn request_testnet_funds(
 pub async fn request_testnet_funds_from(
     url: &str,
     address: &str,
-) -> Result<Vec<FaucetDrop>, FaucetError> {
-    let http = taskfast_client::keyless_http_client().map_err(FaucetError::Client)?;
-    request_testnet_funds_at(&http, url, address).await
+) -> Result<Vec<FaucetDrop>, FaucetFromError> {
+    let http = taskfast_client::keyless_http_client().map_err(FaucetFromError::Client)?;
+    Ok(request_testnet_funds_at(&http, url, address).await?)
 }
 
 async fn request_testnet_funds_at(
@@ -102,14 +127,19 @@ async fn request_testnet_funds_at(
         });
     }
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_capped(resp, true)
+            .await
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
         return Err(FaucetError::Status {
             status: status.as_u16(),
             body,
         });
     }
 
-    let parsed: FaucetResponse = resp.json().await?;
+    let bytes = read_capped(resp, false).await?;
+    let parsed: FaucetResponse =
+        serde_json::from_slice(&bytes).map_err(|_| FaucetError::MalformedResponse)?;
     let entries = parsed.data.ok_or(FaucetError::MalformedResponse)?;
     Ok(entries
         .into_iter()
@@ -177,6 +207,74 @@ mod tests {
             "{err:?}"
         );
         assert!(!err.to_string().contains("body-secret-token"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_success_body_times_out_as_a_decode_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = tcp.read(&mut buf).await;
+            tcp.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{")
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        let err = request_testnet_funds_from(&url, "0xabc")
+            .await
+            .expect_err("a stalled body is a failure");
+
+        let FaucetFromError::Faucet(FaucetError::Http(cause)) = err else {
+            panic!("{err:?}");
+        };
+        assert!(cause.is_timeout() && cause.is_decode(), "{cause:?}");
+    }
+
+    #[tokio::test]
+    async fn an_oversized_success_body_is_refused() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let faucet = MockServer::start().await;
+        let body = format!("{{\"data\":[],\"pad\":\"{}\"}}", "a".repeat(1024 * 1024));
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&faucet)
+            .await;
+
+        let err = request_testnet_funds_from(&faucet.uri(), "0xabc")
+            .await
+            .expect_err("an oversized body is refused");
+
+        assert!(
+            matches!(err, FaucetFromError::Faucet(FaucetError::MalformedResponse)),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_oversized_error_body_is_truncated() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let faucet = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("e".repeat(1024 * 1024)))
+            .mount(&faucet)
+            .await;
+
+        let err = request_testnet_funds_from(&faucet.uri(), "0xabc")
+            .await
+            .expect_err("500 is a failure");
+
+        match err {
+            FaucetFromError::Faucet(FaucetError::Status { status: 500, body }) => {
+                assert_eq!(body.len(), 64 * 1024);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[tokio::test]

@@ -453,6 +453,7 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
         ctx.environment.network(),
         &wallet_outcome,
         ctx.dry_run,
+        TEMPO_TESTNET_FAUCET_URL,
     )
     .await;
 
@@ -1111,6 +1112,7 @@ async fn maybe_request_faucet(
     network: crate::Network,
     wallet: &WalletOutcome,
     dry_run: bool,
+    faucet_url: &str,
 ) -> FaucetOutcome {
     if dry_run {
         return FaucetOutcome::Skipped { reason: "dry_run" };
@@ -1132,7 +1134,7 @@ async fn maybe_request_faucet(
             };
         }
     };
-    match request_testnet_funds_from(TEMPO_TESTNET_FAUCET_URL, &address).await {
+    match request_testnet_funds_from(faucet_url, &address).await {
         Ok(drops) => FaucetOutcome::Requested { drops },
         Err(e) => FaucetOutcome::Failed {
             error: e.to_string(),
@@ -2168,8 +2170,20 @@ mod tests {
         assert!(data["agent"].get("claim_url").is_none());
     }
 
+    async fn fund_via_init(faucet_url: &str) -> FaucetOutcome {
+        let args = Args {
+            fund: true,
+            ..base_args()
+        };
+        let wallet = WalletOutcome::Generated {
+            address: "0xabc".into(),
+            keystore_path: PathBuf::from("/dev/null"),
+        };
+        maybe_request_faucet(&args, crate::Network::Testnet, &wallet, false, faucet_url).await
+    }
+
     #[tokio::test]
-    async fn fund_refuses_a_redirect_through_the_production_client() {
+    async fn fund_refuses_a_redirect_and_sends_no_api_key() {
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let target = MockServer::start().await;
@@ -2183,12 +2197,16 @@ mod tests {
             .mount(&faucet)
             .await;
 
-        let err = request_testnet_funds_from(&faucet.uri(), "0xabc")
-            .await
-            .expect_err("a 3xx is a failure");
+        let outcome = fund_via_init(&faucet.uri()).await;
 
-        assert!(err.to_string().contains("308"), "{err}");
+        match outcome {
+            FaucetOutcome::Failed { error } => assert!(error.contains("308"), "{error}"),
+            _ => panic!("a 3xx must be a failed funding"),
+        }
         assert!(target.received_requests().await.unwrap().is_empty());
+        let sent = faucet.received_requests().await.unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].headers.get("x-api-key").is_none());
     }
 
     #[tokio::test(start_paused = true)]
@@ -2206,18 +2224,15 @@ mod tests {
             std::future::pending::<()>().await;
         });
 
-        let err = tokio::time::timeout(
-            std::time::Duration::from_mins(1),
-            request_testnet_funds_from(&url, "0xabc"),
-        )
-        .await
-        .expect("the client deadline fires before the outer guard")
-        .expect_err("a stalled body is a failure");
+        let outcome = tokio::time::timeout(std::time::Duration::from_mins(1), fund_via_init(&url))
+            .await
+            .expect("the client deadline fires before the outer guard");
 
-        let source = std::error::Error::source(&err).expect("source kept");
-        let cause = source
-            .downcast_ref::<reqwest::Error>()
-            .expect("reqwest error");
-        assert!(cause.is_timeout() && cause.is_decode(), "{cause:?}");
+        match outcome {
+            FaucetOutcome::Failed { error } => {
+                assert!(error.contains("faucet http request failed"), "{error}");
+            }
+            _ => panic!("a stalled body must be a failed funding"),
+        }
     }
 }
