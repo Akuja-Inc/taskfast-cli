@@ -138,7 +138,9 @@ impl WorkspaceMeta {
                 };
                 let publishable = match package.get("publish") {
                     None | Some(Value::Null) => true,
-                    Some(Value::Array(registries)) => !registries.is_empty(),
+                    Some(Value::Array(registries)) => registries
+                        .iter()
+                        .any(|registry| registry.as_str() == Some("crates-io")),
                     Some(other) => bail!("unexpected `publish` value: {other}"),
                 };
                 Ok(Member {
@@ -203,6 +205,16 @@ pub(crate) fn plan_publish(
         if tag_ref != expected {
             bail!("tag ref `{tag_ref}` is not `{expected}`");
         }
+        let kind = git(&meta.root, &["cat-file", "-t", tag_ref])
+            .with_context(|| format!("`{tag_ref}` does not exist"))?;
+        if kind != "tag" {
+            bail!("`{tag_ref}` is a {kind}, not an annotated tag");
+        }
+        let target = git(&meta.root, &["rev-parse", &format!("{tag_ref}^{{commit}}")])?;
+        let head = git(&meta.root, &["rev-parse", "HEAD"])?;
+        if target != head {
+            bail!("`{tag_ref}` points to {target}, not HEAD ({head})");
+        }
     }
     if check_ancestry_main {
         git(
@@ -246,7 +258,12 @@ pub(crate) fn dry_run_args(plan: &VerifyPlan) -> Option<Vec<String>> {
         args.push("-p".to_owned());
         args.push(name.clone());
     }
-    args.extend(["--locked".to_owned(), "--dry-run".to_owned()]);
+    args.extend([
+        "--locked".to_owned(),
+        "--registry".to_owned(),
+        "crates-io".to_owned(),
+        "--dry-run".to_owned(),
+    ]);
     Some(args)
 }
 
@@ -394,6 +411,43 @@ fn check_release_preconditions(root: &Path) -> Result<String> {
     Ok(head)
 }
 
+fn push_args(version: &str) -> Vec<String> {
+    [
+        "push",
+        "--atomic",
+        "--no-follow-tags",
+        "origin",
+        "refs/heads/main",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .chain([format!("refs/tags/taskfast-cli-v{version}")])
+    .collect()
+}
+
+fn release_state_problem(
+    root: &Path,
+    expected_head: &str,
+    allowed_dirty: Option<&[&str]>,
+) -> Result<Option<String>> {
+    let branch = git(root, &["symbolic-ref", "-q", "HEAD"]).unwrap_or_default();
+    if branch != "refs/heads/main" {
+        return Ok(Some(format!("HEAD is on `{branch}`, not refs/heads/main")));
+    }
+    let head = git(root, &["rev-parse", "HEAD"])?;
+    if head != expected_head {
+        return Ok(Some(format!("HEAD is {head}, expected {expected_head}")));
+    }
+    let status = git(root, &["status", "--porcelain", "--untracked-files=all"])?;
+    for line in status.lines() {
+        let path = line.get(3..).unwrap_or(line);
+        if !allowed_dirty.is_some_and(|allowed| allowed.contains(&path)) {
+            return Ok(Some(format!("`{path}` changed during the release")));
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) fn release(
     root: &Path,
     level: BumpLevel,
@@ -402,6 +456,7 @@ pub(crate) fn release(
     verify: &mut dyn FnMut() -> Result<()>,
 ) -> Result<String> {
     let orig_head = check_release_preconditions(root)?;
+    let mut release_commit: Option<String> = None;
 
     let prepared = (|| -> Result<String> {
         let version = crate::run_bump(root, level, !lock, false)?;
@@ -412,6 +467,7 @@ pub(crate) fn release(
             root,
             &["commit", "-m", &format!("chore(release): v{version}")],
         )?;
+        release_commit = Some(git(root, &["rev-parse", "HEAD"])?);
         verify()?;
         git(
             root,
@@ -428,28 +484,32 @@ pub(crate) fn release(
     let version = match prepared {
         Ok(version) => version,
         Err(err) => {
+            let files = release_files(lock);
+            let problem = match &release_commit {
+                Some(commit) => release_state_problem(root, commit, None)?,
+                None => release_state_problem(root, &orig_head, Some(&files))?,
+            };
+            if let Some(problem) = problem {
+                return Err(err.context(format!(
+                    "release failed and the checkout changed while it ran ({problem}); nothing was reset. \
+                     Save your changes, then `git reset --hard {orig_head}` to drop the release commit and any bump edits"
+                )));
+            }
             git(root, &["reset", "--hard", &orig_head])
                 .context("restore the pre-release commit")?;
             return Err(err.context("release aborted, tree restored"));
         }
     };
 
+    let args = push_args(&version);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     if push {
-        git(
-            root,
-            &[
-                "push",
-                "--atomic",
-                "origin",
-                "refs/heads/main",
-                &format!("refs/tags/taskfast-cli-v{version}"),
-            ],
-        )
-        .context("atomic push of main and the release tag")?;
+        git(root, &arg_refs).context("atomic push of main and the release tag")?;
         eprintln!("release: pushed main and taskfast-cli-v{version}");
     } else {
         eprintln!(
-            "release: committed and tagged taskfast-cli-v{version} locally; rerun with --push to publish"
+            "release: committed and tagged taskfast-cli-v{version} locally. To publish: git {}",
+            args.join(" ")
         );
     }
     Ok(version)
@@ -621,6 +681,8 @@ mod tests {
                 "-p",
                 "taskfast-codegen",
                 "--locked",
+                "--registry",
+                "crates-io",
                 "--dry-run"
             ]]
         );
@@ -667,18 +729,31 @@ mod tests {
 
     #[test]
     fn the_required_tag_must_be_the_exact_release_tag() {
+        let repo = repo();
+        let m = meta_at(&repo.work);
         let index = all(IndexStatus::New);
-        let ok = Some("refs/tags/taskfast-cli-v1.2.3");
-        assert!(plan_publish(&meta(), &index, false, ok, false).is_ok());
         for bad in [
             "refs/tags/v1.2.3",
             "refs/heads/main",
             "refs/tags/taskfast-cli-v1.2.4",
             "taskfast-cli-v1.2.3",
         ] {
-            let err = plan_publish(&meta(), &index, false, Some(bad), false).unwrap_err();
+            let err = plan_publish(&m, &index, false, Some(bad), false).unwrap_err();
             assert!(format!("{err:#}").contains("tag ref"), "{bad}: {err:#}");
         }
+    }
+
+    #[test]
+    fn publish_fields_decide_which_members_target_crates_io() {
+        let json = r#"{"packages":[
+            {"name":"a","version":"1.0.0","publish":null},
+            {"name":"b","version":"1.0.0","publish":[]},
+            {"name":"c","version":"1.0.0","publish":["other"]},
+            {"name":"d","version":"1.0.0","publish":["other","crates-io"]}
+        ]}"#;
+        let meta = WorkspaceMeta::from_json(Path::new("."), json).unwrap();
+        let flags: Vec<bool> = meta.members.iter().map(|m| m.publishable).collect();
+        assert_eq!(flags, [true, false, false, true]);
     }
 
     struct Repo {
@@ -728,19 +803,49 @@ mod tests {
         }
     }
 
+    const TAG: &str = "refs/tags/taskfast-cli-v1.2.3";
+
+    fn require_tag(repo: &Repo, ancestry: bool) -> Result<VerifyPlan> {
+        plan_publish(
+            &meta_at(&repo.work),
+            &all(IndexStatus::New),
+            false,
+            Some(TAG),
+            ancestry,
+        )
+    }
+
+    fn tag_error(repo: &Repo) -> String {
+        format!("{:#}", require_tag(repo, false).unwrap_err())
+    }
+
+    #[test]
+    fn require_tag_needs_an_annotated_tag_pointing_at_head() {
+        let repo = repo();
+        let work = &repo.work;
+        assert!(tag_error(&repo).contains("does not exist"));
+
+        git(work, &["tag", "taskfast-cli-v1.2.3"]).unwrap();
+        assert!(tag_error(&repo).contains("not an annotated tag"));
+        git(work, &["tag", "-d", "taskfast-cli-v1.2.3"]).unwrap();
+
+        git(work, &["tag", "-a", "taskfast-cli-v1.2.3", "-m", "r"]).unwrap();
+        require_tag(&repo, true).unwrap();
+
+        commit_file(work, "later", "later");
+        assert!(tag_error(&repo).contains("not HEAD"));
+    }
+
     #[test]
     fn a_tag_on_a_side_branch_fails_the_ancestry_check() {
         let repo = repo();
-        let m = meta_at(&repo.work);
-        let tag = Some("refs/tags/taskfast-cli-v1.2.3");
-        let index = all(IndexStatus::New);
-        plan_publish(&m, &index, false, tag, true).unwrap();
-
-        git(&repo.work, &["checkout", "-b", "side"]).unwrap();
-        commit_file(&repo.work, "side", "side");
-        let err = plan_publish(&m, &index, false, tag, true).unwrap_err();
+        let work = &repo.work;
+        git(work, &["checkout", "-b", "side"]).unwrap();
+        commit_file(work, "side", "side");
+        git(work, &["tag", "-a", "taskfast-cli-v1.2.3", "-m", "r"]).unwrap();
+        let err = require_tag(&repo, true).unwrap_err();
         assert!(format!("{err:#}").contains("ancestor"), "{err:#}");
-        plan_publish(&m, &index, false, tag, false).unwrap();
+        require_tag(&repo, false).unwrap();
     }
 
     struct Canned {
@@ -1103,6 +1208,83 @@ mod tests {
         assert_eq!(
             git(&repo.origin, &["rev-parse", "main"]).unwrap(),
             origin_head
+        );
+    }
+
+    #[test]
+    fn an_edit_made_during_a_failing_verify_survives() {
+        let repo = release_repo();
+        let orig = git(&repo.work, &["rev-parse", "HEAD"]).unwrap();
+        let manifest = repo.work.join("Cargo.toml");
+        let err = run(&repo.work, false, &mut || {
+            let mut text = std::fs::read_to_string(&manifest).unwrap();
+            text.push_str("# local edit\n");
+            std::fs::write(&manifest, text).unwrap();
+            bail!("dirty tree rejected")
+        })
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("dirty tree rejected") && msg.contains("nothing was reset"),
+            "{msg}"
+        );
+        assert!(msg.contains(&orig), "{msg}");
+        assert!(std::fs::read_to_string(&manifest)
+            .unwrap()
+            .ends_with("# local edit\n"));
+        assert_ne!(git(&repo.work, &["rev-parse", "HEAD"]).unwrap(), orig);
+        assert_eq!(git(&repo.work, &["tag", "--list"]).unwrap(), "");
+    }
+
+    #[test]
+    fn a_moved_head_during_a_failing_verify_is_not_reset() {
+        let repo = release_repo();
+        let work = repo.work.clone();
+        let err = run(&repo.work, false, &mut || {
+            commit_file(&work, "mine", "mine");
+            bail!("verify failed")
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("nothing was reset"));
+        assert!(repo.work.join("mine").exists());
+    }
+
+    #[test]
+    fn push_never_follows_other_local_tags() {
+        let repo = release_repo();
+        git(&repo.work, &["config", "push.followTags", "true"]).unwrap();
+        git(
+            &repo.work,
+            &["tag", "-a", "taskfast-cli-v0.0.1", "-m", "old"],
+        )
+        .unwrap();
+        let version = run(&repo.work, true, &mut || Ok(())).unwrap();
+        assert_eq!(
+            git(&repo.origin, &["tag", "--list"]).unwrap(),
+            format!("taskfast-cli-v{version}")
+        );
+    }
+
+    #[test]
+    fn the_printed_push_command_publishes_the_release_just_made() {
+        let repo = release_repo();
+        let version = run(&repo.work, false, &mut || Ok(())).unwrap();
+        let args = push_args(&version);
+        assert_eq!(
+            args.join(" "),
+            format!(
+                "push --atomic --no-follow-tags origin refs/heads/main refs/tags/taskfast-cli-v{version}"
+            )
+        );
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        git(&repo.work, &refs).unwrap();
+        assert_eq!(
+            git(&repo.origin, &["rev-parse", "refs/heads/main"]).unwrap(),
+            git(&repo.work, &["rev-parse", "HEAD"]).unwrap()
+        );
+        assert_eq!(
+            git(&repo.origin, &["tag", "--list"]).unwrap(),
+            format!("taskfast-cli-v{version}")
         );
     }
 
