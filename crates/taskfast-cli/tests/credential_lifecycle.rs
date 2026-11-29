@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: MIT
+//! Webhook secret lifecycle against the real filesystem and a mock server.
+#![cfg(unix)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use serde_json::json;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+use taskfast_cli::cmd::webhook::{self, Command, RegisterArgs};
+use taskfast_cli::cmd::{CmdError, Ctx};
+use taskfast_cli::Environment;
+
+mod common;
+use common::private_tempdir;
+
+struct Fixture {
+    tmp: tempfile::TempDir,
+    root: PathBuf,
+    server: MockServer,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let tmp = private_tempdir();
+        let root = tmp.path().join("state");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        Self {
+            tmp,
+            root,
+            server: MockServer::start().await,
+        }
+    }
+
+    fn ctx(&self) -> Ctx {
+        Ctx {
+            api_key: Some("test-key".into()),
+            environment: Environment::Local,
+            api_base: Some(self.server.uri()),
+            config_path: self.root.join("config.json"),
+            quiet: true,
+            ..Default::default()
+        }
+    }
+
+    async fn serve(&self, secret: serde_json::Value) {
+        Mock::given(method("PUT"))
+            .and(path("/agents/me/webhooks"))
+            .respond_with(put_response(secret))
+            .mount(&self.server)
+            .await;
+    }
+
+    async fn serve_with(&self, responder: impl Respond + 'static) {
+        Mock::given(method("PUT"))
+            .and(path("/agents/me/webhooks"))
+            .respond_with(responder)
+            .mount(&self.server)
+            .await;
+    }
+
+    async fn puts(&self) -> usize {
+        self.server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .len()
+    }
+
+    fn pending(&self) -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = fs::read_dir(self.root.join(".taskfast-pending"))
+            .map(|d| {
+                d.filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| p.file_name().is_some_and(|n| n != ".gitignore"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        found.sort();
+        found
+    }
+
+    async fn register(&self, secret_file: Option<&Path>) -> Result<serde_json::Value, CmdError> {
+        webhook::run(
+            &self.ctx(),
+            Command::Register(RegisterArgs {
+                url: "https://example.com/hook".into(),
+                secret_file: secret_file.map(Path::to_path_buf),
+                events: vec![],
+            }),
+        )
+        .await
+        .map(|env| serde_json::to_value(&env).unwrap())
+    }
+}
+
+fn put_response(secret: serde_json::Value) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({
+        "created_at": "2026-04-13T00:00:00Z",
+        "updated_at": "2026-04-13T00:00:00Z",
+        "url": "https://example.com/hook",
+        "events": [],
+        "secret": secret,
+    }))
+}
+
+fn mode(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+struct Runs(Box<dyn Fn() + Send + Sync>);
+
+impl Respond for Runs {
+    fn respond(&self, _: &Request) -> ResponseTemplate {
+        (self.0)();
+        put_response(json!("whsec_one_time"))
+    }
+}
+
+#[tokio::test]
+async fn a_returned_secret_is_published_and_the_pending_copy_is_removed() {
+    let fx = Fixture::new().await;
+    fx.serve(json!("whsec_one_time")).await;
+    let dest = fx.tmp.path().join("hook.secret");
+
+    let env = fx.register(Some(&dest)).await.unwrap();
+
+    assert_eq!(env["data"]["secret_persisted"], true);
+    assert!(env["data"].get("secret_pending").is_none());
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "whsec_one_time");
+    assert_eq!(mode(&dest), 0o600);
+    assert!(fx.pending().is_empty());
+    assert_eq!(
+        fs::read(fx.root.join(".taskfast-pending/.gitignore")).unwrap(),
+        b"*\n"
+    );
+}
+
+#[tokio::test]
+async fn a_secret_into_new_nested_directories_is_published() {
+    let fx = Fixture::new().await;
+    fx.serve(json!("whsec_one_time")).await;
+    let dest = fx.tmp.path().join("out/deep/er/hook.secret");
+
+    let env = fx.register(Some(&dest)).await.unwrap();
+
+    assert_eq!(env["data"]["secret_persisted"], true);
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "whsec_one_time");
+    assert!(fx.pending().is_empty());
+}
+
+#[tokio::test]
+async fn no_secret_file_flag_keeps_the_pending_file_and_reports_its_path() {
+    let fx = Fixture::new().await;
+    fx.serve(json!("whsec_one_time")).await;
+
+    let env = fx.register(None).await.unwrap();
+
+    assert_eq!(env["data"]["secret_returned"], true);
+    assert_eq!(env["data"]["secret_persisted"], false);
+    let kept = fx.pending();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(env["data"]["secret_pending"], kept[0].display().to_string());
+    assert!(fs::read_to_string(&kept[0])
+        .unwrap()
+        .contains("whsec_one_time"));
+    assert_eq!(mode(&kept[0]), 0o600);
+    assert!(!env.to_string().contains("whsec_one_time"));
+}
+
+#[tokio::test]
+async fn a_null_secret_leaves_the_existing_file_and_removes_the_reservation() {
+    let fx = Fixture::new().await;
+    fx.serve(json!(null)).await;
+    let dest = fx.tmp.path().join("hook.secret");
+    fs::write(&dest, "kept").unwrap();
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let env = fx.register(Some(&dest)).await.unwrap();
+
+    assert_eq!(env["data"]["secret_persisted"], false);
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "kept");
+    assert!(fx.pending().is_empty());
+    assert_eq!(fs::read_dir(fx.tmp.path()).unwrap().count(), 2);
+}
+
+#[tokio::test]
+async fn a_destination_inside_the_pending_directory_sends_no_request() {
+    let fx = Fixture::new().await;
+    fx.serve(json!("whsec_one_time")).await;
+    let pending = fx.root.join(".taskfast-pending");
+
+    for dest in [
+        pending.join(".gitignore"),
+        pending.join("secret-1.json"),
+        fx.root.join(".taskfast-config.lock"),
+        fx.root.join(".taskfast-pending"),
+    ] {
+        let err = fx.register(Some(&dest)).await.unwrap_err().to_string();
+        assert!(
+            err.contains("pending directory") || err.contains("reserved"),
+            "{}: {err}",
+            dest.display()
+        );
+    }
+
+    assert_eq!(fx.puts().await, 0);
+    assert_eq!(fs::read(pending.join(".gitignore")).unwrap(), b"*\n");
+    assert!(fx.pending().is_empty());
+}
+
+#[tokio::test]
+async fn a_destination_changed_during_the_request_is_kept_apart() {
+    let fx = Fixture::new().await;
+    let dest = fx.tmp.path().join("hook.secret");
+    fs::write(&dest, "before").unwrap();
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o600)).unwrap();
+    let edit = dest.clone();
+    fx.serve_with(Runs(Box::new(move || {
+        fs::write(&edit, "other writer").unwrap();
+    })))
+    .await;
+
+    let err = fx.register(Some(&dest)).await.unwrap_err().to_string();
+
+    assert!(err.contains("changed while the command ran"), "{err}");
+    assert!(err.contains(".taskfast-pending/secret-"), "{err}");
+    assert!(!err.contains("whsec_one_time"), "{err}");
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "other writer");
+    let kept = fx.pending();
+    assert_eq!(kept.len(), 1);
+    assert!(fs::read_to_string(&kept[0])
+        .unwrap()
+        .contains("whsec_one_time"));
+}
+
+#[tokio::test]
+async fn a_file_that_appears_during_the_request_is_not_replaced() {
+    let fx = Fixture::new().await;
+    let dest = fx.tmp.path().join("hook.secret");
+    let create = dest.clone();
+    fx.serve_with(Runs(Box::new(move || {
+        fs::write(&create, "appeared").unwrap();
+        fs::set_permissions(&create, fs::Permissions::from_mode(0o600)).unwrap();
+    })))
+    .await;
+
+    let err = fx.register(Some(&dest)).await.unwrap_err().to_string();
+
+    assert!(err.contains("changed while the command ran"), "{err}");
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "appeared");
+    assert_eq!(fx.pending().len(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_request_leaves_no_pending_file() {
+    let fx = Fixture::new().await;
+    Mock::given(method("PUT"))
+        .and(path("/agents/me/webhooks"))
+        .respond_with(ResponseTemplate::new(422).set_body_json(json!({"error": "bad"})))
+        .mount(&fx.server)
+        .await;
+    let dest = fx.tmp.path().join("hook.secret");
+
+    assert!(fx.register(Some(&dest)).await.is_err());
+
+    assert!(fx.pending().is_empty());
+    assert!(!dest.exists());
+    assert_eq!(fs::read_dir(fx.tmp.path()).unwrap().count(), 1);
+}

@@ -15,6 +15,20 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Security
 
+- `webhook register` and `init --webhook-url` keep a returned webhook secret in a private
+  pending file (`<state dir>/.taskfast-pending/secret-<id>.json`, mode `0600`, ignored by git) until it is in
+  its final file and synced to disk, including every directory the CLI created. A failed move, a destination
+  that changed during the request, a busy lock or a failed sync keeps the pending copy and prints its verified
+  path instead of losing the secret. A secret file is replaced only if it is unchanged since before the
+  request, and a file that appeared meanwhile is never replaced. The publish takes a lock on the destination
+  directory, so two config directories that write one secret file cannot overwrite each other. Destinations
+  inside the pending directory, and the names `.taskfast-pending` and `.taskfast-config.lock` in the state
+  directory, are refused before any request. Without `--secret-file` the returned secret is now kept in the
+  pending file and its path is reported (`secret_pending`) instead of being dropped. The next run reports
+  pending secrets left by an earlier one, and removes an empty reservation with a note that the webhook
+  secret may have been lost. A `--config` of `/dev/null`, `/dev/stdin` or `/dev/fd/N` keeps today's
+  behaviour. (#317, #318, #320)
+
 - `init`, `webhook register` and `init --webhook-url` reserve the config file or the
   secret file before they mint an agent, call the server or register a webhook, and
   refuse first if the path is unusable (a symlinked `.taskfast`, a directory or FIFO

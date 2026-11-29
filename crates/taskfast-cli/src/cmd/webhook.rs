@@ -115,7 +115,13 @@ pub struct WebhookProvisionOutcome {
     pub secret_returned: bool,
     pub secret_persisted: bool,
     pub secret_file: Option<PathBuf>,
+    pub secret_pending: Option<String>,
     pub subscribed: Option<Vec<String>>,
+}
+
+fn say(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{line}");
 }
 
 /// Orchestrate the multi-step webhook provisioning flow:
@@ -126,14 +132,16 @@ pub async fn provision_webhook(
     client: &taskfast_client::TaskFastClient,
     url: &str,
     secret_file: Option<&std::path::Path>,
+    config_path: &std::path::Path,
     events: &[String],
 ) -> Result<WebhookProvisionOutcome, CmdError> {
-    let staged = secret_file
-        .map(|path| {
-            crate::state_store::StateStore::stage_secret(path)
-                .map_err(|e| CmdError::Usage(format!("write secret {}: {e}", path.display())))
-        })
-        .transpose()?;
+    let attempt = crate::state_store::StateStore::from_config_path(config_path)
+        .reserve_secret(secret_file)
+        .map_err(|e| {
+            let at = secret_file.map_or_else(String::new, |p| format!(" {}", p.display()));
+            CmdError::Usage(format!("write secret{at}: {e}"))
+        })?;
+    attempt.notes().iter().for_each(|note| say(note));
     let body = WebhookConfigRequest {
         url: url.to_string(),
         secret: None,
@@ -148,19 +156,18 @@ pub async fn provision_webhook(
         .await
         .map_err(CmdError::from)?;
 
-    let secret_persisted = match (cfg.secret.as_deref(), staged) {
-        (Some(secret), Some(staged)) => {
-            let path = secret_file.map_or_else(String::new, |p| p.display().to_string());
-            staged
-                .commit(secret.as_bytes())
-                .map_err(|e| {
-                    CmdError::Usage(format!(
-                        "the webhook secret was lost and could not be saved to {path}: {e}; fix the file path, run `taskfast webhook delete`, then register again to get a new secret"
-                    ))
-                })?;
-            true
+    let (secret_persisted, secret_pending) = match cfg.secret.as_deref() {
+        Some(secret) => {
+            let saved = attempt
+                .save(secret)
+                .map_err(|e| CmdError::Usage(e.to_string()))?;
+            saved.warnings.iter().for_each(|w| say(w));
+            if let Some(at) = &saved.pending {
+                say(&format!("the webhook secret is kept at {at}"));
+            }
+            (saved.persisted, saved.pending)
         }
-        _ => false,
+        None => (false, None),
     };
 
     let subscribed = if events.is_empty() {
@@ -179,6 +186,7 @@ pub async fn provision_webhook(
         secret_returned: cfg.secret.is_some(),
         secret_persisted,
         secret_file: secret_file.map(std::path::Path::to_path_buf),
+        secret_pending,
         subscribed,
     })
 }
@@ -206,6 +214,7 @@ async fn register(ctx: &Ctx, args: RegisterArgs) -> CmdResult {
         &client,
         &args.url,
         args.secret_file.as_deref(),
+        &ctx.config_path,
         &args.events,
     )
     .await?;
@@ -218,6 +227,9 @@ async fn register(ctx: &Ctx, args: RegisterArgs) -> CmdResult {
     });
     if let Some(path) = outcome.secret_file.as_ref() {
         data["secret_file"] = json!(path.display().to_string());
+    }
+    if let Some(at) = outcome.secret_pending {
+        data["secret_pending"] = json!(at);
     }
     if let Some(subscribed) = outcome.subscribed {
         data["subscription"] = json!({

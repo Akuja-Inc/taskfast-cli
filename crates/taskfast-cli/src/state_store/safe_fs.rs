@@ -17,6 +17,10 @@ use rustix::fs::{
 use rustix::fs::{renameat_with, RenameFlags};
 use rustix::io::Errno;
 
+mod pending;
+
+pub(super) use pending::{reserve as reserve_secret, SecretAttempt};
+
 const TASKFAST_DIR: &str = ".taskfast";
 
 fn is_taskfast(seg: &OsStr) -> bool {
@@ -31,6 +35,7 @@ struct Chain {
     held: Vec<(OwnedFd, PathBuf)>,
     state: Vec<usize>,
     first_state: Option<usize>,
+    created: Vec<usize>,
 }
 
 pub(super) struct Staged {
@@ -443,6 +448,7 @@ fn walk_dir(
         search_only: true,
     }];
     let mut state_at: Vec<usize> = Vec::new();
+    let mut created_at: Vec<usize> = Vec::new();
     let mut first_state_at: Option<usize> = None;
     let mut first_state = true;
     let mut queue: VecDeque<Item> = items.into();
@@ -518,7 +524,8 @@ fn walk_dir(
                         check_edge(parent, me.euid, dir, &seg)?;
                     }
                     match mkdirat(&parent.fd, &seg, Mode::RWXU) {
-                        Ok(()) | Err(Errno::EXIST) => {}
+                        Ok(()) => created_at.push(stack.len()),
+                        Err(Errno::EXIST) => {}
                         Err(e) => return Err(os_err(dir, e)),
                     }
                     openat(&parent.fd, &seg, dir_flags(), Mode::empty())
@@ -569,7 +576,8 @@ fn walk_dir(
                     Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH
                 };
                 match mkdirat(&parent.fd, &seg, mode) {
-                    Ok(()) | Err(Errno::EXIST) => {}
+                    Ok(()) => created_at.push(stack.len()),
+                    Err(Errno::EXIST) => {}
                     Err(e) => return Err(os_err(dir, e)),
                 }
                 statat(&parent.fd, &seg, AtFlags::SYMLINK_NOFOLLOW)
@@ -638,6 +646,7 @@ fn walk_dir(
         held: stack.into_iter().map(|h| (h.fd, h.shown)).collect(),
         state: state_at,
         first_state: first_state_at,
+        created: created_at,
     });
     Ok(Some(VerifiedDir(top.fd, top.shown, chain)))
 }
@@ -746,6 +755,23 @@ pub(super) fn check_leaf_in(dir_fd: &VerifiedDir, leaf: &str) -> io::Result<()> 
         Err(Errno::NOENT) => Ok(()),
         Err(e) => Err(os_err(&path, e)),
     }
+}
+
+pub(super) fn sync_dir_fd(fd: &OwnedFd, shown: &Path) -> io::Result<()> {
+    let readable = openat(fd, ".", dir_flags(), Mode::empty()).map_err(|e| os_err(shown, e))?;
+    rustix::fs::fsync(&readable).map_err(|e| os_err(shown, e))
+}
+
+pub(super) fn sync_created(dir: &VerifiedDir) -> io::Result<()> {
+    if let Some(chain) = &dir.2 {
+        let mut all: Vec<(&OwnedFd, &PathBuf)> = chain.held.iter().map(|(f, p)| (f, p)).collect();
+        all.push((&dir.0, &dir.1));
+        for &at in &chain.created {
+            let (fd, shown) = all[at - 1];
+            sync_dir_fd(fd, shown)?;
+        }
+    }
+    sync_dir_fd(&dir.0, &dir.1)
 }
 
 pub(super) fn shown_in(dir_fd: &VerifiedDir) -> &Path {
