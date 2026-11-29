@@ -18,9 +18,10 @@
 //! # Exit codes
 //!
 //! Through [`crate::exit::ExitCode`]: `0` clean shutdown or `--once`
-//! done; `2` usage error (bad base URL, malformed WebSocket host or port);
-//! `3` auth (handshake 401/403, a missing, unoffered or non-`taskfast.v1`
-//! subprotocol, or a join error; the `auth_failed` sentinel is best effort); `6` server/network (the
+//! done; `2` usage error (missing, empty or invalid API key; bad base URL; malformed
+//! WebSocket host or port);
+//! `3` auth (handshake 401/403, a missing, unoffered, duplicated or
+//! non-`taskfast.v1` subprotocol, or a join error; the `auth_failed` sentinel is best effort); `6` server/network (the
 //! connection dropped under `--no-reconnect`, or stdout closed).
 //!
 //! # Auth
@@ -545,10 +546,8 @@ fn fresh_handshake_request(request: &WsRequest) -> WsRequest {
 fn has_taskfast_subprotocol(
     resp: &tokio_tungstenite::tungstenite::handshake::client::Response,
 ) -> bool {
-    resp.headers()
-        .get("sec-websocket-protocol")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.split(',').any(|tok| tok.trim() == "taskfast.v1"))
+    let mut values = resp.headers().get_all("sec-websocket-protocol").iter();
+    matches!((values.next(), values.next()), (Some(v), None) if v.as_bytes() == b"taskfast.v1")
 }
 
 fn is_auth_error(e: &tokio_tungstenite::tungstenite::Error) -> bool {
@@ -558,7 +557,6 @@ fn is_auth_error(e: &tokio_tungstenite::tungstenite::Error) -> bool {
         TE::Protocol(ProtocolError::SecWebSocketSubProtocolError(
             SubProtocolError::NoSubProtocol | SubProtocolError::InvalidSubProtocol,
         )) => true,
-        TE::Utf8(_) => true,
         _ => false,
     }
 }
@@ -1012,6 +1010,8 @@ mod tests {
         WrongSubprotocol,
         NoSubprotocol,
         UnofferedSubprotocol,
+        DuplicateSubprotocol,
+        ListSubprotocol,
         JoinError,
     }
 
@@ -1038,6 +1038,24 @@ mod tests {
                 );
                 Ok(resp)
             }
+            Rejection::DuplicateSubprotocol => {
+                resp.headers_mut().append(
+                    "sec-websocket-protocol",
+                    HeaderValue::from_static("taskfast.v1"),
+                );
+                resp.headers_mut().append(
+                    "sec-websocket-protocol",
+                    HeaderValue::from_static("bearer.test-key"),
+                );
+                Ok(resp)
+            }
+            Rejection::ListSubprotocol => {
+                resp.headers_mut().insert(
+                    "sec-websocket-protocol",
+                    HeaderValue::from_static("taskfast.v1, bearer.test-key"),
+                );
+                Ok(resp)
+            }
             Rejection::JoinError => {
                 resp.headers_mut().insert(
                     "sec-websocket-protocol",
@@ -1049,12 +1067,16 @@ mod tests {
         let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(tcp, handshake).await else {
             return;
         };
+        let join_status = match how {
+            Rejection::DuplicateSubprotocol | Rejection::ListSubprotocol => "ok",
+            _ => "error",
+        };
         while let Some(Ok(msg)) = ws.next().await {
             let Message::Text(raw) = msg else { continue };
             let frame: Value = serde_json::from_str(&raw).unwrap();
             if frame[3].as_str() == Some("phx_join") {
                 let reply = json!([&frame[0], &frame[1], "agent:me", "phx_reply",
-                    { "status": "error", "response": { "reason": "unauthorized" } }]);
+                    { "status": join_status, "response": { "reason": "unauthorized" } }]);
                 ws.send(text(reply)).await.unwrap();
             }
         }
@@ -1067,6 +1089,8 @@ mod tests {
             Rejection::WrongSubprotocol,
             Rejection::NoSubprotocol,
             Rejection::UnofferedSubprotocol,
+            Rejection::DuplicateSubprotocol,
+            Rejection::ListSubprotocol,
             Rejection::JoinError,
         ]
         .into_iter()
