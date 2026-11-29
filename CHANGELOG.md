@@ -24,10 +24,12 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   parent is refused before it is read, so a custom state directory can no longer be
   redirected through one. Nothing is created under a parent that is refused. The
   error names the directory and the property to fix, and gives no shell command.
-  On Linux and macOS 13 or later, read access is not needed on parent directories, only search; on macOS 12 and older a search-only ancestor is refused with a permission error. macOS ACLs are not checked yet (a known gap).
+  On Linux and macOS 13 or later, read access is not needed on parent directories, only search; on macOS 12 and older a search-only ancestor is refused with a permission error.
 - A directory or file that is writable by its group is always refused, even when
-  the group is your own: another account can be a member of it. macOS ACLs are not
-  checked yet (S4).
+  the group is your own: another account can be a member of it.
+- On macOS, poll trusts ownership and mode bits and does not read ACLs, so do not
+  keep state under a folder with ACLs that grant others write (see
+  `docs/adr/0004-state-store-does-not-read-acls.md`).
 - Moving a staged file into place checks the destination again and refuses a
   symlink, a file that is not yours, or one writable by others.
 - `taskfast events schema` always fetches `/asyncapi.json` without the API key,
