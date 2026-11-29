@@ -2257,8 +2257,7 @@ mod tests {
         let session = upstream_session(&ctx, &node.url, Duration::from_mins(1));
         let (to, data) = to_and_data();
 
-        let hash = session
-            .send_transaction(to, data)
+        let hash = drive(session.send_transaction(to, data))
             .await
             .expect("typed route");
         let raw = drive(async {
@@ -2321,10 +2320,10 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_receipt_that_never_arrives_names_the_transaction() {
+    async fn a_malformed_receipt_error_names_the_transaction_and_the_decode_failure() {
         let node = spawn_node(|method, _| match method {
             "eth_sendRawTransaction" => Reply::Result(HASH),
-            "eth_getTransactionReceipt" => Reply::Result("null"),
+            "eth_getTransactionReceipt" => Reply::Result(r#"{"blockNumber":"0x1"}"#),
             other => chain_script(other).unwrap(),
         })
         .await;
@@ -2334,9 +2333,14 @@ mod tests {
 
         let err = drive(session.send_transaction_and_wait(to, data, "escrow sign", None))
             .await
-            .expect_err("never mined");
+            .expect_err("a receipt without a status cannot finalize");
 
-        assert!(err.to_string().contains(HASH.trim_matches('"')), "{err}");
+        let message = err.to_string();
+        assert!(message.contains(HASH.trim_matches('"')), "{message}");
+        assert!(
+            message.contains("receipt missing status field"),
+            "{message}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -2361,7 +2365,9 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
-        assert!(err.to_string().contains(HASH.trim_matches('"')), "{err}");
+        let message = err.to_string();
+        assert!(message.contains(HASH.trim_matches('"')), "{message}");
+        assert!(message.contains("not mined within 35s"), "{message}");
     }
 
     #[tokio::test(start_paused = true)]

@@ -62,7 +62,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   `taskfast_agent::tempo_rpc::TempoRpcClient` gained `with_write_client`.
 - **BREAKING (Rust):** removed `taskfast_cli::cmd::Ctx::rpc_http_client`. Use
   `TaskFastClient::http_client()` for the deployment's own `/rpc/{network}`
-  proxy URL and `taskfast_client::keyless_http_client()` for any other node.
+  proxy URL. For any other node, `taskfast_client::keyless_http_client()` is
+  right for reads only: it times out a request after 30 s. For writes, pass
+  `TempoRpcClient::with_write_client` a keyless client that refuses redirects
+  and has a connect timeout but no total timeout.
 - `events stream` no longer reads `events.cursor` at startup, so an unreadable cursor file cannot affect it.
 - **BREAKING (exit code):** `events stream` exits through the shared exit-code
   table; update supervisors that branch on `2` or `1`. Details in
