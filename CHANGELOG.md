@@ -13,13 +13,6 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
-### Added
-
-- `StateStore::stage_asset`, `StateStore::stage_path` and `StagedWrite`: reserve a
-  state or secret file (0600, atomic rename, handle-relative on Unix) before the
-  action that produces its contents. On non-Unix targets `stage_path` returns
-  `Unsupported` and events keep their one-shot writes; every release target is Unix.
-
 ### Security
 
 - Endpoint values are no longer printed in the errors and warnings the CLI
@@ -98,8 +91,13 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   `--config` at a valid path instead. Default traces (every command) are opened
   relative to the verified directory and refuse a symlinked or group-writable
   `traces` directory and a trace file that is linked, not owned by you or writable by
-  others; accepted trace files become 0600. With `TASKFAST_NO_CURSOR_STATE=1` the
-  stream no longer loads `events.seen` from disk.
+  others; accepted trace files become 0600. With `TASKFAST_NO_CURSOR_STATE=1`
+  neither `events poll` nor `events stream` loads `events.seen` from disk (a poll
+  without a cursor can now return events the old version filtered out). A
+  `.gitignore` in `.taskfast` must be a regular, single-link file owned by you and
+  not writable by others; yours is kept as is. Internally, event state is written
+  through a crate-private staged writer (handle-relative on Unix; non-Unix keeps the
+  one-shot writes).
 
 - **`events stream` pre-connect error envelopes carry `security_warnings`.** A
   missing API key or an unsupported base URL now reports the same

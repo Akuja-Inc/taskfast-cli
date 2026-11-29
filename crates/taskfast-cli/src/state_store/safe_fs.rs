@@ -8,8 +8,8 @@ use std::path::{Component, Path, PathBuf};
 
 use rustix::fd::OwnedFd;
 use rustix::fs::{
-    fchmod, fstat, linkat, mkdirat, openat, renameat, statat, unlinkat, AtFlags, FileType, Mode,
-    OFlags, Stat,
+    fchmod, fstat, mkdirat, openat, renameat, statat, unlinkat, AtFlags, FileType, Mode, OFlags,
+    Stat,
 };
 use rustix::io::Errno;
 
@@ -98,7 +98,7 @@ fn same_entry(a: &Stat, b: &Stat) -> bool {
 fn verify_gitignore(dir: &OwnedFd, shown: &Path) -> io::Result<()> {
     let gitignore = shown.join(".gitignore");
     match statat(dir, ".gitignore", AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(st) => require_regular(&st, &gitignore),
+        Ok(st) => trusted_leaf(&st, &gitignore),
         Err(Errno::NOENT) => Ok(()),
         Err(e) => Err(os_err(&gitignore, e)),
     }
@@ -199,31 +199,24 @@ pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDi
 
 fn provision_gitignore(dir: &OwnedFd, shown: &Path) -> io::Result<()> {
     let gitignore = shown.join(".gitignore");
-    match statat(dir, ".gitignore", AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(st) => return require_regular(&st, &gitignore),
-        Err(Errno::NOENT) => {}
-        Err(e) => return Err(os_err(&gitignore, e)),
-    }
-    let tmp = format!(".gitignore.tmp.{}", uuid::Uuid::new_v4().simple());
-    let fd = openat(
+    match openat(
         dir,
-        &tmp,
+        ".gitignore",
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         file_mode(),
-    )
-    .map_err(|e| os_err(&gitignore, e))?;
-    let mut f = File::from(fd);
-    let written = f.write_all(b"*\n").and_then(|()| {
-        match linkat(dir, &tmp, dir, ".gitignore", AtFlags::empty()) {
-            Ok(()) | Err(Errno::EXIST) => Ok(()),
-            Err(e) => Err(os_err(&gitignore, e)),
+    ) {
+        Ok(fd) => {
+            if let Err(e) = File::from(fd).write_all(b"*\n") {
+                let _ = unlinkat(dir, ".gitignore", AtFlags::empty());
+                return Err(e);
+            }
         }
-    });
-    let _ = unlinkat(dir, &tmp, AtFlags::empty());
-    written?;
+        Err(Errno::EXIST) => {}
+        Err(e) => return Err(os_err(&gitignore, e)),
+    }
     let st =
         statat(dir, ".gitignore", AtFlags::SYMLINK_NOFOLLOW).map_err(|e| os_err(&gitignore, e))?;
-    require_regular(&st, &gitignore)
+    trusted_leaf(&st, &gitignore)
 }
 
 fn leaf_of(path: &Path) -> io::Result<&OsStr> {

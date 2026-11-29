@@ -16,7 +16,7 @@ use crate::config::DEFAULT_CONFIG_PATH;
 mod safe_fs;
 
 /// A destination file reserved before the action that produces its contents.
-pub struct StagedWrite {
+pub(crate) struct StagedWrite {
     disk: Option<Disk>,
 }
 
@@ -34,13 +34,8 @@ impl Disk {
 }
 
 impl StagedWrite {
-    /// True when `commit` writes to disk.
-    pub fn is_persistent(&self) -> bool {
-        self.disk.is_some()
-    }
-
     /// Write `contents` to the reserved destination. `Ok(false)` when ephemeral.
-    pub fn commit(self, contents: &[u8]) -> io::Result<bool> {
+    pub(crate) fn commit(self, contents: &[u8]) -> io::Result<bool> {
         match self.disk {
             Some(disk) => disk.commit(contents).map(|()| true),
             None => Ok(false),
@@ -206,7 +201,7 @@ impl StateStore {
     }
 
     /// Stage a write to the path of `asset`; ephemeral stores stage nothing.
-    pub fn stage_asset(&self, asset: StateAsset) -> io::Result<StagedWrite> {
+    pub(crate) fn stage_asset(&self, asset: StateAsset) -> io::Result<StagedWrite> {
         match self.path_for(asset) {
             Some(path) => Self::stage_path(&path),
             None => Ok(StagedWrite { disk: None }),
@@ -214,7 +209,7 @@ impl StateStore {
     }
 
     /// Reserve `path` for a later atomic write, always on disk.
-    pub fn stage_path(path: &Path) -> io::Result<StagedWrite> {
+    pub(crate) fn stage_path(path: &Path) -> io::Result<StagedWrite> {
         #[cfg(unix)]
         {
             Ok(StagedWrite {
@@ -769,6 +764,7 @@ mod tests {
             fs::create_dir(&dir).unwrap();
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
             fs::write(dir.join(".gitignore"), "mine\n").unwrap();
+            fs::set_permissions(dir.join(".gitignore"), fs::Permissions::from_mode(0o644)).unwrap();
             let store = StateStore::from_config_path(&dir.join("config.json"));
             store.write_cursor(Some("c")).unwrap();
             assert_eq!(
@@ -878,7 +874,6 @@ mod tests {
             let tmp = private_tempdir();
             let dest = tmp.path().join("secret");
             let staged = StateStore::stage_path(&dest).unwrap();
-            assert!(staged.is_persistent());
             assert_eq!(names(tmp.path()).len(), 1);
             drop(staged);
             assert_eq!(names(tmp.path()).len(), 0);
@@ -891,11 +886,10 @@ mod tests {
         }
 
         #[test]
-        fn ephemeral_stage_is_not_persistent() {
+        fn ephemeral_stage_commits_nothing() {
             let staged = StateStore::ephemeral()
                 .stage_asset(StateAsset::EventsCursor)
                 .unwrap();
-            assert!(!staged.is_persistent());
             assert!(!staged.commit(b"x").unwrap());
         }
 
@@ -1104,6 +1098,33 @@ mod tests {
             store.append_trace_line("t.jsonl", "{}").unwrap();
             assert_eq!(fs::read_to_string(&file).unwrap(), "old\n{}\n");
             assert_eq!(mode_of(&file), 0o600);
+        }
+
+        #[test]
+        fn untrusted_gitignore_is_refused_and_trusted_one_kept() {
+            let tmp = private_tempdir();
+            let dir = tmp.path().join(".taskfast");
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let gitignore = dir.join(".gitignore");
+            fs::write(&gitignore, "mine\n").unwrap();
+            fs::set_permissions(&gitignore, fs::Permissions::from_mode(0o644)).unwrap();
+            let store = StateStore::from_config_path(&dir.join("config.json"));
+            store.write_cursor(Some("c")).unwrap();
+            store.verify_dir().unwrap();
+            assert_eq!(fs::read_to_string(&gitignore).unwrap(), "mine\n");
+
+            let other = tmp.path().join("other");
+            fs::hard_link(&gitignore, &other).unwrap();
+            assert!(store.write_cursor(Some("d")).is_err());
+            assert!(store.verify_dir().is_err());
+            fs::remove_file(&other).unwrap();
+
+            fs::set_permissions(&gitignore, fs::Permissions::from_mode(0o664)).unwrap();
+            assert!(store.write_cursor(Some("d")).is_err());
+            assert!(store.verify_dir().is_err());
+            assert_eq!(fs::read_to_string(&gitignore).unwrap(), "mine\n");
+            assert_eq!(fs::read_to_string(dir.join("events.cursor")).unwrap(), "c");
         }
 
         #[test]

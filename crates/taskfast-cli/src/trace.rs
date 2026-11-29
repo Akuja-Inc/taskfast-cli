@@ -132,14 +132,17 @@ fn try_emit(
         sanitize(&agent),
         now.strftime("%Y-%m-%d")
     );
-    let env_dir = std::env::var(TRACE_DIR_ENV).ok().filter(|d| !d.is_empty());
-    let Some(env_dir) = env_dir else {
-        return crate::state_store::StateStore::from_config_path(config_path)
-            .append_trace_line(&file_name, &line);
+    let env_dir = std::env::var(TRACE_DIR_ENV).ok();
+    let dir = match select_sink(config_path, env_dir.as_deref()) {
+        Sink::None => return Ok(()),
+        Sink::Config => {
+            return crate::state_store::StateStore::from_config_path(config_path)
+                .append_trace_line(&file_name, &line);
+        }
+        Sink::Override(dir) => dir,
     };
     let mut line = line;
     line.push('\n');
-    let dir = PathBuf::from(&env_dir);
     std::fs::create_dir_all(&dir)?;
     let file = dir.join(file_name);
     // O_APPEND makes a single write(2) atomic across processes (the line is
@@ -204,6 +207,24 @@ fn tx_hash_from(data: Option<&serde_json::Value>) -> Option<String> {
         .find(|(k, _)| k.ends_with("tx_hash"))
         .and_then(|(_, v)| v.as_str())
         .map(str::to_string)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Sink {
+    None,
+    Config,
+    Override(PathBuf),
+}
+
+fn select_sink(config_path: &Path, env_override: Option<&str>) -> Sink {
+    if let Some(dir) = env_override.filter(|d| !d.is_empty()) {
+        return Sink::Override(PathBuf::from(dir));
+    }
+    if crate::state_store::StateStore::from_config_path(config_path).is_ephemeral() {
+        Sink::None
+    } else {
+        Sink::Config
+    }
 }
 
 fn resolve_agent(env_agent: Option<&str>, agent_id: Option<&str>) -> String {
@@ -328,6 +349,16 @@ mod tests {
 
     #[test]
     fn dir_and_agent_resolution() {
+        assert_eq!(select_sink(Path::new("/dev/null"), None), Sink::None);
+        assert_eq!(select_sink(Path::new("/dev/null"), Some("")), Sink::None);
+        assert_eq!(
+            select_sink(Path::new("/dev/null"), Some("/custom")),
+            Sink::Override(PathBuf::from("/custom"))
+        );
+        assert_eq!(
+            select_sink(Path::new(".taskfast/config.json"), None),
+            Sink::Config
+        );
         assert_eq!(resolve_agent(Some("env-agent"), Some("cfg")), "env-agent");
         assert_eq!(resolve_agent(None, Some("cfg-agent")), "cfg-agent");
         assert_eq!(resolve_agent(None, None), "unknown");
