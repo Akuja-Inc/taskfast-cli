@@ -1439,6 +1439,7 @@ async fn a_rejected_override_is_blamed_before_the_stored_key() {
     );
     assert!(msg.contains("verify it belongs"), "{msg}");
     assert!(msg.contains("separate --config <new path>"), "{msg}");
+    assert!(msg.contains("--skip-wallet"), "{msg}");
     assert!(!msg.contains("re-run the same command"), "{msg}");
     assert!(!msg.contains("config set api_key --unset"), "{msg}");
     assert!(!msg.contains(&server.uri()), "{msg}");
@@ -1610,4 +1611,47 @@ async fn a_rejected_dev_override_is_not_told_to_fall_back_to_a_production_key() 
     assert!(msg.contains("different agent or deployment"), "{msg}");
     assert!(msg.contains("Do not simply drop it"), "{msg}");
     assert!(!msg.contains("remove that override"), "{msg}");
+}
+
+#[tokio::test]
+async fn a_pat_minted_key_survives_a_later_failure_and_no_remint_happens() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/agents"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": MINTED_AGENT_ID,
+            "api_key": MINTED_KEY,
+            "name": "taskfast-agent",
+            "status": "active",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me"))
+        .respond_with(ResponseTemplate::new(500).set_body_json(json!({
+            "error": "internal",
+            "message": "boom",
+        })))
+        .mount(&server)
+        .await;
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = config_path_in(tmp.path());
+    let mut args = base_args();
+    args.human_api_key = Some("tf_user_test".into());
+    args.skip_wallet = true;
+
+    let first = run(&ctx_for(&server, None, cfg_path.clone(), false), args).await;
+    assert!(first.is_err(), "the 500 on the profile ends the run");
+
+    let loaded = Config::load(&cfg_path).unwrap();
+    assert_eq!(loaded.api_key.as_deref(), Some(MINTED_KEY));
+    assert_eq!(loaded.agent_id.as_deref(), Some(MINTED_AGENT_ID));
+    assert_eq!(loaded.claim_url, None);
+
+    let mut again = base_args();
+    again.human_api_key = Some("tf_user_test".into());
+    again.skip_wallet = true;
+    let second = run(&ctx_for(&server, None, cfg_path.clone(), false), again).await;
+    assert!(second.is_err());
 }

@@ -258,6 +258,14 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
     prompt_blocked: bool,
 ) -> CmdResult {
     let cfg_path = ctx.config_path.clone();
+    if let Some(keystore) = args.keystore_path.as_deref() {
+        if same_destination(&cfg_path, keystore) {
+            return Err(CmdError::Usage(
+                "--keystore-path resolves to the same file as the config (--config); pick a different keystore path"
+                    .into(),
+            ));
+        }
+    }
 
     // 1. Load any existing config so re-running init is idempotent. A
     //    config-supplied api_key is layered under the CLI/env sources
@@ -279,6 +287,7 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
     //     with no key at all goes straight to `POST /new`.
     let mut preflight_password: Option<zeroize::Zeroizing<String>> = None;
     let mut prompted_password: Option<zeroize::Zeroizing<String>> = None;
+    let mut network_checked = false;
     let (api_key, agent_outcome) = match resolve_api_key(ctx, &cfg) {
         Ok(k) => (k, AgentOutcome::PreExisting),
         Err(CmdError::MissingApiKey) => {
@@ -286,6 +295,10 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
             {
                 Ok(pat) => {
                     if !ctx.dry_run {
+                        let anonymous =
+                            TaskFastClient::anonymous(ctx.base_url()).map_err(CmdError::from)?;
+                        super::enforce_server_network_invariant(ctx, &anonymous).await?;
+                        network_checked = true;
                         if interactive
                             && args.wallet_address.is_none()
                             && !args.generate_wallet
@@ -333,12 +346,7 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
     //      needs to claim the agent, and a save can fail (an unwritable
     //      working directory is enough) — the note must not go down with
     //      it.
-    if let AgentOutcome::Minted(MintedAgent::Live {
-        id,
-        unclaimed: Some(unclaimed),
-        ..
-    }) = &agent_outcome
-    {
+    if let AgentOutcome::Minted(MintedAgent::Live { id, unclaimed, .. }) = &agent_outcome {
         if let Some(note) = unclaimed_announcement(&agent_outcome) {
             eprintln!("{note}");
         }
@@ -347,8 +355,10 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
         if let Some(id) = id {
             cfg.agent_id = Some(id.clone());
         }
-        cfg.claim_url = unclaimed.claim_url.clone();
-        cfg.claim_expires_at = unclaimed.expires_at.map(|t| t.to_string());
+        cfg.claim_url = unclaimed.as_ref().and_then(|u| u.claim_url.clone());
+        cfg.claim_expires_at = unclaimed
+            .as_ref()
+            .and_then(|u| u.expires_at.map(|t| t.to_string()));
         cfg.save(&cfg_path)?;
     }
 
@@ -383,7 +393,7 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
     // server-side and is shown once — discarding it is worse than a config
     // the operator must delete after a strict-mode failure, and the error
     // says so.
-    if !ctx.dry_run {
+    if !ctx.dry_run && !network_checked {
         super::enforce_server_network_invariant(&effective_ctx, &client).await?;
     }
     let readiness = client
@@ -1016,7 +1026,8 @@ fn stale_key_hint(msg: &str, cfg_path: &Path, cfg: &Config, ctx: &Ctx, args: &Ar
              stored key only after you verify it belongs to the agent and deployment you mean. Unless you have \
              verified the replacement key is for the same stored agent and deployment, retry with a separate \
              --config <new path>, so a different key is never saved over this config with its old wallet and \
-             agent ID.{pat_note}",
+             agent ID. Add a wallet option (--wallet-address <0x...>, --generate-wallet or --skip-wallet) \
+             unless init can prompt for one.{pat_note}",
             path = cfg_path.display(),
         );
     }
@@ -1174,14 +1185,63 @@ fn resolve_wallet_password(
     )
 }
 
+fn same_destination(a: &Path, b: &Path) -> bool {
+    fn resolve(path: &Path) -> Option<PathBuf> {
+        let absolute = std::path::absolute(path).ok()?;
+        let name = absolute.file_name()?.to_os_string();
+        let parent = absolute.parent()?;
+        Some(
+            parent
+                .canonicalize()
+                .unwrap_or_else(|_| parent.to_path_buf())
+                .join(name),
+        )
+    }
+    match (resolve(a), resolve(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn keystore_exists_error(path: &Path) -> CmdError {
+    CmdError::Usage(format!(
+        "--keystore-path {} already exists and init never overwrites a keystore; omit \
+         --keystore-path (a new keystore is named after its address) or pick a new unused path",
+        path.display()
+    ))
+}
+
 fn check_keystore_path_is_free(args: &Args) -> Result<(), CmdError> {
     match args.keystore_path.as_deref() {
-        Some(path) if path.exists() => Err(CmdError::Usage(format!(
-            "--keystore-path {} already exists and init never overwrites a keystore; omit \
-             --keystore-path (a new keystore is named after its address) or pick a new unused path",
+        Some(path) if path.exists() => Err(keystore_exists_error(path)),
+        _ => Ok(()),
+    }
+}
+
+fn save_keystore_no_replace(
+    signer: &PrivateKeySigner,
+    path: &Path,
+    password: &str,
+) -> Result<PathBuf, CmdError> {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| CmdError::Usage("--keystore-path must name a file".into()))?;
+    let temp = path.with_file_name(format!(
+        ".{file_name}.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let written_temp = keystore::save_signer(signer, &temp, password).map_err(CmdError::from)?;
+    let final_path = written_temp.with_file_name(file_name);
+    let linked = std::fs::hard_link(&written_temp, &final_path);
+    let _ = std::fs::remove_file(&written_temp);
+    match linked {
+        Ok(()) => Ok(final_path),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(keystore_exists_error(path)),
+        Err(e) => Err(CmdError::Usage(format!(
+            "cannot create the keystore at {}: {e}",
             path.display()
         ))),
-        _ => Ok(()),
     }
 }
 
@@ -1195,7 +1255,7 @@ fn persist_keystore(
         Some(p) => p.clone(),
         None => keystore::default_keyfile_path(signer.address()).map_err(CmdError::from)?,
     };
-    keystore::save_signer(signer, &path, password).map_err(CmdError::from)
+    save_keystore_no_replace(signer, &path, password)
 }
 
 /// Envelope-friendly description of the faucet step. `Skipped` covers the
@@ -2740,5 +2800,81 @@ mod tests {
             "old keystore"
         );
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn two_writers_on_one_keystore_path_leave_exactly_one_winner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("wallet.json");
+        let barrier = std::sync::Barrier::new(2);
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = ["first-pw", "second-pw"]
+                .into_iter()
+                .map(|password| {
+                    let (path, barrier) = (&path, &barrier);
+                    scope.spawn(move || {
+                        let signer = wallet::generate_signer();
+                        barrier.wait();
+                        (password, save_keystore_no_replace(&signer, path, password))
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        let winners: Vec<_> = results.iter().filter(|(_, r)| r.is_ok()).collect();
+        assert_eq!(winners.len(), 1, "{results:?}");
+        let (winner_pw, _) = winners[0];
+        let loser_pw = if *winner_pw == "first-pw" {
+            "second-pw"
+        } else {
+            "first-pw"
+        };
+        let source = keystore::KeySource::File { path: path.clone() };
+        keystore::load(&source, winner_pw).expect("the winner's keystore is intact");
+        assert!(keystore::load(&source, loser_pw).is_err());
+        assert!(results
+            .iter()
+            .filter(|(_, r)| r.is_err())
+            .all(|(_, r)| matches!(r, Err(CmdError::Usage(m)) if m.contains("already exists"))));
+        let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers, vec![std::ffi::OsString::from("wallet.json")]);
+    }
+
+    #[tokio::test]
+    async fn a_keystore_path_that_is_the_config_path_stops_before_any_request() {
+        use wiremock::MockServer;
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(".taskfast");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let args = Args {
+            human_api_key: Some("tf_user_retry".into()),
+            generate_wallet: true,
+            keystore_path: Some(dir.join("..").join(".taskfast").join("config.json")),
+            inline_wallet_password: Some("pw".into()),
+            ..base_args()
+        };
+
+        let err = run_inner(
+            &local_ctx(&server, cfg_path.clone()),
+            args,
+            &NoPrompts,
+            false,
+            false,
+        )
+        .await
+        .expect_err("the keystore may not be the config file");
+
+        assert!(
+            matches!(&err, CmdError::Usage(m) if m.contains("same file as the config")),
+            "{err:?}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert!(!cfg_path.exists());
     }
 }
