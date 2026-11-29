@@ -137,11 +137,18 @@ Releases are triggered by pushing a git tag of the form `taskfast-cli-vX.Y.Z`.
 The tag push fires `.github/workflows/release.yml` (cargo-dist), which builds
 artifacts, pushes the Homebrew formula, and creates the GitHub Release.
 
-`cargo xtask bump <level>` keeps the **three synced version sites** in lockstep:
-`[workspace.package].version`, the inline `taskfast-agent` dep ref, and the
-inline `xtask` build-dep ref in `taskfast-client`.
+`cargo xtask bump <level>` keeps every version site of four independent version
+lines in lockstep: the workspace version (`[workspace.package].version` and the
+inline `taskfast-agent` dep ref), and for each of `taskfast-client`,
+`taskfast-chains` and `taskfast-codegen` its own `[package].version` plus the
+matching inline `[workspace.dependencies]` ref. It also rolls `## Unreleased` in
+`CHANGELOG.md` and refreshes `Cargo.lock`.
 
-### Option A — CI button (patch releases, recommended)
+**Permission:** Pushing `main` and the tag needs the `main` ruleset bypass (organization admin), the only bypass actor. Maintainers without it can still run the gated checks, but the atomic push will be rejected; ask an authorized operator to run the gated release.
+
+### Option A — CI button (not recommended until it runs `verify-publish`)
+
+The button commits, tags and pushes without `verify-publish`: it does not check the registry or dry-run the unpublished crates. Use Option B for every release, patch included, until the workflow runs `verify-publish`.
 
 Actions tab → **Release bump (patch)** → **Run workflow** on `main`.
 CI runs `cargo xtask bump patch`, commits `chore(release): vX.Y.Z`, tags
@@ -158,26 +165,36 @@ Prerequisites (one-time repo setup):
 - **Branch protection on `main`** — the token owner (or bot account) must be
   permitted to push directly. Otherwise the CI commit will be rejected.
 
-### Option B — local (minor / major releases, or full manual control)
+### Option B — local, gated (recommended for every release level)
 
 ```bash
-cargo xtask bump minor              # or: patch | major
-#   equivalent: make bump-{patch,minor,major}
-#   --dry-run previews; --no-lock skips the `cargo check` Cargo.lock refresh.
+cargo xtask release minor           # or: patch | major
+#   needs a clean `main` equal to origin/main; bumps, commits, verifies, tags.
+#   nothing is pushed.
 
-git diff Cargo.toml Cargo.lock      # review
-git commit -am "chore(release): vX.Y.Z"
-git tag taskfast-cli-vX.Y.Z         # cargo-dist Singular Announcement prefix
-git push --follow-tags              # tag push triggers release.yml
+git show --stat HEAD                # review the full diff: every manifest,
+git show HEAD                       # Cargo.lock and CHANGELOG.md
 ```
+
+`release` ends by printing the exact push for what it just made, pinned to the
+release commit and the annotated tag object:
+
+```bash
+git push --atomic --no-follow-tags origin <release-commit-sha>:refs/heads/main \
+  <tag-object-sha>:refs/tags/taskfast-cli-vX.Y.Z
+```
+
+Run that printed command, not a rebuilt one; a commit made after review is not
+part of the verified release. `cargo xtask release <level> --push` does the same push itself. The atomic push
+means a rejected `main` push never leaves the tag on the remote, and the explicit destinations stop `remote.origin.push` from redirecting `main`. A failed `release` never resets or restores anything; it prints what it wrote and safe undo steps for those paths only.
 
 ### Scope notes
 
 - `taskfast-cli` + `taskfast-agent` version in lockstep via
   `version.workspace = true`. `xtask` also inherits, but `publish = false`.
-- `taskfast-client` and `taskfast-chains` version independently — bump their
-  own `crates/<name>/Cargo.toml` and the matching `[workspace.dependencies]`
-  inline ref by hand when releasing those.
+- `taskfast-client`, `taskfast-chains` and `taskfast-codegen` version
+  independently but are bumped by `cargo xtask bump` with every release; do not
+  bump them by hand.
 - The `taskfast-cli-v` prefix is a cargo-dist *Singular Announcement*: only the
   `taskfast-cli` binary is built and published, even though `taskfast-agent`'s
   Cargo version bumped in lockstep.

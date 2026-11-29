@@ -50,11 +50,13 @@ failure blocks merge.
 The skill rides the existing workspace release. No extra step.
 
 1. Land skill changes on `main` with the validator green.
-2. `make bump-<patch|minor|major>` — updates the workspace version.
-3. Cut the tag; the release workflow (`.github/workflows/release.yml`)
-   publishes binaries. The skill itself ships *in-tree* on the tagged commit
-   — users installing `Akuja-Inc/taskfast-cli` via `npx skills add` always
-   resolve the default branch unless they pin a ref.
+2. Cut the release with the gated procedure in
+   [`CONTRIBUTING.md`](../CONTRIBUTING.md#release-flow-maintainers-only)
+   (`cargo xtask release`); do not bump versions or tag by hand.
+3. The tag push fires the release workflow (`.github/workflows/release.yml`),
+   which publishes binaries. The skill itself ships *in-tree* on the tagged
+   commit — users installing `Akuja-Inc/taskfast-cli` via `npx skills add`
+   always resolve the default branch unless they pin a ref.
 
 ## Install command (promotion)
 
