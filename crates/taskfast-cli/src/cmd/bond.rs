@@ -372,14 +372,20 @@ async fn poll_until_posted(
     let deadline = tokio::time::Instant::now() + timeout;
     let mut last: Option<String> = None;
     loop {
-        if let Ok(v) = client
-            .call(|c| c.get_stake_quote(task_id, Some(source.to_quote())))
-            .await
-        {
-            last = v.bond_status;
-            if last.as_deref() == Some("posted") {
-                return last;
+        let quote = tokio::time::timeout_at(
+            deadline,
+            client.call(|c| c.get_stake_quote(task_id, Some(source.to_quote()))),
+        )
+        .await;
+        match quote {
+            Err(_) => return last,
+            Ok(Ok(v)) => {
+                last = v.bond_status;
+                if last.as_deref() == Some("posted") {
+                    return last;
+                }
             }
+            Ok(Err(_)) => {}
         }
         if tokio::time::Instant::now() + VERIFY_POLL_INTERVAL >= deadline {
             return last;
@@ -417,4 +423,48 @@ async fn resolve_network(
         entry.default_stablecoin.clone(),
         entry.task_bond_contract.clone(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn poll_stops_at_the_verify_timeout_when_a_503_body_stalls() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let _ = tcp.read(&mut buf).await;
+                    tcp.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 100\r\n\r\n{",
+                    )
+                    .await
+                    .unwrap();
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        let client = taskfast_client::TaskFastClient::from_api_key(&base, "k").unwrap();
+        let started = std::time::Instant::now();
+
+        let last = tokio::time::timeout(
+            Duration::from_secs(10),
+            poll_until_posted(
+                &client,
+                &Uuid::nil(),
+                BondStakeSource::OperatorSelf,
+                Duration::from_secs(1),
+            ),
+        )
+        .await
+        .expect("the poll must stop at its own deadline");
+
+        assert_eq!(last, None);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
 }

@@ -2030,8 +2030,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn upstream_rpc_client_refuses_redirects_and_sends_no_api_key() {
+    async fn redirecting_upstream() -> (wiremock::MockServer, wiremock::MockServer) {
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let target = MockServer::start().await;
@@ -2044,20 +2043,57 @@ mod tests {
             .respond_with(ResponseTemplate::new(307).insert_header("location", target.uri()))
             .mount(&upstream)
             .await;
-        let ctx = Ctx {
+        (target, upstream)
+    }
+
+    async fn assert_redirect_refused_without_key(
+        target: &wiremock::MockServer,
+        upstream: &wiremock::MockServer,
+        result: Result<ChainConnection, CmdError>,
+    ) {
+        assert!(result.is_err(), "a redirected node must not verify");
+        assert!(target.received_requests().await.unwrap().is_empty());
+        let sent = upstream.received_requests().await.unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].headers.get("x-api-key").is_none());
+    }
+
+    fn upstream_ctx() -> Ctx {
+        Ctx {
             api_key: Some("k".into()),
             environment: Environment::Local,
             api_base: Some("http://127.0.0.1:9".into()),
+            allow_custom_endpoints: true,
             ..Default::default()
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_with_an_upstream_override_refuses_redirects_and_sends_no_api_key() {
+        let (target, upstream) = redirecting_upstream().await;
+        let ctx = upstream_ctx();
         let client = ctx.client().unwrap();
 
-        let http = rpc_http_client(&ctx, &client, &upstream.uri()).unwrap();
-        let resp = http.post(upstream.uri()).send().await.unwrap();
+        let result =
+            ChainConnection::resolve(&ctx, &client, Some(&upstream.uri()), ChainTarget::Node)
+                .await
+                .unwrap()
+                .verify_node()
+                .await;
 
-        assert_eq!(resp.status().as_u16(), 307);
-        assert!(target.received_requests().await.unwrap().is_empty());
-        let sent = &upstream.received_requests().await.unwrap()[0];
-        assert!(sent.headers.get("x-api-key").is_none());
+        assert_redirect_refused_without_key(&target, &upstream, result).await;
+    }
+
+    #[tokio::test]
+    async fn open_override_refuses_redirects_and_sends_no_api_key() {
+        let (target, upstream) = redirecting_upstream().await;
+        let ctx = upstream_ctx();
+
+        let result = ChainConnection::open_override(&ctx, &upstream.uri())
+            .unwrap()
+            .verify_node()
+            .await;
+
+        assert_redirect_refused_without_key(&target, &upstream, result).await;
     }
 }

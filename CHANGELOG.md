@@ -50,8 +50,11 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 - `taskfast fee retry`, `task`, `escrow`, `bond` and `settle` call the API
   through `TaskFastClient::call`. The JSON-RPC client for a non-proxy
   (`--rpc-url` or upstream) endpoint is now the keyless safe client: 15 s
-  connect and 30 s total timeouts, and a 3xx is no longer followed. Removed
-  the unused `Ctx::rpc_http_client`.
+  connect and 30 s total timeouts, and a 3xx is no longer followed.
+  `bond post --verify-timeout` also bounds a quote request that stalls.
+- **BREAKING (Rust):** removed `taskfast_cli::cmd::Ctx::rpc_http_client`. Use
+  `TaskFastClient::http_client()` for the deployment's own `/rpc/{network}`
+  proxy URL and `taskfast_client::keyless_http_client()` for any other node.
 
 - **BREAKING (exit code):** `events stream` exits through the shared exit-code
   table; update supervisors that branch on `2` or `1`. Details in
