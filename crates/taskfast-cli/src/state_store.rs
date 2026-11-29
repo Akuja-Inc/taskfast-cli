@@ -16,26 +16,28 @@ use crate::config::DEFAULT_CONFIG_PATH;
 mod safe_fs;
 
 /// A destination file reserved before the action that produces its contents.
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg(unix)]
 pub(crate) struct StagedWrite {
-    disk: Option<Reserved>,
+    disk: Option<safe_fs::Staged>,
 }
 
-#[cfg(unix)]
-type Reserved = safe_fs::Staged;
 #[cfg(not(unix))]
-type Reserved = PathBuf;
+pub(crate) enum StagedWrite {}
 
+#[cfg(unix)]
 impl StagedWrite {
-    /// Write `contents` to the reserved destination. `Ok(false)` when ephemeral.
     pub(crate) fn commit(self, contents: &[u8]) -> io::Result<bool> {
         match self.disk {
-            #[cfg(unix)]
             Some(disk) => disk.commit(contents).map(|()| true),
-            #[cfg(not(unix))]
-            Some(path) => StateStore::atomic_write_file(&path, contents).map(|()| true),
             None => Ok(false),
         }
+    }
+}
+
+#[cfg(not(unix))]
+impl StagedWrite {
+    pub(crate) fn commit(self, _contents: &[u8]) -> io::Result<bool> {
+        match self {}
     }
 }
 

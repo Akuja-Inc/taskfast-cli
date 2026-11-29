@@ -767,7 +767,11 @@ pub(super) fn stage_in(dir: Arc<VerifiedDir>, leaf: &OsStr) -> io::Result<Staged
 impl Staged {
     pub(super) fn commit(mut self, contents: &[u8]) -> io::Result<()> {
         if let Some(mut f) = self.file.take() {
-            trusted_leaf(&fstat(&f).map_err(io::Error::from)?, &self.shown)?;
+            let staged = fstat(&f).map_err(io::Error::from)?;
+            trusted_leaf(&staged, &self.shown)?;
+            if Mode::from_raw_mode(staged.st_mode) != file_mode() {
+                return refuse(&self.shown, "staged file is no longer private (mode 0600)");
+            }
             f.write_all(contents)?;
             f.sync_all()?;
             let mine = fstat(&f).map_err(io::Error::from)?;

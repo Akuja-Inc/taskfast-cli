@@ -18,20 +18,28 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 - Local state (the events cursor and seen IDs, and the default traces) is checked
   along its whole path from `/`, not only from `.taskfast`. A directory on the path
   that another user could use to replace the next entry is refused: one owned by
-  another non-root user, or one writable by group or others without the sticky bit.
-  A sticky directory is accepted when the next entry is yours or root's, even if it is also group-writable. A symlink
-  is followed only when its parent directory passes and its target exists (a target that is `.taskfast` gets the usual 0700 and `.gitignore` treatment); a symlink in an untrusted
-  parent is refused before it is read, so a custom state directory can no longer be
-  redirected through one. Nothing is created under a parent that is refused. The
-  error names the directory and the property to fix, and gives no shell command.
-  On Linux and macOS 13 or later, read access is not needed on the directories above the state directory, only search; the state directory and everything below `.taskfast` need read access too, and on macOS 12 and older a search-only ancestor is refused with a permission error.
-- A directory or file that is writable by its group is always refused, even when
-  the group is your own: another account can be a member of it.
+  another non-root user, or one writable by group or others. The one exception is a
+  sticky directory above the state directory when the next entry is yours or root's;
+  the state directory itself and everything below it get no such exception. A symlink
+  is followed only when its parent directory passes and its target exists (a target
+  that is `.taskfast` gets the usual 0700 and `.gitignore` treatment); a symlink in an
+  untrusted parent is refused before it is read, so a custom state directory can no
+  longer be redirected through one. Nothing is created under a parent that is
+  refused. The error names the directory and the property to fix, and gives no shell
+  command. On Linux and macOS 13 or later, read access is not needed on the
+  directories above the state directory, only search; the state directory and
+  everything below `.taskfast` need read access too, and on macOS 12 and older a
+  search-only ancestor is refused with a permission error.
+- State files (the events cursor, seen IDs, ack IDs and traces) that are writable by
+  group or others are refused, even when the group is your own: another account can
+  be a member of it. An existing `.taskfast/.gitignore` that is group- or
+  other-writable is not refused; it is tightened to 0600 and its contents are kept.
 - On macOS, poll trusts ownership and mode bits and does not read ACLs, so do not
   keep state under a folder with ACLs that grant others write (see
   `docs/adr/0004-state-store-does-not-read-acls.md`).
 - Moving a staged file into place checks the destination again and refuses a
-  symlink, a file that is not yours, or one writable by others.
+  symlink, a file that is not yours, or one writable by others, and the staged file
+  itself must still be exactly 0600.
 - `taskfast events schema` always fetches `/asyncapi.json` without the API key,
   with the client's 15 s connect and 30 s total timeouts and a 16 MiB body cap, and
   does not follow redirects; a missing key no longer falls back to an untimed

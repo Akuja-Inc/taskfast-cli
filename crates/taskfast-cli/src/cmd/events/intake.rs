@@ -591,32 +591,35 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn staged_cursor_made_group_writable_during_the_request_keeps_the_old_cursor() {
-        let tmp = crate::state_store::private_tempdir();
-        let state = tmp.path().join("state");
-        private_dir(&state);
-        std::fs::write(state.join("events.cursor"), "old").unwrap();
-        std::fs::set_permissions(
-            state.join("events.cursor"),
-            std::os::unix::fs::PermissionsExt::from_mode(0o600),
-        )
-        .unwrap();
-        let store = StateStore::from_config_path(&state.join("config.json"));
-        let mut intake = EventIntake::pinned_for_test(store, None);
-        intake.reserve_state().unwrap();
-        let staged = std::fs::read_dir(&state)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .find(|p| p.to_string_lossy().contains("events.cursor.tmp."))
+    fn staged_cursor_with_a_changed_mode_keeps_the_old_cursor() {
+        for mode in [0o660, 0o644] {
+            let tmp = crate::state_store::private_tempdir();
+            let state = tmp.path().join("state");
+            private_dir(&state);
+            std::fs::write(state.join("events.cursor"), "old").unwrap();
+            std::fs::set_permissions(
+                state.join("events.cursor"),
+                std::os::unix::fs::PermissionsExt::from_mode(0o600),
+            )
             .unwrap();
-        std::fs::set_permissions(&staged, std::os::unix::fs::PermissionsExt::from_mode(0o660))
-            .unwrap();
-        intake.ingest_poll_page(page_with_next("next"));
-        assert!(intake.commit().is_err());
-        assert_eq!(
-            std::fs::read_to_string(state.join("events.cursor")).unwrap(),
-            "old"
-        );
+            let store = StateStore::from_config_path(&state.join("config.json"));
+            let mut intake = EventIntake::pinned_for_test(store, None);
+            intake.reserve_state().unwrap();
+            let staged = std::fs::read_dir(&state)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.to_string_lossy().contains("events.cursor.tmp."))
+                .unwrap();
+            std::fs::set_permissions(&staged, std::os::unix::fs::PermissionsExt::from_mode(mode))
+                .unwrap();
+            intake.ingest_poll_page(page_with_next("next"));
+            assert!(intake.commit().is_err(), "{mode:o}");
+            assert_eq!(
+                std::fs::read_to_string(state.join("events.cursor")).unwrap(),
+                "old",
+                "{mode:o}"
+            );
+        }
     }
 
     #[cfg(unix)]
