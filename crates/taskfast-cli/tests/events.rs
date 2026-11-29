@@ -180,6 +180,8 @@ async fn schema_returns_full_spec_by_default() {
     let v = envelope_value(&envelope);
     assert_eq!(v["data"]["asyncapi"], "2.6.0");
     assert!(v["data"]["components"]["messages"]["TaskAssigned"].is_object());
+    let sent = &server.received_requests().await.unwrap()[0];
+    assert!(sent.headers.get("x-api-key").is_none());
 }
 
 #[tokio::test]
@@ -406,6 +408,8 @@ async fn schema_http_error_reports_the_status_without_waiting_for_the_body() {
     .expect_err("502 is an error");
 
     let msg = err.to_string();
+    assert_eq!(err.exit_code(), taskfast_cli::ExitCode::Server);
+    assert_eq!(err.code(), "server");
     assert!(msg.contains("502"), "{msg}");
     assert!(!msg.contains("dummy-route-token"), "{msg}");
 }
@@ -871,4 +875,51 @@ fn refused_trace_dir_warns_with_the_fix_unless_quiet() {
     let err = String::from_utf8_lossy(&over.stderr);
     assert!(err.contains(ro.join("sub").to_str().unwrap()), "{err}");
     assert!(!err.contains("chmod"), "{err}");
+}
+
+#[tokio::test]
+async fn schema_does_not_follow_a_redirect() {
+    let target = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"asyncapi": "2.6.0"})))
+        .mount(&target)
+        .await;
+    let origin = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/asyncapi.json"))
+        .respond_with(
+            ResponseTemplate::new(302).insert_header("location", format!("{}/spec", target.uri())),
+        )
+        .mount(&origin)
+        .await;
+
+    let err = run(
+        &ctx_for(&origin, None),
+        Command::Schema(SchemaArgs { event: None }),
+    )
+    .await
+    .expect_err("a redirect is an error");
+
+    assert!(err.to_string().contains("302"), "{err}");
+    assert!(target.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn schema_body_over_the_cap_is_refused() {
+    let server = MockServer::start().await;
+    let body = format!("{{\"x\":\"{}\"}}", "a".repeat(16 * 1024 * 1024));
+    Mock::given(method("GET"))
+        .and(path("/asyncapi.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .mount(&server)
+        .await;
+
+    let err = run(
+        &ctx_for(&server, None),
+        Command::Schema(SchemaArgs { event: None }),
+    )
+    .await
+    .expect_err("an oversized body is an error");
+
+    assert!(err.to_string().contains("safety cap"), "{err}");
 }
