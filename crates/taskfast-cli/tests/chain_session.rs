@@ -500,7 +500,17 @@ async fn bond_post_approves_posts_and_reports() {
         TASK_BOND.parse::<Address>().unwrap(),
     );
     mock.set_balance(token, keys.address, U256::from(5_000_000u64));
-    mount_bond_quote(&server, "none").await;
+    Mock::given(method("GET"))
+        .and(path(format!("/tasks/{BOND_TASK_ID}/stake/quote")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "required_amount": 5_000_000,
+            "bond_status": "none",
+            "tier": "high_assurance",
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    mount_bond_quote(&server, "posted").await;
     Mock::given(method("POST"))
         .and(path(format!("/tasks/{BOND_TASK_ID}/stake/report")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -510,7 +520,14 @@ async fn bond_post_approves_posts_and_reports() {
         .mount(&server)
         .await;
 
-    let v = val(&bond_post(&server, &keys).await.expect("bond posted"));
+    let mut args = bond_args(&keys);
+    args.verify_timeout = Some(std::time::Duration::from_secs(5));
+    let v = val(
+        &taskfast_cli::cmd::bond::run(&ctx_for(&server), BondCommand::Post(args))
+            .await
+            .expect("bond posted"),
+    );
+    assert_eq!(v["data"]["bond_status"], "posted");
     let post_tx = v["data"]["post_tx_hash"].as_str().unwrap();
     assert_eq!(post_tx.len(), 66, "0x + 32 bytes: {post_tx}");
     assert_ne!(

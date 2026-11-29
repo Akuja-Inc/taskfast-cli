@@ -215,13 +215,6 @@ impl Ctx {
         TaskFastClient::from_api_key(self.base_url(), key).map_err(CmdError::from)
     }
 
-    /// Pick the reqwest client to use for a JSON-RPC URL: the deployment's
-    /// authenticated proxy client when the URL shares `api_base`'s origin,
-    /// a bare client otherwise.
-    pub fn rpc_http_client(&self, client: &TaskFastClient, rpc_url: &str) -> reqwest::Client {
-        crate::tempo_session::rpc_http_client(self, client, rpc_url)
-    }
-
     /// Fail-closed budget gate. When `confirm_above_budget` is set in the
     /// config, any mutation whose budget exceeds it must be opted into via
     /// `--yes`. By design there's no TTY prompt — automation-first stays
