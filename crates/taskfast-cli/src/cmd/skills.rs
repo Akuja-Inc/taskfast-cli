@@ -20,6 +20,7 @@ use dialoguer::{theme::ColorfulTheme, Confirm};
 use serde::Serialize;
 use serde_json::json;
 
+use super::terminal::{dialoguer_err, is_interactive};
 use super::{CmdError, CmdResult, Ctx};
 use crate::envelope::Envelope;
 
@@ -91,12 +92,6 @@ impl ConfirmPrompter for DialoguerConfirmPrompter {
     }
 }
 
-fn dialoguer_err(error: dialoguer::Error) -> io::Error {
-    match error {
-        dialoguer::Error::IO(io) => io,
-    }
-}
-
 #[allow(clippy::unused_async)]
 /// Install the embedded skill tree into the current working directory.
 ///
@@ -108,7 +103,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> CmdResult {
     let cwd = std::env::current_dir().map_err(|error| {
         CmdError::Usage(format!("failed to resolve current directory: {error}"))
     })?;
-    let interactive = !args.yes && crate::cmd::init_tui::is_interactive();
+    let interactive = !args.yes && is_interactive();
     run_with_prompter(ctx, args, &DialoguerConfirmPrompter, interactive, &cwd)
 }
 

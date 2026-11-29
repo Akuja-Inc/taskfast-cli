@@ -959,7 +959,7 @@ fn stale_key_hint(msg: &str, cfg_path: &Path, cfg: &Config, ctx: &Ctx, args: &Ar
          source: {source}\n  fix: delete {path} (and unset TASKFAST_API_KEY if set), then re-run \
          `taskfast --env {env} init --human-api-key <tf_user_...>` to mint a fresh agent.{pat_note}",
         path = cfg_path.display(),
-        env = ctx.environment.as_str(),
+        env = ctx.environment.flag_value(),
     )
 }
 

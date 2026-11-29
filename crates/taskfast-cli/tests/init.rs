@@ -1308,3 +1308,49 @@ async fn unfunded_wallet_at_init_end_surfaces_machine_signals_and_stays_ok() {
         "https://wallet.tempo.xyz/"
     );
 }
+
+#[tokio::test]
+async fn stale_key_hint_names_an_env_value_clap_accepts() {
+    use clap::ValueEnum;
+
+    for environment in Environment::ALL {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/agents/me"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+                "error": "unauthorized",
+                "message": "invalid api key",
+            })))
+            .mount(&server)
+            .await;
+        let tmp = TempDir::new().unwrap();
+        let ctx = Ctx {
+            environment: *environment,
+            allow_custom_endpoints: true,
+            ..ctx_for(
+                &server,
+                Some("am_live_stale"),
+                config_path_in(tmp.path()),
+                false,
+            )
+        };
+
+        let err = run(&ctx, base_args())
+            .await
+            .expect_err("a rejected key is an auth error");
+
+        let CmdError::Auth(msg) = err else {
+            panic!("expected Auth for {environment:?}, got {err:?}");
+        };
+        let token = msg
+            .split("--env ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or_else(|| panic!("no --env in the hint: {msg}"));
+        assert_eq!(
+            Environment::from_str(token, false),
+            Ok(*environment),
+            "{msg}"
+        );
+    }
+}
