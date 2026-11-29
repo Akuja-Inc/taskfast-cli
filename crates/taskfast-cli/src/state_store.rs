@@ -378,11 +378,19 @@ impl StateStore {
     }
 
     pub(crate) fn append_ack_line(&self, id: &str) -> io::Result<()> {
+        if uuid::Uuid::parse_str(id).is_err() {
+            return Ok(());
+        }
         self.append_named(ACKED_FILE, id)
     }
 
     pub(crate) fn rewrite_ack_lines(&self, ids: &VecDeque<String>) -> io::Result<()> {
-        self.rewrite_lines(ACKED_FILE, ids)
+        let valid: VecDeque<String> = ids
+            .iter()
+            .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+            .cloned()
+            .collect();
+        self.rewrite_lines(ACKED_FILE, &valid)
     }
 
     pub(crate) fn ack_path(&self) -> Option<PathBuf> {

@@ -342,14 +342,12 @@ impl EventIntake {
         }
         self.awaiting_ack = None;
         self.persist_seen(&[event_id.to_string()]);
-        if uuid::Uuid::parse_str(event_id).is_ok() {
-            let ids = [event_id.to_string()];
-            if let Some(acked) = &mut self.acked {
-                if self.persistence_enabled {
-                    acked.commit_ids(&ids);
-                } else {
-                    acked.remember(event_id);
-                }
+        let ids = [event_id.to_string()];
+        if let Some(acked) = &mut self.acked {
+            if self.persistence_enabled {
+                acked.commit_ids(&ids);
+            } else {
+                acked.remember(event_id);
             }
         }
     }
@@ -867,6 +865,10 @@ mod tests {
         intake.ingest_stream_payload(&stream_payload(odd));
         intake.stream_acked(odd);
         assert_eq!(store.load_ack_lines().unwrap(), Vec::<String>::new());
+        assert!(matches!(
+            intake.classify_stream_payload(&stream_payload(odd)),
+            StreamClass::Item(StreamItemOutcome::Duplicate { .. })
+        ));
 
         let path = store.root_dir().unwrap().join("events.acked");
         std::fs::write(&path, format!("{odd}\n{ID_B}\n")).unwrap();
@@ -891,5 +893,16 @@ mod tests {
             intake.classify_stream_payload(&stream_payload(ID_A)),
             StreamClass::Item(StreamItemOutcome::Accepted { .. })
         ));
+    }
+
+    #[test]
+    fn compaction_writes_only_valid_ids_to_the_ack_file() {
+        let tmp = crate::state_store::private_tempdir();
+        let store = StateStore::from_config_path(&tmp.path().join("config.json"));
+        let rows: std::collections::VecDeque<String> = ["odd".to_string(), ID_A.to_string()].into();
+        store.rewrite_ack_lines(&rows).unwrap();
+        assert_eq!(store.load_ack_lines().unwrap(), vec![ID_A.to_string()]);
+        let raw = std::fs::read_to_string(store.root_dir().unwrap().join("events.acked")).unwrap();
+        assert!(!raw.contains("odd"));
     }
 }

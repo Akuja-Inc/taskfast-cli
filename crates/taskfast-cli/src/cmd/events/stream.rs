@@ -179,9 +179,6 @@ async fn run_with(
         code = stream_loop(out, &request, &args, &shutdown, input.as_ref(), &intake) => code,
         () = ack_input_dead(input.as_ref(), &intake) => ack_input_closed(),
     };
-    if let Some(input) = &input {
-        input.pump.abort();
-    }
     code
 }
 
@@ -470,6 +467,12 @@ struct AckInput {
     pump: tokio::task::JoinHandle<()>,
 }
 
+impl Drop for AckInput {
+    fn drop(&mut self) {
+        self.pump.abort();
+    }
+}
+
 impl AckInput {
     fn spawn(mut rx: UnboundedReceiver<String>) -> Self {
         let shared = Arc::new(AckShared {
@@ -493,12 +496,13 @@ impl AckInput {
         self.shared.wake.notify_waiters();
     }
 
-    fn take(&self, id: &str) -> bool {
-        let mut lines = self.shared.lines.lock().unwrap();
-        match lines.iter().position(|l| l.trim() == id) {
-            Some(i) => lines.remove(i).is_some(),
-            None => false,
-        }
+    fn has(&self, id: &str) -> bool {
+        self.shared
+            .lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.trim() == id)
     }
 
     async fn next(&self) -> String {
@@ -536,7 +540,7 @@ async fn ack_input_dead(
         if input.shared.closed.load(Ordering::SeqCst) {
             let mut intake = intake.lock().unwrap();
             if let Some(id) = intake.awaiting_ack().map(str::to_string) {
-                if input.take(&id) {
+                if input.has(&id) {
                     intake.stream_acked(&id);
                 }
                 if intake.awaiting_ack().is_some() {
@@ -1280,6 +1284,97 @@ mod tests {
         assert_eq!(code, ExitCode::SUCCESS);
         assert!(acks.lock().unwrap().contains(&EVENT_B.to_string()));
         drop(tx);
+    }
+
+    #[tokio::test]
+    async fn matching_ack_written_just_before_closing_stdin_still_reaches_the_server() {
+        for _ in 0..12 {
+            ack_then_close_reaches_the_server().await;
+        }
+    }
+
+    async fn ack_then_close_reaches_the_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(fake_channel(listener, vec![push(EVENT_A)]));
+        let cfg = crate::state_store::private_tempdir();
+        let ctx = ctx_for(port, cfg.path());
+        let shutdown = ShutdownToken::new();
+        let (tx, rx) = unbounded_channel::<String>();
+        let mut tx = Some(tx);
+        let stop = shutdown.clone();
+        let mut printed_events = 0;
+        let mut writer = OnLine {
+            buf: Vec::new(),
+            needle: "task_assigned",
+            act: Box::new(move || {
+                printed_events += 1;
+                if printed_events == 1 {
+                    let tx = tx.take().unwrap();
+                    tx.send(EVENT_A.to_string()).unwrap();
+                } else {
+                    stop.trigger();
+                }
+            }),
+        };
+
+        let code = tokio::time::timeout(
+            Duration::from_secs(8),
+            run_with(&ctx, ack_args(), &mut writer, || (Some(rx), shutdown)),
+        )
+        .await
+        .expect("stream did not finish");
+
+        assert_eq!(code, ExitCode::SUCCESS);
+        let out = lines(&writer.buf);
+        assert!(
+            out.contains(&json!({ "sentinel": "acked", "event_id": EVENT_A })),
+            "{out:?}"
+        );
+        assert!(out.iter().any(|l| l["event_id"] == EVENT_B), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn dropping_the_stream_future_stops_the_stdin_pump() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(fake_channel(listener, Vec::new()));
+        let cfg = crate::state_store::private_tempdir();
+        let ctx = ctx_for(port, cfg.path());
+        let (tx, rx) = unbounded_channel::<String>();
+        let mut out = Vec::new();
+
+        let finished = tokio::time::timeout(
+            Duration::from_millis(400),
+            run_with(&ctx, ack_args(), &mut out, || {
+                (Some(rx), ShutdownToken::new())
+            }),
+        )
+        .await;
+
+        assert!(finished.is_err());
+        for _ in 0..20 {
+            if tx.is_closed() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(tx.is_closed(), "the pump kept reading stdin");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn group_writable_ack_file_cannot_suppress_the_event() {
+        let cfg = crate::state_store::private_tempdir();
+        let acked = cfg.path().join("events.acked");
+        std::fs::write(&acked, format!("{EVENT_A}\n")).unwrap();
+        std::fs::set_permissions(&acked, std::os::unix::fs::PermissionsExt::from_mode(0o660))
+            .unwrap();
+
+        let (_, lines) = stream_until_printed(cfg.path(), EVENT_A).await;
+
+        assert!(printed(&lines), "{lines:?}");
+        assert!(!lines.iter().any(|l| l["sentinel"] == "acked"), "{lines:?}");
     }
 
     #[tokio::test]
