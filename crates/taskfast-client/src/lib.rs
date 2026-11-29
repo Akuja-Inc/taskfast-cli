@@ -12,8 +12,8 @@ pub mod corr;
 pub mod errors;
 
 pub use client::{
-    map_api_error, put_presigned_upload, ArtifactUpload, NetworkConfigEntry, NetworkConfigResponse,
-    NewAgentOutcome, TaskFastClient, UserProfile,
+    keyless_http_client, map_api_error, put_presigned_upload, ArtifactUpload, NetworkConfigEntry,
+    NetworkConfigResponse, NewAgentOutcome, TaskFastClient, UserProfile,
 };
 // `record_corr` is the generated client's post-hook body (via the
 // `ClientHooks` impl in corr.rs) and is re-exported for hand-rolled callers.

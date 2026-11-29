@@ -6,4 +6,6 @@ The trace line joins to a server log through the `x-request-id` of the last Task
 
 No reviewed document says the proxy sends `x-request-id`, so recording it would assume server behavior. If the server team confirms the proxy sends one, a later change can record the proxy's id (only for same-origin proxy URLs, never for a direct RPC host). The cost of this choice is that a command that makes a REST call and then an RPC call loses the REST call's id in its trace.
 
+The stdout envelope's `correlation_id` comes from the same slot, so it is absent after an RPC call.
+
 Decided by the operator on #270 (D4, option 3).

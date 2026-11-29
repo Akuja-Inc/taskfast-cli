@@ -53,4 +53,18 @@ async fn rpc_calls_leave_no_stale_id_and_record_none() {
         Some("api-1"),
         "non-RPC API calls keep recording"
     );
+
+    let bad_gateway = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(502).insert_header("x-request-id", "rpc-502"))
+        .mount(&bad_gateway)
+        .await;
+    let failing = TempoRpcClient::with_default_client(bad_gateway.uri());
+    let _ = client.inner().get_platform_config().await;
+    assert!(failing.chain_id().await.is_err());
+    assert_eq!(
+        take_last_corr(),
+        None,
+        "a 502 from the RPC node clears the id and records none"
+    );
 }

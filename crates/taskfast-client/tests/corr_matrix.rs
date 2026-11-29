@@ -40,6 +40,11 @@ async fn correlation_is_captured_cleared_and_never_fed_by_third_parties() {
         .mount(&server)
         .await;
     Mock::given(method("GET"))
+        .and(path("/asyncapi.json"))
+        .respond_with(with_id(200, "spec-ok"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
         .and(path("/config/network"))
         .respond_with(with_id(503, "raw-5xx"))
         .mount(&server)
@@ -75,6 +80,9 @@ async fn correlation_is_captured_cleared_and_never_fed_by_third_parties() {
         Some("raw-ok"),
         "hand-rolled 2xx"
     );
+
+    client.get_asyncapi_raw().await.unwrap();
+    assert_eq!(take_last_corr().as_deref(), Some("spec-ok"), "asyncapi 2xx");
 
     assert!(client.fetch_network_config().await.is_err());
     assert_eq!(

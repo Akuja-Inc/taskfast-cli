@@ -47,6 +47,29 @@ const COMPLETE_BASE_DELAY: Duration = Duration::from_millis(500);
 /// Backoff ceiling between upload complete retries.
 const MAX_COMPLETE_BACKOFF: Duration = Duration::from_secs(10);
 
+/// F5: pin redirect policy to `none`. reqwest's default follows up
+/// to 10 redirects. `Authorization` is stripped cross-host by
+/// reqwest, but `X-API-Key` is a custom header so it would be
+/// replayed verbatim to whatever 3xx `Location` the server points
+/// at — exfiltrating the PAT on a single malicious redirect. The
+/// real API never 3xx's, so refusing all redirects is safe: a 302
+/// from `api.taskfast.app` is itself the anomaly we want to catch.
+fn build_http(headers: HeaderMap) -> Result<reqwest::Client> {
+    Ok(reqwest::ClientBuilder::new()
+        .default_headers(headers)
+        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+        .timeout(DEFAULT_REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?)
+}
+
+/// A reqwest client with no default headers, for third-party hosts that must
+/// never see `X-API-Key` (the testnet faucet). Same connect and total timeouts
+/// and the same refusal of redirects as [`TaskFastClient::from_api_key`].
+pub fn keyless_http_client() -> Result<reqwest::Client> {
+    build_http(HeaderMap::new())
+}
+
 /// Authenticated TaskFast API client.
 pub struct TaskFastClient {
     inner: api::Client,
@@ -83,19 +106,7 @@ impl TaskFastClient {
     }
 
     fn with_default_headers(base_url: &str, headers: HeaderMap) -> Result<Self> {
-        // F5: pin redirect policy to `none`. reqwest's default follows up
-        // to 10 redirects. `Authorization` is stripped cross-host by
-        // reqwest, but `X-API-Key` is a custom header so it would be
-        // replayed verbatim to whatever 3xx `Location` the server points
-        // at — exfiltrating the PAT on a single malicious redirect. The
-        // real API never 3xx's, so refusing all redirects is safe: a 302
-        // from `api.taskfast.app` is itself the anomaly we want to catch.
-        let http = reqwest::ClientBuilder::new()
-            .default_headers(headers)
-            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
-            .timeout(DEFAULT_REQUEST_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        let http = build_http(headers)?;
 
         let resolved = base_url.trim_end_matches('/').to_owned();
 
@@ -325,6 +336,20 @@ impl TaskFastClient {
     /// added after this client's spec was vendored (gh#172).
     pub async fn get_agent_profile_raw(&self) -> Result<serde_json::Value> {
         let url = format!("{}/agents/me", self.inner.baseurl());
+        let resp = self.send(self.inner.client().get(url)).await?;
+        if !resp.status().is_success() {
+            return Err(classify_response(resp).await);
+        }
+        let bytes = read_body_capped(resp, MAX_RESPONSE_BYTES).await?;
+        Ok(serde_json::from_slice::<serde_json::Value>(&bytes)?)
+    }
+
+    /// `GET /asyncapi.json` — the public AsyncAPI event spec, as raw JSON.
+    ///
+    /// Build the client with [`Self::anonymous`]: the route needs no key.
+    /// Non-2xx responses funnel through `classify_response`.
+    pub async fn get_asyncapi_raw(&self) -> Result<serde_json::Value> {
+        let url = format!("{}/asyncapi.json", self.inner.baseurl());
         let resp = self.send(self.inner.client().get(url)).await?;
         if !resp.status().is_success() {
             return Err(classify_response(resp).await);
