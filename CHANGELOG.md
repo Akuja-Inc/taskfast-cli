@@ -107,6 +107,40 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
+- `events poll` and `events stream` treat event state as belonging to the current
+  user. `events poll` fails with a usage error before the `GET` when the state
+  directory (and every `.taskfast` component below the first, checked before any is
+  changed) is not owned by you or is group- or world-writable, when `events.cursor`
+  is a symlink, FIFO, hard-linked, not owned by you or writable by others, or when a
+  directory or symlink is named `.gitignore`; with no `--cursor` it also fails on an
+  undecodable cursor, while `--cursor VALUE` only checks the saved file's metadata
+  (never reads or decodes it). `events stream` has no such preflight: it connects anyway,
+  and event-state writes that are refused only warn. In both commands an unsafe
+  `events.seen` is not fatal: they warn and continue without disk deduplication, so
+  duplicates can be printed, and writes to it are refused. A new custom state
+  directory is created 0700. A FIFO no longer blocks. `--cursor -` bypasses event
+  state only once the config has loaded, so if `.taskfast` is a file or FIFO, point
+  `--config` at a valid path instead. Default traces (every command) are opened
+  relative to the verified directory and refuse a symlinked or group-writable
+  `traces` directory and a trace file that is linked, not owned by you or writable by
+  others; accepted trace files become 0600. With `TASKFAST_NO_CURSOR_STATE=1`
+  neither `events poll` nor `events stream` loads `events.seen` from disk (a poll
+  without a cursor can now return events the old version filtered out). A
+  `.gitignore` in `.taskfast` must be a regular, single-link file owned by you; new
+  ones (also from `init` and `config set`) are created 0600, and an existing one
+  writable by others is tightened to 0600 with its contents kept. Reads accept an
+  existing owner-owned `.gitignore` of any mode, so the first poll after an upgrade
+  keeps its cursor and seen IDs. `events poll` builds the client before it reads or
+  creates event state, so a missing key reports `missing_api_key` first (the trace
+  may still be written). When the
+  default trace location is refused (for example a `traces` directory left
+  group-writable by an older version), the CLI prints one warning on stderr, unless
+  `--quiet`, with the real error and the path that failed (also for a
+  `TASKFAST_TRACE_DIR` path) and a reminder to check owner, mode and symlinks;
+  existing traces are kept. Internally, event state is written
+  through a crate-private staged writer (handle-relative on Unix; non-Unix keeps the
+  one-shot writes).
+
 - **`events stream` pre-connect error envelopes carry `security_warnings`.** A
   missing API key or an unsupported base URL now reports the same
   `security_warnings` as every other command (for example

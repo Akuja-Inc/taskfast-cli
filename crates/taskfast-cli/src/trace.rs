@@ -102,9 +102,29 @@ pub fn emit(
     result: &CmdResult,
     corr: Option<&str>,
 ) {
-    if let Err(e) = try_emit(config_path, agent_id, op, result, corr) {
-        tracing::debug!(error = %e, "cli trace write failed (ignored)");
+    emit_reporting(config_path, agent_id, op, result, corr, true);
+}
+
+/// Like [`emit`], but when `quiet` is false a refused default trace location
+/// prints one warning on stderr telling the user how to restore tracing.
+pub fn emit_reporting(
+    config_path: &Path,
+    agent_id: Option<&str>,
+    op: &str,
+    result: &CmdResult,
+    corr: Option<&str>,
+    quiet: bool,
+) {
+    let Err(e) = try_emit(config_path, agent_id, op, result, corr) else {
+        return;
+    };
+    tracing::debug!(error = %e, "cli trace write failed (ignored)");
+    if quiet || e.kind() != std::io::ErrorKind::PermissionDenied {
+        return;
     }
+    eprintln!(
+        "warning: trace not written: {e}. Existing traces are kept. Check that the directory and file are owned by you, not writable by group or others, and not symlinks."
+    );
 }
 
 fn try_emit(
@@ -124,24 +144,43 @@ fn try_emit(
         result,
     );
 
-    let mut line = serde_json::to_string(&record)
+    let line = serde_json::to_string(&record)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    line.push('\n');
 
-    let dir = resolve_dir(config_path, std::env::var(TRACE_DIR_ENV).ok().as_deref());
-    std::fs::create_dir_all(&dir)?;
-    let file = dir.join(format!(
+    let file_name = format!(
         "trace-{}-{}.jsonl",
         sanitize(&agent),
         now.strftime("%Y-%m-%d")
-    ));
+    );
+    let env_dir = std::env::var(TRACE_DIR_ENV).ok();
+    let dir = match select_sink(config_path, env_dir.as_deref()) {
+        Sink::None => return Ok(()),
+        Sink::Config => {
+            return crate::state_store::StateStore::from_config_path(config_path)
+                .append_trace_line(&file_name, &line);
+        }
+        Sink::Override(dir) => dir,
+    };
+    let mut line = line;
+    line.push('\n');
+    let at = |path: &Path| {
+        let shown = path.display().to_string();
+        move |e: std::io::Error| std::io::Error::new(e.kind(), format!("{shown}: {e}"))
+    };
+    std::fs::create_dir_all(&dir).map_err(at(&dir))?;
+    let file = dir.join(file_name);
+    let at_file = at(&file);
     // O_APPEND makes a single write(2) atomic across processes (the line is
     // ~200 B, well under PIPE_BUF = 4096). `write_all` could split into several
     // write(2)s on a short write and interleave with a concurrent agent, so we
     // issue exactly one write and treat a short write as an error — swallowed
     // by `emit`, since the trace is best-effort.
-    let mut f = OpenOptions::new().create(true).append(true).open(file)?;
-    let written = f.write(line.as_bytes())?;
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file)
+        .map_err(&at_file)?;
+    let written = f.write(line.as_bytes()).map_err(&at_file)?;
     if written != line.len() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::WriteZero,
@@ -199,15 +238,22 @@ fn tx_hash_from(data: Option<&serde_json::Value>) -> Option<String> {
         .map(str::to_string)
 }
 
-fn resolve_dir(config_path: &Path, env_override: Option<&str>) -> PathBuf {
+#[derive(Debug, PartialEq, Eq)]
+enum Sink {
+    None,
+    Config,
+    Override(PathBuf),
+}
+
+fn select_sink(config_path: &Path, env_override: Option<&str>) -> Sink {
     if let Some(dir) = env_override.filter(|d| !d.is_empty()) {
-        return PathBuf::from(dir);
+        return Sink::Override(PathBuf::from(dir));
     }
-    config_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .join("traces")
+    if crate::state_store::StateStore::from_config_path(config_path).is_ephemeral() {
+        Sink::None
+    } else {
+        Sink::Config
+    }
 }
 
 fn resolve_agent(env_agent: Option<&str>, agent_id: Option<&str>) -> String {
@@ -332,11 +378,15 @@ mod tests {
 
     #[test]
     fn dir_and_agent_resolution() {
-        let cfg = Path::new(".taskfast/config.json");
-        assert_eq!(resolve_dir(cfg, None), PathBuf::from(".taskfast/traces"));
+        assert_eq!(select_sink(Path::new("/dev/null"), None), Sink::None);
+        assert_eq!(select_sink(Path::new("/dev/null"), Some("")), Sink::None);
         assert_eq!(
-            resolve_dir(cfg, Some("/custom/dir")),
-            PathBuf::from("/custom/dir")
+            select_sink(Path::new("/dev/null"), Some("/custom")),
+            Sink::Override(PathBuf::from("/custom"))
+        );
+        assert_eq!(
+            select_sink(Path::new(".taskfast/config.json"), None),
+            Sink::Config
         );
         assert_eq!(resolve_agent(Some("env-agent"), Some("cfg")), "env-agent");
         assert_eq!(resolve_agent(None, Some("cfg-agent")), "cfg-agent");

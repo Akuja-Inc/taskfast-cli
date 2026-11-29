@@ -111,7 +111,7 @@ async fn ack_stdin_acks_over_socket_and_unblocks_next_event() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(fake_channel(listener, "test-key", None));
-    let cfg = tempfile::tempdir().unwrap();
+    let cfg = private_tempdir();
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_taskfast"))
         .args(["--env", "local", "--allow-custom-endpoints", "--no-trace"])
@@ -172,7 +172,7 @@ async fn closed_stdout_pipe_exits_6_without_recording_the_event() {
     let port = listener.local_addr().unwrap().port();
     let (go, gate) = tokio::sync::oneshot::channel();
     tokio::spawn(fake_channel(listener, "test-key", Some(gate)));
-    let cfg = tempfile::tempdir().unwrap();
+    let cfg = private_tempdir();
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_taskfast"))
         .args(["--env", "local", "--allow-custom-endpoints", "--no-trace"])
@@ -210,7 +210,7 @@ async fn full_stdout_exits_6() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(fake_channel(listener, "test-key", None));
-    let cfg = tempfile::tempdir().unwrap();
+    let cfg = private_tempdir();
     let full = || {
         std::fs::OpenOptions::new()
             .write(true)
@@ -238,9 +238,41 @@ async fn full_stdout_exits_6() {
     assert_eq!(status.code(), Some(6));
 }
 
+#[tokio::test]
+async fn disabled_persistence_ignores_on_disk_seen_ids() {
+    let _serial = BINARY_TESTS.lock().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(fake_channel(listener, "test-key", None));
+    let cfg = private_tempdir();
+    std::fs::write(cfg.path().join("events.seen"), format!("{EVENT_A}\n")).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_taskfast"))
+        .args(["--env", "local", "--allow-custom-endpoints", "--no-trace"])
+        .args(["--api-base", &format!("http://127.0.0.1:{port}")])
+        .args(["--api-key", "test-key"])
+        .args(["events", "stream", "--no-reconnect"])
+        .env("TASKFAST_CONFIG", cfg.path().join("config.json"))
+        .env("TASKFAST_NO_CURSOR_STATE", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert_eq!(
+        next_json(&mut lines).await,
+        json!({ "sentinel": "connected" })
+    );
+    let first = next_json(&mut lines).await;
+    assert_eq!(first["event"], "task_assigned", "{first}");
+    assert_eq!(first["event_id"], EVENT_A);
+}
+
 async fn run_stream_with_base(args: &[&str]) -> (Option<i32>, String, String) {
     let _serial = BINARY_TESTS.lock().await;
-    let cfg = tempfile::tempdir().unwrap();
+    let cfg = private_tempdir();
     let out = tokio::time::timeout(
         Duration::from_secs(10),
         Command::new(env!("CARGO_BIN_EXE_taskfast"))
@@ -311,7 +343,7 @@ async fn endpoint_guard_prints_no_endpoint() {
 const LOG_KEY: &str = "dummy-key-never-log-7c41";
 
 async fn run_logged(args: &[&str]) -> String {
-    let cfg = tempfile::tempdir().unwrap();
+    let cfg = private_tempdir();
     let out = tokio::time::timeout(
         Duration::from_secs(15),
         Command::new(env!("CARGO_BIN_EXE_taskfast"))
@@ -412,4 +444,50 @@ async fn transport_errors_do_not_echo_the_request_url() {
     assert_eq!(envelope["error"]["code"], "network", "{all}");
     assert!(!all.contains("dummy-route-token"), "{all}");
     acceptor.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn seen_file_writable_by_others_does_not_suppress_events() {
+    use std::os::unix::fs::PermissionsExt;
+    let _serial = BINARY_TESTS.lock().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(fake_channel(listener, "test-key", None));
+    let cfg = private_tempdir();
+    let seen = cfg.path().join("events.seen");
+    std::fs::write(&seen, format!("{EVENT_A}\n")).unwrap();
+    std::fs::set_permissions(&seen, std::fs::Permissions::from_mode(0o666)).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_taskfast"))
+        .args(["--env", "local", "--allow-custom-endpoints", "--no-trace"])
+        .args(["--api-base", &format!("http://127.0.0.1:{port}")])
+        .args(["--api-key", "test-key"])
+        .args(["events", "stream", "--no-reconnect"])
+        .env("TASKFAST_CONFIG", cfg.path().join("config.json"))
+        .env_remove("TASKFAST_NO_CURSOR_STATE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert_eq!(
+        next_json(&mut lines).await,
+        json!({ "sentinel": "connected" })
+    );
+    let first = next_json(&mut lines).await;
+    assert_eq!(first["event"], "task_assigned", "{first}");
+    assert_eq!(first["event_id"], EVENT_A);
+}
+
+fn private_tempdir() -> tempfile::TempDir {
+    let mut b = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        b.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    b.tempdir().unwrap()
 }

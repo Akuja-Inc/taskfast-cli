@@ -37,10 +37,11 @@ pub struct PollArgs {
 }
 
 pub async fn run(ctx: &Ctx, args: PollArgs) -> CmdResult {
+    let client = ctx.client()?;
     let mut intake = EventIntake::from_ctx(ctx, args.cursor.as_deref());
+    intake.verify_state_dir()?;
     let effective_cursor = intake.effective_cursor().map(str::to_string);
 
-    let client = ctx.client()?;
     let page = list_events_page_tolerant(&client, effective_cursor.as_deref(), Some(args.limit))
         .await
         .map_err(CmdError::from)?;
@@ -114,7 +115,7 @@ mod tests {
 
     #[test]
     fn write_then_read_round_trips() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::state_store::private_tempdir();
         let cfg = dir.path().join("config.json");
         let ctx = ctx_with_config(cfg);
         let mut intake = EventIntake::from_ctx(&ctx, None);
@@ -135,7 +136,7 @@ mod tests {
 
     #[test]
     fn persist_none_preserves_last_known_cursor() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::state_store::private_tempdir();
         let cfg = dir.path().join("config.json");
         let ctx = ctx_with_config(cfg);
         let mut intake = EventIntake::from_ctx(&ctx, None);
