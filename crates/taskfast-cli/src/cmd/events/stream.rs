@@ -176,7 +176,9 @@ async fn run_with(
         super::intake::EventIntake::for_stream(ctx, args.ack_stdin, &request.uri().to_string()),
     ));
 
-    let input = ack_rx.map(|rx| AckInput::spawn(rx, intake.clone()));
+    let input = ack_rx
+        .filter(|_| !args.once)
+        .map(|rx| AckInput::spawn(rx, intake.clone()));
 
     let code = tokio::select! {
         code = stream_loop(out, &request, &args, &shutdown, input.as_ref(), &intake) => code,
@@ -411,17 +413,23 @@ async fn run_once(
                                         }
                                     }
                                     super::intake::StreamClass::Item(super::intake::StreamItemOutcome::Accepted { event_id }) => {
-                                        if input.is_some() && !once && !id_survives_stdin(&event_id) {
+                                        if input.is_some() && !id_survives_stdin(&event_id) {
                                             return ConnectOutcome::BadEventId;
+                                        }
+                                        if input.is_some() {
+                                            intake.lock().unwrap().stream_emitted(&event_id);
                                         }
                                         if emit_event(out, &payload).is_err() {
                                             return ConnectOutcome::OutputClosed;
                                         }
-                                        if !(once && input.is_some()) {
-                                            intake.lock().unwrap().stream_emitted(&event_id);
-                                        }
-                                        if let Some(input) = input {
-                                            input.wake();
+                                        match input {
+                                            Some(input) => {
+                                                if input.has(&event_id) {
+                                                    intake.lock().unwrap().stream_acked(&event_id);
+                                                }
+                                                input.wake();
+                                            }
+                                            None => intake.lock().unwrap().stream_emitted(&event_id),
                                         }
                                         if once {
                                             let _ = sink.send(Message::Close(None)).await;
@@ -1413,13 +1421,16 @@ mod tests {
         assert!(first.iter().any(|l| l["sentinel"] == "acked"), "{first:?}");
 
         #[cfg(unix)]
-        std::fs::set_permissions(
-            ack_cache(cfg.path(), port),
-            std::os::unix::fs::PermissionsExt::from_mode(0o660),
-        )
-        .unwrap();
-        let (_, second) = stream_until_printed_on(cfg.path(), bind_port(port).await, EVENT_A).await;
-        assert!(printed(&second), "{second:?}");
+        {
+            std::fs::set_permissions(
+                ack_cache(cfg.path(), port),
+                std::os::unix::fs::PermissionsExt::from_mode(0o660),
+            )
+            .unwrap();
+            let (_, second) =
+                stream_until_printed_on(cfg.path(), bind_port(port).await, EVENT_A).await;
+            assert!(printed(&second), "{second:?}");
+        }
     }
 
     #[tokio::test]
@@ -1571,6 +1582,77 @@ mod tests {
             .filter(|l| l["event_id"] == EVENT_A && l.get("sentinel").is_none())
             .count();
         assert_eq!(printed_count, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_ack_read_before_the_event_is_registered_is_still_recorded() {
+        for _ in 0..16 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(fake_channel(listener, vec![push(EVENT_A)]));
+            let cfg = crate::state_store::private_tempdir();
+            let ctx = ctx_for(port, cfg.path());
+            let shutdown = ShutdownToken::new();
+            let (tx, rx) = unbounded_channel::<String>();
+            let stop = shutdown.clone();
+            let mut fired = false;
+            let mut writer = OnLine {
+                buf: Vec::new(),
+                needle: "task_assigned",
+                act: Box::new(move || {
+                    if !fired {
+                        fired = true;
+                        tx.send(EVENT_A.to_string()).unwrap();
+                        std::thread::sleep(Duration::from_millis(50));
+                        stop.trigger();
+                    }
+                }),
+            };
+
+            let code = tokio::time::timeout(
+                Duration::from_secs(5),
+                run_with(&ctx, ack_args(), &mut writer, || (Some(rx), shutdown)),
+            )
+            .await
+            .expect("stream did not finish");
+
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert!(ack_cache(cfg.path(), port).exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn once_neither_reads_nor_forwards_stdin() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(fake_channel(listener, vec![push(EVENT_A)]));
+        let cfg = crate::state_store::private_tempdir();
+        let ctx = ctx_for(port, cfg.path());
+        let (tx, rx) = unbounded_channel::<String>();
+        tx.send(EVENT_A.to_string()).unwrap();
+        let mut out = Vec::new();
+        let once = StreamArgs {
+            once: true,
+            ..ack_args()
+        };
+
+        let code = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_with(&ctx, once, &mut out, || (Some(rx), ShutdownToken::new())),
+        )
+        .await
+        .expect("one-shot stream did not finish");
+
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(printed(&lines(&out)));
+        let received = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server never saw the socket close")
+            .unwrap();
+        assert!(!received
+            .iter()
+            .any(|m| matches!(m, Message::Text(t) if t.contains("\"ack\""))));
+        drop(tx);
     }
 
     #[tokio::test]

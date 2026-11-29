@@ -69,7 +69,7 @@ The exit code is the contract. The `auth_failed` sentinel is best effort and is 
 | `2` | Usage error: missing, empty or invalid API key; missing or malformed base URL, host or port |
 | `3` | Auth: handshake 401/403, join rejected, or an upgrade that selects only the offered bearer protocol instead of `taskfast.v1` (this was `2` before) |
 | `4` | Rate limited: HTTP 429 on the upgrade under `--no-reconnect` (without it the stream reconnects with backoff) |
-| `6` | Server/network: stdin closed while an event awaited its ack (`--ack-stdin`), connection dropped under `--no-reconnect` (this includes a malformed upgrade: no, an unoffered, a non-ASCII or more than one `Sec-WebSocket-Protocol` header; without the flag the stream reconnects with backoff), or stdout closed |
+| `6` | Server/network: stdin closed while an event awaited its ack (`--ack-stdin`), an event id that cannot be acked on stdin (empty, padded with whitespace or containing a newline; the event is not printed), connection dropped under `--no-reconnect` (this includes a malformed upgrade: no, an unoffered, a non-ASCII or more than one `Sec-WebSocket-Protocol` header; without the flag the stream reconnects with backoff), or stdout closed |
 
 ## `events ack`
 
