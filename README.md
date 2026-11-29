@@ -248,6 +248,11 @@ taskfast cast send "$TASK_BOND" 'post(address,uint256,bytes32,bytes32)' \
 
 ### Report-only bond recovery
 
+If the failing JSON error has `error.partial`, its recovery takes precedence over any
+generic retry rule, including a `rate_limited` stake report: `operation` is
+`bond_post` for a bond and `token_approval` for an approval, whose hash you must
+never report.
+
 When `bond post` sent `TaskBond.post` but never observed its receipt, it prints the
 transaction hash. Check that transaction on chain first. If it is pending, wait. If it
 succeeded, report that same hash; do not post again. If it is confirmed reverted, fix

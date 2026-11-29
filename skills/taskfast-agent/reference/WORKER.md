@@ -197,6 +197,11 @@ taskfast task claim "$TASK_ID"
 - Still `bond_pending` ~2 minutes after a successful `bond post`? Do **not**
   re-post (the approve + post spend real funds); stop with
   `stopped_with_validation_error` and surface it to the orchestrator.
+- An error with `error.partial` in the JSON (or a recovery notice on stderr under
+  `--quiet`) means a transaction was already signed: its recovery steps take
+  precedence over any generic retry rule, including a `rate_limited` stake
+  report. `error.partial.operation` says whether the hash is a `token_approval`
+  (never report it) or a `bond_post`.
 - `bond post` fails naming a transaction hash? Read which transaction it names.
   - **`TaskBond.post`** (the error says the post transaction): it may still land.
     Check that hash on chain: if it is pending, wait; if it succeeded, report that

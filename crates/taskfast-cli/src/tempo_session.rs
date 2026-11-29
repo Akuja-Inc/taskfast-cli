@@ -166,32 +166,40 @@ pub(crate) fn validate_override_rpc_url(
     Ok(url)
 }
 
-fn unconfirmed_broadcast(quiet: bool, action: &str, tx_hash: TxHash, next: &str) -> CmdError {
+fn unconfirmed_broadcast(operation: &str, tx_hash: TxHash, next: &str) -> CmdError {
     let text = format!(
-        "{action}: the signed transaction {tx_hash:#x} may have been sent but the broadcast was \
-         not confirmed. Check that transaction before retrying: if it is pending, wait; if it \
-         succeeded, do not send it again. {next}"
+        "{operation}: the signed transaction {tx_hash:#x} may have been sent but the broadcast \
+         was not confirmed. Check that transaction before retrying: if it is pending, wait; if \
+         it succeeded, do not send it again. {next}"
     );
-    crate::partial::record("broadcast_unconfirmed", format!("{tx_hash:#x}"));
-    if quiet {
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stderr(), "taskfast: {text}");
-    }
-    CmdError::Server(text)
+    CmdError::partial(
+        CmdError::Server(text.clone()),
+        crate::partial::Recovery {
+            operation: crate::partial::operation_slug(operation),
+            state: "broadcast_unconfirmed",
+            signed_tx_hash: format!("{tx_hash:#x}"),
+            draft_id: None,
+            text,
+        },
+    )
 }
 
-fn unobserved_receipt(quiet: bool, receipt_msg: &str, tx_hash: TxHash) -> CmdError {
+fn unobserved_receipt(receipt_msg: &str, operation: &str, tx_hash: TxHash) -> CmdError {
     let text = format!(
         "{receipt_msg} for {tx_hash:#x}: the transaction was sent but its receipt was not \
          observed. Check that transaction before retrying: if it is pending, wait; if it \
          succeeded, do not send it again"
     );
-    crate::partial::record("receipt_unobserved", format!("{tx_hash:#x}"));
-    if quiet {
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stderr(), "taskfast: {text}");
-    }
-    CmdError::Server(text)
+    CmdError::partial(
+        CmdError::Server(text.clone()),
+        crate::partial::Recovery {
+            operation: crate::partial::operation_slug(operation),
+            state: "receipt_unobserved",
+            signed_tx_hash: format!("{tx_hash:#x}"),
+            draft_id: None,
+            text,
+        },
+    )
 }
 
 const FEE_NEXT: &str = "If it succeeded, use its hash as the submission fee voucher \
@@ -212,6 +220,7 @@ pub(crate) enum WaitFailure {
     ReceiptUnobserved {
         tx_hash: TxHash,
         receipt_msg: String,
+        operation: String,
     },
     /// Any other failure: before the send, or an on-chain revert.
     Other(CmdError),
@@ -651,7 +660,6 @@ impl ChainConnection {
         );
         TempoSession {
             receipt_timeout: resolve_duration(wallet.receipt_timeout, ctx.receipt_timeout, default),
-            quiet: ctx.quiet,
             chain: self,
             signer,
             keystore_path,
@@ -681,7 +689,6 @@ pub struct TempoSession {
     signer: PrivateKeySigner,
     keystore_path: Option<PathBuf>,
     receipt_timeout: Duration,
-    quiet: bool,
 }
 
 impl TempoSession {
@@ -708,7 +715,6 @@ impl TempoSession {
             signer,
             keystore_path,
             receipt_timeout,
-            quiet: false,
         }
     }
 
@@ -731,7 +737,6 @@ impl TempoSession {
             signer,
             keystore_path,
             receipt_timeout,
-            quiet: false,
         }
     }
 
@@ -811,7 +816,7 @@ impl TempoSession {
             .await
             .map_err(|e| match e {
                 BroadcastError::Unconfirmed(tx_hash) => {
-                    unconfirmed_broadcast(self.quiet, "tempo rpc", tx_hash, next)
+                    unconfirmed_broadcast("fee_transfer", tx_hash, next)
                 }
                 BroadcastError::BeforeSend(error) => {
                     CmdError::Server(format!("tempo rpc: {}", rpc_failure(&error)))
@@ -829,18 +834,19 @@ impl TempoSession {
     ) -> Result<TxHash, CmdError> {
         self.send_transaction_and_wait_typed(to, calldata, action, revert_suffix)
             .await
-            .map_err(|failure| self.render(failure))
+            .map_err(Self::render)
     }
 
-    fn render(&self, failure: WaitFailure) -> CmdError {
+    fn render(failure: WaitFailure) -> CmdError {
         match failure {
             WaitFailure::BroadcastUnconfirmed { tx_hash, action } => {
-                unconfirmed_broadcast(self.quiet, &action, tx_hash, "")
+                unconfirmed_broadcast(&action, tx_hash, "")
             }
             WaitFailure::ReceiptUnobserved {
                 tx_hash,
                 receipt_msg,
-            } => unobserved_receipt(self.quiet, &receipt_msg, tx_hash),
+                operation,
+            } => unobserved_receipt(&receipt_msg, &operation, tx_hash),
             WaitFailure::Other(error) => error,
         }
     }
@@ -886,6 +892,7 @@ impl TempoSession {
                 .map_err(|_| WaitFailure::ReceiptUnobserved {
                     tx_hash,
                     receipt_msg: receipt_msg.clone(),
+                    operation: action.to_string(),
                 })?;
         if !ok {
             let suffix = revert_suffix.unwrap_or("");
@@ -2403,6 +2410,9 @@ mod tests {
                 Some(Reply::Result("\"0x1\""))
             }
             "eth_estimateGas" => Some(Reply::Result("\"0x5208\"")),
+            "eth_call" => Some(Reply::Result(
+                "\"0x0000000000000000000000000000000000000000000000000000000000000000\"",
+            )),
             _ => None,
         }
     }
@@ -2413,7 +2423,6 @@ mod tests {
             signer: PrivateKeySigner::random(),
             keystore_path: None,
             receipt_timeout,
-            quiet: false,
         }
     }
 
@@ -2628,7 +2637,7 @@ mod tests {
             .expect_err("a 504 broadcast is unconfirmed");
 
         let message = err.to_string();
-        assert!(matches!(err, CmdError::Server(_)), "{message}");
+        assert_eq!(err.code(), "server", "{message}");
         assert!(message.contains(&node.sent_tx_hashes()[0]), "{message}");
         assert!(
             message.contains("Check that transaction before retrying"),
@@ -2703,5 +2712,30 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unobserved_approval_is_marked_as_a_token_approval_not_a_bond() {
+        let node = spawn_node(|method, _| match method {
+            "eth_sendRawTransaction" => Reply::Ack(None),
+            "eth_getTransactionReceipt" => Reply::Result("null"),
+            other => chain_script(other).unwrap(),
+        })
+        .await;
+        let ctx = upstream_ctx();
+        let session = upstream_session(&ctx, &node.url, Duration::from_secs(5));
+
+        let err = drive(session.ensure_allowance(
+            Address::repeat_byte(0x01),
+            Address::repeat_byte(0x02),
+            U256::from(100),
+        ))
+        .await
+        .expect_err("the approval receipt never arrives");
+
+        let recovery = err.recovery().expect("recovery facts");
+        assert_eq!(recovery.operation, "token_approval");
+        assert_eq!(recovery.state, "receipt_unobserved");
+        assert_eq!(recovery.signed_tx_hash, node.sent_tx_hashes()[0]);
     }
 }

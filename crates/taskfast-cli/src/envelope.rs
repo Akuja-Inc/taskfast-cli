@@ -65,10 +65,6 @@ pub struct ErrorPayload {
     /// rate-limited errors that carried a `Retry-After` header.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after_seconds: Option<u64>,
-    /// Present when the command already signed a transaction whose outcome is
-    /// unconfirmed: its state and signed hash, so a retry can check it first.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub partial: Option<crate::partial::PartialFailure>,
 }
 
 impl Envelope {
@@ -94,7 +90,6 @@ impl Envelope {
                 code: err.code(),
                 message: err.to_string(),
                 retry_after_seconds: err.retry_after().map(|d| d.as_secs()),
-                partial: None,
             }),
             correlation_id: None,
             security_warnings: Vec::new(),
@@ -109,21 +104,24 @@ impl Envelope {
         self
     }
 
-    /// Mark this error envelope as a partial failure (a signed transaction
-    /// whose outcome is unconfirmed).
-    pub fn with_partial(mut self, partial: Option<crate::partial::PartialFailure>) -> Self {
-        if let Some(error) = self.error.as_mut() {
-            error.partial = partial;
-        }
-        self
-    }
-
     /// Attach the server correlation id captured for this invocation
     /// (gh#91). `None` when no HTTP call was made or none carried the
     /// header.
     pub fn with_correlation_id(mut self, id: Option<String>) -> Self {
         self.correlation_id = id;
         self
+    }
+
+    /// [`Self::emit`] for an error envelope, adding `error.partial` when the
+    /// failure carries recovery facts. The JSON field is added here so the
+    /// public [`ErrorPayload`] Rust shape is unchanged.
+    pub fn emit_error(&self, err: &CmdError) {
+        let mut value = serde_json::to_value(self).unwrap_or(serde_json::Value::Null);
+        if let (Some(recovery), Some(error)) = (err.recovery(), value.get_mut("error")) {
+            error["partial"] = serde_json::to_value(recovery).unwrap_or(serde_json::Value::Null);
+        }
+        let _ = serde_json::to_writer(std::io::stdout().lock(), &value);
+        println!();
     }
 
     pub fn emit(&self) {

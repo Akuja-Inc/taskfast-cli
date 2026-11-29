@@ -1,40 +1,50 @@
 // SPDX-License-Identifier: MIT
-//! A process-wide note that the failing command already signed a transaction
-//! whose outcome is unconfirmed, so the JSON error envelope can carry the signed
-//! hash and a partial-failure marker next to the error code.
-
-use std::sync::Mutex;
+//! Recovery facts for a command that already signed a transaction whose
+//! outcome is unconfirmed. They ride on the failing result itself
+//! ([`crate::cmd::CmdError::Partial`]) and one renderer shows them in the JSON
+//! error envelope (`error.partial`) and, under `--quiet`, on stderr.
 
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct PartialFailure {
+pub struct Recovery {
+    /// What was signed: `token_approval`, `bond_post`, `fee_transfer`,
+    /// `submit_work`, or a slug of the action for other sends.
+    pub operation: String,
+    /// `broadcast_unconfirmed`, `receipt_unobserved`, `confirmed_report_failed`
+    /// or `voucher_submit_failed`.
     pub state: &'static str,
     pub signed_tx_hash: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub draft_id: Option<String>,
+    /// The fixed text for stderr under `--quiet`.
+    #[serde(skip)]
+    pub text: String,
 }
 
-static PARTIAL: Mutex<Option<PartialFailure>> = Mutex::new(None);
+/// A failure that carries its [`Recovery`] next to the underlying error, which
+/// keeps its own code, exit code and retry delay.
+#[derive(Debug)]
+pub struct PartialError {
+    pub source: crate::cmd::CmdError,
+    pub recovery: Recovery,
+}
 
-pub fn record(state: &'static str, signed_tx_hash: String) {
-    if let Ok(mut slot) = PARTIAL.lock() {
-        *slot = Some(PartialFailure {
-            state,
-            signed_tx_hash,
-            draft_id: None,
-        });
+/// Slug of a send's action name, for [`Recovery::operation`].
+pub fn operation_slug(action: &str) -> String {
+    match action {
+        "" => "transaction".to_string(),
+        "approve" => "token_approval".to_string(),
+        "TaskBond.post" => "bond_post".to_string(),
+        other => other
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect(),
     }
-}
-
-pub fn set_draft_id(draft_id: &str) {
-    if let Ok(mut slot) = PARTIAL.lock() {
-        if let Some(partial) = slot.as_mut() {
-            partial.draft_id = Some(draft_id.to_string());
-        }
-    }
-}
-
-pub fn take() -> Option<PartialFailure> {
-    PARTIAL.lock().ok().and_then(|mut slot| slot.take())
 }

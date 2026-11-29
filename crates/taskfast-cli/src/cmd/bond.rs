@@ -326,7 +326,7 @@ async fn post(ctx: &Ctx, args: PostArgs) -> CmdResult {
             Some(" — report aborted"),
         )
         .await
-        .map_err(|failure| unconfirmed_post_error(ctx, failure))?;
+        .map_err(unconfirmed_post_error)?;
     let post_tx_hex = format!("{post_tx:#x}");
 
     // 11. Report the tx hash. The server enqueues `BondPosted` verification.
@@ -337,7 +337,7 @@ async fn post(ctx: &Ctx, args: PostArgs) -> CmdResult {
     let report = client
         .call(|c| c.report_stake_post_tx(&task_id, &body))
         .await
-        .map_err(|e| report_failed(ctx, &post_tx_hex, CmdError::from(e)))?;
+        .map_err(|e| report_failed(&post_tx_hex, CmdError::from(e)))?;
 
     // 12. Poll the quote until `bond_status=posted` (async verification). A
     //     timeout is not a failure — the tx is on-chain and confirmed.
@@ -372,7 +372,17 @@ fn unconfirmed_post_text(hash: &str, state: &str) -> String {
     )
 }
 
-fn report_failed(ctx: &Ctx, tx_hash: &str, err: CmdError) -> CmdError {
+fn bond_recovery(state: &'static str, tx_hash: &str, text: String) -> crate::partial::Recovery {
+    crate::partial::Recovery {
+        operation: "bond_post".to_string(),
+        state,
+        signed_tx_hash: tx_hash.to_string(),
+        draft_id: None,
+        text,
+    }
+}
+
+fn report_failed(tx_hash: &str, err: CmdError) -> CmdError {
     let note = format!(
         "TaskBond.post {tx_hash} succeeded on chain but reporting it failed. If the report \
          response may have been lost, check the stake quote before reporting again; then report \
@@ -381,60 +391,40 @@ fn report_failed(ctx: &Ctx, tx_hash: &str, err: CmdError) -> CmdError {
          `bond post` again: it would send a new transaction with a new salt. Any retry delay \
          in this error applies to reporting, not to `bond post`"
     );
-    crate::partial::record("confirmed_report_failed", tx_hash.to_string());
-    let (err, appended) = match err {
-        CmdError::Auth(m) => (CmdError::Auth(format!("{m}. {note}")), true),
-        CmdError::Server(m) => (CmdError::Server(format!("{m}. {note}")), true),
-        CmdError::Network(m) => (CmdError::Network(format!("{m}. {note}")), true),
-        CmdError::Decode(m) => (CmdError::Decode(format!("{m}. {note}")), true),
-        CmdError::Validation { code, message } => (
-            CmdError::Validation {
-                code,
-                message: format!("{message}. {note}"),
-            },
-            true,
-        ),
-        other => (other, false),
+    let err = match err {
+        CmdError::Auth(m) => CmdError::Auth(format!("{m}. {note}")),
+        CmdError::Server(m) => CmdError::Server(format!("{m}. {note}")),
+        CmdError::Network(m) => CmdError::Network(format!("{m}. {note}")),
+        CmdError::Decode(m) => CmdError::Decode(format!("{m}. {note}")),
+        CmdError::Validation { code, message } => CmdError::Validation {
+            code,
+            message: format!("{message}. {note}"),
+        },
+        other => other,
     };
-    if ctx.quiet || !appended {
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stderr(), "taskfast: {note}");
-    }
-    err
+    CmdError::partial(err, bond_recovery("confirmed_report_failed", tx_hash, note))
 }
 
-enum Kind {
-    Receipt,
-    Broadcast,
-}
-
-fn unconfirmed_post_error(ctx: &Ctx, failure: WaitFailure) -> CmdError {
-    let (tx_hash, state, failure_kind) = match failure {
+fn unconfirmed_post_error(failure: WaitFailure) -> CmdError {
+    let (tx_hash, state, kind) = match failure {
         WaitFailure::ReceiptUnobserved { tx_hash, .. } => (
             tx_hash,
             "was sent but its receipt was not observed",
-            Kind::Receipt,
+            "receipt_unobserved",
         ),
         WaitFailure::BroadcastUnconfirmed { tx_hash, .. } => (
             tx_hash,
             "may have been sent: its broadcast was not acknowledged",
-            Kind::Broadcast,
+            "broadcast_unconfirmed",
         ),
         WaitFailure::Other(error) => return error,
     };
-    let text = unconfirmed_post_text(&format!("{tx_hash:#x}"), state);
-    crate::partial::record(
-        match failure_kind {
-            Kind::Receipt => "receipt_unobserved",
-            Kind::Broadcast => "broadcast_unconfirmed",
-        },
-        format!("{tx_hash:#x}"),
-    );
-    if ctx.quiet {
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stderr(), "taskfast: {text}");
-    }
-    CmdError::Server(text)
+    let hash = format!("{tx_hash:#x}");
+    let text = unconfirmed_post_text(&hash, state);
+    CmdError::partial(
+        CmdError::Server(text.clone()),
+        bond_recovery(kind, &hash, text),
+    )
 }
 
 /// Re-quote until `bond_status=posted` or `timeout` elapses. Returns the last
@@ -608,12 +598,13 @@ mod tests {
         let failure = WaitFailure::ReceiptUnobserved {
             tx_hash: hash,
             receipt_msg: "TaskBond.post receipt".into(),
+            operation: "TaskBond.post".into(),
         };
 
-        let err = unconfirmed_post_error(&Ctx::default(), failure);
+        let err = unconfirmed_post_error(failure);
 
         let message = err.to_string();
-        assert!(matches!(err, CmdError::Server(_)), "{message}");
+        assert_eq!(err.code(), "server", "{message}");
         assert!(message.contains(&format!("{hash:#x}")), "{message}");
         assert!(message.contains("report that same hash"), "{message}");
         assert!(
@@ -626,10 +617,7 @@ mod tests {
     fn every_other_post_failure_keeps_its_message() {
         let text = "TaskBond.post broadcast failed: node said TaskBond.post receipt for 0xabc";
 
-        let err = unconfirmed_post_error(
-            &Ctx::default(),
-            WaitFailure::Other(CmdError::Server(text.into())),
-        );
+        let err = unconfirmed_post_error(WaitFailure::Other(CmdError::Server(text.into())));
 
         assert_eq!(err.to_string(), format!("server: {text}"));
     }

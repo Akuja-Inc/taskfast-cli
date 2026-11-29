@@ -124,14 +124,24 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   acknowledgement, or any JSON-RPC error) now shows fixed check-before-retry
   guidance with only the locally signed hash, in `escrow`, `fee` and `task` flows
   as well as `bond post`; `sign_and_broadcast_*` return an error naming both
-  hashes when the node acknowledges a different one. The JSON error envelope carries `error.partial` (`state`, `signed_tx_hash`, and `draft_id` for
-  `post`) whenever a signed transaction's outcome is unconfirmed, and receipt
+  hashes when the node acknowledges a different one. The JSON error envelope carries `error.partial` (`operation`, `state`,
+  `signed_tx_hash`, and `draft_id` for `post`) whenever a signed transaction's outcome is
+  unconfirmed. `operation` separates a `token_approval` (never report its hash) from a
+  `bond_post`; `state` is `broadcast_unconfirmed`, `receipt_unobserved`,
+  `confirmed_report_failed` or `voucher_submit_failed`. Partial recovery takes
+  precedence over generic retry rules, including a 429 on the stake report. Receipt
   failures print fixed text, never node text. `taskfast post` points to the draft, not
-  `fee retry`. A broadcast with no answer
-  after 60 s is treated the same way. Under `--quiet` the signed hash and its recovery
-  steps go to stderr, including for `fee retry` (which points to
-  `--submission-fee-voucher`). `bond post` also names the confirmed `TaskBond.post`
-  hash when the stake report fails. A receipt status must be exactly `0x0` or `0x1`.
+  `fee retry`, and keeps the voucher and draft if `/submit` fails afterwards. The 60 s
+  deadline after signing applies to locally signed CLI sends only; `cast rpc
+  eth_sendRawTransaction` against an upstream node keeps no total timeout. Under
+  `--quiet` the same recovery text goes to stderr and stdout stays empty, including for
+  `fee retry` (which points to `--submission-fee-voucher`) and the exit-8 wrapper of
+  `task submit`/`remedy`. `bond post` also names the confirmed `TaskBond.post` hash when
+  the stake report fails. A receipt status must be exactly `0x0` or `0x1`.
+- **BREAKING (Rust):** `taskfast_cli::cmd::CmdError` gained a `Partial` variant (the
+  underlying error plus recovery facts), so exhaustive matches need an arm; its code,
+  exit code and retry delay are the underlying error's. `ErrorPayload` is unchanged:
+  `error.partial` is added when the envelope is written.
 - **BREAKING (Rust):** removed `taskfast_cli::cmd::Ctx::rpc_http_client`. Use
   `TaskFastClient::http_client()` for the deployment's own `/rpc/{network}`
   proxy URL. For any other node, `taskfast_client::keyless_http_client()` times

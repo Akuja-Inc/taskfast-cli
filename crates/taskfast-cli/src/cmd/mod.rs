@@ -415,6 +415,12 @@ pub enum CmdError {
 
     #[error(transparent)]
     Config(#[from] ConfigError),
+
+    /// The command already signed a transaction whose outcome is unconfirmed:
+    /// the underlying error plus the facts a retry needs. Code, exit code and
+    /// retry delay are the underlying error's.
+    #[error("{}", .0.source)]
+    Partial(Box<crate::partial::PartialError>),
 }
 
 impl CmdError {
@@ -435,6 +441,7 @@ impl CmdError {
             Self::ApprovedPayoutNotSigned(_) => "approved_payout_not_signed",
             Self::Unimplemented(_) => "unimplemented",
             Self::Config(_) => "config",
+            Self::Partial(p) => p.source.code(),
         }
     }
 
@@ -450,6 +457,7 @@ impl CmdError {
             Self::HandedInClockNotStarted(_) => ExitCode::HandedInClockNotStarted,
             Self::ApprovedPayoutNotSigned(_) => ExitCode::ApprovedPayoutNotSigned,
             Self::Unimplemented(_) => ExitCode::Unimplemented,
+            Self::Partial(p) => p.source.exit_code(),
         }
     }
 
@@ -459,8 +467,31 @@ impl CmdError {
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
             Self::RateLimited { retry_after } => Some(*retry_after),
+            Self::Partial(p) => p.source.retry_after(),
             _ => None,
         }
+    }
+
+    /// Wrap `source` with the recovery facts of an unconfirmed signed transaction.
+    pub fn partial(source: CmdError, recovery: crate::partial::Recovery) -> Self {
+        Self::Partial(Box::new(crate::partial::PartialError { source, recovery }))
+    }
+
+    /// The recovery facts, if this error carries them.
+    pub fn recovery(&self) -> Option<&crate::partial::Recovery> {
+        match self {
+            Self::Partial(p) => Some(&p.recovery),
+            _ => None,
+        }
+    }
+
+    /// Attach the draft a failed send paid for, when this error carries recovery facts.
+    #[must_use]
+    pub fn with_draft_id(mut self, draft_id: &str) -> Self {
+        if let Self::Partial(p) = &mut self {
+            p.recovery.draft_id = Some(draft_id.to_string());
+        }
+        self
     }
 }
 

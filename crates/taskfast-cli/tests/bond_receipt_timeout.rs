@@ -287,6 +287,16 @@ async fn in_default_mode_the_json_error_holds_only_the_fixed_guidance_and_hash()
         !message.contains("0xdead") && !message.contains("report it now"),
         "{message}"
     );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let envelope: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        envelope["error"]["partial"]["operation"], "bond_post",
+        "{stdout}"
+    );
+    assert_eq!(
+        envelope["error"]["partial"]["state"], "receipt_unobserved",
+        "{stdout}"
+    );
     assert_eq!(setup.stake_reports().await, 0);
 }
 
