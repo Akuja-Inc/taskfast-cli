@@ -197,8 +197,8 @@ commit it fails by design, because every version is already published.
 **One-time repository setup (an operator does these in order).** The workflows
 read two environment-only secrets, `CRATES_IO_PUBLISH_TOKEN` in `crates-io` and
 `RELEASE_MAIN_PUSH_TOKEN` in `release-main`. Neither name exists at repository
-level, so nothing outside those environments can resolve them. Protect the tags
-before any credential exists:
+level, so nothing outside those environments can resolve them. The order is:
+tag protection, then the environments, then the credentials.
 
 1. Settings → Rules → Rulesets → New tag ruleset `release-tags`: Enforcement
    Active, target `taskfast-cli-v*`, restrict creations, updates and deletions,
@@ -213,22 +213,24 @@ before any credential exists:
 3. Settings → Environments → New environment `crates-io`. Under Deployment
    branches and tags choose Selected branches and tags, add a rule with ref type
    Tag and pattern `taskfast-cli-v*`, and add no branch rules or reviewers.
-4. crates.io → Account Settings → API Tokens → New Token: name
+4. Settings → Environments → New environment `release-main`. Add one deployment
+   rule, ref type Branch and pattern `main`, and nothing else.
+5. crates.io → Account Settings → API Tokens → New Token: name
    `taskfast-cli-gha-publish`, scope publish-update only, crate pattern
-   `taskfast-*`, with an expiry. Copy the value.
-5. In `crates-io`, add the environment secret `CRATES_IO_PUBLISH_TOKEN` with that
-   token.
-6. Settings → Environments → New environment `release-main`. Add one deployment
-   rule, ref type Branch and pattern `main`, and nothing else. In it add the
-   environment secret `RELEASE_MAIN_PUSH_TOKEN`: a fine-grained PAT with
-   `Contents: Read and write`, owned by an actor that may push `main` and the
-   release tag.
+   `taskfast-*`, with an expiry. In `crates-io`, add the environment secret
+   `CRATES_IO_PUBLISH_TOKEN` with that token.
+6. In `release-main`, add the environment secret `RELEASE_MAIN_PUSH_TOKEN`: a
+   fine-grained PAT with `Contents: Read and write`, owned by an actor that may
+   push `main` and the release tag.
 7. At cutover, delete the repository-level secrets `CARGO_REGISTRY_TOKEN` and
    `RELEASE_PLZ_TOKEN` (Settings → Secrets and variables → Actions), and revoke
    the old crates.io token (API Tokens → Revoke).
 
-Do steps 1 to 6 before the first release. A run before step 5 fails closed, and
-the `push` job fails with a clear message if `RELEASE_MAIN_PUSH_TOKEN` is empty.
+Do steps 1 to 6 before the first release, and before merging the change that
+wires the workflows. Until step 6 the CI button cannot push (its `push` job fails
+with a clear message); until step 5 the crates.io upload fails closed. A local
+`cargo xtask release --push` still pushes a tag that starts the binary builds,
+so do not run it before step 5 either.
 
 The workflow tests in `xtask/tests/workflows.rs` that run shell blocks are
 Unix-only and need `bash`, `jq` and `git` on `PATH`.

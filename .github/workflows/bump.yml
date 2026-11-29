@@ -108,22 +108,44 @@ jobs:
           while IFS= read -r change; do
             [[ "$change" =~ ^M[[:space:]](Cargo\.toml|Cargo\.lock|CHANGELOG\.md|crates/[^/]+/Cargo\.toml)$ ]] || fail "the release commit has a change that is not an edit of a release file: $change"
           done <<<"$changes"
-          version_of() {
-            git show "$1:Cargo.toml" | awk '/^\[/ { section = $0 } section == "[workspace.package]" && /^version = "/ { gsub(/^version = "|"$/, ""); print; exit }'
+          bump_value() {
+            local value="$1"
+            [[ "$value" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || fail "unreadable version: $value"
+            case "$LEVEL" in
+              patch) echo "${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))" ;;
+              minor) echo "${BASH_REMATCH[1]}.$((BASH_REMATCH[2] + 1)).0" ;;
+              major) echo "$((BASH_REMATCH[1] + 1)).0.0" ;;
+              *) fail "unknown bump level: $LEVEL" ;;
+            esac
           }
-          old_version="$(version_of "$base")"
-          new_version="$(version_of "$COMMIT")"
-          [[ "$old_version" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || fail "unreadable current version: $old_version"
-          major="${BASH_REMATCH[1]}"
-          minor="${BASH_REMATCH[2]}"
-          patch="${BASH_REMATCH[3]}"
-          case "$LEVEL" in
-            patch) wanted="$major.$minor.$((patch + 1))" ;;
-            minor) wanted="$major.$((minor + 1)).0" ;;
-            major) wanted="$((major + 1)).0.0" ;;
-            *) fail "unknown bump level: $LEVEL" ;;
-          esac
-          [ "$new_version" = "$wanted" ] || fail "the release commit sets version $new_version, but a $LEVEL bump of $old_version is $wanted"
+          version_sites() {
+            git show "$1:Cargo.toml" | awk '
+              /^\[/ { section = $0 }
+              section == "[workspace.package]" && /^version = "/ { v = $0; gsub(/^version = "|"$/, "", v); print "workspace=" v }
+              section == "[workspace.dependencies]" && /^taskfast-[a-z-]+ = \{/ {
+                name = $1; v = $0; sub(/.*version = "/, "", v); sub(/".*/, "", v); print "dep:" name "=" v
+              }'
+            for manifest in $(git ls-tree -r --name-only "$1" | grep -E '^crates/[^/]+/Cargo\.toml$' || true); do
+              git show "$1:$manifest" | awk -v path="$manifest" '
+                /^\[/ { section = $0 }
+                section == "[package]" && /^version = "/ { v = $0; gsub(/^version = "|"$/, "", v); print "package:" path "=" v }'
+            done
+            git show "$1:Cargo.lock" | awk '
+              /^\[\[package\]\]/ { name = "" }
+              /^name = "/ { name = $0; gsub(/^name = "|"$/, "", name) }
+              (name ~ /^taskfast-/ || name == "xtask") && /^version = "/ { v = $0; gsub(/^version = "|"$/, "", v); print "lock:" name "=" v; name = "" }'
+          }
+          old_sites="$(version_sites "$base")"
+          new_sites="$(version_sites "$COMMIT")"
+          [ -n "$old_sites" ] || fail "no version sites found"
+          while IFS= read -r site; do
+            wanted="${site%%=*}=$(bump_value "${site#*=}")"
+            [[ $'\n'"$new_sites"$'\n' == *$'\n'"$wanted"$'\n'* ]] || fail "version site ${site%%=*} is not bumped to $(bump_value "${site#*=}")"
+          done <<<"$old_sites"
+          old_version="${old_sites%%$'\n'*}"
+          old_version="${old_version#workspace=}"
+          [[ "$old_sites" == workspace=* ]] || fail "the workspace version is missing"
+          new_version="$(bump_value "$old_version")"
           [ "$TAG" = "taskfast-cli-v$new_version" ] || fail "the tag $TAG does not match the released version $new_version"
           norm_manifest() {
             awk '/^\[/ { section = $0 }

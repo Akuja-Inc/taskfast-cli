@@ -713,19 +713,25 @@ pub(crate) fn run_release(
     let mut output_file = match github_output {
         Some(path) => {
             reject_output_inside_worktree(root, path)?;
-            if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-                bail!(
-                    "--github-output {} is a symlink; use a regular file",
-                    path.display()
-                );
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    bail!(
+                        "--github-output {} is a symlink; use a regular file",
+                        path.display()
+                    )
+                }
+                Ok(meta) if !meta.is_file() => {
+                    bail!("--github-output {} is not a regular file", path.display())
+                }
+                _ => {}
             }
-            Some(
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)
-                    .with_context(|| format!("open {} before releasing", path.display()))?,
-            )
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .with_context(|| format!("open {} before releasing", path.display()))?;
+            check_output_handle(&file, path)?;
+            Some(file)
         }
         None => None,
     };
@@ -739,6 +745,24 @@ pub(crate) fn run_release(
     })?;
     if let (Some(file), Some(path)) = (output_file.as_mut(), github_output) {
         write_release_output(file, path, &outcome)?;
+    }
+    Ok(())
+}
+
+fn check_output_handle(file: &std::fs::File, path: &Path) -> Result<()> {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        bail!("--github-output {} is not a regular file", path.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            bail!(
+                "--github-output {} is a hard link shared with another path; use a file with one link",
+                path.display()
+            );
+        }
     }
     Ok(())
 }
@@ -776,7 +800,14 @@ fn write_release_output(
         "version={}\ncommit={}\ntag=taskfast-cli-v{}\ntag_object={}",
         outcome.version, outcome.sha, outcome.version, outcome.tag_object
     )
-    .with_context(|| format!("write {}", path.display()))
+    .with_context(|| {
+        format!(
+            "write {} failed after release commit {} and tag taskfast-cli-v{} were created; they are not undone",
+            path.display(),
+            outcome.sha,
+            outcome.version
+        )
+    })
 }
 
 #[cfg(test)]
@@ -1877,6 +1908,47 @@ mod tests {
         let err = run_release(&repo.work, BumpLevel::Patch, false, Some(&link)).unwrap_err();
         assert!(format!("{err:#}").contains("symlink"), "{err:#}");
         assert_untouched(&repo, &before, &head);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_output_path_that_is_not_a_plain_file_is_refused_before_releasing() {
+        let repo = release_repo();
+        let before = snapshot(&repo.work);
+        let head = git(&repo.work, &["rev-parse", "HEAD"]).unwrap();
+        let err = run_release(
+            &repo.work,
+            BumpLevel::Patch,
+            false,
+            Some(Path::new("/dev/full")),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("regular file"), "{err:#}");
+        let outside = tempfile::tempdir().unwrap();
+        let link = outside.path().join("out");
+        std::fs::hard_link(repo.work.join("Cargo.toml"), &link).unwrap();
+        let err = run_release(&repo.work, BumpLevel::Patch, false, Some(&link)).unwrap_err();
+        assert!(format!("{err:#}").contains("hard link"), "{err:#}");
+        assert_untouched(&repo, &before, &head);
+    }
+
+    #[test]
+    fn a_failed_final_output_write_names_the_commit_and_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        std::fs::write(&path, "").unwrap();
+        let mut read_only = std::fs::File::open(&path).unwrap();
+        let outcome = ReleaseOutcome {
+            version: "1.2.3".to_owned(),
+            sha: "abc123".to_owned(),
+            tag_object: "def456".to_owned(),
+        };
+        let err = write_release_output(&mut read_only, &path, &outcome).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("abc123") && msg.contains("taskfast-cli-v1.2.3"),
+            "{msg}"
+        );
     }
 
     #[test]

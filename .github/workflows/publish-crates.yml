@@ -97,11 +97,11 @@ jobs:
               exit 1
             fi
             version="$(jq -er --arg n "$name" '.packages[] | select(.name == $n) | .version' <<<"$metadata")"
-            code="$(curl -sS --connect-timeout 10 --max-time 30 -o index.json -w '%{http_code}' "https://index.crates.io/${name:0:2}/${name:2:2}/${name}")"
+            code="$(curl -sS --connect-timeout 10 --max-time 30 -o "$RUNNER_TEMP/index.json" -w '%{http_code}' "https://index.crates.io/${name:0:2}/${name:2:2}/${name}")"
             case "$code" in
               404) still+=("$name") ;;
               200)
-                published="$(jq -s --arg n "$name" --arg v "$version" 'if length > 0 and all(.[]; .name == $n and (.vers | type) == "string" and (.vers | length) > 0) then (map(.vers) | index($v) != null) else error("malformed index record") end' index.json)"
+                published="$(jq -s --arg n "$name" --arg v "$version" 'if length > 0 and all(.[]; .name == $n and (.vers | type) == "string" and (.vers | length) > 0) then (map(.vers) | index($v) != null) else error("malformed index record") end' "$RUNNER_TEMP/index.json")"
                 case "$published" in
                   true) ;;
                   false) still+=("$name") ;;

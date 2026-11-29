@@ -307,6 +307,8 @@ fn the_upload_job_recomputes_the_pending_crates_from_the_registry() {
     index_entry(&fixture, "taskfast-b", "200", &["1.9.0", "2.0.0"]);
     index_entry(&fixture, "taskfast-c", "200", &["2.9.0"]);
     let out = fixture.dir.path().join("out");
+    let runner_temp = fixture.dir.path().join("runner-temp");
+    std::fs::create_dir_all(&runner_temp).unwrap();
     let run = |pending: &str| {
         let _ = std::fs::remove_file(&out);
         bash(
@@ -317,6 +319,7 @@ fn the_upload_job_recomputes_the_pending_crates_from_the_registry() {
                 ("STUBS", fixture.stubs.to_str().unwrap()),
                 ("PENDING", pending),
                 ("GITHUB_OUTPUT", out.to_str().unwrap()),
+                ("RUNNER_TEMP", runner_temp.to_str().unwrap()),
             ],
         )
     };
@@ -337,6 +340,7 @@ fn the_upload_job_recomputes_the_pending_crates_from_the_registry() {
     assert!(output.status.success());
     assert_eq!(std::fs::read_to_string(&out).unwrap(), "pending=\n");
 
+    assert!(!fixture.dir.path().join("index.json").exists());
     index_entry(&fixture, "taskfast-a", "503", &[]);
     assert!(!run("taskfast-a").status.success());
 
@@ -583,7 +587,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 const BASE_FILES: [(&str, &str); 7] = [
     (
         "Cargo.toml",
-        "[workspace]\nmembers = [\"crates/taskfast-chains\"]\n\n[workspace.package]\nversion = \"0.28.0\"\nedition = \"2021\"\n\n[workspace.dependencies]\nserde = \"1\"\ntaskfast-chains = { path = \"crates/taskfast-chains\", version = \"0.1.0\" }\n",
+        "[workspace]\nmembers = [\"crates/taskfast-chains\"]\n\n[workspace.package]\nversion = \"0.28.0\"\nedition = \"2021\"\n\n[workspace.dependencies]\nserde = \"1\"\ntaskfast-agent = { path = \"crates/taskfast-agent\", version = \"0.28.0\" }\ntaskfast-chains = { path = \"crates/taskfast-chains\", version = \"0.1.0\" }\n",
     ),
     (
         "crates/taskfast-chains/Cargo.toml",
@@ -591,7 +595,7 @@ const BASE_FILES: [(&str, &str); 7] = [
     ),
     (
         "Cargo.lock",
-        "version = 4\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.0\"\nchecksum = \"abc\"\n\n[[package]]\nname = \"taskfast-chains\"\nversion = \"0.1.0\"\n",
+        "version = 4\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.0\"\nchecksum = \"abc\"\n\n[[package]]\nname = \"taskfast-agent\"\nversion = \"0.28.0\"\n\n[[package]]\nname = \"taskfast-chains\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"taskfast-cli\"\nversion = \"0.28.0\"\n\n[[package]]\nname = \"xtask\"\nversion = \"0.28.0\"\n",
     ),
     ("CHANGELOG.md", "# Changelog\n\n## Unreleased\n\n- a change\n"),
     ("f", "1"),
@@ -603,8 +607,13 @@ const BASE_FILES: [(&str, &str); 7] = [
 type Edit<'a> = (&'a str, &'a str, &'a str);
 
 #[cfg(unix)]
-const REAL_BUMP: [Edit<'static>; 5] = [
+const REAL_BUMP: [Edit<'static>; 10] = [
     ("Cargo.toml", "version = \"0.28.0\"", "version = \"0.28.1\""),
+    (
+        "Cargo.toml",
+        "agent\", version = \"0.28.0\" }",
+        "agent\", version = \"0.28.1\" }",
+    ),
     (
         "Cargo.toml",
         "version = \"0.1.0\" }",
@@ -617,14 +626,30 @@ const REAL_BUMP: [Edit<'static>; 5] = [
     ),
     (
         "Cargo.lock",
+        "name = \"taskfast-agent\"\nversion = \"0.28.0\"",
+        "name = \"taskfast-agent\"\nversion = \"0.28.1\"",
+    ),
+    (
+        "Cargo.lock",
         "name = \"taskfast-chains\"\nversion = \"0.1.0\"",
         "name = \"taskfast-chains\"\nversion = \"0.1.1\"",
+    ),
+    (
+        "Cargo.lock",
+        "name = \"taskfast-cli\"\nversion = \"0.28.0\"",
+        "name = \"taskfast-cli\"\nversion = \"0.28.1\"",
+    ),
+    (
+        "Cargo.lock",
+        "name = \"xtask\"\nversion = \"0.28.0\"",
+        "name = \"xtask\"\nversion = \"0.28.1\"",
     ),
     (
         "CHANGELOG.md",
         "## Unreleased\n",
         "## Unreleased\n\n## [0.28.1] - 2026-01-01\n",
     ),
+    ("crates/taskfast-chains/src.rs", "1", "1"),
 ];
 
 #[cfg(unix)]
@@ -765,6 +790,34 @@ fn the_push_job_verifies_the_bundle_and_pushes_exactly_the_recorded_ids() {
             expect_push: true,
             ..case("a real bump", REAL_BUMP.to_vec())
         },
+        case(
+            "a root-only version bump",
+            vec![("Cargo.toml", "version = \"0.28.0\"", "version = \"0.28.1\"")],
+        ),
+        case(
+            "a bump without the lockfile",
+            REAL_BUMP
+                .iter()
+                .filter(|e| e.0 != "Cargo.lock")
+                .copied()
+                .collect(),
+        ),
+        case(
+            "a bump missing one dependency pin",
+            REAL_BUMP
+                .iter()
+                .filter(|e| !e.1.contains("agent\", version"))
+                .copied()
+                .collect(),
+        ),
+        case(
+            "a bump missing a crate manifest",
+            REAL_BUMP
+                .iter()
+                .filter(|e| e.0 != "crates/taskfast-chains/Cargo.toml")
+                .copied()
+                .collect(),
+        ),
         case("a source file", vec![("f", "1", "2")]),
         case("a workflow file", vec![(".github/x.yml", "1", "2")]),
         case("a bump plus a source file", bump_plus(("f", "1", "2"))),
