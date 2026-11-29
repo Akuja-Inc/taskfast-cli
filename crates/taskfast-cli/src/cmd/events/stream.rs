@@ -261,6 +261,21 @@ async fn stream_loop(
     }
 }
 
+fn register_flushed(
+    intake: &std::sync::Mutex<super::intake::EventIntake>,
+    input: Option<&AckInput>,
+    event_id: &str,
+) {
+    let mut guard = intake.lock().unwrap();
+    guard.stream_emitted(event_id);
+    if input.is_some_and(|input| input.has(event_id)) {
+        guard.stream_acked(event_id);
+    }
+}
+
+#[cfg(test)]
+static PUMPED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 fn bad_event_id() -> ExitCode {
     let _ = writeln!(
         std::io::stderr(),
@@ -416,24 +431,12 @@ async fn run_once(
                                         if input.is_some() && !id_survives_stdin(&event_id) {
                                             return ConnectOutcome::BadEventId;
                                         }
-                                        if input.is_some() {
-                                            intake.lock().unwrap().stream_pending(&event_id);
-                                        }
                                         if emit_event(out, &payload).is_err() {
                                             return ConnectOutcome::OutputClosed;
                                         }
-                                        match input {
-                                            Some(input) => {
-                                                {
-                                                    let mut guard = intake.lock().unwrap();
-                                                    guard.stream_confirmed(&event_id);
-                                                    if input.has(&event_id) {
-                                                        guard.stream_acked(&event_id);
-                                                    }
-                                                }
-                                                input.wake();
-                                            }
-                                            None => intake.lock().unwrap().stream_emitted(&event_id),
+                                        register_flushed(intake, input, &event_id);
+                                        if let Some(input) = input {
+                                            input.wake();
                                         }
                                         if once {
                                             let _ = sink.send(Message::Close(None)).await;
@@ -523,7 +526,11 @@ impl AckInput {
                 {
                     let mut guard = intake.lock().unwrap();
                     guard.stream_acked(line.trim());
+                    #[cfg(test)]
+                    let id = line.trim().to_string();
                     pumped.lines.lock().unwrap().push_back(line);
+                    #[cfg(test)]
+                    PUMPED.lock().unwrap().push(id);
                 }
                 pumped.wake.notify_waiters();
             }
@@ -1623,24 +1630,18 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_ack_read_while_the_write_is_pending_is_recorded_only_after_it_succeeds() {
+    async fn an_ack_queued_before_the_event_is_registered_is_recorded_by_registration() {
         let cfg = crate::state_store::private_tempdir();
         let intake = stream_intake(cfg.path());
         let (tx, rx) = unbounded_channel::<String>();
         let input = AckInput::spawn(rx, intake.clone());
 
-        intake.lock().unwrap().stream_pending(EVENT_A);
         tx.send(EVENT_A.to_string()).unwrap();
         wait_until(|| input.has(EVENT_A)).await;
         assert_eq!(acked_files(cfg.path()).len(), 0);
 
-        {
-            let mut guard = intake.lock().unwrap();
-            guard.stream_confirmed(EVENT_A);
-            if input.has(EVENT_A) {
-                guard.stream_acked(EVENT_A);
-            }
-        }
+        register_flushed(&intake, Some(&input), EVENT_A);
+
         let files = acked_files(cfg.path());
         assert_eq!(files.len(), 1);
         assert_eq!(
@@ -1659,8 +1660,7 @@ mod tests {
         {
             let mut guard = intake.lock().unwrap();
             tx.send(EVENT_A.to_string()).unwrap();
-            guard.stream_pending(EVENT_A);
-            guard.stream_confirmed(EVENT_A);
+            guard.stream_emitted(EVENT_A);
         }
         wait_until(|| input.has(EVENT_A)).await;
 
@@ -1670,6 +1670,113 @@ mod tests {
             std::fs::read_to_string(&files[0]).unwrap(),
             format!("{EVENT_A}\n")
         );
+    }
+
+    const EVENT_C: &str = "00000000-0000-0000-0000-0000000000c3";
+
+    struct AckThenShutdown {
+        stdin: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+        shutdown: ShutdownToken,
+    }
+
+    impl Write for AckThenShutdown {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            if String::from_utf8_lossy(data).contains("task_assigned") {
+                if let Some(stdin) = self.stdin.take() {
+                    stdin.send(EVENT_C.to_string()).unwrap();
+                    while !PUMPED.lock().unwrap().iter().any(|id| id == EVENT_C) {
+                        std::thread::yield_now();
+                    }
+                    self.shutdown.trigger();
+                }
+            }
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    async fn push_once_and_collect_acks(
+        listener: TcpListener,
+        acks: Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_hdr_async(tcp, |_: &Request, mut resp: Response| {
+            resp.headers_mut().insert(
+                "sec-websocket-protocol",
+                HeaderValue::from_static("taskfast.v1"),
+            );
+            Ok(resp)
+        })
+        .await
+        .unwrap();
+        while let Some(Ok(Message::Text(raw))) = ws.next().await {
+            let frame: Value = serde_json::from_str(&raw).unwrap();
+            match frame[3].as_str().unwrap_or("") {
+                "phx_join" => {
+                    let reply = json!([&frame[0], &frame[1], "agent:me", "phx_reply",
+                        { "status": "ok", "response": {} }]);
+                    ws.send(text(reply)).await.unwrap();
+                    ws.send(push(EVENT_C)).await.unwrap();
+                }
+                "ack" => acks
+                    .lock()
+                    .unwrap()
+                    .push(frame[4]["event_id"].as_str().unwrap().to_string()),
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_ack_queued_during_the_write_survives_shutdown_and_a_restart_reacks_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(fake_channel(listener, vec![push(EVENT_C)]));
+        let cfg = crate::state_store::private_tempdir();
+        let ctx = ctx_for(port, cfg.path());
+        let shutdown = ShutdownToken::new();
+        let (tx, rx) = unbounded_channel::<String>();
+        let mut writer = AckThenShutdown {
+            stdin: Some(tx),
+            shutdown: shutdown.clone(),
+        };
+
+        let code = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_with(&ctx, ack_args(), &mut writer, || (Some(rx), shutdown)),
+        )
+        .await
+        .expect("stream did not finish");
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(acked_files(cfg.path()).len(), 1);
+
+        let acks = Arc::new(std::sync::Mutex::new(Vec::new()));
+        tokio::spawn(push_once_and_collect_acks(
+            bind_port(port).await,
+            acks.clone(),
+        ));
+        let shutdown = ShutdownToken::new();
+        let (_stdin, rx) = unbounded_channel::<String>();
+        let mut out = Vec::new();
+        let run = run_with(&ctx, ack_args(), &mut out, || (Some(rx), shutdown.clone()));
+        let drive = async {
+            wait_until(|| !acks.lock().unwrap().is_empty()).await;
+            shutdown.trigger();
+        };
+        let (code, ()) = tokio::time::timeout(
+            Duration::from_secs(8),
+            Box::pin(async { tokio::join!(run, drive) }),
+        )
+        .await
+        .expect("restarted stream did not finish");
+
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(*acks.lock().unwrap(), vec![EVENT_C.to_string()]);
+        assert!(!lines(&out).iter().any(|l| l["event"] == "task_assigned"));
     }
 
     struct AckThenFlushFails {

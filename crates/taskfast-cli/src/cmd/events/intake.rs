@@ -93,7 +93,6 @@ pub struct EventIntake {
     pending_seen: Vec<String>,
     pending_cursor: PendingCursor,
     awaiting_ack: Option<String>,
-    provisional: Option<String>,
     acked: Option<SeenIds>,
     quiet: bool,
     warned: bool,
@@ -187,7 +186,6 @@ impl EventIntake {
             pending_seen: Vec::new(),
             pending_cursor: PendingCursor::None,
             awaiting_ack: None,
-            provisional: None,
             acked,
             quiet,
             warned: false,
@@ -345,19 +343,6 @@ impl EventIntake {
             self.awaiting_ack = Some(event_id.to_string());
         } else {
             self.persist_seen(&[event_id.to_string()]);
-        }
-    }
-
-    pub(super) fn stream_pending(&mut self, event_id: &str) {
-        if self.acked.is_some() {
-            self.provisional = Some(event_id.to_string());
-        }
-    }
-
-    pub(super) fn stream_confirmed(&mut self, event_id: &str) {
-        if self.provisional.as_deref() == Some(event_id) {
-            self.provisional = None;
-            self.awaiting_ack = Some(event_id.to_string());
         }
     }
 
