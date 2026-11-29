@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 &[
     ("AgentEventListResponse", "meta"),
     ("PaginatedMeta", "has_more"),
