@@ -317,7 +317,9 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
             Some(stage) => stage,
             None => Config::stage(&cfg_path)?,
         };
+        let pin = Config::pin(&stage);
         cfg.commit_staged_or_keep(stage)?;
+        staged = Some(Config::stage_again(&pin)?);
     }
 
     // 1b. Interactive wallet-mode prompt. Only fires when this run just

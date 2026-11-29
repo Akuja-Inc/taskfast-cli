@@ -30,6 +30,10 @@ impl StagedWrite {
         self.disk.commit(contents)
     }
 
+    pub(crate) fn pin(&self) -> StagePin {
+        StagePin(self.disk.pin())
+    }
+
     pub(crate) fn commit_checked(self, contents: &[u8]) -> io::Result<()> {
         self.disk.commit_checked(contents)
     }
@@ -45,12 +49,38 @@ impl StagedWrite {
         match self {}
     }
 
+    pub(crate) fn pin(&self) -> StagePin {
+        match *self {}
+    }
+
     pub(crate) fn commit_checked(self, _contents: &[u8]) -> io::Result<()> {
         match self {}
     }
 
     pub(crate) fn commit_or_keep(self, _contents: &[u8]) -> io::Result<()> {
         match self {}
+    }
+}
+
+#[cfg(unix)]
+pub(crate) struct StagePin(safe_fs::StagePin);
+
+#[cfg(unix)]
+impl StagePin {
+    pub(crate) fn stage(&self) -> io::Result<StagedWrite> {
+        Ok(StagedWrite {
+            disk: self.0.stage()?,
+        })
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) enum StagePin {}
+
+#[cfg(not(unix))]
+impl StagePin {
+    pub(crate) fn stage(&self) -> io::Result<StagedWrite> {
+        match *self {}
     }
 }
 

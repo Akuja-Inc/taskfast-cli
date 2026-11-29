@@ -37,6 +37,8 @@ pub(super) struct Staged {
     dir: Arc<VerifiedDir>,
     shown: PathBuf,
     requested: Option<PathBuf>,
+    sync: fn(&File) -> io::Result<()>,
+    unsynced: Option<io::Error>,
     dest: OsString,
     tmp: OsString,
     file: Option<File>,
@@ -817,7 +819,11 @@ fn leaf_of(path: &Path) -> io::Result<&OsStr> {
 pub(super) fn stage(path: &Path) -> io::Result<Staged> {
     let leaf = leaf_of(path)?;
     let parent = path.parent().unwrap_or(Path::new(""));
-    let requested = std::env::current_dir()?.join(parent);
+    let requested = if parent.is_absolute() {
+        parent.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(parent)
+    };
     let dir = open_dir_pinned(parent)?;
     let mut staged = stage_in(Arc::new(dir), leaf)?;
     staged.requested = Some(requested);
@@ -847,12 +853,28 @@ pub(super) fn stage_in(dir: Arc<VerifiedDir>, leaf: &OsStr) -> io::Result<Staged
         dir,
         shown: path.to_path_buf(),
         requested: None,
+        sync: File::sync_all,
+        unsynced: None,
         dest: leaf.to_os_string(),
         tmp,
         file: Some(File::from(fd)),
         ident: staged,
         done: false,
     })
+}
+
+pub(super) struct StagePin {
+    dir: Arc<VerifiedDir>,
+    requested: Option<PathBuf>,
+    dest: OsString,
+}
+
+impl StagePin {
+    pub(super) fn stage(&self) -> io::Result<Staged> {
+        let mut next = stage_in(self.dir.clone(), &self.dest)?;
+        next.requested.clone_from(&self.requested);
+        Ok(next)
+    }
 }
 
 impl Staged {
@@ -870,6 +892,19 @@ impl Staged {
 
     fn finish(mut self, contents: &[u8], keep: bool, named: bool) -> io::Result<()> {
         self.write_contents(contents)?;
+        if let Some(e) = self.unsynced.take() {
+            if !keep {
+                return Err(e);
+            }
+            self.done = true;
+            return Err(io::Error::new(
+                e.kind(),
+                format!(
+                    "could not sync the value to disk: {e}; {}",
+                    self.keep_note()
+                ),
+            ));
+        }
         match self.publish(named) {
             Ok(()) => {
                 self.done = true;
@@ -877,20 +912,39 @@ impl Staged {
             }
             Err(e) if keep => {
                 self.done = true;
-                let kept = self.recovery_dir().map_or_else(
-                    || self.shown.with_file_name(&self.tmp),
-                    |dir| dir.join(&self.tmp),
-                );
                 Err(io::Error::new(
                     e.kind(),
                     format!(
-                        "could not move {} into place: {e}; it holds the value, so move it there yourself and do not commit it to Git",
-                        kept.display()
+                        "could not move the value into place: {e}; {}",
+                        self.keep_note()
                     ),
                 ))
             }
             Err(e) => Err(e),
         }
+    }
+
+    fn keep_note(&self) -> String {
+        let name = self.tmp.to_string_lossy();
+        match self.verified_kept_path() {
+            Some(path) => format!(
+                "{} holds the value, so move it there yourself and do not commit it to Git",
+                path.display()
+            ),
+            None => format!(
+                "the private temp file {name} holds the value but moved with its directory and its location could not be verified; find it, move it there yourself and do not commit it to Git"
+            ),
+        }
+    }
+
+    fn verified_kept_path(&self) -> Option<PathBuf> {
+        let original = self.shown.with_file_name(&self.tmp);
+        let at_original = statat(rustix::fs::CWD, &original, AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|st| same_entry(&st, &self.ident));
+        if at_original {
+            return Some(original);
+        }
+        self.recovery_dir().map(|dir| dir.join(&self.tmp))
     }
 
     fn write_contents(&mut self, contents: &[u8]) -> io::Result<()> {
@@ -909,7 +963,10 @@ impl Staged {
                 return refuse(&self.shown, "staged file is no longer private (mode 0600)");
             }
             f.write_all(contents)?;
-            f.sync_all()?;
+            if let Err(e) = (self.sync)(&f) {
+                self.unsynced = Some(e);
+                return Ok(());
+            }
             let mine = fstat(&f).map_err(io::Error::from)?;
             let named = statat(&self.dir.0, &self.tmp, AtFlags::SYMLINK_NOFOLLOW)
                 .map_err(io::Error::from)?;
@@ -930,6 +987,14 @@ impl Staged {
         let at = fstat(&here.0).ok()?;
         let named = statat(&here.0, &self.tmp, AtFlags::SYMLINK_NOFOLLOW).ok()?;
         (same_entry(&held, &at) && same_entry(&named, &self.ident)).then_some(dir)
+    }
+
+    pub(super) fn pin(&self) -> StagePin {
+        StagePin {
+            dir: self.dir.clone(),
+            requested: self.requested.clone(),
+            dest: self.dest.clone(),
+        }
     }
 
     fn names_held_dir(&self) -> io::Result<()> {
@@ -1469,5 +1534,31 @@ mod tests {
         assert!(open_dir(&tmp.path().join("absent/.taskfast"), false)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn a_failed_sync_keeps_the_one_time_value_and_says_so() {
+        let tmp = crate::state_store::private_tempdir();
+        let dest = tmp.path().join("hook.secret");
+        let mut staged = stage(&dest).unwrap();
+        staged.sync = |_| Err(io::Error::other("no space left"));
+        let err = staged.commit_or_keep(b"whsec").unwrap_err().to_string();
+        assert!(err.contains("could not sync"), "{err}");
+        assert!(
+            err.contains(&format!("{}/hook.secret.tmp.", tmp.path().display())),
+            "{err}"
+        );
+        let kept: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), "whsec");
+        assert!(!dest.exists());
+
+        let mut plain = stage(&tmp.path().join("cursor")).unwrap();
+        plain.sync = |_| Err(io::Error::other("no space left"));
+        assert!(plain.commit(b"c").is_err());
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
     }
 }

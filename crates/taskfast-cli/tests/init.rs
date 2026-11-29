@@ -1430,7 +1430,12 @@ mod hardening {
         .await;
 
         let err = res.expect_err("the moved directory is reported");
-        assert!(err.to_string().contains(".taskfast.old"), "{err}");
+        let moved = fs::canonicalize(tmp.path()).unwrap().join(".taskfast.old");
+        assert!(
+            err.to_string()
+                .contains(&format!("{}/config.json.tmp.", moved.display())),
+            "{err}"
+        );
         assert_eq!(fs::read_dir(&attacker).unwrap().count(), 0);
         let kept = fs::read_dir(tmp.path().join(".taskfast.old"))
             .unwrap()
@@ -1614,5 +1619,58 @@ mod hardening {
         run(&ctx_for(&server, None, cfg_path, false), retry)
             .await
             .expect("retry resumes with the saved key");
+    }
+
+    struct ReplacesStateDir {
+        state: PathBuf,
+    }
+
+    impl wiremock::Respond for ReplacesStateDir {
+        fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+            fs::rename(&self.state, self.state.with_file_name(".taskfast.old")).unwrap();
+            mkdir(&self.state, 0o700);
+            fs::write(self.state.join("config.json"), "other agent").unwrap();
+            fs::set_permissions(
+                self.state.join("config.json"),
+                fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id": NEW_AGENT_ID,
+                "name": "taskfast-agent",
+                "status": "active",
+                "capabilities": [],
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn fresh_init_never_overwrites_a_replacement_directory_config() {
+        let tmp = private_tempdir();
+        let state = tmp.path().join(".taskfast");
+        let server = MockServer::start().await;
+        mount_post_new(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/agents/me"))
+            .respond_with(ReplacesStateDir {
+                state: state.clone(),
+            })
+            .mount(&server)
+            .await;
+        mount_readiness(&server, "complete", true).await;
+
+        let res = run(
+            &ctx_for(&server, None, config_path_in(tmp.path()), false),
+            keyless_args(),
+        )
+        .await;
+
+        assert!(res.is_err());
+        assert_eq!(
+            fs::read_to_string(state.join("config.json")).unwrap(),
+            "other agent"
+        );
+        let saved = fs::read_to_string(tmp.path().join(".taskfast.old/config.json")).unwrap();
+        assert!(saved.contains(NEW_AGENT_KEY), "{saved}");
     }
 }

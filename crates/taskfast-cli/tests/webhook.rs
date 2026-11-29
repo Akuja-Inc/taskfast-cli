@@ -143,6 +143,7 @@ async fn register_leaves_existing_secret_file_untouched_when_server_returns_null
         "whsec_already_saved",
         "existing secret must survive idempotent re-register",
     );
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
 }
 
 #[tokio::test]
@@ -437,27 +438,6 @@ mod hardening {
         );
     }
 
-    #[tokio::test]
-    async fn register_update_with_null_secret_leaves_no_temp_and_the_file_untouched() {
-        let tmp = private_tempdir();
-        let secret = tmp.path().join("hook.secret");
-        fs::write(&secret, "old").unwrap();
-        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
-        let server = MockServer::start().await;
-        Mock::given(method("PUT"))
-            .and(path("/agents/me/webhooks"))
-            .respond_with(put_response(json!(null)))
-            .mount(&server)
-            .await;
-
-        webhook::run(&ctx_for(&server, false), register(&secret))
-            .await
-            .expect("registers");
-
-        assert_eq!(fs::read_to_string(&secret).unwrap(), "old");
-        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
-    }
-
     struct Runs(Box<dyn Fn() + Send + Sync>);
 
     impl wiremock::Respond for Runs {
@@ -514,7 +494,11 @@ mod hardening {
             .expect_err("recovery error");
 
         let msg = err.to_string();
-        assert!(msg.contains("dir2"), "{msg}");
+        let moved = fs::canonicalize(tmp.path()).unwrap().join("dir2");
+        assert!(
+            msg.contains(&format!("{}/hook.secret.tmp.", moved.display())),
+            "{msg}"
+        );
         assert!(msg.contains("hook.secret.tmp."), "{msg}");
         let kept = fs::read_dir(tmp.path().join("dir2"))
             .unwrap()

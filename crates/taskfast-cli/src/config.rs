@@ -85,6 +85,11 @@ pub enum ConfigError {
     LegacyFields { path: PathBuf, fields: Vec<String> },
 }
 
+pub(crate) struct ConfigPin {
+    path: PathBuf,
+    pin: Option<crate::state_store::StagePin>,
+}
+
 pub(crate) struct ConfigStage {
     path: PathBuf,
     staged: Option<crate::state_store::StagedWrite>,
@@ -296,6 +301,33 @@ impl Config {
         };
         Ok(ConfigStage {
             path: path.to_path_buf(),
+            staged,
+        })
+    }
+
+    pub(crate) fn pin(stage: &ConfigStage) -> ConfigPin {
+        ConfigPin {
+            path: stage.path.clone(),
+            pin: stage
+                .staged
+                .as_ref()
+                .map(crate::state_store::StagedWrite::pin),
+        }
+    }
+
+    pub(crate) fn stage_again(pin: &ConfigPin) -> Result<ConfigStage, ConfigError> {
+        let staged = pin
+            .pin
+            .as_ref()
+            .map(|p| {
+                p.stage().map_err(|source| ConfigError::Io {
+                    path: pin.path.clone(),
+                    source,
+                })
+            })
+            .transpose()?;
+        Ok(ConfigStage {
+            path: pin.path.clone(),
             staged,
         })
     }
@@ -574,6 +606,7 @@ mod tests {
         assert!(refused.unwrap());
     }
 
+    #[cfg(unix)]
     #[test]
     fn stream_aliases_are_only_stdin_and_fd_numbers() {
         for ok in ["/dev/stdin", "/dev/fd/0", "/dev/fd/63"] {
