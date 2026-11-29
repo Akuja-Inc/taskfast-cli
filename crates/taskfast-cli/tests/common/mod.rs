@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: MIT
+use std::io::{Read, Write};
+
+pub(crate) fn stalled_502() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 8192];
+        let _ = tcp.read(&mut buf);
+        tcp.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 100\r\n\r\n/dummy-route-token")
+            .unwrap();
+        while matches!(tcp.read(&mut buf), Ok(n) if n > 0) {}
+    });
+    format!("http://127.0.0.1:{port}")
+}

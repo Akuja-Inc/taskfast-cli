@@ -6,7 +6,13 @@
 //! - Bounded [`SeenIds`] ring-buffer deduplication across reconnects and poll iterations.
 //! - Coordinated cursor progression and seen-id commitment after successful batch processing (integrating with [`StateStore`]).
 //! - A clean seam accepting incoming event batches from both HTTP polling and WebSocket streaming transports.
+//!
+//! Poll and stream differ in two documented ways. Stream never reads
+//! `events.cursor`. And an event whose payload fails typed decoding but carries
+//! an `event_id` is printed by stream as a normal event and remembered, while
+//! poll lists it under `unparseable` and does not remember it.
 
+use std::collections::HashSet;
 use std::io;
 
 use serde_json::Value;
@@ -50,6 +56,7 @@ pub struct IngestBatchOutcome {
 pub enum StreamItemOutcome {
     Accepted { event_id: String },
     Duplicate { event_id: String },
+    AwaitingAck { event_id: String },
     Malformed { error: String },
 }
 
@@ -58,6 +65,10 @@ enum PendingCursor {
     #[default]
     None,
     Update(Option<String>),
+}
+
+fn env_disabled() -> bool {
+    std::env::var(DISABLE_ENV).is_ok_and(|v| v == "1")
 }
 
 /// Unified event intake orchestrator.
@@ -72,6 +83,8 @@ pub struct EventIntake {
     metrics: IntakeMetrics,
     pending_seen: Vec<String>,
     pending_cursor: PendingCursor,
+    defer_acks: bool,
+    awaiting_ack: HashSet<String>,
     quiet: bool,
     warned: bool,
 }
@@ -83,9 +96,31 @@ impl EventIntake {
         Self::new(store, cursor_arg, ctx.quiet)
     }
 
+    /// Construct the intake for `events stream`: it never reads `events.cursor`.
+    /// With `defer_acks`, an emitted event is remembered on disk only once its
+    /// id is acked on stdin.
+    pub fn for_stream(ctx: &Ctx, defer_acks: bool) -> Self {
+        Self::build(
+            ctx.state_store(),
+            None,
+            ctx.quiet,
+            env_disabled(),
+            Some(defer_acks),
+        )
+    }
+
     /// Construct an intake instance with explicit store, cursor argument, and quiet flag.
     pub fn new(store: StateStore, cursor_arg: Option<&str>, quiet: bool) -> Self {
-        let env_disabled = std::env::var(DISABLE_ENV).is_ok_and(|v| v == "1");
+        Self::build(store, cursor_arg, quiet, env_disabled(), None)
+    }
+
+    fn build(
+        store: StateStore,
+        cursor_arg: Option<&str>,
+        quiet: bool,
+        env_disabled: bool,
+        stream_defer_acks: Option<bool>,
+    ) -> Self {
         let sentinel = matches!(cursor_arg, Some(s) if s == DISABLE_SENTINEL);
         let persistence_enabled = !env_disabled && !sentinel && !store.is_ephemeral();
 
@@ -101,7 +136,7 @@ impl EventIntake {
                 Some(s.to_string())
             }
             None => {
-                if persistence_enabled {
+                if persistence_enabled && stream_defer_acks.is_none() {
                     match store.read_cursor_strict() {
                         Ok(cursor) => cursor,
                         Err(e) => {
@@ -132,6 +167,8 @@ impl EventIntake {
             metrics: IntakeMetrics::default(),
             pending_seen: Vec::new(),
             pending_cursor: PendingCursor::None,
+            defer_acks: stream_defer_acks.unwrap_or(false),
+            awaiting_ack: HashSet::new(),
             quiet,
             warned: false,
         }
@@ -227,7 +264,7 @@ impl EventIntake {
     pub fn ingest_stream_payload(&mut self, payload: &Value) -> StreamItemOutcome {
         let outcome = self.classify_stream_payload(payload);
         if let StreamItemOutcome::Accepted { event_id } = &outcome {
-            self.mark_stream_event_seen(event_id);
+            self.stream_emitted(event_id);
         }
         outcome
     }
@@ -240,6 +277,13 @@ impl EventIntake {
                 error: "missing event_id in event payload".to_string(),
             };
         };
+
+        if self.awaiting_ack.contains(event_id) {
+            self.metrics.deduplicated_events += 1;
+            return StreamItemOutcome::AwaitingAck {
+                event_id: event_id.to_string(),
+            };
+        }
 
         if self.seen.contains(event_id) {
             self.metrics.deduplicated_events += 1;
@@ -265,12 +309,24 @@ impl EventIntake {
         }
     }
 
-    pub(super) fn mark_stream_event_seen(&mut self, event_id: &str) {
-        if self.persistence_enabled {
-            self.seen.commit_ids(&[event_id.to_string()]);
+    pub(super) fn stream_emitted(&mut self, event_id: &str) {
+        if self.defer_acks {
+            self.awaiting_ack.insert(event_id.to_string());
         } else {
-            self.seen.remember(event_id);
+            self.remember_and_commit(event_id);
         }
+    }
+
+    pub(super) fn stream_acked(&mut self, event_id: &str) {
+        if self.awaiting_ack.remove(event_id) {
+            self.remember_and_commit(event_id);
+        }
+    }
+
+    fn remember_and_commit(&mut self, event_id: &str) {
+        self.seen.remember(event_id);
+        self.pending_seen.push(event_id.to_string());
+        let _ = self.commit();
     }
 
     /// Record an unparseable non-JSON text frame.
@@ -578,5 +634,123 @@ mod tests {
         assert!(intake.commit().is_err());
         assert_eq!(intake.pending_seen.len(), 1);
         assert!(matches!(intake.pending_cursor, PendingCursor::Update(_)));
+    }
+
+    const ID_A: &str = "00000000-0000-0000-0000-0000000000a1";
+
+    fn stream_payload(id: &str) -> Value {
+        json!({
+            "event_id": id,
+            "event": "task_assigned",
+            "occurred_at": "2026-11-15T22:00:00Z",
+            "data": {},
+        })
+    }
+
+    fn tree(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for entry in std::fs::read_dir(d).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    let bytes = std::fs::read(&path).unwrap();
+                    out.push((path, bytes));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn disabled_persistence_stream_reads_and_writes_no_state() {
+        let tmp = crate::state_store::private_tempdir();
+        let store = StateStore::from_config_path(&tmp.path().join("config.json"));
+        store.append_seen_line(ID_A).unwrap();
+        let before = tree(tmp.path());
+
+        for defer in [false, true] {
+            let mut intake = EventIntake::build(store.clone(), None, true, true, Some(defer));
+            assert!(!intake.persistence_enabled());
+            let p = stream_payload(ID_A);
+            assert!(matches!(
+                intake.ingest_stream_payload(&p),
+                StreamItemOutcome::Accepted { .. }
+            ));
+            intake.stream_acked(ID_A);
+            intake.commit().unwrap();
+            assert_eq!(tree(tmp.path()), before);
+        }
+    }
+
+    #[test]
+    fn for_stream_does_not_read_events_cursor() {
+        let tmp = crate::state_store::private_tempdir();
+        let store = StateStore::from_config_path(&tmp.path().join("config.json"));
+        std::fs::write(
+            store.path_for(StateAsset::EventsCursor).unwrap(),
+            [0xff, 0xfe],
+        )
+        .unwrap();
+
+        let poll = EventIntake::build(store.clone(), None, true, false, None);
+        assert!(poll.verify_state_dir().is_err());
+
+        let stream = EventIntake::build(store, None, true, false, Some(false));
+        assert!(stream.verify_state_dir().is_ok());
+        assert_eq!(stream.effective_cursor(), None);
+    }
+
+    #[test]
+    fn deferred_event_is_held_until_acked_then_deduplicated() {
+        let tmp = crate::state_store::private_tempdir();
+        let store = StateStore::from_config_path(&tmp.path().join("config.json"));
+        let mut intake = EventIntake::build(store.clone(), None, true, false, Some(true));
+        let p = stream_payload(ID_A);
+
+        assert!(matches!(
+            intake.ingest_stream_payload(&p),
+            StreamItemOutcome::Accepted { .. }
+        ));
+        assert!(matches!(
+            intake.classify_stream_payload(&p),
+            StreamItemOutcome::AwaitingAck { .. }
+        ));
+        assert_eq!(store.load_seen_lines().unwrap(), Vec::<String>::new());
+
+        intake.stream_acked("unrelated");
+        assert_eq!(store.load_seen_lines().unwrap(), Vec::<String>::new());
+
+        intake.stream_acked(ID_A);
+        assert_eq!(store.load_seen_lines().unwrap(), vec![ID_A.to_string()]);
+        assert!(matches!(
+            intake.classify_stream_payload(&p),
+            StreamItemOutcome::Duplicate { .. }
+        ));
+
+        let mut restarted = EventIntake::build(store, None, true, false, Some(true));
+        assert!(matches!(
+            restarted.classify_stream_payload(&stream_payload("other")),
+            StreamItemOutcome::Accepted { .. }
+        ));
+    }
+
+    #[test]
+    fn unacked_deferred_event_is_accepted_again_after_restart() {
+        let tmp = crate::state_store::private_tempdir();
+        let store = StateStore::from_config_path(&tmp.path().join("config.json"));
+        let p = stream_payload(ID_A);
+        let mut first = EventIntake::build(store.clone(), None, true, false, Some(true));
+        first.ingest_stream_payload(&p);
+        drop(first);
+
+        let mut second = EventIntake::build(store, None, true, false, Some(true));
+        assert!(matches!(
+            second.classify_stream_payload(&p),
+            StreamItemOutcome::Accepted { .. }
+        ));
     }
 }

@@ -41,7 +41,7 @@ Writes JSON-lines on stdout — one event per line, no envelope wrapper:
 taskfast events stream | jq -c 'select(.event == "bid_accepted")'
 ```
 
-This subcommand **bypasses** the normal JSON envelope so downstream consumers can parse line-by-line without stripping a trailing wrapper. `--quiet` does not apply.
+Live streaming **bypasses** the normal JSON envelope so downstream consumers can parse line-by-line without stripping a trailing wrapper. One exception: a preflight error (missing, empty or invalid API key, or a malformed endpoint) writes a single JSON error envelope to stdout before any connection and exits `2`; `--quiet` suppresses it. Parse the first line as an envelope only when it has an `ok` field.
 
 ### Acking with `--ack-stdin`
 
@@ -57,7 +57,7 @@ while read -r line <&"${STREAM[0]}"; do
 done
 ```
 
-Each confirmed ack prints `{"sentinel":"acked","event_id":"…"}`. The server ignores an ack for any event other than the one in flight. Acked events are not replayed when the stream reconnects. Without `--ack-stdin`, the server re-sends the unacked event after its ack timeout (default 300 s) and never delivers the events behind it.
+Each confirmed ack prints `{"sentinel":"acked","event_id":"…"}`. The server ignores an ack for any event other than the one in flight. Acked events are not replayed when the stream reconnects. An event you printed but have not acked is held: if the server re-sends it (after a dropped socket or its ack timeout, default 300 s), the stream neither prints nor acks it again, so the server keeps waiting for your ack. Once you wrote the id, a lost ack is repeated by the stream itself when the server re-sends the event, without printing it. A restart forgets events not yet acked, so they are printed again: keep handlers idempotent. If stdin closes, nothing can ack any more and the stream holds at the in-flight event until restarted. Without `--ack-stdin` the stream acks nothing when it prints an event. After the server's ack timeout it re-sends the event, the stream acks that copy without printing it, and the server moves on to the next event.
 
 ### Exit codes
 

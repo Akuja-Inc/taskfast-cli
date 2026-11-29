@@ -4,6 +4,9 @@
 //! Stands up a wiremock server, drives `cmd::events::run` directly, and
 //! asserts on the JSON envelope shape + error mapping.
 
+mod common;
+
+use common::stalled_502;
 use serde_json::json;
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -368,21 +371,6 @@ async fn poll_with_explicit_cursor_prints_seen_events() {
     }
     let env = run(&ctx, Command::Poll(args(None))).await.unwrap();
     assert_eq!(count(&env), 0);
-}
-
-fn stalled_502() -> String {
-    use std::io::{Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        let (mut tcp, _) = listener.accept().unwrap();
-        let mut buf = [0u8; 8192];
-        let _ = tcp.read(&mut buf);
-        tcp.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 100\r\n\r\n/dummy-route-token")
-            .unwrap();
-        std::thread::sleep(std::time::Duration::from_secs(15));
-    });
-    format!("http://127.0.0.1:{port}")
 }
 
 #[tokio::test]

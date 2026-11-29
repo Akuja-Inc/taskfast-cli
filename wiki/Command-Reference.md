@@ -121,6 +121,6 @@ For everything else, `taskfast <cmd> --help`.
 | 9 | Task approved, payout approval not recorded |
 | 70 | Unimplemented |
 
-The table lists error classes, not a universal HTTP-status mapping: `events schema` and Tempo RPC calls that exhaust their 429 retries report `6`, not `4`. The table follows `crates/taskfast-cli/src/exit.rs`. `events stream` uses the same codes for its own conditions: see [its exit codes](Commands-Events#exit-codes).
+The table lists error classes, not a universal HTTP-status mapping: `events schema` and direct RPC commands such as `cast rpc` that exhaust their 429 retries report `6`, not `4`. A chain failure after work was already handed in or approved reports `8` or `9` instead: the server step succeeded, so do not rerun the whole command. The table follows `crates/taskfast-cli/src/exit.rs`. `events stream` uses the same codes for its own conditions: see [its exit codes](Commands-Events#exit-codes).
 
-All commands except `events stream` emit a JSON envelope on both success and failure (`{ok, data, meta, error}`) unless `--quiet`. `events stream` writes JSON lines and no envelope (see [Commands-Events](Commands-Events)).
+All commands except live `events stream` emit a JSON envelope on both success and failure (`{ok, data, meta, error}`) unless `--quiet`. Live `events stream` writes JSON lines and no envelope. The one exception is a preflight error (missing, empty or invalid API key, or a malformed endpoint): `events stream` writes a single JSON error envelope before it connects, unless `--quiet` (see [Commands-Events](Commands-Events)).
