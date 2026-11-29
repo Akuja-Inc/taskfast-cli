@@ -978,16 +978,23 @@ pub(super) fn open_dir_pinned_existing(dir: &Path) -> io::Result<Option<Verified
 
 pub(super) fn lock_in(dir_fd: &VerifiedDir, leaf: &str, wait: bool) -> io::Result<OwnedFd> {
     let path = dir_fd.1.join(leaf);
-    let fd = openat(
-        &dir_fd.0,
-        leaf,
-        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        file_mode(),
-    )
-    .map_err(|e| match e {
-        Errno::LOOP => refusal(&path, "not a regular file"),
-        e => os_err(&path, e),
-    })?;
+    let mut attempts = 0;
+    let fd = loop {
+        match openat(
+            &dir_fd.0,
+            leaf,
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            file_mode(),
+        ) {
+            Ok(fd) => break fd,
+            Err(Errno::NOENT) if attempts < 20 => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(Errno::LOOP) => return Err(refusal(&path, "not a regular file")),
+            Err(e) => return Err(os_err(&path, e)),
+        }
+    };
     trusted_leaf(&fstat(&fd).map_err(|e| os_err(&path, e))?, &path)?;
     let op = if wait {
         rustix::fs::FlockOperation::LockExclusive
