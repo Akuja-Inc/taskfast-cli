@@ -20,9 +20,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   refuse first if the path is unusable (a symlinked `.taskfast`, a directory or FIFO
   in the way, a trailing slash, a parent that others can write). The key from a
   `POST /new` and the one-time webhook secret are written into the reserved file, in
-  the directory that was verified. If the final move fails after the server returned
-  a one-time secret or a new key, the 0600 temp file is kept and its path is named
-  in the error so the value is not lost. `config set` and every other config save go
+  the directory that was verified, whose directory chain is checked again before the
+  move. If the final move fails after the server returned a one-time secret or a new
+  key, the 0600 temp file is kept next to the destination and named in the error so the
+  value is not lost. `config set` and every other config save go
   through the same checks, and `.taskfast` is hardened at every level of the path.
 - Local state (the events cursor and seen IDs, and the default traces) is checked
   along its whole path from `/`, not only from `.taskfast`. A directory on the path
@@ -90,16 +91,11 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   or others can write, and a path under a directory another user can write or own.
   Keep the file private (`chmod 600`) or point `--config` / `--secret-file` into a
   directory only you can write.
-- **BREAKING:** `--config /dev/fd/N` now keeps event state and traces in memory only,
-  like `/dev/null` and `/dev/stdin`; other `/dev/*` paths (for example
-  `/dev/shm/config.json`) keep using their own directory, as before. A config save is a
-  no-op only for `/dev/null`; saving to `/dev/stdin` or `/dev/fd/N` is not supported.
-- Interactive live `init` can now prompt to finish an incomplete wallet setup when it
-  runs with an existing key and no wallet flag; `--dry-run` never prompts (for a wallet
-  or, with no key, for a PAT).
-- A key minted against a custom endpoint (`--api-base` that is not the environment's
-  default, outside the local environment) is kept in `<config>.unvalidated` until the
-  deployment check passes, and is not activated in the config before then.
+- **BREAKING:** `--config` paths that are direct children of `/dev` other than `/dev/null`,
+  `/dev/stdin` and `/dev/fd/N` (for example `/dev/tty`) now use `/dev` as their state
+  directory instead of keeping state in memory; `/dev/stdin` and `/dev/fd/N` keep event state
+  and traces in memory only, like `/dev/null`. Nested paths such as `/dev/shm/config.json`
+  are unchanged. A config save is a no-op for these ephemeral paths.
 - To update a webhook URL without rewriting a read-only secret file, omit
   `--secret-file`.
 - Releases run through `cargo xtask release`. `bump.yml` runs it in a token-free `release` job and a
@@ -255,11 +251,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 ### Fixed
 
 - A FIFO at an ordinary config path no longer hangs every command: it is refused with an
-  I/O error before it is read. Only `/dev/stdin` and `/dev/fd/N` are read as streams.
-- A one-time value kept after a failed publish (a `config.json.tmp.*` or `<secret>.tmp.*`
-  file next to the destination) holds a credential: do not commit it. In a custom
-  `.gitignore` add `*.tmp.*` beside your config and secret rules; the default
-  `.taskfast/.gitignore` already ignores everything.
+  I/O error before it is read. `/dev/stdin` and `/dev/fd/N` are read as streams as before.
 - On Unix, `events poll` reserves the cursor file before it sends the request, so an
   unwritable state directory is refused with no request sent, and the cursor is
   saved, with the seen IDs, into the directory that was verified, which is also where the saved cursor and seen IDs are read from. The retained directory chain (every ancestor on its path and the state directory) is checked again through the held handles after the request, so a directory made group-writable meanwhile is not written. A state symlink switched meanwhile cannot split the files. A poll that is killed leaves an

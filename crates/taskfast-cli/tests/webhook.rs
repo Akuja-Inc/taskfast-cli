@@ -143,7 +143,6 @@ async fn register_leaves_existing_secret_file_untouched_when_server_returns_null
         "whsec_already_saved",
         "existing secret must survive idempotent re-register",
     );
-    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
 }
 
 #[tokio::test]
@@ -438,6 +437,27 @@ mod hardening {
         );
     }
 
+    #[tokio::test]
+    async fn register_update_with_null_secret_leaves_no_temp_and_the_file_untouched() {
+        let tmp = private_tempdir();
+        let secret = tmp.path().join("hook.secret");
+        fs::write(&secret, "old").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/agents/me/webhooks"))
+            .respond_with(put_response(json!(null)))
+            .mount(&server)
+            .await;
+
+        webhook::run(&ctx_for(&server, false), register(&secret))
+            .await
+            .expect("registers");
+
+        assert_eq!(fs::read_to_string(&secret).unwrap(), "old");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
     struct Runs(Box<dyn Fn() + Send + Sync>);
 
     impl wiremock::Respond for Runs {
@@ -471,109 +491,5 @@ mod hardening {
         fs::set_permissions(&mid, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(!secret.exists());
         assert!(err.to_string().contains("hook.secret.tmp."), "{err}");
-    }
-
-    #[tokio::test]
-    async fn register_reports_a_recovery_path_when_the_directory_is_renamed_during_the_request() {
-        let tmp = private_tempdir();
-        let dir = tmp.path().join("dir");
-        mkdir(&dir, 0o700);
-        let secret = dir.join("hook.secret");
-        let server = MockServer::start().await;
-        let (from, to) = (dir.clone(), tmp.path().join("dir2"));
-        Mock::given(method("PUT"))
-            .and(path("/agents/me/webhooks"))
-            .respond_with(Runs(Box::new(move || {
-                fs::rename(&from, &to).unwrap();
-            })))
-            .mount(&server)
-            .await;
-
-        let err = webhook::run(&ctx_for(&server, false), register(&secret))
-            .await
-            .expect_err("recovery error");
-
-        let msg = err.to_string();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            let moved = fs::canonicalize(tmp.path()).unwrap().join("dir2");
-            assert!(
-                msg.contains(&format!("{}/hook.secret.tmp.", moved.display())),
-                "{msg}"
-            );
-        }
-        assert!(msg.contains("hook.secret.tmp."), "{msg}");
-        let kept = fs::read_dir(tmp.path().join("dir2"))
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .find(|p| p.to_string_lossy().contains("hook.secret.tmp."))
-            .expect("temp kept in the moved directory");
-        assert_eq!(fs::read_to_string(kept).unwrap(), "whsec_one_time");
-        assert!(!tmp.path().join("dir/hook.secret").exists());
-    }
-
-    #[tokio::test]
-    async fn register_refuses_when_the_parent_symlink_is_retargeted_during_the_request() {
-        let tmp = private_tempdir();
-        let (first, second) = (tmp.path().join("first"), tmp.path().join("second"));
-        mkdir(&first, 0o700);
-        mkdir(&second, 0o700);
-        let link = tmp.path().join("link");
-        symlink(&first, &link).unwrap();
-        let secret = link.join("hook.secret");
-        let server = MockServer::start().await;
-        let (l, t) = (link.clone(), second.clone());
-        Mock::given(method("PUT"))
-            .and(path("/agents/me/webhooks"))
-            .respond_with(Runs(Box::new(move || {
-                fs::remove_file(&l).unwrap();
-                symlink(&t, &l).unwrap();
-            })))
-            .mount(&server)
-            .await;
-
-        let err = webhook::run(&ctx_for(&server, false), register(&secret))
-            .await
-            .expect_err("refused");
-
-        assert!(err.to_string().contains("hook.secret.tmp."), "{err}");
-        assert!(!first.join("hook.secret").exists());
-        assert!(!second.join("hook.secret").exists());
-        assert_eq!(fs::read_dir(&second).unwrap().count(), 0);
-    }
-
-    #[tokio::test]
-    async fn register_writes_a_fresh_recovery_file_when_the_reserved_temp_disappears() {
-        let tmp = private_tempdir();
-        let dir = tmp.path().join("dir");
-        mkdir(&dir, 0o700);
-        let secret = dir.join("hook.secret");
-        let server = MockServer::start().await;
-        let scan = dir.clone();
-        Mock::given(method("PUT"))
-            .and(path("/agents/me/webhooks"))
-            .respond_with(Runs(Box::new(move || {
-                for e in fs::read_dir(&scan).unwrap() {
-                    let p = e.unwrap().path();
-                    if p.to_string_lossy().contains("hook.secret.tmp.") {
-                        fs::remove_file(p).unwrap();
-                    }
-                }
-            })))
-            .mount(&server)
-            .await;
-
-        let err = webhook::run(&ctx_for(&server, false), register(&secret))
-            .await
-            .expect_err("recovery error");
-
-        assert!(err.to_string().contains("hook.secret.tmp."), "{err}");
-        let kept = fs::read_dir(&dir)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .find(|p| p.to_string_lossy().contains("hook.secret.tmp."))
-            .expect("fresh recovery file");
-        assert_eq!(fs::read_to_string(kept).unwrap(), "whsec_one_time");
-        assert!(!secret.exists());
     }
 }

@@ -1351,6 +1351,16 @@ mod hardening {
                 mkdir(&tmp.join(".taskfast/config.json"), 0o700);
                 config_path_in(tmp)
             }
+            "fifo_at_config" => {
+                mkdir(&tmp.join(".taskfast"), 0o700);
+                let fifo = tmp.join(".taskfast/config.json");
+                assert!(std::process::Command::new("mkfifo")
+                    .arg(&fifo)
+                    .status()
+                    .unwrap()
+                    .success());
+                fifo
+            }
             other => panic!("{other}"),
         }
     }
@@ -1363,6 +1373,7 @@ mod hardening {
             "nested_under_symlinked_outer",
             "world_writable_parent",
             "directory_at_config",
+            "fifo_at_config",
         ] {
             let tmp = private_tempdir();
             let cfg_path = fixture(case, tmp.path());
@@ -1418,23 +1429,9 @@ mod hardening {
         )
         .await;
 
-        let err = res.expect_err("the moved directory is reported");
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            let moved = fs::canonicalize(tmp.path()).unwrap().join(".taskfast.old");
-            assert!(
-                err.to_string()
-                    .contains(&format!("{}/config.json.tmp.", moved.display())),
-                "{err}"
-            );
-        }
+        assert!(res.is_err());
         assert_eq!(fs::read_dir(&attacker).unwrap().count(), 0);
-        let kept = fs::read_dir(tmp.path().join(".taskfast.old"))
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .find(|p| p.to_string_lossy().contains("config.json.tmp."))
-            .expect("key kept in the held directory");
-        let saved = fs::read_to_string(kept).unwrap();
+        let saved = fs::read_to_string(tmp.path().join(".taskfast.old/config.json")).unwrap();
         assert!(saved.contains(NEW_AGENT_KEY), "{saved}");
     }
 
@@ -1527,240 +1524,11 @@ mod hardening {
             .expect("temp kept");
         assert!(fs::read_to_string(kept).unwrap().contains(MINTED_KEY));
     }
-
-    struct ProfileThen(Box<dyn Fn() + Send + Sync>);
-
-    impl wiremock::Respond for ProfileThen {
-        fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
-            (self.0)();
-            ResponseTemplate::new(200).set_body_json(json!({
-                "id": "00000000-0000-0000-0000-000000000042",
-                "name": "alice",
-                "status": "active",
-                "capabilities": ["coding"],
-            }))
-        }
-    }
-
-    #[tokio::test]
-    async fn existing_key_init_refuses_a_directory_renamed_during_the_request() {
-        let tmp = private_tempdir();
-        let cfg_path = config_path_in(tmp.path());
-        Config {
-            api_key: Some("am_live_have".into()),
-            ..Config::default()
-        }
-        .save(&cfg_path)
-        .unwrap();
-        let server = MockServer::start().await;
-        let (from, to) = (
-            tmp.path().join(".taskfast"),
-            tmp.path().join(".taskfast.old"),
-        );
-        Mock::given(method("GET"))
-            .and(path("/agents/me"))
-            .respond_with(ProfileThen(Box::new(move || {
-                fs::rename(&from, &to).unwrap();
-            })))
-            .mount(&server)
-            .await;
-        mount_readiness(&server, "complete", true).await;
-
-        let res = run(&ctx_for(&server, None, cfg_path, false), keyless_args()).await;
-
-        assert!(res.is_err());
-        assert!(!tmp.path().join(".taskfast/config.json").exists());
-    }
-
-    #[tokio::test]
-    async fn pat_minted_key_is_saved_before_the_profile_request_so_a_retry_resumes() {
-        let tmp = private_tempdir();
-        let cfg_path = config_path_in(tmp.path());
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/agents"))
-            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
-                "id": MINTED_AGENT_ID,
-                "api_key": MINTED_KEY,
-                "name": "taskfast-agent",
-                "status": "active",
-                "capabilities": ["general"],
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/agents/me"))
-            .respond_with(ResponseTemplate::new(500))
-            .up_to_n_times(1)
-            .mount(&server)
-            .await;
-        mount_profile_active(&server).await;
-        mount_readiness(&server, "complete", true).await;
-        let mut args = base_args();
-        args.human_api_key = Some("tf_user_test".into());
-
-        let first = run(&ctx_for(&server, None, cfg_path.clone(), false), args).await;
-        assert!(first.is_err());
-        let saved = Config::load(&cfg_path).unwrap();
-        assert_eq!(saved.api_key.as_deref(), Some(MINTED_KEY));
-        assert!(saved.claim_url.is_none());
-
-        let mut retry = base_args();
-        retry.human_api_key = Some("tf_user_test".into());
-        run(&ctx_for(&server, None, cfg_path, false), retry)
-            .await
-            .expect("retry resumes with the saved key");
-    }
-
-    struct ReplacesStateDir {
-        state: PathBuf,
-    }
-
-    impl wiremock::Respond for ReplacesStateDir {
-        fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
-            fs::rename(&self.state, self.state.with_file_name(".taskfast.old")).unwrap();
-            mkdir(&self.state, 0o700);
-            fs::write(self.state.join("config.json"), "other agent").unwrap();
-            fs::set_permissions(
-                self.state.join("config.json"),
-                fs::Permissions::from_mode(0o600),
-            )
-            .unwrap();
-            ResponseTemplate::new(200).set_body_json(json!({
-                "id": NEW_AGENT_ID,
-                "name": "taskfast-agent",
-                "status": "active",
-                "capabilities": [],
-            }))
-        }
-    }
-
-    #[tokio::test]
-    async fn fresh_init_never_overwrites_a_replacement_directory_config() {
-        let tmp = private_tempdir();
-        let state = tmp.path().join(".taskfast");
-        let server = MockServer::start().await;
-        mount_post_new(&server).await;
-        Mock::given(method("GET"))
-            .and(path("/agents/me"))
-            .respond_with(ReplacesStateDir {
-                state: state.clone(),
-            })
-            .mount(&server)
-            .await;
-        mount_readiness(&server, "complete", true).await;
-
-        let res = run(
-            &ctx_for(&server, None, config_path_in(tmp.path()), false),
-            keyless_args(),
-        )
-        .await;
-
-        assert!(res.is_err());
-        assert_eq!(
-            fs::read_to_string(state.join("config.json")).unwrap(),
-            "other agent"
-        );
-        let saved = fs::read_to_string(tmp.path().join(".taskfast.old/config.json")).unwrap();
-        assert!(saved.contains(NEW_AGENT_KEY), "{saved}");
-    }
-
-    #[tokio::test]
-    async fn a_minted_key_that_cannot_be_sent_is_not_saved() {
-        let tmp = private_tempdir();
-        let cfg_path = config_path_in(tmp.path());
-        let server = MockServer::start().await;
-        let mut body = new_agent_body();
-        body["api_key"] = json!("bad\nkey");
-        Mock::given(method("POST"))
-            .and(path("/new"))
-            .respond_with(ResponseTemplate::new(201).set_body_json(body))
-            .mount(&server)
-            .await;
-
-        let res = run(
-            &ctx_for(&server, None, cfg_path.clone(), false),
-            keyless_args(),
-        )
-        .await;
-
-        assert!(res.is_err());
-        assert!(!cfg_path.exists());
-        assert_eq!(
-            fs::read_dir(tmp.path().join(".taskfast")).unwrap().count(),
-            1
-        );
-    }
-
-    struct WritesOtherConfig(PathBuf);
-
-    impl wiremock::Respond for WritesOtherConfig {
-        fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
-            fs::write(&self.0, "{\"api_key\": \"someone-else\"}").unwrap();
-            fs::set_permissions(&self.0, fs::Permissions::from_mode(0o600)).unwrap();
-            ResponseTemplate::new(201).set_body_json(new_agent_body())
-        }
-    }
-
-    #[tokio::test]
-    async fn init_never_publishes_over_a_config_saved_by_another_command_meanwhile() {
-        let tmp = private_tempdir();
-        let cfg_path = config_path_in(tmp.path());
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/new"))
-            .respond_with(WritesOtherConfig(cfg_path.clone()))
-            .mount(&server)
-            .await;
-
-        let res = run(
-            &ctx_for(&server, None, cfg_path.clone(), false),
-            keyless_args(),
-        )
-        .await;
-
-        let err = res.expect_err("publish refused");
-        assert!(err.to_string().contains("config.json.tmp."), "{err}");
-        assert_eq!(
-            fs::read_to_string(&cfg_path).unwrap(),
-            "{\"api_key\": \"someone-else\"}"
-        );
-        let kept = fs::read_dir(tmp.path().join(".taskfast"))
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .find(|p| p.to_string_lossy().contains("config.json.tmp."))
-            .expect("minted key kept");
-        assert!(fs::read_to_string(kept).unwrap().contains(NEW_AGENT_KEY));
-    }
-
-    #[tokio::test]
-    async fn a_key_minted_against_a_custom_endpoint_is_not_activated_before_validation() {
-        let tmp = private_tempdir();
-        let cfg_path = config_path_in(tmp.path());
-        let server = MockServer::start().await;
-        mount_post_new(&server).await;
-        Mock::given(method("GET"))
-            .and(path("/agents/me"))
-            .respond_with(ResponseTemplate::new(500))
-            .mount(&server)
-            .await;
-        let mut ctx = ctx_for(&server, None, cfg_path.clone(), false);
-        ctx.environment = Environment::Staging;
-
-        let res = run(&ctx, keyless_args()).await;
-
-        assert!(res.is_err());
-        assert!(!cfg_path.exists());
-        let recovery =
-            fs::read_to_string(cfg_path.with_file_name("config.json.unvalidated")).unwrap();
-        assert!(recovery.contains(NEW_AGENT_KEY), "{recovery}");
-    }
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn a_malformed_minted_key_still_prints_the_claim_link() {
+async fn a_malformed_minted_key_still_prints_the_claim_link_and_is_not_saved() {
     let tmp = private_tempdir();
     let server = MockServer::start().await;
     let mut body = new_agent_body();

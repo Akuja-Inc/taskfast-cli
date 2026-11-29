@@ -296,12 +296,6 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
     };
     let client = effective_ctx.client()?;
 
-    let mint_unvalidated = matches!(agent_outcome, AgentOutcome::Minted(_))
-        && ctx.environment != crate::Environment::Local
-        && ctx.api_base.as_deref().is_some_and(|b| {
-            b.trim_end_matches('/') != ctx.environment.api_base().trim_end_matches('/')
-        });
-
     // 1a'. An unclaimed agent exists the moment `POST /new` answered 201,
     //      and its key and claim link exist nowhere else. Save both before
     //      anything else can fail and tell the human now (gh#238 review,
@@ -315,32 +309,24 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
     //      needs to claim the agent, and a save can fail (an unwritable
     //      working directory is enough) — the note must not go down with
     //      it.
-    if let AgentOutcome::Minted(MintedAgent::Live { id, unclaimed, .. }) = &agent_outcome {
+    if let AgentOutcome::Minted(MintedAgent::Live {
+        id,
+        unclaimed: Some(unclaimed),
+        ..
+    }) = &agent_outcome
+    {
         cfg.environment = Some(ctx.environment);
         cfg.api_key = Some(api_key.clone());
         if let Some(id) = id {
             cfg.agent_id = Some(id.clone());
         }
-        cfg.claim_url = unclaimed.as_ref().and_then(|u| u.claim_url.clone());
-        cfg.claim_expires_at = unclaimed
-            .as_ref()
-            .and_then(|u| u.expires_at.map(|t| t.to_string()));
-        if mint_unvalidated {
-            let recovery = Config::recovery_path(&cfg_path);
-            cfg.commit_staged_or_keep(Config::stage(&recovery)?)?;
-            eprintln!(
-                "warning: the key was minted against a custom endpoint, so it is not active yet; it is kept in {} until the deployment checks out",
-                recovery.display()
-            );
-        } else {
-            let stage = match staged.take() {
-                Some(stage) => stage,
-                None => Config::stage(&cfg_path)?,
-            };
-            let pin = Config::pin(&stage);
-            cfg.commit_staged_or_keep(stage)?;
-            staged = Some(Config::stage_again(&pin)?);
-        }
+        cfg.claim_url = unclaimed.claim_url.clone();
+        cfg.claim_expires_at = unclaimed.expires_at.map(|t| t.to_string());
+        let stage = match staged.take() {
+            Some(stage) => stage,
+            None => Config::stage(&cfg_path)?,
+        };
+        cfg.commit_staged_or_keep(stage)?;
     }
 
     // 1b. Interactive wallet-mode prompt. Only fires when this run just
@@ -390,17 +376,6 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
         .call(|c| c.get_agent_readiness())
         .await
         .map_err(CmdError::from)?;
-
-    if interactive
-        && !ctx.dry_run
-        && !matches!(agent_outcome, AgentOutcome::Minted(_))
-        && readiness.checks.wallet.status != WALLET_STATUS_COMPLETE
-        && args.wallet_address.is_none()
-        && !args.generate_wallet
-        && !args.skip_wallet
-    {
-        apply_wallet_mode_prompt(&mut args, prompter)?;
-    }
 
     // 3. Wallet provisioning.
     let wallet_outcome = if args.skip_wallet {
@@ -475,9 +450,6 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
             cfg.commit_staged_or_keep(stage)?;
         } else {
             cfg.commit_staged(stage)?;
-        }
-        if mint_unvalidated {
-            let _ = std::fs::remove_file(Config::recovery_path(&cfg_path));
         }
         true
     };
@@ -627,7 +599,7 @@ async fn resolve_pat<P: crate::cmd::init_tui::Prompter>(
     if let Some(p) = args.human_api_key.as_deref().filter(|s| !s.is_empty()) {
         return Ok(p.to_string());
     }
-    if !interactive || ctx.dry_run {
+    if !interactive {
         return Err(CmdError::MissingApiKey);
     }
     let accounts_url = if crate::is_well_known_api_base(ctx.base_url()) {
@@ -911,7 +883,7 @@ impl NewAgentRefusal {
             Self::Off => String::from(
                 "taskfast init: no API key was given, and the configured deployment \
                  (check --api-base / TASKFAST_API) does not create agents \
-                 without an account (POST /new answered 404). No agent credentials were saved.\n  \
+                 without an account (POST /new answered 404). Nothing was saved.\n  \
                  To create a claimed agent instead: taskfast init --human-api-key <PAT> \
                  (or pass --api-key / TASKFAST_API_KEY).",
             ),
@@ -919,13 +891,13 @@ impl NewAgentRefusal {
                 "taskfast init: the configured deployment (check --api-base / TASKFAST_API) \
                  refused to create an agent without an account: too \
                  many were created from this address today (POST /new answered 429). \
-                 No agent credentials were saved.\n  Try again in {} seconds.",
+                 Nothing was saved.\n  Try again in {} seconds.",
                 retry_after.as_secs()
             ),
             Self::NotReady(msg) => format!(
                 "taskfast init: the configured deployment (check --api-base / TASKFAST_API) \
                  refused to create an agent without an account: \
-                 {msg} (POST /new answered 503). No agent credentials were saved.\n  Try again later."
+                 {msg} (POST /new answered 503). Nothing was saved.\n  Try again later."
             ),
         }
     }
@@ -1953,7 +1925,7 @@ mod tests {
         assert!(off.contains("--api-base / TASKFAST_API"), "{off}");
         assert!(off.contains("404"), "{off}");
         assert!(off.contains("--human-api-key"), "{off}");
-        assert!(off.contains("No agent credentials were saved"), "{off}");
+        assert!(off.contains("Nothing was saved"), "{off}");
 
         let limited = NewAgentRefusal::DailyLimit {
             retry_after: Duration::from_hours(24),
@@ -1961,10 +1933,7 @@ mod tests {
         .note();
         assert!(limited.contains("429"), "{limited}");
         assert!(limited.contains("86400 seconds"), "{limited}");
-        assert!(
-            limited.contains("No agent credentials were saved"),
-            "{limited}"
-        );
+        assert!(limited.contains("Nothing was saved"), "{limited}");
 
         let not_ready = NewAgentRefusal::NotReady("Terms are not published yet.".into()).note();
         assert!(
@@ -1972,10 +1941,7 @@ mod tests {
             "{not_ready}"
         );
         assert!(not_ready.contains("503"), "{not_ready}");
-        assert!(
-            not_ready.contains("No agent credentials were saved"),
-            "{not_ready}"
-        );
+        assert!(not_ready.contains("Nothing was saved"), "{not_ready}");
     }
 
     #[test]

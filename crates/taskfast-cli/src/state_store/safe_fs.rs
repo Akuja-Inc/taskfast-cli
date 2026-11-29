@@ -36,11 +36,6 @@ struct Chain {
 pub(super) struct Staged {
     dir: Arc<VerifiedDir>,
     shown: PathBuf,
-    requested: Option<PathBuf>,
-    sync: fn(&File) -> io::Result<()>,
-    unsynced: Option<io::Error>,
-    dest_ident: Option<Stat>,
-    lost: bool,
     dest: OsString,
     tmp: OsString,
     file: Option<File>,
@@ -647,24 +642,6 @@ fn walk_dir(
     Ok(Some(VerifiedDir(top.fd, top.shown, chain)))
 }
 
-#[cfg(target_os = "linux")]
-fn moved_to(dir: &OwnedFd) -> Option<PathBuf> {
-    use std::os::fd::AsRawFd;
-    std::fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).ok()
-}
-
-#[cfg(target_os = "macos")]
-fn moved_to(dir: &OwnedFd) -> Option<PathBuf> {
-    rustix::fs::getpath(dir)
-        .ok()
-        .map(|p| PathBuf::from(OsString::from_vec(p.into_bytes())))
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn moved_to(_dir: &OwnedFd) -> Option<PathBuf> {
-    None
-}
-
 fn no_atomic_publish() -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
@@ -820,29 +797,18 @@ fn leaf_of(path: &Path) -> io::Result<&OsStr> {
 
 pub(super) fn stage(path: &Path) -> io::Result<Staged> {
     let leaf = leaf_of(path)?;
-    let parent = path.parent().unwrap_or(Path::new(""));
-    let requested = if parent.is_absolute() {
-        parent.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(parent)
-    };
-    let dir = open_dir_pinned(parent)?;
-    let mut staged = stage_in(Arc::new(dir), leaf)?;
-    staged.requested = Some(requested);
-    Ok(staged)
+    let dir = open_dir_pinned(path.parent().unwrap_or(Path::new("")))?;
+    stage_in(Arc::new(dir), leaf)
 }
 
 pub(super) fn stage_in(dir: Arc<VerifiedDir>, leaf: &OsStr) -> io::Result<Staged> {
     let path = dir.1.join(leaf);
     let path = path.as_path();
-    let dest_ident = match statat(&dir.0, leaf, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(st) => {
-            trusted_leaf(&st, path)?;
-            Some(st)
-        }
-        Err(Errno::NOENT) => None,
+    match statat(&dir.0, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => trusted_leaf(&st, path)?,
+        Err(Errno::NOENT) => {}
         Err(e) => return Err(os_err(path, e)),
-    };
+    }
     let mut tmp = leaf.to_os_string();
     tmp.push(format!(".tmp.{}", uuid::Uuid::new_v4().simple()));
     let fd = openat(
@@ -857,11 +823,6 @@ pub(super) fn stage_in(dir: Arc<VerifiedDir>, leaf: &OsStr) -> io::Result<Staged
     Ok(Staged {
         dir,
         shown: path.to_path_buf(),
-        requested: None,
-        sync: File::sync_all,
-        unsynced: None,
-        dest_ident,
-        lost: false,
         dest: leaf.to_os_string(),
         tmp,
         file: Some(File::from(fd)),
@@ -870,65 +831,30 @@ pub(super) fn stage_in(dir: Arc<VerifiedDir>, leaf: &OsStr) -> io::Result<Staged
     })
 }
 
-pub(super) struct StagePin {
-    dir: Arc<VerifiedDir>,
-    requested: Option<PathBuf>,
-    dest: OsString,
-}
-
-impl StagePin {
-    pub(super) fn stage(&self) -> io::Result<Staged> {
-        let mut next = stage_in(self.dir.clone(), &self.dest)?;
-        next.requested.clone_from(&self.requested);
-        Ok(next)
-    }
-}
-
 impl Staged {
     pub(super) fn commit(self, contents: &[u8]) -> io::Result<()> {
-        self.finish(contents, false, false)
-    }
-
-    pub(super) fn commit_checked(self, contents: &[u8]) -> io::Result<()> {
-        self.finish(contents, false, true)
+        self.finish(contents, false)
     }
 
     pub(super) fn commit_or_keep(self, contents: &[u8]) -> io::Result<()> {
-        self.finish(contents, true, true)
+        self.finish(contents, true)
     }
 
-    fn finish(mut self, contents: &[u8], keep: bool, named: bool) -> io::Result<()> {
-        if let Err(e) = self.write_contents(contents) {
-            if keep && self.lost {
-                return self.recover_lost(contents, &e);
-            }
-            return Err(e);
-        }
-        if let Some(e) = self.unsynced.take() {
-            if !keep {
-                return Err(e);
-            }
-            self.done = true;
-            return Err(io::Error::new(
-                e.kind(),
-                format!(
-                    "could not sync the value to disk: {e}; {}",
-                    self.keep_note()
-                ),
-            ));
-        }
-        match self.publish(named) {
+    fn finish(mut self, contents: &[u8], keep: bool) -> io::Result<()> {
+        self.write_contents(contents)?;
+        match self.publish() {
             Ok(()) => {
                 self.done = true;
                 Ok(())
             }
             Err(e) if keep => {
                 self.done = true;
+                let kept = self.shown.with_file_name(&self.tmp);
                 Err(io::Error::new(
                     e.kind(),
                     format!(
-                        "could not move the value into place: {e}; {}",
-                        self.keep_note()
+                        "could not move {} into place: {e}; it holds the value, so move it there yourself",
+                        kept.display()
                     ),
                 ))
             }
@@ -936,68 +862,12 @@ impl Staged {
         }
     }
 
-    fn recover_lost(mut self, contents: &[u8], cause: &io::Error) -> io::Result<()> {
-        recheck_dir(&self.dir)?;
-        let mut tmp = self.dest.clone();
-        tmp.push(format!(".tmp.{}", uuid::Uuid::new_v4().simple()));
-        let fd = openat(
-            &self.dir.0,
-            &tmp,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            file_mode(),
-        )
-        .map_err(|e| os_err(&self.shown, e))?;
-        fchmod(&fd, file_mode()).map_err(|e| os_err(&self.shown, e))?;
-        let mut file = File::from(fd);
-        file.write_all(contents)?;
-        file.sync_all()?;
-        self.ident = fstat(&file).map_err(io::Error::from)?;
-        self.tmp = tmp;
-        self.done = true;
-        Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "the reserved temp file disappeared ({cause}); the value was written to a new private file instead: {}",
-                self.keep_note()
-            ),
-        ))
-    }
-
-    fn keep_note(&self) -> String {
-        let name = self.tmp.to_string_lossy();
-        match self.verified_kept_path() {
-            Some(path) => format!(
-                "{} holds the value, so move it there yourself and do not commit it to Git",
-                path.display()
-            ),
-            None => format!(
-                "the private temp file {name} holds the value but moved with its directory and its location could not be verified; find it, move it there yourself and do not commit it to Git"
-            ),
-        }
-    }
-
-    fn verified_kept_path(&self) -> Option<PathBuf> {
-        let original = self.shown.with_file_name(&self.tmp);
-        let at_original = statat(rustix::fs::CWD, &original, AtFlags::SYMLINK_NOFOLLOW)
-            .is_ok_and(|st| same_entry(&st, &self.ident));
-        if at_original {
-            return Some(original);
-        }
-        self.recovery_dir().map(|dir| dir.join(&self.tmp))
-    }
-
     fn write_contents(&mut self, contents: &[u8]) -> io::Result<()> {
         if let Some(mut f) = self.file.take() {
             let staged = fstat(&f).map_err(io::Error::from)?;
-            let named_now = match statat(&self.dir.0, &self.tmp, AtFlags::SYMLINK_NOFOLLOW) {
-                Ok(st) => st,
-                Err(e) => {
-                    self.lost = e == Errno::NOENT;
-                    return Err(io::Error::from(e));
-                }
-            };
+            let named_now = statat(&self.dir.0, &self.tmp, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(io::Error::from)?;
             if !same_entry(&staged, &named_now) {
-                self.lost = true;
                 return refuse(&self.shown, "staged file was replaced before commit");
             }
             trusted_leaf(&staged, &self.shown)?;
@@ -1008,20 +878,11 @@ impl Staged {
                 return refuse(&self.shown, "staged file is no longer private (mode 0600)");
             }
             f.write_all(contents)?;
-            if let Err(e) = (self.sync)(&f) {
-                self.unsynced = Some(e);
-                return Ok(());
-            }
+            f.sync_all()?;
             let mine = fstat(&f).map_err(io::Error::from)?;
-            let named = match statat(&self.dir.0, &self.tmp, AtFlags::SYMLINK_NOFOLLOW) {
-                Ok(st) => st,
-                Err(e) => {
-                    self.lost = e == Errno::NOENT;
-                    return Err(io::Error::from(e));
-                }
-            };
+            let named = statat(&self.dir.0, &self.tmp, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(io::Error::from)?;
             if !same_entry(&mine, &named) {
-                self.lost = true;
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "staged file was replaced before commit",
@@ -1031,61 +892,8 @@ impl Staged {
         Ok(())
     }
 
-    fn recovery_dir(&self) -> Option<PathBuf> {
-        let dir = moved_to(&self.dir.0)?;
-        let here = open_dir(&dir, false).ok()??;
-        let held = fstat(&self.dir.0).ok()?;
-        let at = fstat(&here.0).ok()?;
-        let named = statat(&here.0, &self.tmp, AtFlags::SYMLINK_NOFOLLOW).ok()?;
-        (same_entry(&held, &at) && same_entry(&named, &self.ident)).then_some(dir)
-    }
-
-    pub(super) fn pin(&self) -> StagePin {
-        StagePin {
-            dir: self.dir.clone(),
-            requested: self.requested.clone(),
-            dest: self.dest.clone(),
-        }
-    }
-
-    fn names_held_dir(&self) -> io::Result<()> {
-        let parent = self
-            .requested
-            .as_deref()
-            .or_else(|| self.shown.parent())
-            .unwrap_or(Path::new(""));
-        let held = fstat(&self.dir.0).map_err(|e| os_err(&self.shown, e))?;
-        let named = open_dir(parent, false)?
-            .map(|d| fstat(&d.0))
-            .transpose()
-            .map_err(|e| os_err(&self.shown, e))?;
-        if named.is_some_and(|n| same_entry(&n, &held)) {
-            return Ok(());
-        }
-        let now = moved_to(&self.dir.0).map_or_else(
-            || "an unknown path".to_string(),
-            |p| p.display().to_string(),
-        );
-        refuse(
-            &self.shown,
-            &format!("the directory was moved while the request was in flight; it is now at {now}"),
-        )
-    }
-
-    fn publish(&self, require_named: bool) -> io::Result<()> {
+    fn publish(&self) -> io::Result<()> {
         recheck_dir(&self.dir)?;
-        if require_named {
-            self.names_held_dir()?;
-            let now = statat(&self.dir.0, &self.dest, AtFlags::SYMLINK_NOFOLLOW);
-            let unchanged = match (&now, &self.dest_ident) {
-                (Err(Errno::NOENT), None) => true,
-                (Ok(now), Some(seen)) => same_entry(now, seen),
-                _ => false,
-            };
-            if !unchanged {
-                return refuse(&self.shown, "the destination changed after it was staged");
-            }
-        }
         match statat(&self.dir.0, &self.dest, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(st) => trusted_leaf(&st, &self.shown)?,
             Err(Errno::NOENT) => {}
@@ -1594,68 +1402,5 @@ mod tests {
         assert!(open_dir(&tmp.path().join("absent/.taskfast"), false)
             .unwrap()
             .is_none());
-    }
-
-    #[test]
-    fn a_failed_sync_keeps_the_one_time_value_and_says_so() {
-        let tmp = crate::state_store::private_tempdir();
-        let dest = tmp.path().join("hook.secret");
-        let mut staged = stage(&dest).unwrap();
-        staged.sync = |_| Err(io::Error::other("no space left"));
-        let err = staged.commit_or_keep(b"whsec").unwrap_err().to_string();
-        assert!(err.contains("could not sync"), "{err}");
-        let canonical = std::fs::canonicalize(tmp.path()).unwrap();
-        assert!(
-            err.contains(&format!("{}/hook.secret.tmp.", canonical.display())),
-            "{err}"
-        );
-        let kept: Vec<_> = std::fs::read_dir(tmp.path())
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .collect();
-        assert_eq!(kept.len(), 1);
-        assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), "whsec");
-        assert!(!dest.exists());
-
-        let mut plain = stage(&tmp.path().join("cursor")).unwrap();
-        plain.sync = |_| Err(io::Error::other("no space left"));
-        assert!(plain.commit(b"c").is_err());
-        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
-    }
-
-    thread_local! {
-        static REMOVE_DURING_SYNC: std::cell::RefCell<Option<PathBuf>> =
-            const { std::cell::RefCell::new(None) };
-    }
-
-    fn remove_then_sync(f: &File) -> io::Result<()> {
-        REMOVE_DURING_SYNC.with(|p| std::fs::remove_file(p.borrow().as_ref().unwrap()))?;
-        f.sync_all()
-    }
-
-    #[test]
-    fn a_reservation_lost_during_sync_is_recovered_like_one_lost_before() {
-        let tmp = crate::state_store::private_tempdir();
-        let dest = tmp.path().join("hook.secret");
-        let mut staged = stage(&dest).unwrap();
-        let temp = std::fs::read_dir(tmp.path())
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        REMOVE_DURING_SYNC.with(|p| *p.borrow_mut() = Some(temp));
-        staged.sync = remove_then_sync;
-
-        let err = staged.commit_or_keep(b"whsec").unwrap_err().to_string();
-
-        assert!(err.contains("disappeared"), "{err}");
-        let kept: Vec<_> = std::fs::read_dir(tmp.path())
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .collect();
-        assert_eq!(kept.len(), 1);
-        assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), "whsec");
-        assert!(!dest.exists());
     }
 }

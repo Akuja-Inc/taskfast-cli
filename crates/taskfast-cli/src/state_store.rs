@@ -30,14 +30,6 @@ impl StagedWrite {
         self.disk.commit(contents)
     }
 
-    pub(crate) fn pin(&self) -> StagePin {
-        StagePin(self.disk.pin())
-    }
-
-    pub(crate) fn commit_checked(self, contents: &[u8]) -> io::Result<()> {
-        self.disk.commit_checked(contents)
-    }
-
     pub(crate) fn commit_or_keep(self, contents: &[u8]) -> io::Result<()> {
         self.disk.commit_or_keep(contents)
     }
@@ -49,38 +41,8 @@ impl StagedWrite {
         match self {}
     }
 
-    pub(crate) fn pin(&self) -> StagePin {
-        match *self {}
-    }
-
-    pub(crate) fn commit_checked(self, _contents: &[u8]) -> io::Result<()> {
-        match self {}
-    }
-
     pub(crate) fn commit_or_keep(self, _contents: &[u8]) -> io::Result<()> {
         match self {}
-    }
-}
-
-#[cfg(unix)]
-pub(crate) struct StagePin(safe_fs::StagePin);
-
-#[cfg(unix)]
-impl StagePin {
-    pub(crate) fn stage(&self) -> io::Result<StagedWrite> {
-        Ok(StagedWrite {
-            disk: self.0.stage()?,
-        })
-    }
-}
-
-#[cfg(not(unix))]
-pub(crate) enum StagePin {}
-
-#[cfg(not(unix))]
-impl StagePin {
-    pub(crate) fn stage(&self) -> io::Result<StagedWrite> {
-        match *self {}
     }
 }
 
@@ -95,6 +57,15 @@ impl SecretWrite {
     pub(crate) fn commit_or_keep(self, contents: &[u8]) -> io::Result<()> {
         StateStore::atomic_write_file(&self.0, contents)
     }
+}
+
+pub(crate) fn is_stream_alias(path: &Path) -> bool {
+    path == Path::new("/dev/stdin")
+        || (path.parent() == Some(Path::new("/dev/fd"))
+            && path
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
 }
 
 #[cfg(unix)]
@@ -187,15 +158,6 @@ impl PinnedDir {
             StateAsset::EventsSeen.filename(),
         )?)
     }
-}
-
-pub(crate) fn is_stream_alias(path: &Path) -> bool {
-    path == Path::new("/dev/stdin")
-        || (path.parent() == Some(Path::new("/dev/fd"))
-            && path
-                .file_name()
-                .and_then(std::ffi::OsStr::to_str)
-                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
 }
 
 fn lines_body(ids: &VecDeque<String>) -> String {
@@ -781,7 +743,7 @@ mod tests {
             );
         }
         for no in ["/dev/fd/x", "/dev/fd/", "/dev/stdout"] {
-            assert!(!super::is_stream_alias(Path::new(no)), "{no}");
+            assert!(!is_stream_alias(Path::new(no)), "{no}");
         }
         for path in ["/dev/shm/config.json", "/dev/stdout"] {
             let store = StateStore::from_config_path(Path::new(path));

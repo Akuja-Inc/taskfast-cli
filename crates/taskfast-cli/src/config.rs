@@ -85,11 +85,6 @@ pub enum ConfigError {
     LegacyFields { path: PathBuf, fields: Vec<String> },
 }
 
-pub(crate) struct ConfigPin {
-    path: PathBuf,
-    pin: Option<crate::state_store::StagePin>,
-}
-
 pub(crate) struct ConfigStage {
     path: PathBuf,
     staged: Option<crate::state_store::StagedWrite>,
@@ -97,28 +92,24 @@ pub(crate) struct ConfigStage {
 
 #[cfg(unix)]
 fn read_config_text(path: &Path) -> std::io::Result<String> {
-    use rustix::fs::{fcntl_getfl, fcntl_setfl, open, Mode, OFlags};
+    use rustix::fs::{fstat, open, FileType, Mode, OFlags};
     use std::io::Read;
+    if crate::state_store::is_stream_alias(path) {
+        return std::fs::read_to_string(path);
+    }
     let fd = open(
         path,
         OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .map_err(std::io::Error::from)?;
-    if rustix::fs::fstat(&fd)
-        .map_err(std::io::Error::from)?
-        .st_mode
-        & 0o170_000
-        == 0o010_000
-        && !crate::state_store::is_stream_alias(path)
-    {
+    let st = fstat(&fd).map_err(std::io::Error::from)?;
+    if FileType::from_raw_mode(st.st_mode) == FileType::Fifo {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "config path is a FIFO; point --config at a regular file",
         ));
     }
-    let flags = fcntl_getfl(&fd).map_err(std::io::Error::from)?;
-    fcntl_setfl(&fd, flags - OFlags::NONBLOCK).map_err(std::io::Error::from)?;
     let mut text = String::new();
     std::fs::File::from(fd).read_to_string(&mut text)?;
     Ok(text)
@@ -276,7 +267,7 @@ impl Config {
             path: path.to_path_buf(),
             source,
         };
-        if path == Path::new("/dev/null") {
+        if crate::state_store::StateStore::from_config_path(path).is_ephemeral() {
             return Ok(ConfigStage {
                 path: path.to_path_buf(),
                 staged: None,
@@ -295,42 +286,6 @@ impl Config {
         })
     }
 
-    pub(crate) fn recovery_path(path: &Path) -> PathBuf {
-        let mut name = path.file_name().map_or_else(
-            || std::ffi::OsString::from("config.json"),
-            std::ffi::OsString::from,
-        );
-        name.push(".unvalidated");
-        path.with_file_name(name)
-    }
-
-    pub(crate) fn pin(stage: &ConfigStage) -> ConfigPin {
-        ConfigPin {
-            path: stage.path.clone(),
-            pin: stage
-                .staged
-                .as_ref()
-                .map(crate::state_store::StagedWrite::pin),
-        }
-    }
-
-    pub(crate) fn stage_again(pin: &ConfigPin) -> Result<ConfigStage, ConfigError> {
-        let staged = pin
-            .pin
-            .as_ref()
-            .map(|p| {
-                p.stage().map_err(|source| ConfigError::Io {
-                    path: pin.path.clone(),
-                    source,
-                })
-            })
-            .transpose()?;
-        Ok(ConfigStage {
-            path: pin.path.clone(),
-            staged,
-        })
-    }
-
     pub(crate) fn commit_staged(&self, stage: ConfigStage) -> Result<(), ConfigError> {
         self.commit_with(stage, false)
     }
@@ -341,9 +296,6 @@ impl Config {
 
     fn commit_with(&self, stage: ConfigStage, keep: bool) -> Result<(), ConfigError> {
         let ConfigStage { path, staged } = stage;
-        if path == Path::new("/dev/null") {
-            return Ok(());
-        }
         let mut to_write = self.clone();
         if to_write.schema_version == 0 {
             to_write.schema_version = CURRENT_SCHEMA_VERSION;
@@ -358,7 +310,7 @@ impl Config {
         };
         match staged {
             Some(staged) if keep => staged.commit_or_keep(&body).map_err(io),
-            Some(staged) => staged.commit_checked(&body).map_err(io),
+            Some(staged) => staged.commit(&body).map_err(io),
             None => {
                 #[cfg(not(unix))]
                 {
@@ -572,37 +524,6 @@ mod tests {
             let _ = tx.send(Config::load(&path).is_err());
         });
         assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn load_does_not_block_on_an_ordinary_fifo_under_dev() {
-        let dir = Path::new("/dev/shm");
-        if !dir.is_dir() {
-            return;
-        }
-        let fifo = dir.join(format!("taskfast-fifo-{}", uuid::Uuid::new_v4().simple()));
-        if !std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .is_ok_and(|s| s.success())
-        {
-            return;
-        }
-        let writer = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&fifo)
-            .unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let path = fifo.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(Config::load(&path).is_err());
-        });
-        let refused = rx.recv_timeout(std::time::Duration::from_secs(2));
-        drop(writer);
-        let _ = fs::remove_file(&fifo);
-        assert!(refused.unwrap());
     }
 
     #[test]
