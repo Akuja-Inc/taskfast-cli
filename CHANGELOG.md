@@ -83,8 +83,26 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   environments keep their link.
   See `docs/adr/0003-never-print-endpoints.md`.
 
+### Added
+
+- `fee retry <task> --discard-saved-voucher` forgets this task's saved fee voucher and
+  sends nothing (use it only after confirming the saved transaction is not on chain;
+  `--dry-run` shows what it would forget).
+
 ### Changed
 
+- **BREAKING (Rust):** `taskfast_cli::cmd::fee::RetryArgs` gained the public field
+  `discard_saved_voucher`, so struct literals need it.
+- **BREAKING (Rust):** `StateStore::get_pending_fee_retry`, `record_pending_fee_retry`
+  and `clear_pending_fee_retry` keep their signatures but now go through the verified
+  state directory under the ledger lock: a malformed journal, a symlinked or
+  group-writable state directory, or a non-regular journal file makes `record` and
+  `clear` return an error and `get` return `None`, where they used to follow the path.
+- **BREAKING (refusals):** `fee retry` without `--submission-fee-voucher` refuses before
+  any request when the config has no persistent state directory (`--config /dev/null`,
+  `/dev/stdin`, `/dev/fd/N`), because the new payment could be neither saved nor locked,
+  and when the state directory is one others can write (for example a custom `--config`
+  directory with mode 0775). `--dry-run` and an explicit voucher still work.
 - **BREAKING (refusals):** `init`, `config set`, `webhook register` and every other
   config or secret write now refuse a symlinked `config.json` or secret file (it was
   silently replaced by a regular file), an existing config or secret file that group
@@ -289,6 +307,23 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   fixture test makes any change to the normalized output visible as a diff.
 
 ### Fixed
+
+- `fee retry` no longer pays one task twice or loses another task's saved voucher
+  (#269 S3, part of #310). Each run takes a per-task lock (`fee_retries.<task>.lock`) in
+  the state directory and a second `fee retry` of the same task fails fast with
+  `retry_in_progress`; reads and writes of `fee_retries.json` go through the verified
+  state directory under a ledger lock, with a directory sync after each write, so
+  concurrent runs keep every task's entry. An unreadable, malformed, symlinked, FIFO or
+  directory journal, a lock file that is not a regular file, or a symlinked `.taskfast`
+  now stops before the fee is signed (with or without a saved voucher). The hash from a
+  broadcast whose acknowledgement was lost is saved too. A failed submit is now an
+  `error.partial` (`voucher_submit_failed`) with fixed local text and the hash, under
+  `--quiet` as well: it says the hash is saved only when it was, otherwise to repeat the
+  invocation with `--submission-fee-voucher <hash>`. 409 `retry_not_needed` and
+  `fee_executed_unmatched` now keep the saved hash and say not to pay again; 409
+  `submission_fee_hash_reused` clears the refused hash. An explicit
+  `--submission-fee-voucher` clears only the matching saved hash, and `--dry-run` with a
+  saved voucher sends nothing and creates no files. The recovery docs say the same.
 
 - The stale-key hint printed by `taskfast init` now names `--env prod` (it printed `--env production`, which clap rejects). It no longer tells you to delete the whole config: it says to mint a replacement into a fresh `--config` path, keep the original environment, `--api-base` and `--allow-custom-endpoints`, and pass the PAT through `TASKFAST_HUMAN_API_KEY`. When the rejected key came from `--api-key` or `TASKFAST_API_KEY` and differs from the stored one, it says to replace that override with a valid key for the intended agent and deployment.
 - `taskfast init` and `taskfast skills` prompt only when stdin, stdout and stderr are all terminals (before, stdin and stdout were enough, so a redirected stderr turned the PAT prompt into a "stderr is not a terminal" usage error). `taskfast init` with only stderr redirected and no key now stops with a usage error that names `TASKFAST_HUMAN_API_KEY` and `--no-interactive`, instead of silently creating an unclaimed agent through `POST /new`.

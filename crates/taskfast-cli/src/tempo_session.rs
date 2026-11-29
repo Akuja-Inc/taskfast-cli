@@ -1179,10 +1179,16 @@ impl TempoRpcBackend {
                 }
             }
             #[cfg(any(test, feature = "test-support"))]
-            Self::Mock(mock) => mock
-                .broadcast(signer, to, calldata, chain_id)
-                .await
-                .map_err(BroadcastError::BeforeSend),
+            Self::Mock(mock) => {
+                let hash = mock
+                    .broadcast(signer, to, calldata, chain_id)
+                    .await
+                    .map_err(BroadcastError::BeforeSend)?;
+                if mock.lose_broadcast_ack.load(Ordering::SeqCst) {
+                    return Err(BroadcastError::Unconfirmed(hash, Some(502)));
+                }
+                Ok(hash)
+            }
         }
     }
 
@@ -1255,6 +1261,7 @@ pub struct MockTempoRpc {
     /// Chain id each broadcast was signed for, decoded from the signed tx
     /// (`None` = pre-EIP-155), aligned with `sent_transactions`.
     signed_chain_ids: Mutex<Vec<Option<u64>>>,
+    lose_broadcast_ack: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1278,6 +1285,7 @@ impl Default for MockTempoRpc {
             rpc_calls: AtomicUsize::new(0),
             tx_hashes: Mutex::new(Vec::new()),
             raw_calls: Mutex::new(Vec::new()),
+            lose_broadcast_ack: std::sync::atomic::AtomicBool::new(false),
             signed_chain_ids: Mutex::new(Vec::new()),
         }
     }
@@ -1309,6 +1317,10 @@ impl MockTempoRpc {
             .lock()
             .unwrap()
             .insert((token, owner, spender), allowance);
+    }
+
+    pub fn lose_broadcast_ack(&self) {
+        self.lose_broadcast_ack.store(true, Ordering::SeqCst);
     }
 
     /// Make every broadcast take `delay` (to exercise the wallet lock).

@@ -972,6 +972,38 @@ pub(super) fn append_trace(dir: &Path, leaf: &str, line: &str) -> io::Result<()>
     Ok(())
 }
 
+pub(super) fn open_dir_pinned_existing(dir: &Path) -> io::Result<Option<VerifiedDir>> {
+    open_dir_with(dir, false, true)
+}
+
+pub(super) fn lock_in(dir_fd: &VerifiedDir, leaf: &str, wait: bool) -> io::Result<OwnedFd> {
+    let path = dir_fd.1.join(leaf);
+    let fd = openat(
+        &dir_fd.0,
+        leaf,
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        file_mode(),
+    )
+    .map_err(|e| match e {
+        Errno::LOOP => refusal(&path, "not a regular file"),
+        e => os_err(&path, e),
+    })?;
+    trusted_leaf(&fstat(&fd).map_err(|e| os_err(&path, e))?, &path)?;
+    let op = if wait {
+        rustix::fs::FlockOperation::LockExclusive
+    } else {
+        rustix::fs::FlockOperation::NonBlockingLockExclusive
+    };
+    rustix::fs::flock(&fd, op).map_err(|e| os_err(&path, e))?;
+    Ok(fd)
+}
+
+pub(super) fn sync_dir(dir_fd: &VerifiedDir) -> io::Result<()> {
+    let readable =
+        openat(&dir_fd.0, ".", dir_flags(), Mode::empty()).map_err(|e| os_err(&dir_fd.1, e))?;
+    rustix::fs::fsync(&readable).map_err(|e| os_err(&dir_fd.1, e))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

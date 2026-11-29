@@ -14,6 +14,7 @@ pub mod cmd;
 pub mod config;
 pub mod envelope;
 pub mod exit;
+pub(crate) mod fee_ledger;
 pub mod partial;
 pub mod state_store;
 pub mod tempo_session;
