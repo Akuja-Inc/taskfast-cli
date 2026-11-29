@@ -20,8 +20,10 @@
 //! Through [`crate::exit::ExitCode`]: `0` clean shutdown or `--once`
 //! done; `2` usage error (missing, empty or invalid API key; bad base URL; malformed
 //! WebSocket host or port);
-//! `3` auth (handshake 401/403, a missing, unoffered, duplicated or
-//! non-`taskfast.v1` subprotocol, or a join error; the `auth_failed` sentinel is best effort); `4` rate limited (HTTP 429 on
+//! `3` auth (handshake 401/403, a selected subprotocol other than `taskfast.v1`,
+//! or a join error; the `auth_failed` sentinel is best effort). An upgrade
+//! with no, an unoffered, a non-ASCII or a duplicated subprotocol header is a
+//! malformed upgrade and takes the reconnect path (`6` under `--no-reconnect`); `4` rate limited (HTTP 429 on
 //! the upgrade under `--no-reconnect`; otherwise it reconnects with backoff);
 //! `6` server/network (the connection dropped under `--no-reconnect`, or stdout
 //! closed).
@@ -67,7 +69,6 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use tokio::time::{sleep, Instant};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::error::{ProtocolError, SubProtocolError};
 use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_tungstenite::tungstenite::protocol::Message;
 use tokio_tungstenite::tungstenite::ClientRequestBuilder;
@@ -268,6 +269,9 @@ async fn run_once(
     // rejected us or a middlebox rewrote the handshake — treat as auth.
     if !has_taskfast_subprotocol(&resp) {
         return ConnectOutcome::AuthFailed;
+    }
+    if !has_single_taskfast_subprotocol(&resp) {
+        return ConnectOutcome::Disconnected;
     }
 
     let (mut sink, mut source) = ws.split();
@@ -557,6 +561,15 @@ fn fresh_handshake_request(request: &WsRequest) -> WsRequest {
 fn has_taskfast_subprotocol(
     resp: &tokio_tungstenite::tungstenite::handshake::client::Response,
 ) -> bool {
+    resp.headers()
+        .get("sec-websocket-protocol")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.split(',').any(|tok| tok.trim() == "taskfast.v1"))
+}
+
+fn has_single_taskfast_subprotocol(
+    resp: &tokio_tungstenite::tungstenite::handshake::client::Response,
+) -> bool {
     let mut values = resp.headers().get_all("sec-websocket-protocol").iter();
     matches!((values.next(), values.next()), (Some(v), None) if v.as_bytes() == b"taskfast.v1")
 }
@@ -565,10 +578,6 @@ fn is_auth_error(e: &tokio_tungstenite::tungstenite::Error) -> bool {
     use tokio_tungstenite::tungstenite::Error as TE;
     match e {
         TE::Http(resp) => matches!(resp.status().as_u16(), 401 | 403),
-        TE::Protocol(ProtocolError::SecWebSocketSubProtocolError(
-            SubProtocolError::NoSubProtocol | SubProtocolError::InvalidSubProtocol,
-        )) => true,
-        TE::Utf8(_) => true,
         _ => false,
     }
 }
@@ -1103,10 +1112,6 @@ mod tests {
         for (how, no_reconnect) in [
             Rejection::Http401,
             Rejection::WrongSubprotocol,
-            Rejection::NoSubprotocol,
-            Rejection::UnofferedSubprotocol,
-            Rejection::DuplicateSubprotocol,
-            Rejection::ListSubprotocol,
             Rejection::JoinError,
         ]
         .into_iter()
@@ -1177,33 +1182,74 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn non_ascii_subprotocol_in_the_upgrade_response_is_an_auth_failure() {
-        for no_reconnect in [true, false] {
+    async fn malformed_upgrade_responses_take_the_reconnect_path() {
+        for how in [
+            Some(Rejection::NoSubprotocol),
+            Some(Rejection::UnofferedSubprotocol),
+            Some(Rejection::DuplicateSubprotocol),
+            Some(Rejection::ListSubprotocol),
+            None,
+        ] {
+            let serve = |listener: TcpListener| match how {
+                Some(how) => tokio::spawn(reject(listener, how)),
+                None => tokio::spawn(raw_non_ascii_upgrade(listener)),
+            };
+
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
-            tokio::spawn(raw_non_ascii_upgrade(listener));
+            serve(listener);
             let cfg = tempfile::tempdir().unwrap();
             let ctx = ctx_for(port, cfg.path());
             let mut out: Vec<u8> = Vec::new();
+            let code = tokio::time::timeout(
+                Duration::from_secs(5),
+                run_with(&ctx, args(false), &mut out, || (None, ShutdownToken::new())),
+            )
+            .await
+            .expect("stream did not finish");
+            assert_eq!(
+                code,
+                ExitCode::from(6),
+                "{:?} no_reconnect",
+                how.map(|h| h as u8)
+            );
+            assert!(!lines(&out).contains(&json!({ "sentinel": "auth_failed" })));
 
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            serve(listener);
+            let ctx = ctx_for(port, cfg.path());
+            let shutdown = ShutdownToken::new();
+            let mut writer = StopOn {
+                buf: Vec::new(),
+                shutdown: shutdown.clone(),
+                needle: "\"reconnecting\"",
+                stop_after: 1,
+                times: Vec::new(),
+            };
             let code = tokio::time::timeout(
                 Duration::from_secs(5),
                 run_with(
                     &ctx,
                     StreamArgs {
                         once: false,
-                        no_reconnect,
+                        no_reconnect: false,
                         ack_stdin: false,
                     },
-                    &mut out,
-                    || (None, ShutdownToken::new()),
+                    &mut writer,
+                    || (None, shutdown),
                 ),
             )
             .await
             .expect("stream did not finish");
-
-            assert_eq!(code, ExitCode::from(3), "no_reconnect {no_reconnect}");
-            assert!(lines(&out).contains(&json!({ "sentinel": "auth_failed" })));
+            assert_eq!(
+                code,
+                ExitCode::SUCCESS,
+                "{:?} reconnect",
+                how.map(|h| h as u8)
+            );
+            assert!(!lines(&writer.buf).contains(&json!({ "sentinel": "auth_failed" })));
+            assert_eq!(sentinel_times(&writer.times, "reconnecting").len(), 1);
         }
     }
 
@@ -1277,7 +1323,13 @@ mod tests {
         .expect("stream did not finish");
 
         assert_eq!(code, ExitCode::SUCCESS);
-        assert_eq!(sentinel_times(&writer.times, "reconnecting").len(), 2);
+        let gaps = sentinel_times(&writer.times, "reconnecting");
+        assert_eq!(gaps.len(), 2);
+        assert!(
+            gaps[1] - gaps[0] >= RECONNECT_INITIAL,
+            "{:?}",
+            gaps[1] - gaps[0]
+        );
     }
 
     #[tokio::test]

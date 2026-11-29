@@ -370,22 +370,39 @@ async fn poll_with_explicit_cursor_prints_seen_events() {
     assert_eq!(count(&env), 0);
 }
 
-#[tokio::test]
-async fn schema_http_error_reports_the_status_without_the_body() {
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/asyncapi.json"))
-        .respond_with(
-            ResponseTemplate::new(502).set_body_string("bad gateway for /dummy-route-token"),
-        )
-        .mount(&server)
-        .await;
+fn stalled_502() -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 8192];
+        let _ = tcp.read(&mut buf);
+        tcp.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 100\r\n\r\n/dummy-route-token")
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(15));
+    });
+    format!("http://127.0.0.1:{port}")
+}
 
-    let err = run(
-        &ctx_for(&server, Some("test-key")),
-        Command::Schema(SchemaArgs { event: None }),
+#[tokio::test]
+async fn schema_http_error_reports_the_status_without_waiting_for_the_body() {
+    let ctx = Ctx {
+        api_key: Some("test-key".into()),
+        environment: Environment::Local,
+        api_base: Some(stalled_502()),
+        config_path: std::path::PathBuf::from("/dev/null"),
+        quiet: true,
+        allow_custom_endpoints: true,
+        ..Default::default()
+    };
+
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        run(&ctx, Command::Schema(SchemaArgs { event: None })),
     )
     .await
+    .expect("schema waited for the error body")
     .expect_err("502 is an error");
 
     let msg = err.to_string();

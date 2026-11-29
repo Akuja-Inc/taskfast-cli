@@ -46,18 +46,20 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   or `1`. Documented in `wiki/Commands-Events.md`.
   Behavior change: the upgrade response must carry exactly one
   `Sec-WebSocket-Protocol` value, `taskfast.v1`. A response with that header
-  missing, unoffered or with non-ASCII bytes used to be retried by default (or
-  exit `1` with `--no-reconnect`); a response with two protocol headers whose
-  first is `taskfast.v1` used to connect and stream. All of them now stop with
-  `3` and the `auth_failed` sentinel even when reconnect is on, so a supervisor
-  must restart those streams. An API key that cannot be sent as a subprotocol
-  (empty, or with a space, comma or non-ASCII byte) is a usage error (`2`)
-  before any connection.
+  missing, unoffered or with non-ASCII bytes was retried before and still is
+  (exit `6` with `--no-reconnect`, not `1`). A response with two protocol
+  headers whose first is `taskfast.v1` used to connect and stream; it now takes
+  the same reconnect path. A response that selects another offered protocol
+  (the bearer one) stops with `3` and `auth_failed`, as before. An API key
+  that cannot be sent as a subprotocol (empty, or with a space, comma or
+  non-ASCII byte) is a usage error (`2`) before any connection.
 - `events stream` exits `4` (rate limited) when the upgrade gets HTTP 429 under
   `--no-reconnect`; by default it still reconnects with backoff.
 - `TempoRpcClient::without_error_bodies` (new): the CLI's RPC clients no longer
   read a non-2xx body, so a proxy that stalls after sending a `502` cannot hang
-  the command. Library callers keep the default.
+  the command. `ChainConnection` and `TempoSession` read methods built through
+  the normal constructors now return `RpcError::Http` with an empty `body`.
+  Direct `TempoRpcClient` callers keep the body unless they opt out.
 - `events stream` rejects an empty WebSocket host and a bracketed host that is
   not an IPv6 literal before connecting (usage error, exit `2`).
 - `Prompter::pat` documents that an empty Accounts URL (a custom API base)

@@ -752,7 +752,7 @@ mod tests {
         let rpc = TempoRpcClient::with_default_client(server.uri());
         let err = rpc.chain_id().await.expect_err("must fail");
         assert!(
-            matches!(err, RpcError::Http { status: 502, .. }),
+            matches!(&err, RpcError::Http { status: 502, body } if body == "upstream"),
             "got {err:?}"
         );
     }
