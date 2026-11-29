@@ -140,7 +140,7 @@ impl Backoff {
 /// the envelope wrapper: error envelopes would contaminate the JSONL
 /// stream and swallow stdout buffering semantics.
 pub async fn run(ctx: &Ctx, args: StreamArgs) -> ExitCode {
-    let ack_stdin = args.ack_stdin;
+    let ack_stdin = args.ack_stdin && !args.once;
     run_with(ctx, args, &mut std::io::stdout(), move || {
         (
             ack_stdin.then(spawn_stdin_reader),
@@ -176,12 +176,18 @@ async fn run_with(
         super::intake::EventIntake::for_stream(ctx, args.ack_stdin, &request.uri().to_string()),
     ));
 
-    let input = ack_rx.map(|rx| AckInput::spawn(rx, intake.clone()));
+    let input = ack_rx
+        .filter(|_| !args.once)
+        .map(|rx| AckInput::spawn(rx, intake.clone()));
 
     let code = tokio::select! {
         code = stream_loop(out, &request, &args, &shutdown, input.as_ref(), &intake) => code,
         () = ack_input_dead(input.as_ref(), &intake) => ack_input_closed(),
     };
+    let mut input = input;
+    if let Some(input) = input.as_mut() {
+        input.finish().await;
+    }
     code
 }
 
@@ -256,6 +262,18 @@ async fn stream_loop(
                 return ExitCode::SUCCESS;
             }
         }
+    }
+}
+
+fn register_flushed(
+    intake: &std::sync::Mutex<super::intake::EventIntake>,
+    input: Option<&AckInput>,
+    event_id: &str,
+) {
+    let mut guard = intake.lock().unwrap();
+    guard.stream_emitted(event_id);
+    if input.is_some_and(|input| input.has(event_id)) {
+        guard.stream_acked(event_id);
     }
 }
 
@@ -410,15 +428,13 @@ async fn run_once(
                                         }
                                     }
                                     super::intake::StreamClass::Item(super::intake::StreamItemOutcome::Accepted { event_id }) => {
-                                        if input.is_some() && !once && !id_survives_stdin(&event_id) {
+                                        if input.is_some() && !id_survives_stdin(&event_id) {
                                             return ConnectOutcome::BadEventId;
                                         }
                                         if emit_event(out, &payload).is_err() {
                                             return ConnectOutcome::OutputClosed;
                                         }
-                                        if !(once && input.is_some()) {
-                                            intake.lock().unwrap().stream_emitted(&event_id);
-                                        }
+                                        register_flushed(intake, input, &event_id);
                                         if let Some(input) = input {
                                             input.wake();
                                         }
@@ -485,12 +501,15 @@ struct AckShared {
 
 struct AckInput {
     shared: Arc<AckShared>,
-    pump: tokio::task::JoinHandle<()>,
+    pump: Option<tokio::task::JoinHandle<()>>,
+    stop: Arc<Notify>,
 }
 
 impl Drop for AckInput {
     fn drop(&mut self) {
-        self.pump.abort();
+        if let Some(pump) = &self.pump {
+            pump.abort();
+        }
     }
 }
 
@@ -505,16 +524,46 @@ impl AckInput {
             wake: Notify::new(),
         });
         let pumped = shared.clone();
+        let stop = Arc::new(Notify::new());
+        let stopped = stop.clone();
         let pump = tokio::spawn(async move {
-            while let Some(line) = rx.recv().await {
-                intake.lock().unwrap().stream_acked(line.trim());
+            let accept = |line: String| {
+                let mut guard = intake.lock().unwrap();
+                guard.stream_acked(line.trim());
                 pumped.lines.lock().unwrap().push_back(line);
+                drop(guard);
                 pumped.wake.notify_waiters();
+            };
+            loop {
+                tokio::select! {
+                    line = rx.recv() => match line {
+                        Some(line) => accept(line),
+                        None => break,
+                    },
+                    () = stopped.notified() => {
+                        rx.close();
+                        while let Ok(line) = rx.try_recv() {
+                            accept(line);
+                        }
+                        break;
+                    }
+                }
             }
             pumped.closed.store(true, Ordering::SeqCst);
             pumped.wake.notify_waiters();
         });
-        Self { shared, pump }
+        Self {
+            shared,
+            pump: Some(pump),
+            stop,
+        }
+    }
+
+    async fn finish(&mut self) {
+        self.stop.notify_one();
+        if let Some(pump) = self.pump.take() {
+            let _ = pump.await;
+        }
     }
 
     fn wake(&self) {
@@ -1412,13 +1461,16 @@ mod tests {
         assert!(first.iter().any(|l| l["sentinel"] == "acked"), "{first:?}");
 
         #[cfg(unix)]
-        std::fs::set_permissions(
-            ack_cache(cfg.path(), port),
-            std::os::unix::fs::PermissionsExt::from_mode(0o660),
-        )
-        .unwrap();
-        let (_, second) = stream_until_printed_on(cfg.path(), bind_port(port).await, EVENT_A).await;
-        assert!(printed(&second), "{second:?}");
+        {
+            std::fs::set_permissions(
+                ack_cache(cfg.path(), port),
+                std::os::unix::fs::PermissionsExt::from_mode(0o660),
+            )
+            .unwrap();
+            let (_, second) =
+                stream_until_printed_on(cfg.path(), bind_port(port).await, EVENT_A).await;
+            assert!(printed(&second), "{second:?}");
+        }
     }
 
     #[tokio::test]
@@ -1464,6 +1516,7 @@ mod tests {
         assert!(cache.exists());
         let (_, again) = stream_until_printed_on(cfg.path(), bind_port(port).await, EVENT_A).await;
         assert!(!printed(&again), "{again:?}");
+        assert!(again.iter().any(|l| l["sentinel"] == "acked"), "{again:?}");
         drop(tx);
     }
 
@@ -1570,6 +1623,238 @@ mod tests {
             .filter(|l| l["event_id"] == EVENT_A && l.get("sentinel").is_none())
             .count();
         assert_eq!(printed_count, 1);
+    }
+
+    async fn wait_until(mut condition: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !condition() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("condition never held");
+    }
+
+    fn stream_intake_inner(cfg: &std::path::Path) -> super::super::intake::EventIntake {
+        super::super::intake::EventIntake::for_stream(
+            &ctx_for(1, cfg),
+            true,
+            "ws://127.0.0.1:1/socket",
+        )
+    }
+
+    fn stream_intake(
+        cfg: &std::path::Path,
+    ) -> Arc<std::sync::Mutex<super::super::intake::EventIntake>> {
+        Arc::new(std::sync::Mutex::new(stream_intake_inner(cfg)))
+    }
+
+    fn acked_files(cfg: &std::path::Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(cfg)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("events.acked"))
+            })
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_ack_queued_before_the_event_is_registered_is_recorded_by_registration() {
+        let cfg = crate::state_store::private_tempdir();
+        let intake = stream_intake(cfg.path());
+        let (tx, rx) = unbounded_channel::<String>();
+        let input = AckInput::spawn(rx, intake.clone());
+
+        tx.send(EVENT_A.to_string()).unwrap();
+        wait_until(|| input.has(EVENT_A)).await;
+        assert_eq!(acked_files(cfg.path()).len(), 0);
+
+        register_flushed(&intake, Some(&input), EVENT_A);
+
+        assert_duplicate_after_reopen(cfg.path(), EVENT_A);
+    }
+
+    fn assert_duplicate_after_reopen(cfg: &std::path::Path, event_id: &str) {
+        let mut reopened = stream_intake_inner(cfg);
+        let payload = json!({
+            "event_id": event_id,
+            "event": "task_assigned",
+            "timestamp": "2026-10-10T00:00:00Z",
+            "data": {},
+        });
+        assert!(matches!(
+            reopened.classify_stream_payload(&payload),
+            super::super::intake::StreamClass::Item(
+                super::super::intake::StreamItemOutcome::Duplicate { .. }
+            )
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_ack_that_reaches_the_pump_after_registration_is_recorded_by_the_pump() {
+        let cfg = crate::state_store::private_tempdir();
+        let intake = stream_intake(cfg.path());
+        let (tx, rx) = unbounded_channel::<String>();
+        let input = AckInput::spawn(rx, intake.clone());
+
+        {
+            let mut guard = intake.lock().unwrap();
+            tx.send(EVENT_A.to_string()).unwrap();
+            guard.stream_emitted(EVENT_A);
+        }
+        wait_until(|| input.has(EVENT_A)).await;
+
+        assert_duplicate_after_reopen(cfg.path(), EVENT_A);
+    }
+
+    #[tokio::test]
+    async fn finishing_drains_an_ack_the_pump_has_not_read_yet() {
+        let cfg = crate::state_store::private_tempdir();
+        let intake = stream_intake(cfg.path());
+        let (tx, rx) = unbounded_channel::<String>();
+        let mut input = AckInput::spawn(rx, intake.clone());
+
+        intake.lock().unwrap().stream_emitted(EVENT_A);
+        tx.send(EVENT_A.to_string()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), input.finish())
+            .await
+            .expect("finish never returned");
+
+        assert_duplicate_after_reopen(cfg.path(), EVENT_A);
+    }
+
+    #[tokio::test]
+    async fn an_orderly_shutdown_keeps_an_ack_the_pump_never_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(fake_channel(listener, vec![push(EVENT_A)]));
+        let cfg = crate::state_store::private_tempdir();
+        let ctx = ctx_for(port, cfg.path());
+        let shutdown = ShutdownToken::new();
+        let (tx, rx) = unbounded_channel::<String>();
+        let stop = shutdown.clone();
+        let mut fired = false;
+        let mut writer = OnLine {
+            buf: Vec::new(),
+            needle: "task_assigned",
+            act: Box::new(move || {
+                if !fired {
+                    fired = true;
+                    tx.send(EVENT_A.to_string()).unwrap();
+                    stop.trigger();
+                }
+            }),
+        };
+
+        let code = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_with(&ctx, ack_args(), &mut writer, || (Some(rx), shutdown)),
+        )
+        .await
+        .expect("stream did not finish");
+
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(acked_files(cfg.path()).len(), 1);
+    }
+
+    struct AckThenFlushFails {
+        stdin: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+        last_was_event: bool,
+    }
+
+    impl Write for AckThenFlushFails {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.last_was_event = String::from_utf8_lossy(data).contains("task_assigned");
+            if self.last_was_event {
+                if let Some(stdin) = self.stdin.take() {
+                    stdin.send(EVENT_A.to_string()).unwrap();
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+            }
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.last_was_event {
+                return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_flush_in_ack_mode_leaves_no_durable_ack() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(fake_channel(listener, vec![push(EVENT_A)]));
+        let cfg = crate::state_store::private_tempdir();
+        let ctx = ctx_for(port, cfg.path());
+        let (tx, rx) = unbounded_channel::<String>();
+        let mut failing = AckThenFlushFails {
+            stdin: Some(tx),
+            last_was_event: false,
+        };
+
+        let code = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_with(&ctx, ack_args(), &mut failing, || {
+                (Some(rx), ShutdownToken::new())
+            }),
+        )
+        .await
+        .expect("stream did not finish");
+
+        assert_eq!(code, ExitCode::from(6));
+        assert_nothing_recorded(cfg.path());
+    }
+
+    #[tokio::test]
+    async fn once_neither_reads_nor_forwards_stdin() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(fake_channel(listener, vec![push(EVENT_A)]));
+        let cfg = crate::state_store::private_tempdir();
+        let ctx = ctx_for(port, cfg.path());
+        let uri = connection_target(&ctx).unwrap().uri().to_string();
+        let mut seeded = super::super::intake::EventIntake::for_stream(&ctx, true, &uri);
+        seeded.stream_emitted(EVENT_A);
+        seeded.stream_acked(EVENT_A);
+        let (tx, rx) = unbounded_channel::<String>();
+        tx.send(EVENT_B.to_string()).unwrap();
+        let mut out = Vec::new();
+        let once = StreamArgs {
+            once: true,
+            ..ack_args()
+        };
+
+        let code = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_with(&ctx, once, &mut out, || (Some(rx), ShutdownToken::new())),
+        )
+        .await
+        .expect("one-shot stream did not finish");
+
+        assert_eq!(code, ExitCode::SUCCESS);
+        let out = lines(&out);
+        assert!(!printed(&out), "{out:?}");
+        assert!(out.iter().any(|l| l["event_id"] == EVENT_B), "{out:?}");
+        let received = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server never saw the socket close")
+            .unwrap();
+        let acked: Vec<String> = received
+            .iter()
+            .filter_map(|m| match m {
+                Message::Text(t) => serde_json::from_str::<Value>(t).ok(),
+                _ => None,
+            })
+            .filter(|f| f[3] == "ack")
+            .map(|f| f[4]["event_id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(acked, vec![EVENT_A.to_string()]);
+        drop(tx);
     }
 
     #[tokio::test]
