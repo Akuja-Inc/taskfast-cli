@@ -129,7 +129,7 @@ impl SeenIds {
     fn display(&self) -> String {
         match self.kind {
             Kind::Seen => self.store.path_for(StateAsset::EventsSeen),
-            Kind::Acked => self.store.root_dir().map(|d| d.join("events.acked")),
+            Kind::Acked => self.store.ack_path(),
         }
         .map_or_else(|| "in-memory".to_string(), |p| p.display().to_string())
     }

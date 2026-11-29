@@ -874,6 +874,7 @@ mod tests {
 
         let path = store.root_dir().unwrap().join("events.acked");
         std::fs::write(&path, format!("{odd}\n{ID_B}\n")).unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
             .unwrap();
         assert_eq!(store.load_ack_lines().unwrap(), vec![ID_B.to_string()]);
