@@ -6,6 +6,8 @@ Releases are triggered by pushing a git tag of the form `taskfast-cli-vX.Y.Z`. T
 
 `cargo xtask bump <level>` keeps every version site of four independent version lines in lockstep: the workspace version (`[workspace.package].version` and the inline `taskfast-agent` dep ref), and for each of `taskfast-client`, `taskfast-chains` and `taskfast-codegen` its own `[package].version` plus the matching inline `[workspace.dependencies]` ref. It also rolls `## Unreleased` in `CHANGELOG.md` and refreshes `Cargo.lock`.
 
+**Permission:** Pushing `main` and the tag needs the `main` ruleset bypass (organization admin), the only bypass actor. Maintainers without it can still run the gated checks, but the atomic push will be rejected; ask an authorized operator to run the gated release.
+
 ## Option A — CI button (not recommended until it runs `verify-publish`)
 
 The button commits, tags and pushes without `verify-publish`: it does not check the registry or dry-run the unpublished crates. Use Option B for every release, patch included, until the workflow runs `verify-publish`.

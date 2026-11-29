@@ -466,6 +466,7 @@ fn check_release_preconditions(root: &Path) -> Result<String> {
             "fetch",
             "--no-tags",
             "--no-prune",
+            "--refmap=",
             "origin",
             "+refs/heads/main:refs/remotes/origin/main",
         ],
@@ -489,10 +490,10 @@ fn ensure_main_at(root: &Path, tip: &str) -> Result<()> {
     Ok(())
 }
 
-fn check_commit_contents(root: &Path, files: &[&str]) -> Result<()> {
+fn check_commit_contents(root: &Path, sha: &str, files: &[&str]) -> Result<()> {
     let changed = git(
         root,
-        &["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
+        &["diff-tree", "--no-commit-id", "--name-only", "-r", sha],
     )?;
     let extra: Vec<&str> = changed
         .lines()
@@ -500,7 +501,7 @@ fn check_commit_contents(root: &Path, files: &[&str]) -> Result<()> {
         .collect();
     if !extra.is_empty() {
         bail!(
-            "the release commit contains files outside the release paths: {}",
+            "release commit {sha} contains files outside the release paths: {}",
             extra.join(", ")
         );
     }
@@ -565,19 +566,20 @@ pub(crate) fn release(
     let files = release_files(lock);
     let mut release_commit: Option<String> = None;
     let mut tagged: Option<String> = None;
+    let mut unexpected_commit = false;
 
     let outcome = (|| -> Result<(String, String, String)> {
         ensure_clean(root)?;
         ensure_main_at(root, &orig_head)?;
         let version = crate::run_bump(root, level, !lock, false)?;
-        let mut add = vec!["add", "--"];
-        add.extend(files.iter().copied());
-        git(root, &add)?;
         ensure_main_at(root, &orig_head)?;
         commit_release(root, &files, &version)?;
-        check_commit_contents(root, &files)?;
         let sha = git(root, &["rev-parse", "HEAD"])?;
         release_commit = Some(sha.clone());
+        if let Err(err) = check_commit_contents(root, &sha, &files) {
+            unexpected_commit = true;
+            return Err(err);
+        }
         let verified = verify(&sha)?;
         if verified != version {
             bail!("verified version {verified} differs from the release version {version}");
@@ -604,12 +606,17 @@ pub(crate) fn release(
     let (version, sha, tag_object) = match outcome {
         Ok(done) => done,
         Err(err) => {
-            let hint = undo_hint(
-                &orig_head,
-                release_commit.as_deref(),
-                &files,
-                tagged.as_deref(),
-            );
+            let hint = match (&release_commit, unexpected_commit) {
+                (Some(sha), true) => format!(
+                    "nothing was verified, tagged, pushed, reset or restored.\nInspect the release commit before doing anything else: git show --stat {sha}\nStarting commit: {orig_head}."
+                ),
+                _ => undo_hint(
+                    &orig_head,
+                    release_commit.as_deref(),
+                    &files,
+                    tagged.as_deref(),
+                ),
+            };
             return Err(err.context(format!("release failed; {hint}")));
         }
     };
@@ -1316,10 +1323,11 @@ mod tests {
                 .trim()
                 .to_owned()
         };
-        assert_eq!(
-            state(&repo.work),
-            [read("status"), read("diff"), read("cached")]
-        );
+        assert!(read("cached").contains("version"));
+        let after = state(&repo.work);
+        assert_eq!(after[2], "");
+        assert!(after[1].contains("# hook edit") && after[1].contains("0.28.1"));
+        assert_eq!(after[0].lines().count(), 5);
         assert!(std::fs::read_to_string(repo.work.join("Cargo.toml"))
             .unwrap()
             .ends_with("# hook edit\n"));
@@ -1695,6 +1703,12 @@ mod tests {
             msg.contains("outside the release paths") && msg.contains("stray"),
             "{msg}"
         );
+        let sha = git(&repo.work, &["rev-parse", "HEAD"]).unwrap();
+        assert!(msg.contains(&sha), "{msg}");
+        assert!(msg.contains(&format!("git show --stat {sha}")), "{msg}");
+        for banned in ["No release commit", "git restore", "git reset"] {
+            assert!(!msg.contains(banned), "{banned}: {msg}");
+        }
         assert_eq!(git(&repo.work, &["tag", "--list"]).unwrap(), "");
         assert_eq!(git(&repo.origin, &["tag", "--list"]).unwrap(), "");
     }
@@ -1716,7 +1730,20 @@ mod tests {
         )
         .unwrap();
         git(work, &["tag", "-a", "unpublished", "-m", "local only"]).unwrap();
+        git(work, &["branch", "side", "HEAD~1"]).unwrap();
+        let side = git(work, &["rev-parse", "side"]).unwrap();
+        git(
+            work,
+            &[
+                "config",
+                "--add",
+                "remote.origin.fetch",
+                "+refs/heads/main:refs/heads/side",
+            ],
+        )
+        .unwrap();
         run(work, false, &mut || Ok(())).unwrap();
+        assert_eq!(git(work, &["rev-parse", "side"]).unwrap(), side);
         assert!(git(work, &["tag", "--list"])
             .unwrap()
             .contains("unpublished"));
