@@ -148,8 +148,9 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   unwritable state directory is refused with no request sent, and the cursor is
   saved into the directory that was verified. A poll that is killed leaves an
   `events.cursor.tmp.*` file behind.
-- A refused default trace no longer crashes when stderr is closed or a broken
-  pipe, and a symlinked trace file now prints the warning. Failures that happen
+- A refused default trace no longer crashes when stderr is a broken pipe (a closed
+  descriptor was already tolerated), and a symlinked trace file now prints the
+  warning. Failures that happen
   while the config loads, or while the context is built, print the warning too
   unless `--quiet` is set.
 - `.taskfast/.gitignore` is published atomically, so it is never seen empty.

@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use rustix::fd::OwnedFd;
 use rustix::fs::{
     fchmod, fstat, mkdirat, openat, readlinkat, renameat, renameat_with, statat, unlinkat, AtFlags,
-    FileType, Mode, OFlags, RenameFlags, Stat,
+    FileType, Mode, OFlags, RawMode, RenameFlags, Stat,
 };
 use rustix::io::Errno;
 
@@ -40,6 +40,10 @@ struct Who {
 impl Who {
     fn trusted_owner(&self, uid: u32) -> bool {
         uid == 0 || uid == self.euid || self.overflow == Some(uid)
+    }
+
+    fn root_or_self(&self, uid: u32) -> bool {
+        uid == 0 || uid == self.euid
     }
 
     fn private_group(&self, gid: u32) -> bool {
@@ -78,8 +82,8 @@ impl Meta {
 #[derive(Debug, PartialEq, Eq)]
 enum Why {
     Owner(u32),
-    Group { gid: u32, mode: u32, owner: u32 },
-    Other { mode: u32, sticky: bool },
+    Group { gid: u32, mode: RawMode, owner: u32 },
+    Other { mode: RawMode, sticky: bool },
 }
 
 impl Why {
@@ -123,7 +127,7 @@ fn replaceable(
     }
     let mode = dir.mode.bits();
     let sticky = dir.mode.contains(Mode::SVTX);
-    let child_safe = sticky && who.trusted_owner(child_uid);
+    let child_safe = sticky && who.root_or_self(child_uid);
     if dir.mode.contains(Mode::WOTH) && !child_safe {
         return Some(Why::Other { mode, sticky });
     }
@@ -504,6 +508,10 @@ pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDi
     Ok(Some(VerifiedDir(top.fd)))
 }
 
+fn rename_unsupported(e: Errno) -> bool {
+    [Errno::INVAL, Errno::NOSYS, Errno::OPNOTSUPP, Errno::NOTSUP].contains(&e)
+}
+
 enum Published {
     Done,
     Exists,
@@ -521,7 +529,7 @@ fn publish_gitignore(dir: &OwnedFd, tmp: &str) -> io::Result<Published> {
     match renameat_with(dir, tmp, dir, ".gitignore", RenameFlags::NOREPLACE) {
         Ok(()) => Ok(Published::Done),
         Err(Errno::EXIST) => Ok(Published::Exists),
-        Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => Ok(Published::Unsupported),
+        Err(e) if rename_unsupported(e) => Ok(Published::Unsupported),
         Err(e) => Err(e.into()),
     }
 }
@@ -772,7 +780,7 @@ mod tests {
         }
     }
 
-    fn dir(uid: u32, gid: u32, mode: u32) -> Meta {
+    fn dir(uid: u32, gid: u32, mode: RawMode) -> Meta {
         Meta {
             uid,
             gid,
@@ -830,6 +838,17 @@ mod tests {
                 &user,
                 false,
                 None,
+            ),
+            (
+                "sticky, overflow uid child",
+                dir(0, 0, 0o1777),
+                65534,
+                &user,
+                false,
+                Some(Why::Other {
+                    mode: 0o1777,
+                    sticky: true,
+                }),
             ),
             (
                 "sticky, foreign child",

@@ -540,6 +540,23 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn host_probe() {
+        use std::io::Write;
+        use std::os::unix::fs::MetadataExt;
+        let probe = tempfile::tempdir().unwrap();
+        let meta = fs::metadata(probe.path()).unwrap();
+        let _ = writeln!(
+            io::stderr(),
+            "host-probe: euid={} egid={} fresh-tempdir gid={} mode={:o}",
+            rustix::process::geteuid().as_raw(),
+            rustix::process::getegid().as_raw(),
+            meta.gid(),
+            meta.mode() & 0o7777
+        );
+    }
+
+    #[cfg(unix)]
     mod hardening {
         use super::*;
         use std::os::unix::fs::{symlink, PermissionsExt};
