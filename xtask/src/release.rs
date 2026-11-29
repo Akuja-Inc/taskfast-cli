@@ -710,14 +710,25 @@ pub(crate) fn run_release(
     push: bool,
     github_output: Option<&Path>,
 ) -> Result<()> {
-    if let Some(path) = github_output {
-        reject_output_inside_worktree(root, path)?;
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .with_context(|| format!("open {} before releasing", path.display()))?;
-    }
+    let mut output_file = match github_output {
+        Some(path) => {
+            reject_output_inside_worktree(root, path)?;
+            if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                bail!(
+                    "--github-output {} is a symlink; use a regular file",
+                    path.display()
+                );
+            }
+            Some(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .with_context(|| format!("open {} before releasing", path.display()))?,
+            )
+        }
+        None => None,
+    };
     let index = SparseHttpIndex::new(CRATES_IO_INDEX)?;
     let target = default_target_dir(root);
     let outcome = release(root, level, true, push, &mut |sha| {
@@ -726,8 +737,8 @@ pub(crate) fn run_release(
         })
         .map(|plan| plan.cli_version)
     })?;
-    if let Some(path) = github_output {
-        write_release_output(path, &outcome)?;
+    if let (Some(file), Some(path)) = (output_file.as_mut(), github_output) {
+        write_release_output(file, path, &outcome)?;
     }
     Ok(())
 }
@@ -755,12 +766,11 @@ fn reject_output_inside_worktree(root: &Path, path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn write_release_output(path: &Path, outcome: &ReleaseOutcome) -> Result<()> {
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .with_context(|| format!("open {}", path.display()))?;
+fn write_release_output(
+    file: &mut std::fs::File,
+    path: &Path,
+    outcome: &ReleaseOutcome,
+) -> Result<()> {
     writeln!(
         file,
         "version={}\ncommit={}\ntag=taskfast-cli-v{}\ntag_object={}",
@@ -1809,7 +1819,12 @@ mod tests {
         );
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("out");
-        write_release_output(&path, &outcome).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        write_release_output(&mut file, &path, &outcome).unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             format!(
@@ -1848,6 +1863,20 @@ mod tests {
         let nested = repo.work.join("crates/out");
         assert!(run_release(&repo.work, BumpLevel::Patch, false, Some(&nested)).is_err());
         assert!(!nested.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_output_symlink_to_a_tracked_file_is_refused_before_releasing() {
+        let repo = release_repo();
+        let before = snapshot(&repo.work);
+        let head = git(&repo.work, &["rev-parse", "HEAD"]).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let link = outside.path().join("out");
+        std::os::unix::fs::symlink(repo.work.join("Cargo.toml"), &link).unwrap();
+        let err = run_release(&repo.work, BumpLevel::Patch, false, Some(&link)).unwrap_err();
+        assert!(format!("{err:#}").contains("symlink"), "{err:#}");
+        assert_untouched(&repo, &before, &head);
     }
 
     #[test]

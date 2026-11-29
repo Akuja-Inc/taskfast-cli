@@ -72,6 +72,7 @@ jobs:
       TAG: ${{ needs.release.outputs.tag }}
       TAG_OBJECT: ${{ needs.release.outputs.tag_object }}
       ORIGIN_URL: https://github.com/${{ github.repository }}.git
+      LEVEL: ${{ inputs.level }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -107,6 +108,23 @@ jobs:
           while IFS= read -r change; do
             [[ "$change" =~ ^M[[:space:]](Cargo\.toml|Cargo\.lock|CHANGELOG\.md|crates/[^/]+/Cargo\.toml)$ ]] || fail "the release commit has a change that is not an edit of a release file: $change"
           done <<<"$changes"
+          version_of() {
+            git show "$1:Cargo.toml" | awk '/^\[/ { section = $0 } section == "[workspace.package]" && /^version = "/ { gsub(/^version = "|"$/, ""); print; exit }'
+          }
+          old_version="$(version_of "$base")"
+          new_version="$(version_of "$COMMIT")"
+          [[ "$old_version" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || fail "unreadable current version: $old_version"
+          major="${BASH_REMATCH[1]}"
+          minor="${BASH_REMATCH[2]}"
+          patch="${BASH_REMATCH[3]}"
+          case "$LEVEL" in
+            patch) wanted="$major.$minor.$((patch + 1))" ;;
+            minor) wanted="$major.$((minor + 1)).0" ;;
+            major) wanted="$((major + 1)).0.0" ;;
+            *) fail "unknown bump level: $LEVEL" ;;
+          esac
+          [ "$new_version" = "$wanted" ] || fail "the release commit sets version $new_version, but a $LEVEL bump of $old_version is $wanted"
+          [ "$TAG" = "taskfast-cli-v$new_version" ] || fail "the tag $TAG does not match the released version $new_version"
           norm_manifest() {
             awk '/^\[/ { section = $0 }
               (section == "[package]" || section == "[workspace.package]") && /^version = "/ { print "version = \"X\""; next }
@@ -152,6 +170,8 @@ jobs:
           [ "$(git rev-parse refs/heads/release)" = "$COMMIT" ] || fail "the imported commit changed"
           [ "$(git rev-parse "refs/tags/$TAG")" = "$TAG_OBJECT" ] || fail "the imported tag changed"
           auth="$(printf 'x-access-token:%s' "$RELEASE_MAIN_PUSH_TOKEN" | base64 | tr -d '\n')"
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
+          echo "::add-mask::$auth"
+          export GIT_AUTH_HEADER="AUTHORIZATION: basic $auth"
+          git --config-env=http.https://github.com/.extraheader=GIT_AUTH_HEADER \
             push --atomic --no-follow-tags origin \
             "$COMMIT:refs/heads/main" "$TAG_OBJECT:refs/tags/$TAG"

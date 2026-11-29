@@ -165,7 +165,9 @@ Two ways to run it:
   config off, and checks that the commit is one commit on `origin/main`, that the
   tag object points at it, and that it only edits release files: each `Cargo.toml`
   differs only in the version keys `xtask` writes, `Cargo.lock` only in the
-  workspace packages' versions, and `CHANGELOG.md` only gains lines. Only then does
+  workspace packages' versions, and `CHANGELOG.md` only gains lines, and that the new workspace version is
+  exactly the requested bump of the old one with the matching `taskfast-cli-v<version>`
+  tag. Only then does
   a separate final step, holding `RELEASE_MAIN_PUSH_TOKEN`, push exactly those two
   IDs. The job is bound to the `release-main` environment, which holds that token
   and runs only from `main`.

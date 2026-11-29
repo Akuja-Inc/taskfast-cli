@@ -628,7 +628,7 @@ const REAL_BUMP: [Edit<'static>; 5] = [
 ];
 
 #[cfg(unix)]
-fn origin_with_release(edits: &[Edit]) -> (Remote, String, String) {
+fn origin_with_release(edits: &[Edit], tag: &str) -> (Remote, String, String) {
     let dir = tempfile::tempdir().unwrap();
     let origin = dir.path().join("origin.git");
     let work = dir.path().join("work");
@@ -673,9 +673,9 @@ fn origin_with_release(edits: &[Edit]) -> (Remote, String, String) {
     }
     git(&work, &["add", "-A"]);
     git(&work, &["commit", "-m", "release"]);
-    git(&work, &["tag", "-a", "taskfast-cli-v1.2.3", "-m", "r"]);
+    git(&work, &["tag", "-a", tag, "-m", "r"]);
     let commit = git(&work, &["rev-parse", "HEAD"]);
-    let tag_object = git(&work, &["rev-parse", "refs/tags/taskfast-cli-v1.2.3"]);
+    let tag_object = git(&work, &["rev-parse", &format!("refs/tags/{tag}")]);
     let artifact = dir.path().join("runner/artifact");
     std::fs::create_dir_all(&artifact).unwrap();
     git(
@@ -685,7 +685,7 @@ fn origin_with_release(edits: &[Edit]) -> (Remote, String, String) {
             "create",
             artifact.join("release.bundle").to_str().unwrap(),
             "refs/heads/main",
-            "refs/tags/taskfast-cli-v1.2.3",
+            &format!("refs/tags/{tag}"),
             "^refs/remotes/origin/main",
         ],
     );
@@ -710,6 +710,7 @@ struct Case<'a> {
     token: &'a str,
     advance_origin: bool,
     extra_artifact_file: bool,
+    level: &'a str,
     expect_push: bool,
 }
 
@@ -720,10 +721,11 @@ fn case<'a>(label: &'a str, edits: Vec<Edit<'a>>) -> Case<'a> {
         edits,
         commit: "",
         tag_object: "",
-        tag: "taskfast-cli-v1.2.3",
+        tag: "taskfast-cli-v0.28.1",
         token: "dummy",
         advance_origin: false,
         extra_artifact_file: false,
+        level: "patch",
         expect_push: false,
     }
 }
@@ -736,6 +738,21 @@ fn the_push_job_verifies_the_bundle_and_pushes_exactly_the_recorded_ids() {
     let verify_script = run_of(step_named(push, "Import and verify the release"));
     let push_script = run_of(step_named(push, "Push the verified release"));
     let stubs = tempfile::tempdir().unwrap();
+    let real_git = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    write_exec(
+        &stubs.path().join("git"),
+        &format!(
+            "printf '%s\\n' \"$@\" >> \"$GIT_ARGV_LOG\"\nexec {} \"$@\"\n",
+            real_git.trim()
+        ),
+    );
     let wrong = "0".repeat(40);
 
     let bump_plus = |extra: Edit<'static>| {
@@ -790,6 +807,19 @@ fn the_push_job_verifies_the_bundle_and_pushes_exactly_the_recorded_ids() {
         case("origin moved on", REAL_BUMP.to_vec()),
         case("an extra file in the artifact", REAL_BUMP.to_vec()),
         case("empty token", REAL_BUMP.to_vec()),
+        case("a tag that is not the bumped version", REAL_BUMP.to_vec()),
+        case(
+            "a bump level that differs from the request",
+            REAL_BUMP.to_vec(),
+        ),
+        case(
+            "a commit that does not bump the version",
+            vec![(
+                "CHANGELOG.md",
+                "## Unreleased\n",
+                "## Unreleased\n\n## [0.28.0] - 2026-01-01\n",
+            )],
+        ),
     ];
     for c in &mut cases {
         match c.label {
@@ -799,11 +829,14 @@ fn the_push_job_verifies_the_bundle_and_pushes_exactly_the_recorded_ids() {
             "origin moved on" => c.advance_origin = true,
             "an extra file in the artifact" => c.extra_artifact_file = true,
             "empty token" => c.token = "",
+            "a tag that is not the bumped version" => c.tag = "taskfast-cli-v0.28.2",
+            "a bump level that differs from the request" => c.level = "minor",
+            "a commit that does not bump the version" => c.tag = "taskfast-cli-v0.28.0",
             _ => {}
         }
     }
     for c in cases {
-        let (fixture, real_commit, real_tag_object) = origin_with_release(&c.edits);
+        let (fixture, real_commit, real_tag_object) = origin_with_release(&c.edits, c.tag);
         if c.advance_origin {
             let other = fixture.dir.path().join("other");
             std::fs::create_dir_all(&other).unwrap();
@@ -821,6 +854,7 @@ fn the_push_job_verifies_the_bundle_and_pushes_exactly_the_recorded_ids() {
             git(&other, &["push", "origin", "main"]);
         }
         let runner = fixture.dir.path().join("runner");
+        let argv_log = fixture.dir.path().join("git-argv.log");
         if c.extra_artifact_file {
             std::fs::write(runner.join("artifact/extra"), "x").unwrap();
         }
@@ -841,14 +875,18 @@ fn the_push_job_verifies_the_bundle_and_pushes_exactly_the_recorded_ids() {
             ("TAG_OBJECT", tag_object),
             ("ORIGIN_URL", fixture.bare.to_str().unwrap()),
             ("RUNNER_TEMP", runner.to_str().unwrap()),
+            ("LEVEL", c.level),
+            ("GIT_ARGV_LOG", argv_log.to_str().unwrap()),
         ];
         let verified = bash(&verify_script, &fixture.work, stubs.path(), &env);
         let mut err = String::from_utf8_lossy(&verified.stderr).into_owned();
         let mut pushed = false;
+        let mut push_stdout = String::new();
         if verified.status.success() {
             let mut env = env.to_vec();
             env.push(("RELEASE_MAIN_PUSH_TOKEN", c.token));
             let output = bash(&push_script, &fixture.work, stubs.path(), &env);
+            push_stdout = String::from_utf8_lossy(&output.stdout).into_owned();
             err.push_str(&String::from_utf8_lossy(&output.stderr));
             pushed = output.status.success();
         }
@@ -857,7 +895,24 @@ fn the_push_job_verifies_the_bundle_and_pushes_exactly_the_recorded_ids() {
         if c.expect_push {
             assert!(pushed, "{}: {err}", c.label);
             assert_eq!(after, real_commit, "{}", c.label);
-            assert_eq!(tags, "taskfast-cli-v1.2.3", "{}", c.label);
+            assert_eq!(tags, "taskfast-cli-v0.28.1", "{}", c.label);
+            let argv = std::fs::read_to_string(&argv_log).unwrap();
+            let encoded = String::from_utf8(
+                Command::new("sh")
+                    .args(["-c", "printf 'x-access-token:dummy' | base64 | tr -d '\\n'"])
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .unwrap();
+            assert!(
+                !argv.contains(&encoded),
+                "the encoded credential is on a git command line"
+            );
+            assert!(
+                argv.contains("--config-env=http.https://github.com/.extraheader=GIT_AUTH_HEADER")
+            );
+            assert!(push_stdout.contains(&format!("::add-mask::{encoded}")));
         } else {
             assert!(!pushed, "{}", c.label);
             assert_eq!(before, after, "{}", c.label);
