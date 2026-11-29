@@ -1325,7 +1325,8 @@ fn the_verify_job_fetches_main_and_the_release_tag_itself() {
             git(&remote.bare, &["rev-parse", "main"]),
             "{reference}"
         );
-        let tag = Command::new("git")
+        let mut lookup = Command::new("git");
+        lookup
             .args([
                 "rev-parse",
                 "--verify",
@@ -1333,9 +1334,11 @@ fn the_verify_job_fetches_main_and_the_release_tag_itself() {
                 "refs/tags/taskfast-cli-v0.28.1",
             ])
             .current_dir(checkout.path())
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .output()
-            .unwrap();
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        for var in local_git_env() {
+            lookup.env_remove(var);
+        }
+        let tag = lookup.output().unwrap();
         assert_eq!(tag.status.success(), expect_tag, "{reference}");
         if expect_tag {
             assert_eq!(String::from_utf8_lossy(&tag.stdout).trim(), tag_object);
