@@ -83,7 +83,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   `events poll`, or keep the state in a directory only you can write (for example
   `--config ~/.config/taskfast/config.json`).
   `events stream` is affected too: under such a directory it refuses to persist
-  seen IDs and ack IDs, warns once and keeps running, so events can be replayed
+  seen IDs and ack IDs, warns and keeps running, so events can be replayed
   after a restart. Keep the state in a private directory, or set
   `TASKFAST_NO_CURSOR_STATE=1` to run without persistence.
 - **BREAKING (containers):** a process running as root is refused under a directory

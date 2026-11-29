@@ -263,6 +263,7 @@ struct Item {
 }
 
 enum Piece {
+    CheckCwd,
     Root,
     Cur,
     Parent,
@@ -372,16 +373,46 @@ pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDi
 }
 
 fn open_dir_with(dir: &Path, create: bool, retain: bool) -> io::Result<Option<VerifiedDir>> {
-    let absolute;
-    let dir = if dir.is_relative() {
-        absolute = std::env::current_dir()?.join(dir);
-        absolute.as_path()
+    let anchor = if dir.is_relative() {
+        let fd = rustix::fs::open(".", search_flags(), Mode::empty())
+            .map_err(|e| os_err(Path::new("."), e))?;
+        Some((fd, std::env::current_dir()?))
     } else {
-        dir
+        None
+    };
+    walk_dir(dir, create, retain, anchor)
+}
+
+fn walk_dir(
+    dir: &Path,
+    create: bool,
+    retain: bool,
+    anchor: Option<(OwnedFd, PathBuf)>,
+) -> io::Result<Option<VerifiedDir>> {
+    let absolute;
+    let mut cwd_len = None;
+    let mut cwd_st = None;
+    let dir = match &anchor {
+        Some((fd, cwd)) => {
+            cwd_len = Some(cwd.components().count());
+            cwd_st = Some(fstat(fd).map_err(|e| os_err(cwd, e))?);
+            absolute = cwd.join(dir);
+            absolute.as_path()
+        }
+        None => dir,
     };
     let mut items: Vec<Item> = Vec::new();
     let mut in_state = false;
-    for comp in dir.components() {
+    let total = dir.components().count();
+    let check = || Item {
+        comp: Piece::CheckCwd,
+        in_state: false,
+        spliced: false,
+    };
+    for (i, comp) in dir.components().enumerate() {
+        if Some(i) == cwd_len {
+            items.push(check());
+        }
         match comp {
             Component::Normal(seg) if in_state || is_taskfast(seg) => {
                 in_state = true;
@@ -396,6 +427,9 @@ fn open_dir_with(dir: &Path, create: bool, retain: bool) -> io::Result<Option<Ve
             }
             other => pieces(Path::new(other.as_os_str()), false, &mut items),
         }
+    }
+    if cwd_len == Some(total) {
+        items.push(check());
     }
     let mut custom = !in_state;
     let mut state_mode = false;
@@ -421,6 +455,18 @@ fn open_dir_with(dir: &Path, create: bool, retain: bool) -> io::Result<Option<Ve
                 continue;
             }
             Piece::Cur => continue,
+            Piece::CheckCwd => {
+                let top = stack.last().expect("root is never popped");
+                let now = fstat(&top.fd).map_err(|e| os_err(&top.shown, e))?;
+                if cwd_st.as_ref().is_some_and(|held| !same_entry(held, &now)) {
+                    return refuse(
+                        dir,
+                        "the working directory was replaced while its path was being resolved",
+                    )
+                    .map(|()| None);
+                }
+                continue;
+            }
             Piece::Parent if state_mode => {
                 return refuse(dir, "`..` inside a .taskfast path").map(|()| None);
             }
@@ -768,6 +814,11 @@ impl Staged {
     pub(super) fn commit(mut self, contents: &[u8]) -> io::Result<()> {
         if let Some(mut f) = self.file.take() {
             let staged = fstat(&f).map_err(io::Error::from)?;
+            let named_now = statat(&self.dir.0, &self.tmp, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(io::Error::from)?;
+            if !same_entry(&staged, &named_now) {
+                return refuse(&self.shown, "staged file was replaced before commit");
+            }
             trusted_leaf(&staged, &self.shown)?;
             if Mode::from_raw_mode(staged.st_mode) != file_mode() {
                 return refuse(&self.shown, "staged file is no longer private (mode 0600)");
@@ -1238,5 +1289,32 @@ mod tests {
             .err()
             .expect("refused");
         assert!(err.to_string().contains("symlink"), "{err}");
+    }
+
+    #[test]
+    fn a_replaced_working_directory_is_refused() {
+        let tmp = crate::state_store::private_tempdir();
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir(&proj).unwrap();
+        std::fs::set_permissions(&proj, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        let held = || rustix::fs::open(&proj, dir_flags(), Mode::empty()).unwrap();
+        assert!(walk_dir(
+            Path::new("state"),
+            true,
+            false,
+            Some((held(), proj.clone()))
+        )
+        .is_ok());
+        let old = held();
+        std::fs::rename(&proj, tmp.path().join("proj.old")).unwrap();
+        std::fs::create_dir(&proj).unwrap();
+        std::fs::set_permissions(&proj, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        let err = walk_dir(Path::new("state"), true, false, Some((old, proj.clone())))
+            .err()
+            .expect("refused");
+        assert!(err.to_string().contains("working directory"), "{err}");
+        assert!(!proj.join("state").exists());
     }
 }

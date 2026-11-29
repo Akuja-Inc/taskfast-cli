@@ -1081,10 +1081,15 @@ mod tests {
             let staged = StateStore::stage_path(&dest).unwrap();
             let tmp_name = names(tmp.path()).pop().unwrap();
             assert!(tmp_name.contains(".tmp."));
-            fs::remove_file(tmp.path().join(&tmp_name)).unwrap();
+            fs::rename(tmp.path().join(&tmp_name), tmp.path().join("moved")).unwrap();
             fs::write(tmp.path().join(&tmp_name), "attacker").unwrap();
             assert!(staged.commit(b"s3").is_err());
             assert!(!dest.exists());
+            assert_eq!(fs::read(tmp.path().join("moved")).unwrap(), b"");
+            assert_eq!(
+                fs::read_to_string(tmp.path().join(&tmp_name)).unwrap(),
+                "attacker"
+            );
         }
 
         #[test]

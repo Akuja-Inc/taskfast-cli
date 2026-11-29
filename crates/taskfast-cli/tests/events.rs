@@ -1093,31 +1093,37 @@ fn trace_warning_fires_on_symlinked_leaf() {
 #[cfg(unix)]
 #[test]
 fn startup_error_trace_warns_unless_quiet() {
-    let tmp = private_tempdir();
-    let state = tmp.path().join(".taskfast");
-    std::fs::create_dir(&state).unwrap();
-    std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-    std::fs::write(state.join("config.json"), r#"{"environment": 5}"#).unwrap();
-    let outside = tmp.path().join("outside");
-    std::fs::create_dir(&outside).unwrap();
-    std::os::unix::fs::symlink(&outside, state.join("traces")).unwrap();
+    for config in [
+        r#"{"environment": 5}"#,
+        r#"{"receipt_timeout": "not-a-duration"}"#,
+    ] {
+        let tmp = private_tempdir();
+        let state = tmp.path().join(".taskfast");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        std::fs::write(state.join("config.json"), config).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, state.join("traces")).unwrap();
 
-    let loud = taskfast_in(tmp.path())
-        .args(["config", "path"])
-        .output()
-        .unwrap();
-    assert!(!loud.status.success());
-    let stderr = String::from_utf8_lossy(&loud.stderr);
-    assert!(stderr.contains("trace not written"), "{stderr}");
+        let loud = taskfast_in(tmp.path())
+            .args(["config", "path"])
+            .output()
+            .unwrap();
+        assert!(!loud.status.success(), "{config}");
+        let stderr = String::from_utf8_lossy(&loud.stderr);
+        assert!(stderr.contains("trace not written"), "{config}: {stderr}");
 
-    let quiet = taskfast_in(tmp.path())
-        .args(["--quiet", "config", "path"])
-        .output()
-        .unwrap();
-    assert!(!quiet.status.success());
-    let stderr = String::from_utf8_lossy(&quiet.stderr);
-    assert!(!stderr.contains("trace not written"), "{stderr}");
-    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        let quiet = taskfast_in(tmp.path())
+            .args(["--quiet", "config", "path"])
+            .output()
+            .unwrap();
+        assert!(!quiet.status.success(), "{config}");
+        let stderr = String::from_utf8_lossy(&quiet.stderr);
+        assert!(!stderr.contains("trace not written"), "{config}: {stderr}");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+    }
 }
 
 #[cfg(unix)]
@@ -1456,4 +1462,35 @@ fn first_poll_under_an_owner_read_masking_umask_still_provisions_gitignore() {
         std::fs::metadata(&gitignore).unwrap().permissions().mode() & 0o777,
         0o600
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn poll_http_failure_keeps_the_saved_cursor_and_leaves_no_temp() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = private_tempdir();
+    let cursor = tmp.path().join("events.cursor");
+    std::fs::write(&cursor, "kept").unwrap();
+    std::fs::set_permissions(&cursor, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me/events"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    let mut ctx = ctx_for(&server, Some("test-key"));
+    ctx.config_path = tmp.path().join("config.json");
+
+    let res = run(
+        &ctx,
+        Command::Poll(PollArgs {
+            cursor: None,
+            limit: 25,
+        }),
+    )
+    .await;
+
+    assert!(res.is_err());
+    assert_eq!(std::fs::read_to_string(&cursor).unwrap(), "kept");
+    assert_eq!(state_names(tmp.path()), vec!["events.cursor"]);
 }
