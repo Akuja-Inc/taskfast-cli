@@ -16,9 +16,25 @@ use crate::state_store::{PinnedDir, StateAsset, StateStore};
 
 const CAP: usize = 10_000;
 
+#[derive(Clone, PartialEq, Eq)]
+enum Kind {
+    Seen,
+    Acked(String),
+}
+
+impl Kind {
+    fn persists(&self, id: &str) -> bool {
+        match self {
+            Self::Seen => true,
+            Self::Acked(_) => uuid::Uuid::parse_str(id).is_ok(),
+        }
+    }
+}
+
 pub struct SeenIds {
     store: StateStore,
     pinned: Option<PinnedDir>,
+    kind: Kind,
     order: VecDeque<String>,
     set: HashSet<String>,
     /// Lines currently in the file; compact once it exceeds `2 * CAP`.
@@ -29,23 +45,35 @@ pub struct SeenIds {
 
 impl SeenIds {
     pub fn new(store: StateStore, quiet: bool) -> Self {
-        Self::with_pinned(store, None, quiet)
+        Self::open(store, None, quiet, Kind::Seen)
     }
 
     pub(super) fn with_pinned(store: StateStore, pinned: Option<PinnedDir>, quiet: bool) -> Self {
+        Self::open(store, pinned, quiet, Kind::Seen)
+    }
+
+    pub(super) fn acked(store: StateStore, quiet: bool, file: String) -> Self {
+        Self::open(store, None, quiet, Kind::Acked(file))
+    }
+
+    fn open(store: StateStore, pinned: Option<PinnedDir>, quiet: bool, kind: Kind) -> Self {
         let mut s = Self {
             store: store.clone(),
             pinned: pinned.clone(),
+            kind: kind.clone(),
             order: VecDeque::new(),
             set: HashSet::new(),
             file_lines: 0,
             quiet,
             warned: false,
         };
-        match match &pinned {
-            Some(pinned) => pinned.load_seen_lines(),
-            None => store.load_seen_lines(),
-        } {
+        let loaded = match (&kind, &pinned) {
+            (Kind::Seen, Some(pinned)) => pinned.load_seen_lines(),
+            (Kind::Seen, None) => store.load_seen_lines(),
+            (Kind::Acked(file), Some(pinned)) => pinned.load_ack_lines(file),
+            (Kind::Acked(file), None) => store.load_ack_lines(file),
+        };
+        match loaded {
             Ok(lines) => {
                 for id in lines {
                     s.remember(&id);
@@ -53,9 +81,7 @@ impl SeenIds {
                 }
             }
             Err(e) => {
-                let display = store
-                    .path_for(StateAsset::EventsSeen)
-                    .map_or_else(|| "in-memory".to_string(), |p| p.display().to_string());
+                let display = s.display();
                 s.warn(&format!("read {display}: {e}"));
             }
         }
@@ -91,22 +117,42 @@ impl SeenIds {
         for id in ids {
             self.remember(id);
         }
+        let ids: Vec<String> = ids
+            .iter()
+            .filter(|id| self.kind.persists(id))
+            .cloned()
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
 
         let res = if self.file_lines + ids.len() >= 2 * CAP {
-            let res = match &self.pinned {
-                Some(dir) => dir.rewrite_seen_lines(&self.order),
-                None => self.store.rewrite_seen_lines(&self.order),
+            let res = match (&self.kind, &self.pinned) {
+                (Kind::Seen, Some(dir)) => {
+                    dir.rewrite_lines(StateAsset::EventsSeen.filename(), &self.order)
+                }
+                (Kind::Seen, None) => self.store.rewrite_seen_lines(&self.order),
+                (Kind::Acked(file), Some(dir)) => dir.rewrite_ack_lines(file, &self.order),
+                (Kind::Acked(file), None) => self.store.rewrite_ack_lines(file, &self.order),
             };
             if res.is_ok() {
-                self.file_lines = self.order.len();
+                self.file_lines = self
+                    .order
+                    .iter()
+                    .filter(|id| self.kind.persists(id))
+                    .count();
             }
             res
         } else {
             let mut write_err = Ok(());
             for id in ids {
-                let appended = match &self.pinned {
-                    Some(dir) => dir.append_seen_line(id),
-                    None => self.store.append_seen_line(id),
+                let appended = match (&self.kind, &self.pinned) {
+                    (Kind::Seen, Some(dir)) => {
+                        dir.append_line(StateAsset::EventsSeen.filename(), &id)
+                    }
+                    (Kind::Seen, None) => self.store.append_seen_line(&id),
+                    (Kind::Acked(file), Some(dir)) => dir.append_ack_line(file, &id),
+                    (Kind::Acked(file), None) => self.store.append_ack_line(file, &id),
                 };
                 if let Err(e) = appended {
                     write_err = Err(e);
@@ -117,12 +163,17 @@ impl SeenIds {
             write_err
         };
         if let Err(e) = res {
-            let display = self
-                .store
-                .path_for(StateAsset::EventsSeen)
-                .map_or_else(|| "in-memory".to_string(), |p| p.display().to_string());
+            let display = self.display();
             self.warn(&format!("write {display}: {e}"));
         }
+    }
+
+    fn display(&self) -> String {
+        match &self.kind {
+            Kind::Seen => self.store.path_for(StateAsset::EventsSeen),
+            Kind::Acked(file) => self.store.ack_path(file),
+        }
+        .map_or_else(|| "in-memory".to_string(), |p| p.display().to_string())
     }
 
     fn warn(&mut self, msg: &str) {
@@ -188,5 +239,17 @@ mod tests {
         assert!(s.warned || s.quiet);
         assert!(record_id(&mut s, "e1"));
         assert!(!record_id(&mut s, "e1"));
+    }
+
+    #[test]
+    fn memory_only_ack_ids_are_not_counted_or_written() {
+        let dir = crate::state_store::private_tempdir();
+        let store = store_in(dir.path());
+        let mut s = SeenIds::acked(store, true, "events.acked.t".to_string());
+        let odd: Vec<String> = (0..=2 * CAP).map(|i| format!("odd{i}")).collect();
+        s.commit_ids(&odd);
+        assert!(s.contains(&format!("odd{}", 2 * CAP)));
+        assert_eq!(s.file_lines, 0);
+        assert!(!dir.path().join("events.acked.t").exists());
     }
 }

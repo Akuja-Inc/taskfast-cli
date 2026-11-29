@@ -41,7 +41,7 @@ Writes JSON-lines on stdout — one event per line, no envelope wrapper:
 taskfast events stream | jq -c 'select(.event == "bid_accepted")'
 ```
 
-This subcommand **bypasses** the normal JSON envelope so downstream consumers can parse line-by-line without stripping a trailing wrapper. `--quiet` does not apply.
+Live streaming **bypasses** the normal JSON envelope so downstream consumers can parse line-by-line without stripping a trailing wrapper. One exception: a preflight error (missing, empty or invalid API key, or a malformed endpoint) writes a single JSON error envelope to stdout before any connection and exits `2`; `--quiet` suppresses it. Parse the first line as an envelope only when it has an `ok` field.
 
 ### Acking with `--ack-stdin`
 
@@ -57,7 +57,7 @@ while read -r line <&"${STREAM[0]}"; do
 done
 ```
 
-Each confirmed ack prints `{"sentinel":"acked","event_id":"…"}`. The server ignores an ack for any event other than the one in flight. Acked events are not replayed when the stream reconnects. Without `--ack-stdin`, the server re-sends the unacked event after its ack timeout (default 300 s) and never delivers the events behind it.
+Each confirmed ack prints `{"sentinel":"acked","event_id":"…"}`. The server ignores an ack for any event other than the one in flight. Acked events are not replayed when the stream reconnects. An event you printed but have not acked is held: if the server re-sends it (after a dropped socket or its ack timeout, default 300 s), the stream neither prints nor acks it again, so the server keeps waiting for your ack. Once you wrote the id, a lost ack is repeated by the stream itself when the server re-sends the event, without printing it. A restart forgets events not yet acked, so they are printed again: keep handlers idempotent. Acked ids are kept in `events.acked.<fingerprint>` next to `events.seen`, one file per endpoint and API key. An event id that cannot be written back on a stdin line (empty, padded with whitespace or containing a newline) stops the stream with exit `6` before it is printed. `--once` neither waits for nor sends an ack for the event it prints, and exits `0` right after printing it. If stdin closes while an event still awaits its ack, the stream exits `6` with a message on stderr and records nothing, so the next run prints that event. Without `--ack-stdin` the stream acks nothing when it prints an event. After the server's ack timeout it re-sends the event, the stream acks that copy without printing it, and the server moves on to the next event.
 
 ### Exit codes
 
@@ -69,7 +69,7 @@ The exit code is the contract. The `auth_failed` sentinel is best effort and is 
 | `2` | Usage error: missing, empty or invalid API key; missing or malformed base URL, host or port |
 | `3` | Auth: handshake 401/403, join rejected, or an upgrade that selects only the offered bearer protocol instead of `taskfast.v1` (this was `2` before) |
 | `4` | Rate limited: HTTP 429 on the upgrade under `--no-reconnect` (without it the stream reconnects with backoff) |
-| `6` | Server/network: connection dropped under `--no-reconnect` (this includes a malformed upgrade: no, an unoffered, a non-ASCII or more than one `Sec-WebSocket-Protocol` header; without the flag the stream reconnects with backoff), or stdout closed |
+| `6` | Server/network: stdin closed while an event awaited its ack (`--ack-stdin`), connection dropped under `--no-reconnect` (this includes a malformed upgrade: no, an unoffered, a non-ASCII or more than one `Sec-WebSocket-Protocol` header; without the flag the stream reconnects with backoff), or stdout closed |
 
 ## `events ack`
 
