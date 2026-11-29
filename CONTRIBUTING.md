@@ -192,10 +192,14 @@ gh workflow run publish-crates.yml --ref taskfast-cli-vX.Y.Z -f recover=true
 
 It verifies and uploads only the crates not yet on the registry. Runs are
 serialized per ref, and `upload` re-checks the registry right before it
-publishes, so a stale **Re-run failed jobs** or an overlapping run cannot upload a
-stale list. `dry_run` verifies without a tag and uploads nothing; on an un-bumped
+publishes and skips the versions *visible in the sparse index*, so a stale
+**Re-run failed jobs** or an overlapping run does not upload an old list. The index
+can lag an accepted upload: if a run stopped right after an upload, wait a few
+minutes for it to appear before retrying, or the retry can try that crate again,
+be rejected as a duplicate, and stop before the remaining crates. `dry_run` verifies without a tag and uploads nothing; on an un-bumped
 commit it fails by design, because every version is already published.
-`cargo xtask verify-publish [--recover]` runs the same check locally.
+`cargo xtask verify-publish [--recover]` runs the same check locally. `--github-output`
+is supported on Unix only.
 
 **One-time repository setup (an operator does these in order).** The workflows
 read two environment-only secrets, `CRATES_IO_PUBLISH_TOKEN` in `crates-io` and

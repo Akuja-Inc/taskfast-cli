@@ -738,24 +738,23 @@ pub(crate) fn run_release_with(
     Ok(())
 }
 
+#[cfg(unix)]
 fn check_output_handle(file: &std::fs::File, path: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
     let meta = file.metadata()?;
     if !meta.is_file() {
         bail!("--github-output {} is not a regular file", path.display());
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.nlink() > 1 {
-            bail!(
-                "--github-output {} is a hard link shared with another path; use a file with one link",
-                path.display()
-            );
-        }
+    if meta.nlink() > 1 {
+        bail!(
+            "--github-output {} is a hard link shared with another path; use a file with one link",
+            path.display()
+        );
     }
     Ok(())
 }
 
+#[cfg(unix)]
 pub(crate) fn git_metadata_dirs(root: &Path) -> Result<Vec<PathBuf>> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     for flag in ["--git-dir", "--git-common-dir"] {
@@ -777,72 +776,27 @@ pub(crate) fn git_metadata_dirs(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(dirs)
 }
 
-#[cfg(not(unix))]
-fn reject_output_location(root: &Path, path: &Path) -> Result<()> {
-    let git_dirs = git_metadata_dirs(root)?;
-    let top = root
-        .canonicalize()
-        .with_context(|| format!("resolve {}", root.display()))?;
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .context("current directory")?
-            .join(path)
-    };
-    let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) else {
-        return Ok(());
-    };
-    let Ok(parent) = parent.canonicalize() else {
-        return Ok(());
-    };
-    let target = parent.join(name);
-    for dir in &git_dirs {
-        if target.starts_with(dir) {
-            bail!(
-                "--github-output {} is inside a git directory ({}); use a path outside it",
-                path.display(),
-                dir.display()
-            );
-        }
-    }
-    if target.starts_with(&top) {
+fn output_platform_check(is_unix: bool, path: &Path) -> Result<()> {
+    if !is_unix {
         bail!(
-            "--github-output {} is inside the working tree; use a path outside it, such as $GITHUB_OUTPUT",
+            "--github-output {} is only supported on Unix: the checked directory-relative open it needs is not available here",
             path.display()
         );
     }
     Ok(())
 }
 
-#[cfg(not(unix))]
 pub(crate) fn open_output(root: &Path, path: &Path) -> Result<std::fs::File> {
-    reject_output_location(root, path)?;
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            bail!(
-                "--github-output {} is a symlink; use a regular file",
-                path.display()
-            )
-        }
-        Ok(meta) if !meta.is_file() => {
-            bail!("--github-output {} is not a regular file", path.display())
-        }
-        _ => {}
+    output_platform_check(cfg!(unix), path)?;
+    #[cfg(unix)]
+    {
+        open_output_with(root, path, &mut || {})
     }
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .open(path)
-        .with_context(|| format!("open {} before releasing", path.display()))?;
-    check_output_handle(&file, path)?;
-    Ok(file)
-}
-
-#[cfg(unix)]
-pub(crate) fn open_output(root: &Path, path: &Path) -> Result<std::fs::File> {
-    open_output_with(root, path, &mut || {})
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+        bail!("--github-output is only supported on Unix")
+    }
 }
 
 #[cfg(unix)]
@@ -2284,6 +2238,17 @@ mod tests {
         };
         assert!(write_release_output(&mut write_only, &path, &outcome).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous=ok");
+    }
+
+    #[test]
+    fn output_files_are_refused_on_platforms_without_the_checked_open() {
+        let path = Path::new("out");
+        let err = output_platform_check(false, path).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("only supported on Unix"),
+            "{err:#}"
+        );
+        output_platform_check(true, path).unwrap();
     }
 
     #[test]

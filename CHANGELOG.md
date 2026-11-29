@@ -85,7 +85,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   `cargo publish --locked --registry crates-io --no-verify`, using the environment-only secret
   `CRATES_IO_PUBLISH_TOKEN`. `release --github-output` and `verify-publish --github-output` refuse symlinks, non-regular and
   hard-linked files and paths inside the working tree or any git directory (and refuse when a git
-  directory cannot be resolved), open the output file relative to a directory handle they checked, never following a symlink, and start a new line when appending (failing if the previous byte cannot be read). The push gate also requires `origin/main` to be the commit the run was dispatched for. The push gate also requires
+  directory cannot be resolved), open the output file relative to a directory handle they checked, never following a symlink, and start a new line when appending (failing if the previous byte cannot be read). The push gate also requires `origin/main` to be the commit the run was dispatched for. `--github-output` is refused on non-Unix platforms. The push gate also requires
   unchanged regular-file modes and byte-exact line endings in `CHANGELOG.md`.
   Actions are pinned to commit SHAs, the CI test and coverage jobs install Python 3.12 for the workflow
   tests, and CONTRIBUTING.md is the one release guide.
