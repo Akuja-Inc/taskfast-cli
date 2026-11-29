@@ -10,8 +10,9 @@
 //! whatever is in memory (at-least-once beats losing an event).
 
 use std::collections::{HashSet, VecDeque};
+use std::io::Write;
 
-use crate::state_store::{StateAsset, StateStore};
+use crate::state_store::{PinnedDir, StateAsset, StateStore};
 
 const CAP: usize = 10_000;
 
@@ -32,6 +33,7 @@ impl Kind {
 
 pub struct SeenIds {
     store: StateStore,
+    pinned: Option<PinnedDir>,
     kind: Kind,
     order: VecDeque<String>,
     set: HashSet<String>,
@@ -43,16 +45,21 @@ pub struct SeenIds {
 
 impl SeenIds {
     pub fn new(store: StateStore, quiet: bool) -> Self {
-        Self::open(store, quiet, Kind::Seen)
+        Self::open(store, None, quiet, Kind::Seen)
+    }
+
+    pub(super) fn with_pinned(store: StateStore, pinned: Option<PinnedDir>, quiet: bool) -> Self {
+        Self::open(store, pinned, quiet, Kind::Seen)
     }
 
     pub(super) fn acked(store: StateStore, quiet: bool, file: String) -> Self {
-        Self::open(store, quiet, Kind::Acked(file))
+        Self::open(store, None, quiet, Kind::Acked(file))
     }
 
-    fn open(store: StateStore, quiet: bool, kind: Kind) -> Self {
+    fn open(store: StateStore, pinned: Option<PinnedDir>, quiet: bool, kind: Kind) -> Self {
         let mut s = Self {
             store: store.clone(),
+            pinned: pinned.clone(),
             kind: kind.clone(),
             order: VecDeque::new(),
             set: HashSet::new(),
@@ -60,9 +67,10 @@ impl SeenIds {
             quiet,
             warned: false,
         };
-        let loaded = match &kind {
-            Kind::Seen => store.load_seen_lines(),
-            Kind::Acked(file) => store.load_ack_lines(file),
+        let loaded = match (&kind, &pinned) {
+            (Kind::Seen, Some(pinned)) => pinned.load_seen_lines(),
+            (Kind::Seen, None) => store.load_seen_lines(),
+            (Kind::Acked(file), _) => store.load_ack_lines(file),
         };
         match loaded {
             Ok(lines) => {
@@ -114,9 +122,12 @@ impl SeenIds {
         }
 
         let res = if self.file_lines + ids.len() >= 2 * CAP {
-            let res = match &self.kind {
-                Kind::Seen => self.store.rewrite_seen_lines(&self.order),
-                Kind::Acked(file) => self.store.rewrite_ack_lines(file, &self.order),
+            let res = match (&self.kind, &self.pinned) {
+                (Kind::Seen, Some(dir)) => {
+                    dir.rewrite_lines(StateAsset::EventsSeen.filename(), &self.order)
+                }
+                (Kind::Seen, None) => self.store.rewrite_seen_lines(&self.order),
+                (Kind::Acked(file), _) => self.store.rewrite_ack_lines(file, &self.order),
             };
             if res.is_ok() {
                 self.file_lines = self
@@ -129,9 +140,12 @@ impl SeenIds {
         } else {
             let mut write_err = Ok(());
             for id in ids {
-                let appended = match &self.kind {
-                    Kind::Seen => self.store.append_seen_line(&id),
-                    Kind::Acked(file) => self.store.append_ack_line(file, &id),
+                let appended = match (&self.kind, &self.pinned) {
+                    (Kind::Seen, Some(dir)) => {
+                        dir.append_line(StateAsset::EventsSeen.filename(), &id)
+                    }
+                    (Kind::Seen, None) => self.store.append_seen_line(&id),
+                    (Kind::Acked(file), _) => self.store.append_ack_line(file, &id),
                 };
                 if let Err(e) = appended {
                     write_err = Err(e);
@@ -149,7 +163,10 @@ impl SeenIds {
 
     fn display(&self) -> String {
         match &self.kind {
-            Kind::Seen => self.store.path_for(StateAsset::EventsSeen),
+            Kind::Seen => match &self.pinned {
+                Some(pinned) => Some(pinned.path_of(StateAsset::EventsSeen.filename())),
+                None => self.store.path_for(StateAsset::EventsSeen),
+            },
             Kind::Acked(file) => self.store.ack_path(file),
         }
         .map_or_else(|| "in-memory".to_string(), |p| p.display().to_string())
@@ -160,7 +177,10 @@ impl SeenIds {
             return;
         }
         self.warned = true;
-        eprintln!("warning: events seen-id file unusable ({msg}); duplicates may be printed");
+        let _ = writeln!(
+            std::io::stderr(),
+            "warning: events seen-id file unusable ({msg}); duplicates may be printed"
+        );
     }
 }
 
@@ -227,5 +247,61 @@ mod tests {
         assert!(s.contains(&format!("odd{}", 2 * CAP)));
         assert_eq!(s.file_lines, 0);
         assert!(!dir.path().join("events.acked.t").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsafe_directory_warns_once_and_writes_nothing() {
+        let dir = crate::state_store::private_tempdir();
+        let store = store_in(dir.path());
+        let mut s = SeenIds::new(store, false);
+        std::fs::set_permissions(
+            dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o770),
+        )
+        .unwrap();
+        s.commit_ids(&["e1".to_string()]);
+        std::fs::set_permissions(
+            dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        assert!(s.warned);
+        assert!(!dir.path().join("events.seen").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pinned_compaction_rewrites_the_pinned_store_only() {
+        let tmp = crate::state_store::private_tempdir();
+        let (first, second) = (tmp.path().join("first"), tmp.path().join("second"));
+        for dir in [&first, &second] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                .unwrap();
+        }
+        std::fs::write(second.join("events.seen"), "keep-second\n").unwrap();
+        std::fs::set_permissions(
+            second.join("events.seen"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .unwrap();
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&first, &alias).unwrap();
+        let store = store_in(&alias);
+        let pinned = store.pin().unwrap();
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&second, &alias).unwrap();
+
+        let mut s = SeenIds::with_pinned(store, pinned, true);
+        let ids: Vec<String> = (0..=2 * CAP).map(|i| format!("id{i}")).collect();
+        s.commit_ids(&ids);
+
+        let written = std::fs::read_to_string(first.join("events.seen")).unwrap();
+        assert_eq!(written.lines().count(), CAP);
+        assert_eq!(
+            std::fs::read_to_string(second.join("events.seen")).unwrap(),
+            "keep-second\n"
+        );
     }
 }

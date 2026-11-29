@@ -15,6 +15,31 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Security
 
+- Local state (the events cursor and seen IDs, and the default traces) is checked
+  along its whole path from `/`, not only from `.taskfast`. A directory on the path
+  that another user could use to replace the next entry is refused: one owned by
+  another non-root user, or one writable by group or others. The one exception is a
+  sticky directory above the state directory when the next entry is yours or root's;
+  the state directory itself and everything below it get no such exception. A symlink
+  is followed only when its parent directory passes and its target exists (a target
+  that is `.taskfast` gets the usual 0700 and `.gitignore` treatment); a symlink in an
+  untrusted parent is refused before it is read, so a custom state directory can no
+  longer be redirected through one. Nothing is created under a parent that is
+  refused. The error names the directory and the property to fix, and gives no shell
+  command. On Linux and macOS 13 or later, read access is not needed on the
+  directories above the state directory, only search; the state directory and
+  everything below `.taskfast` need read access too, and on macOS 12 and older a
+  search-only ancestor is refused with a permission error.
+- State files (the events cursor, seen IDs, ack IDs and traces) that are writable by
+  group or others are refused, even when the group is your own: another account can
+  be a member of it. An existing `.taskfast/.gitignore` that is group- or
+  other-writable is not refused; it is tightened to 0600 and its contents are kept.
+- On macOS, poll trusts ownership and mode bits and does not read ACLs, so do not
+  keep state under a folder with ACLs that grant others write (see
+  `docs/adr/0004-state-store-does-not-read-acls.md`).
+- Moving a staged file into place checks the destination again and refuses a
+  symlink, a file that is not yours, or one writable by others, and the staged file
+  itself must still be exactly 0600.
 - `taskfast events schema` always fetches `/asyncapi.json` without the API key,
   with the client's 15 s connect and 30 s total timeouts and a 16 MiB body cap, and
   does not follow redirects; a missing key no longer falls back to an untimed
@@ -61,6 +86,24 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   and `verify` both use the event commit and publish to crates.io explicitly, the push also requires the requested bump level and an exact `taskfast-cli-v<version>` tag, and passes its credential through `--config-env` after masking it, and requires every release version site and lockfile entry to be bumped; `release --github-output` refuses symlinks and reuses the handle it checked, actions are pinned to commit SHAs, `publish-crates.yml` is serialized per tag and `upload`
   re-checks the registry before publishing, the crates.io token is the environment-only secret
   `CRATES_IO_PUBLISH_TOKEN`, and CONTRIBUTING.md is the one release guide.
+- **BREAKING (refusals):** `events poll` (exit 2 before the `GET`) and the default
+  traces (a warning, the trace is dropped) now refuse state under a directory that
+  another user can write or own, where they used to work. Examples: a directory
+  that its group can write (also when that group is your own), a world-writable
+  directory without the sticky bit, and a directory owned by another non-root user.
+  The whole path from `/` is checked, so a private `.taskfast` can be refused
+  because of an ancestor. Use `--cursor -` for
+  `events poll`, or keep the state in a directory only you can write (for example
+  `--config ~/.config/taskfast/config.json`).
+  `events stream` is affected too: under such a directory it refuses to persist
+  seen IDs and ack IDs, warns and keeps running, so events can be replayed
+  after a restart. Keep the state in a private directory, or set
+  `TASKFAST_NO_CURSOR_STATE=1` to run without persistence.
+- **BREAKING (containers):** a process running as root is refused under a directory
+  owned by another uid, such as `docker run -v "$PWD":/w` as root over a directory
+  owned by the host user. Run as that user (`--user "$(id -u)"`) or change the
+  owner. The kernel overflow uid (usually 65534) is not treated as root, so inside
+  a user namespace whose `/` shows that uid the state is refused too.
 - `taskfast fee retry` calls the API through `TaskFastClient::call`, and
   `bond post --verify-timeout` bounds a quote request that stalls. The
   JSON-RPC client for a non-proxy (`--rpc-url` or upstream) endpoint is now a
@@ -176,6 +219,45 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
+- On Unix, `events poll` reserves the cursor file before it sends the request, so an
+  unwritable state directory is refused with no request sent, and the cursor is
+  saved, with the seen IDs, into the directory that was verified, which is also where the saved cursor and seen IDs are read from. The retained directory chain (every ancestor on its path and the state directory) is checked again through the held handles after the request, so a directory made group-writable meanwhile is not written. A state symlink switched meanwhile cannot split the files. A poll that is killed leaves an
+  `events.cursor.tmp.*` file behind.
+- The events seen-ID and poll warnings no longer crash on a broken stderr pipe either. A refused default trace no longer crashes when stderr is a broken pipe (a closed
+  descriptor was already tolerated), and a symlinked trace file now prints the
+  warning. Failures that happen
+  while the config loads, or while the context is built, print the warning too
+  unless `--quiet` is set.
+- For event state and default traces, `.taskfast/.gitignore` is published atomically
+  (a temp file moved into place with no-replace rename), so it is never seen empty
+  and an existing one is never overwritten. Where the platform or filesystem has no
+  no-replace rename, creating it fails with a clear error instead. An existing one is
+  checked and tightened without writing a temp file. `config set` and `init` still
+  create it in place.
+- `events poll` opens or creates its state directory once, hardens a `.taskfast`
+  directory (0700 and `.gitignore`) through that handle before any read (a custom
+  state directory with another name is checked, not hardened), and reads and writes the cursor
+  and seen IDs through the same handle. After the request it restores a missing
+  `.gitignore` or a loosened mode through the held handles, and refuses a directory
+  that became group- or other-writable, before it writes. `events stream` keeps
+  validating each write by path. A relative `--config` path finds the `.taskfast`
+  boundary the same way an absolute one does.
+- The `.taskfast` directory name is matched without regard to ASCII case, so a
+  case-insensitive volume cannot reach it under another spelling and skip its
+  `0700` mode, `.gitignore` and no-symlink rules (a directory named `.TaskFast` on a
+  case-sensitive volume gets the same treatment).
+- On Linux, symlinks under procfs (such as `/proc/<pid>/root`) are refused, and a
+  symlink is read through a descriptor opened on the link itself so it cannot change
+  between the ownership check and the read (macOS reads it by name and then checks
+  the entry again), an entry with the same identity as a sibling `.taskfast`, of any
+  type, counts as the state directory whatever its spelling, and after a poll's
+  request every directory of the retained chain from the first `.taskfast` down is
+  checked again under the stricter state-directory rule (a sticky, group-writable intermediate
+  directory is refused). Poll refuses to write the cursor if it was not reserved
+  before the request.
+- New parent directories are requested with mode 0700 for a custom state path and
+  0755 above `.taskfast`, then narrowed by the umask, so never looser than that. `..` in a state path now needs search
+  permission on the directory it leaves.
 - `taskfast-codegen` now picks a response's schema the way Progenitor 0.17
   does: the first `application/json` or `application/json;…` entry, with no
   fallback to a non-JSON entry. The bundled spec normalizes to the same bytes.

@@ -122,7 +122,8 @@ pub fn emit_reporting(
     if quiet || e.kind() != std::io::ErrorKind::PermissionDenied {
         return;
     }
-    eprintln!(
+    let _ = writeln!(
+        std::io::stderr(),
         "warning: trace not written: {e}. Existing traces are kept. Check that the directory and file are owned by you, not writable by group or others, and not symlinks."
     );
 }
