@@ -491,3 +491,38 @@ fn private_tempdir() -> tempfile::TempDir {
     }
     b.tempdir().unwrap()
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn once_with_ack_stdin_leaves_piped_stdin_unread() {
+    use std::io::Seek;
+
+    let _serial = BINARY_TESTS.lock().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(fake_channel(listener, "test-key", None));
+    let cfg = private_tempdir();
+    let input = cfg.path().join("stdin.txt");
+    std::fs::write(&input, format!("{EVENT_A}\n")).unwrap();
+    let mut stdin = std::fs::File::open(&input).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_taskfast"))
+        .args(["--env", "local", "--allow-custom-endpoints", "--no-trace"])
+        .args(["--api-base", &format!("http://127.0.0.1:{port}")])
+        .args(["--api-key", "test-key"])
+        .args(["events", "stream", "--once", "--ack-stdin"])
+        .env("TASKFAST_CONFIG", cfg.path().join("config.json"))
+        .stdin(Stdio::from(stdin.try_clone().unwrap()))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("one-shot stream did not exit")
+        .unwrap();
+
+    assert!(status.success());
+    assert_eq!(stdin.stream_position().unwrap(), 0);
+}
