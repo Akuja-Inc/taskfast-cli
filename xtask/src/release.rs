@@ -1661,12 +1661,7 @@ mod tests {
         commit_file(work, "payload", "replaced");
         let fake = git(work, &["rev-parse", "HEAD"]).unwrap();
         git(work, &["checkout", "-q", "main"]).unwrap();
-        let output = Command::new("git")
-            .args(["replace", &original, &fake])
-            .current_dir(work)
-            .output()
-            .unwrap();
-        assert!(output.status.success());
+        git(work, &["replace", &original, &fake]).unwrap();
         let mut seen = String::new();
         with_pinned_checkout(work, &original, |dir| {
             seen = std::fs::read_to_string(dir.join("payload"))?;
