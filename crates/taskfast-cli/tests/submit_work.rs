@@ -458,7 +458,12 @@ async fn chain_failure_after_good_hand_in_is_not_a_failed_hand_in() {
     assert_eq!(err.exit_code().as_u8(), 8);
     let msg = err.to_string();
     assert!(msg.contains("IS handed in"), "{msg}");
-    assert!(msg.contains("did NOT start"), "{msg}");
+    assert!(msg.contains("NOT confirmed started"), "{msg}");
+    assert!(
+        msg.contains("check that transaction on chain first"),
+        "{msg}"
+    );
+    assert!(!msg.contains("safe to run more than once"), "{msg}");
     assert!(
         msg.contains(&format!("taskfast escrow submit-work {TASK_ID}")),
         "{msg}"

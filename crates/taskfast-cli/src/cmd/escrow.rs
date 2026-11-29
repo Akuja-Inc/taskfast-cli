@@ -61,7 +61,8 @@ pub enum Command {
     Sign(SignArgs),
     /// Worker: send `submitWork(escrowId)` from your wallet so the review clock
     /// starts on chain. `task submit` / `task remedy` already do this; run it
-    /// to retry after one reports `handed_in_clock_not_started`. Safe to repeat.
+    /// to retry after one reports `handed_in_clock_not_started`, once you have
+    /// checked any transaction hash that report names.
     SubmitWork(SubmitWorkArgs),
     /// Poster: sign and record a 24-48 h payout approval for an approved v3
     /// task. `task approve` already does this; run it to retry after exit 9,
@@ -914,8 +915,10 @@ pub(super) async fn submit_work_after_handin(
     submit_work(ctx, task_id, opts, true).await.map_err(|e| {
         CmdError::HandedInClockNotStarted(format!(
             "your work IS handed in (the server accepted it), but the on-chain review \
-                 clock did NOT start: {e}. Do not submit again. Retry only the chain step: \
-                 `taskfast escrow submit-work {task_id}` (safe to run more than once)"
+                 clock was NOT confirmed started: {e}. Do not submit again. If this names a \
+                 transaction hash, check that transaction on chain first; it may still be \
+                 pending or already mined. Then retry only the chain step: \
+                 `taskfast escrow submit-work {task_id}`"
         ))
     })
 }

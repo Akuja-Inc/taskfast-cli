@@ -957,13 +957,12 @@ impl TempoRpcBackend {
             };
             TempoRpcClient::new(http, url)
         } else {
-            let broadcast = reqwest::ClientBuilder::new()
+            let http = reqwest::ClientBuilder::new()
                 .connect_timeout(Duration::from_secs(15))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|e| CmdError::Server(format!("rpc client: {}", e.without_url())))?;
-            TempoRpcClient::new(taskfast_client::keyless_http_client()?, url)
-                .with_write_client(broadcast)
+            TempoRpcClient::new(http, url).with_read_timeout(Duration::from_secs(30))
         };
         Ok(Self::Client(rpc.without_error_bodies()))
     }
@@ -2091,6 +2090,11 @@ mod tests {
     }
 
     async fn drive<F: std::future::Future>(fut: F) -> F::Output {
+        let fut = async {
+            tokio::time::timeout(Duration::from_mins(10), fut)
+                .await
+                .expect("the test deadline passed before the request finished")
+        };
         tokio::pin!(fut);
         loop {
             tokio::select! {

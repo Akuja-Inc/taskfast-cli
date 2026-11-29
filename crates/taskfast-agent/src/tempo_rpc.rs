@@ -109,7 +109,7 @@ fn is_read_method(method: &str) -> bool {
 #[derive(Debug, Clone)]
 pub struct TempoRpcClient {
     http: reqwest::Client,
-    write_http: Option<reqwest::Client>,
+    read_timeout: Option<std::time::Duration>,
     url: String,
     read_error_bodies: bool,
 }
@@ -145,7 +145,7 @@ impl TempoRpcClient {
     pub fn new(http: reqwest::Client, url: impl Into<String>) -> Self {
         Self {
             http,
-            write_http: None,
+            read_timeout: None,
             url: url.into(),
             read_error_bodies: true,
         }
@@ -160,12 +160,13 @@ impl TempoRpcClient {
         self
     }
 
-    /// Send every method that is not a known read through `http` instead of
-    /// the client the reads use, so a node that accepts a transfer or another
-    /// write and answers late is not cut off by the reads' deadline.
+    /// Apply `timeout` to each request for a known read method only, on top
+    /// of whatever the client itself enforces. Every other method, including
+    /// writes, keeps no total timeout from this client, so a node that accepts
+    /// a transfer and answers late is not cut off.
     #[must_use]
-    pub fn with_write_client(mut self, http: reqwest::Client) -> Self {
-        self.write_http = Some(http);
+    pub fn with_read_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.read_timeout = Some(timeout);
         self
     }
 
@@ -371,10 +372,6 @@ impl TempoRpcClient {
     where
         R: for<'de> Deserialize<'de>,
     {
-        let http = match &self.write_http {
-            Some(write) if !is_read_method(method) => write,
-            _ => &self.http,
-        };
         taskfast_client::clear_last_corr();
         let req = RpcRequest {
             jsonrpc: "2.0",
@@ -388,7 +385,11 @@ impl TempoRpcClient {
         // call. Every other non-2xx (incl. 5xx) surfaces immediately.
         let mut attempt: u32 = 0;
         let parsed: RpcResponse = loop {
-            let resp = http.post(&self.url).json(&req).send().await?;
+            let mut request = self.http.post(&self.url).json(&req);
+            if let Some(timeout) = self.read_timeout.filter(|_| is_read_method(method)) {
+                request = request.timeout(timeout);
+            }
+            let resp = request.send().await?;
             let status = resp.status();
             if status.is_success() {
                 break resp.json().await?;

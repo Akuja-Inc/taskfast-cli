@@ -59,13 +59,15 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   slow answer cannot hide an accepted write. The receipt wait is bounded by
   `--receipt-timeout` as a whole. A receipt request that times out no longer ends the
   receipt wait, and a receipt error names the transaction hash.
-  `taskfast_agent::tempo_rpc::TempoRpcClient` gained `with_write_client`.
+  `taskfast_agent::tempo_rpc::TempoRpcClient` gained `with_read_timeout`.
+  The exit 8 message of `task submit` and `task remedy` now says the review clock
+  was not confirmed started and to check any named transaction before retrying.
 - **BREAKING (Rust):** removed `taskfast_cli::cmd::Ctx::rpc_http_client`. Use
   `TaskFastClient::http_client()` for the deployment's own `/rpc/{network}`
-  proxy URL. For any other node, `taskfast_client::keyless_http_client()` is
-  right for reads only: it times out a request after 30 s. For writes, pass
-  `TempoRpcClient::with_write_client` a keyless client that refuses redirects
-  and has a connect timeout but no total timeout.
+  proxy URL. For any other node, `taskfast_client::keyless_http_client()` times
+  out every request after 30 s, which can hide an accepted write: build a
+  client that refuses redirects and has a connect timeout but no total timeout,
+  and give `TempoRpcClient::with_read_timeout` the 30 s for reads.
 - `events stream` no longer reads `events.cursor` at startup, so an unreadable cursor file cannot affect it.
 - **BREAKING (exit code):** `events stream` exits through the shared exit-code
   table; update supervisors that branch on `2` or `1`. Details in
