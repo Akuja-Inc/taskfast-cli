@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Testnet faucet client. Wraps the public Tempo moderato faucet at
-//! `POST https://docs.tempo.xyz/api/faucet`, which returns `{"data": [{tx...}]}`
+//! `POST https://tempo.com/developers/api/faucet`, which returns `{"data": [{tx...}]}`
 //! with one entry per token dispensed (gas token + USDC).
 //!
 //! **Dev / staging only.** Production agents never hit a faucet — the
@@ -14,7 +14,7 @@
 
 use serde::Deserialize;
 
-pub const TEMPO_TESTNET_FAUCET_URL: &str = "https://docs.tempo.xyz/api/faucet";
+pub const TEMPO_TESTNET_FAUCET_URL: &str = "https://tempo.com/developers/api/faucet";
 
 #[derive(Debug, thiserror::Error)]
 pub enum FaucetError {
@@ -64,8 +64,16 @@ pub async fn request_testnet_funds(
     http: &reqwest::Client,
     address: &str,
 ) -> Result<Vec<FaucetDrop>, FaucetError> {
+    request_testnet_funds_at(http, TEMPO_TESTNET_FAUCET_URL, address).await
+}
+
+async fn request_testnet_funds_at(
+    http: &reqwest::Client,
+    url: &str,
+    address: &str,
+) -> Result<Vec<FaucetDrop>, FaucetError> {
     let resp = http
-        .post(TEMPO_TESTNET_FAUCET_URL)
+        .post(url)
         .json(&serde_json::json!({ "address": address }))
         .send()
         .await?;
@@ -93,6 +101,29 @@ pub async fn request_testnet_funds(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_redirect_from_the_faucet_is_a_failure_with_its_status() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let faucet = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(308).insert_header("location", "/moved"))
+            .mount(&faucet)
+            .await;
+        let http = taskfast_client::keyless_http_client().unwrap();
+
+        let err = request_testnet_funds_at(&http, &faucet.uri(), "0xabc")
+            .await
+            .expect_err("a 3xx is not a success");
+
+        assert!(
+            matches!(err, FaucetError::Status { status: 308, .. }),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("308"));
+        assert_eq!(faucet.received_requests().await.unwrap().len(), 1);
+    }
 
     #[tokio::test]
     async fn http_error_keeps_its_source_without_the_url() {

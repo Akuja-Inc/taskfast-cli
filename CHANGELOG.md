@@ -157,8 +157,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 - JSON-RPC calls (through the deployment proxy or a direct RPC URL) clear the trace
   request id before sending and never record one from the response. A chain failure
-  no longer carries the id of an earlier API call; it carries none, and the
-  stdout envelope has no `correlation_id` after an RPC call. Added
+  no longer carries the id of an earlier API call; it carries none. An RPC call
+  adds no id, but a REST response after it (for example in `post`) can still set one,
+  so the stdout `correlation_id` is absent only when no REST response follows the
+  last RPC call. Added
   `taskfast_client::clear_last_corr`. See `docs/adr/0002-rpc-calls-clear-the-trace-request-id.md`.
 
 - **`events stream` reconnects promptly after a healthy connection.** The

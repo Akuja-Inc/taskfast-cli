@@ -180,6 +180,8 @@ async fn schema_returns_full_spec_by_default() {
     let v = envelope_value(&envelope);
     assert_eq!(v["data"]["asyncapi"], "2.6.0");
     assert!(v["data"]["components"]["messages"]["TaskAssigned"].is_object());
+    let sent = &server.received_requests().await.unwrap()[0];
+    assert!(sent.headers.get("x-api-key").is_none());
 }
 
 #[tokio::test]

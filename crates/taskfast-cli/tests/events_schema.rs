@@ -7,8 +7,8 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use taskfast_cli::cmd::events::{run, Command, SchemaArgs};
-use taskfast_cli::cmd::{CmdError, Ctx};
-use taskfast_cli::Environment;
+use taskfast_cli::cmd::Ctx;
+use taskfast_cli::{Environment, ExitCode};
 
 fn ctx_for(server: &MockServer, key: Option<&str>) -> Ctx {
     Ctx {
@@ -39,34 +39,35 @@ async fn schema_does_not_follow_a_redirect() {
         .await;
 
     let err = run(
-        &ctx_for(&origin, Some("secret-key")),
+        &ctx_for(&origin, None),
         Command::Schema(SchemaArgs { event: None }),
     )
     .await
     .expect_err("a redirect is an error");
 
-    assert!(!matches!(err, CmdError::Validation { .. }), "{err:?}");
+    assert!(err.to_string().contains("302"), "{err}");
     assert!(target.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn schema_sends_no_api_key_and_prints_the_spec() {
+async fn schema_non_2xx_is_a_status_only_server_error() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/asyncapi.json"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"asyncapi": "2.6.0"})))
+        .respond_with(ResponseTemplate::new(404).set_body_string("body-secret-token"))
         .mount(&server)
         .await;
 
-    let envelope = run(
-        &ctx_for(&server, Some("secret-key")),
+    let err = run(
+        &ctx_for(&server, None),
         Command::Schema(SchemaArgs { event: None }),
     )
     .await
-    .unwrap();
+    .expect_err("404 is an error");
 
-    let v = serde_json::to_value(&envelope).unwrap();
-    assert_eq!(v["data"]["asyncapi"], "2.6.0");
-    let sent = &server.received_requests().await.unwrap()[0];
-    assert!(sent.headers.get("x-api-key").is_none());
+    assert_eq!(err.exit_code(), ExitCode::Server);
+    assert_eq!(err.code(), "server");
+    let msg = err.to_string();
+    assert!(msg.contains("404"), "{msg}");
+    assert!(!msg.contains("body-secret-token"), "{msg}");
 }

@@ -47,13 +47,8 @@ const COMPLETE_BASE_DELAY: Duration = Duration::from_millis(500);
 /// Backoff ceiling between upload complete retries.
 const MAX_COMPLETE_BACKOFF: Duration = Duration::from_secs(10);
 
-/// F5: pin redirect policy to `none`. reqwest's default follows up
-/// to 10 redirects. `Authorization` is stripped cross-host by
-/// reqwest, but `X-API-Key` is a custom header so it would be
-/// replayed verbatim to whatever 3xx `Location` the server points
-/// at — exfiltrating the PAT on a single malicious redirect. The
-/// real API never 3xx's, so refusing all redirects is safe: a 302
-/// from `api.taskfast.app` is itself the anomaly we want to catch.
+/// The one place a reqwest client is built: 15 s connect and 30 s total
+/// timeouts, and no redirects, so a 3xx can never replay `X-API-Key`.
 fn build_http(headers: HeaderMap) -> Result<reqwest::Client> {
     Ok(reqwest::ClientBuilder::new()
         .default_headers(headers)
@@ -97,8 +92,8 @@ impl TaskFastClient {
     }
 
     /// Construct a client that sends no `X-API-Key`, for the public
-    /// routes a caller has no credential for yet — today only
-    /// [`Self::create_unclaimed_agent`]. Same timeouts and redirect policy
+    /// routes a caller has no credential for: [`Self::create_unclaimed_agent`]
+    /// and [`Self::get_asyncapi_raw`]. Same timeouts and redirect policy
     /// as [`Self::from_api_key`]; an authenticated call through it fails
     /// server-side with 401, which is the correct outcome.
     pub fn anonymous(base_url: &str) -> Result<Self> {
