@@ -15,8 +15,15 @@ use crate::state_store::{StateAsset, StateStore};
 
 const CAP: usize = 10_000;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Seen,
+    Acked,
+}
+
 pub struct SeenIds {
     store: StateStore,
+    kind: Kind,
     order: VecDeque<String>,
     set: HashSet<String>,
     /// Lines currently in the file; compact once it exceeds `2 * CAP`.
@@ -27,15 +34,28 @@ pub struct SeenIds {
 
 impl SeenIds {
     pub fn new(store: StateStore, quiet: bool) -> Self {
+        Self::open(store, quiet, Kind::Seen)
+    }
+
+    pub(super) fn acked(store: StateStore, quiet: bool) -> Self {
+        Self::open(store, quiet, Kind::Acked)
+    }
+
+    fn open(store: StateStore, quiet: bool, kind: Kind) -> Self {
         let mut s = Self {
             store: store.clone(),
+            kind,
             order: VecDeque::new(),
             set: HashSet::new(),
             file_lines: 0,
             quiet,
             warned: false,
         };
-        match store.load_seen_lines() {
+        let loaded = match kind {
+            Kind::Seen => store.load_seen_lines(),
+            Kind::Acked => store.load_ack_lines(),
+        };
+        match loaded {
             Ok(lines) => {
                 for id in lines {
                     s.remember(&id);
@@ -43,9 +63,7 @@ impl SeenIds {
                 }
             }
             Err(e) => {
-                let display = store
-                    .path_for(StateAsset::EventsSeen)
-                    .map_or_else(|| "in-memory".to_string(), |p| p.display().to_string());
+                let display = s.display();
                 s.warn(&format!("read {display}: {e}"));
             }
         }
@@ -79,7 +97,10 @@ impl SeenIds {
         }
 
         let res = if self.file_lines + ids.len() >= 2 * CAP {
-            let res = self.store.rewrite_seen_lines(&self.order);
+            let res = match self.kind {
+                Kind::Seen => self.store.rewrite_seen_lines(&self.order),
+                Kind::Acked => self.store.rewrite_ack_lines(&self.order),
+            };
             if res.is_ok() {
                 self.file_lines = self.order.len();
             }
@@ -87,7 +108,11 @@ impl SeenIds {
         } else {
             let mut write_err = Ok(());
             for id in ids {
-                if let Err(e) = self.store.append_seen_line(id) {
+                let appended = match self.kind {
+                    Kind::Seen => self.store.append_seen_line(id),
+                    Kind::Acked => self.store.append_ack_line(id),
+                };
+                if let Err(e) = appended {
                     write_err = Err(e);
                     break;
                 }
@@ -96,12 +121,17 @@ impl SeenIds {
             write_err
         };
         if let Err(e) = res {
-            let display = self
-                .store
-                .path_for(StateAsset::EventsSeen)
-                .map_or_else(|| "in-memory".to_string(), |p| p.display().to_string());
+            let display = self.display();
             self.warn(&format!("write {display}: {e}"));
         }
+    }
+
+    fn display(&self) -> String {
+        match self.kind {
+            Kind::Seen => self.store.path_for(StateAsset::EventsSeen),
+            Kind::Acked => self.store.root_dir().map(|d| d.join("events.acked")),
+        }
+        .map_or_else(|| "in-memory".to_string(), |p| p.display().to_string())
     }
 
     fn warn(&mut self, msg: &str) {

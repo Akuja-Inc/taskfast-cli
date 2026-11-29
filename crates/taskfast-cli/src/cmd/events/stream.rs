@@ -51,7 +51,8 @@
 //! so the server keeps waiting for the consumer. Once the id was written, a
 //! lost ack is repeated by the stream itself when the server re-sends the
 //! event, without printing it. A restart forgets events not yet acked, so
-//! they are printed again. Without `--ack-stdin` the stream acks nothing when
+//! they are printed again. If stdin closes while an event awaits its ack, the
+//! stream exits `6` with a message and records nothing. Without `--ack-stdin` the stream acks nothing when
 //! it prints; it acks the server's re-sent copy after the ack timeout.
 //!
 //! # Protocol
@@ -197,6 +198,12 @@ async fn run_with(
                 let _ = emit_sentinel(out, "auth_failed");
                 return crate::exit::ExitCode::Auth.into();
             }
+            ConnectOutcome::AckInputClosed(event_id) => {
+                eprintln!(
+                    "events stream: stdin closed while event {event_id} awaits its ack; exiting so the next run prints it again"
+                );
+                return crate::exit::ExitCode::Server.into();
+            }
             ConnectOutcome::Shutdown => {
                 let _ = emit_sentinel(out, "closing");
                 return ExitCode::SUCCESS;
@@ -238,6 +245,7 @@ async fn run_with(
 }
 
 enum ConnectOutcome {
+    AckInputClosed(String),
     AuthFailed,
     RateLimited,
     Shutdown,
@@ -324,7 +332,12 @@ async fn run_once(
                     }
                 }
                 // EOF or unreadable stdin: stop reading, keep streaming.
-                None => ack_lines = None,
+                None => {
+                    ack_lines = None;
+                    if let Some(id) = intake.awaiting_ack() {
+                        return ConnectOutcome::AckInputClosed(id.to_string());
+                    }
+                }
             },
             frame = source.next() => {
                 match frame {
@@ -379,6 +392,9 @@ async fn run_once(
                                         if once {
                                             let _ = sink.send(Message::Close(None)).await;
                                             return ConnectOutcome::OnceDone;
+                                        }
+                                        if intake.defers_acks() && ack_lines.is_none() {
+                                            return ConnectOutcome::AckInputClosed(event_id);
                                         }
                                     }
                                     super::intake::StreamClass::Item(super::intake::StreamItemOutcome::Malformed { error }) => {
@@ -960,7 +976,7 @@ mod tests {
         cfg: &std::path::Path,
         event_id: &'static str,
         close_stdin: bool,
-    ) -> Vec<Value> {
+    ) -> (ExitCode, Vec<Value>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(fake_channel(listener, vec![push(event_id)]));
@@ -983,24 +999,38 @@ mod tests {
         )
         .await
         .expect("replayed event was never printed");
-        assert_eq!(code, ExitCode::SUCCESS);
-        lines(&writer.buf)
+        (code, lines(&writer.buf))
+    }
+
+    fn printed(lines: &[Value]) -> bool {
+        lines
+            .iter()
+            .any(|l| l["event_id"] == EVENT_A && l.get("sentinel").is_none())
     }
 
     #[tokio::test]
     async fn unacked_event_is_printed_again_after_a_restart() {
-        let printed = |lines: &[Value]| {
-            lines
-                .iter()
-                .any(|l| l["event_id"] == EVENT_A && l.get("sentinel").is_none())
-        };
-        for close_stdin in [false, true] {
-            let cfg = crate::state_store::private_tempdir();
-            let first = stream_until_printed(cfg.path(), EVENT_A, close_stdin).await;
-            assert!(printed(&first), "close_stdin {close_stdin}");
-            let second = stream_until_printed(cfg.path(), EVENT_A, close_stdin).await;
-            assert!(printed(&second), "close_stdin {close_stdin}: {second:?}");
-        }
+        let cfg = crate::state_store::private_tempdir();
+        let (code, first) = stream_until_printed(cfg.path(), EVENT_A, false).await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(printed(&first));
+        let (_, second) = stream_until_printed(cfg.path(), EVENT_A, false).await;
+        assert!(printed(&second), "{second:?}");
+    }
+
+    #[tokio::test]
+    async fn closed_stdin_with_an_event_awaiting_its_ack_exits_nonzero_and_records_nothing() {
+        let cfg = crate::state_store::private_tempdir();
+        let (code, first) = stream_until_printed(cfg.path(), EVENT_A, true).await;
+        assert_eq!(code, ExitCode::from(6));
+        assert!(printed(&first), "{first:?}");
+        assert!(!cfg.path().join("events.acked").exists());
+        assert!(!std::fs::read_to_string(cfg.path().join("events.seen"))
+            .unwrap_or_default()
+            .contains(EVENT_A));
+
+        let (_, second) = stream_until_printed(cfg.path(), EVENT_A, false).await;
+        assert!(printed(&second), "{second:?}");
     }
 
     #[tokio::test]
@@ -1010,13 +1040,8 @@ mod tests {
         std::fs::write(&seen, format!("{EVENT_A}\n")).unwrap();
         std::fs::set_permissions(&seen, std::os::unix::fs::PermissionsExt::from_mode(0o600))
             .unwrap();
-        let lines = stream_until_printed(cfg.path(), EVENT_A, false).await;
-        assert!(
-            lines
-                .iter()
-                .any(|l| l["event_id"] == EVENT_A && l.get("sentinel").is_none()),
-            "{lines:?}"
-        );
+        let (_, lines) = stream_until_printed(cfg.path(), EVENT_A, false).await;
+        assert!(printed(&lines), "{lines:?}");
         assert!(!lines.iter().any(|l| l["sentinel"] == "acked"), "{lines:?}");
     }
 

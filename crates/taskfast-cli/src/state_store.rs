@@ -57,6 +57,8 @@ impl StateAsset {
     }
 }
 
+const ACKED_FILE: &str = "events.acked";
+
 /// Unified state store for `.taskfast/` local files.
 #[derive(Debug, Clone)]
 pub struct StateStore {
@@ -344,6 +346,64 @@ impl StateStore {
             body.push('\n');
         }
         self.write_asset(StateAsset::EventsSeen, body.as_bytes())
+    }
+
+    pub(crate) fn load_ack_lines(&self) -> io::Result<Vec<String>> {
+        let Some(dir) = self.root_dir() else {
+            return Ok(Vec::new());
+        };
+        #[cfg(unix)]
+        let raw = safe_fs::read_regular(dir, ACKED_FILE)?;
+        #[cfg(not(unix))]
+        let raw = match fs::read(dir.join(ACKED_FILE)) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        let Some(raw) = raw else {
+            return Ok(Vec::new());
+        };
+        let raw =
+            String::from_utf8(raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok(raw
+            .lines()
+            .filter(|l| uuid::Uuid::parse_str(l).is_ok())
+            .map(str::to_string)
+            .collect())
+    }
+
+    pub(crate) fn append_ack_line(&self, id: &str) -> io::Result<()> {
+        let Some(dir) = self.root_dir() else {
+            return Ok(());
+        };
+        #[cfg(unix)]
+        return safe_fs::append_line(dir, ACKED_FILE, id);
+        #[cfg(not(unix))]
+        {
+            self.ensure_dir()?;
+            let mut f = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join(ACKED_FILE))?;
+            writeln!(f, "{id}")
+        }
+    }
+
+    pub(crate) fn rewrite_ack_lines(&self, ids: &VecDeque<String>) -> io::Result<()> {
+        let Some(dir) = self.root_dir() else {
+            return Ok(());
+        };
+        let mut body = String::new();
+        for id in ids {
+            body.push_str(id);
+            body.push('\n');
+        }
+        #[cfg(unix)]
+        return Self::stage_path(&dir.join(ACKED_FILE))?
+            .commit(body.as_bytes())
+            .map(|_| ());
+        #[cfg(not(unix))]
+        Self::atomic_write_file(&dir.join(ACKED_FILE), body.as_bytes())
     }
 
     /// Read any pending fee retry transaction hash for `task_id`.
