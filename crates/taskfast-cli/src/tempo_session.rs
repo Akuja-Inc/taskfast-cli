@@ -164,30 +164,11 @@ pub(crate) fn validate_override_rpc_url(
     Ok(url)
 }
 
-fn proves_rejection(error: &RpcError) -> bool {
-    let RpcError::Rpc { message, .. } = error else {
-        return false;
-    };
-    let message = message.to_ascii_lowercase();
-    ![
-        "already known",
-        "known transaction",
-        "already imported",
-        "already exists",
-        "nonce too low",
-    ]
-    .iter()
-    .any(|accepted| message.contains(accepted))
-}
-
-fn unconfirmed_broadcast(tx_hash: TxHash, error: CmdError) -> CmdError {
-    let CmdError::Server(message) = error else {
-        return error;
-    };
+fn unconfirmed_broadcast(action: &str, tx_hash: TxHash) -> CmdError {
     CmdError::Server(format!(
-        "{message}. The signed transaction {tx_hash:#x} may have been sent. Check that \
-         transaction before retrying: if it is pending, wait; if it succeeded, do not send \
-         it again"
+        "{action}: the signed transaction {tx_hash:#x} may have been sent but the broadcast was \
+         not confirmed. Check that transaction before retrying: if it is pending, wait; if it \
+         succeeded, do not send it again"
     ))
 }
 
@@ -212,7 +193,7 @@ pub(crate) enum WaitFailure {
 impl WaitFailure {
     pub(crate) fn into_error(self) -> CmdError {
         match self {
-            Self::BroadcastUnconfirmed { tx_hash, error } => unconfirmed_broadcast(tx_hash, error),
+            Self::BroadcastUnconfirmed { error, .. } => error,
             Self::ReceiptUnobserved { error, .. } | Self::Other(error) => error,
         }
     }
@@ -803,13 +784,12 @@ impl TempoSession {
         calldata: Bytes,
     ) -> Result<TxHash, CmdError> {
         let _guard = self.acquire_lock()?;
-        self.broadcast(to, calldata, chain_id).await.map_err(|e| {
-            let error = CmdError::Server(format!("tempo rpc: {}", rpc_failure(&e.error)));
-            match e.signed_hash {
-                Some(tx_hash) => unconfirmed_broadcast(tx_hash, error),
-                None => error,
-            }
-        })
+        self.broadcast(to, calldata, chain_id)
+            .await
+            .map_err(|e| match e.signed_hash {
+                Some(tx_hash) => unconfirmed_broadcast("tempo rpc", tx_hash),
+                None => CmdError::Server(format!("tempo rpc: {}", rpc_failure(&e.error))),
+            })
     }
 
     /// Send a mutating transaction under the exclusive wallet lock and wait for receipt.
@@ -851,12 +831,15 @@ impl TempoSession {
         let tx_hash = self
             .broadcast(to, calldata, self.chain.chain_id)
             .await
-            .map_err(|e| {
-                let error = CmdError::Server(format!("{broadcast_msg}: {}", rpc_failure(&e.error)));
-                match e.signed_hash {
-                    Some(tx_hash) => WaitFailure::BroadcastUnconfirmed { tx_hash, error },
-                    None => WaitFailure::Other(error),
-                }
+            .map_err(|e| match e.signed_hash {
+                Some(tx_hash) => WaitFailure::BroadcastUnconfirmed {
+                    tx_hash,
+                    error: unconfirmed_broadcast(&broadcast_msg, tx_hash),
+                },
+                None => WaitFailure::Other(CmdError::Server(format!(
+                    "{broadcast_msg}: {}",
+                    rpc_failure(&e.error)
+                ))),
             })?;
         let ok =
             self.wait_for_receipt(tx_hash)
@@ -1110,7 +1093,7 @@ impl TempoRpcBackend {
                         signed_hash: Some(hash),
                     }),
                     Err(error) => Err(BroadcastError {
-                        signed_hash: (!proves_rejection(&error)).then_some(hash),
+                        signed_hash: Some(hash),
                         error,
                     }),
                 }
@@ -2249,28 +2232,12 @@ mod tests {
     struct Node {
         url: String,
         heads: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        hashes: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     impl Node {
         fn sent_tx_hashes(&self) -> Vec<String> {
-            self.heads_of("eth_sendrawtransaction")
-                .iter()
-                .map(|entry| {
-                    let body = entry
-                        .split(
-                            "
-
-",
-                        )
-                        .nth(1)
-                        .unwrap();
-                    let rpc: serde_json::Value = serde_json::from_str(body).unwrap();
-                    let raw =
-                        hex::decode(rpc["params"][0].as_str().unwrap().trim_start_matches("0x"))
-                            .unwrap();
-                    format!("{:#x}", alloy_primitives::keccak256(raw))
-                })
-                .collect()
+            self.hashes.lock().unwrap().clone()
         }
 
         fn heads_of(&self, method: &str) -> Vec<String> {
@@ -2316,11 +2283,13 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let heads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = heads.clone();
+        let hashes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = hashes.clone();
         let script = std::sync::Arc::new(script);
         tokio::spawn(async move {
             loop {
                 let (mut tcp, _) = listener.accept().await.unwrap();
-                let (heads, script) = (seen.clone(), script.clone());
+                let (heads, script, hashes) = (seen.clone(), script.clone(), recorded.clone());
                 tokio::spawn(async move {
                     let (head, body) = read_http_request(&mut tcp).await;
                     let method = serde_json::from_str::<serde_json::Value>(&body).unwrap()
@@ -2328,6 +2297,16 @@ mod tests {
                         .as_str()
                         .unwrap()
                         .to_string();
+                    let this_send = (method == "eth_sendRawTransaction").then(|| {
+                        let rpc: serde_json::Value = serde_json::from_str(&body).unwrap();
+                        let raw = hex::decode(
+                            rpc["params"][0].as_str().unwrap().trim_start_matches("0x"),
+                        )
+                        .unwrap();
+                        let hash = format!("{:#x}", alloy_primitives::keccak256(raw));
+                        hashes.lock().unwrap().push(hash.clone());
+                        hash
+                    });
                     let nth = {
                         let mut seen = heads.lock().unwrap();
                         seen.push((method.clone(), format!("{head}\n\n{body}")));
@@ -2343,46 +2322,13 @@ mod tests {
                             if let Some(delay) = delay {
                                 tokio::time::sleep(delay).await;
                             }
-                            let hash = {
-                                let seen = heads.lock().unwrap();
-                                let entry = seen
-                                    .iter()
-                                    .rev()
-                                    .find(|(m, _)| m == "eth_sendRawTransaction")
-                                    .map(|(_, h)| h.clone())
-                                    .unwrap();
-                                let body: serde_json::Value =
-                                    serde_json::from_str(entry.split("\n\n").nth(1).unwrap())
-                                        .unwrap();
-                                let raw = hex::decode(
-                                    body["params"][0].as_str().unwrap().trim_start_matches("0x"),
-                                )
-                                .unwrap();
-                                format!("\"{:#x}\"", alloy_primitives::keccak256(raw))
-                            };
-                            ok_json(&hash)
+                            ok_json(&format!("\"{}\"", this_send.expect("an ack answers a send")))
                         }
                         Reply::Status(code) => format!(
                             "HTTP/1.1 {code} Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
                         ),
                         Reply::Receipt(status) => {
-                            let hash = {
-                                let seen = heads.lock().unwrap();
-                                let entry = seen
-                                    .iter()
-                                    .rev()
-                                    .find(|(m, _)| m == "eth_sendRawTransaction")
-                                    .map(|(_, h)| h.clone())
-                                    .unwrap();
-                                let body: serde_json::Value =
-                                    serde_json::from_str(entry.split("\n\n").nth(1).unwrap())
-                                        .unwrap();
-                                let raw = hex::decode(
-                                    body["params"][0].as_str().unwrap().trim_start_matches("0x"),
-                                )
-                                .unwrap();
-                                format!("{:#x}", alloy_primitives::keccak256(raw))
-                            };
+                            let hash = hashes.lock().unwrap().last().cloned().unwrap();
                             let receipt = match status {
                                 Some(status) => format!(
                                     r#"{{"transactionHash":"{hash}","status":"{status}"}}"#
@@ -2399,7 +2345,7 @@ mod tests {
                 });
             }
         });
-        Node { url, heads }
+        Node { url, heads, hashes }
     }
 
     fn ok_json(result: &str) -> String {
@@ -2647,6 +2593,11 @@ mod tests {
             message.contains("Check that transaction before retrying"),
             "{message}"
         );
+        assert_eq!(
+            message.matches("0x").count(),
+            1,
+            "only the signed hash: {message}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -2667,5 +2618,24 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains(&node.sent_tx_hashes()[0]), "{message}");
         assert!(message.contains("may have been sent"), "{message}");
+        assert!(!message.contains(HASH.trim_matches('"')), "{message}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_generic_jsonrpc_error_on_the_broadcast_keeps_the_signed_hash() {
+        let node = spawn_node(|method, _| match method {
+            "eth_sendRawTransaction" => Reply::Result("null"),
+            other => chain_script(other).unwrap(),
+        })
+        .await;
+        let ctx = upstream_ctx();
+        let session = upstream_session(&ctx, &node.url, Duration::from_mins(1));
+        let (to, data) = to_and_data();
+
+        let err = drive(session.send_transaction(to, data))
+            .await
+            .expect_err("null ack");
+
+        assert!(err.to_string().contains(&node.sent_tx_hashes()[0]), "{err}");
     }
 }

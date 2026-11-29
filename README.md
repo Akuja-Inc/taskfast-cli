@@ -243,12 +243,7 @@ taskfast cast send "$TOKEN" 'approve(address,uint256)' "$TASK_BOND" "$AMOUNT"
 taskfast cast send "$TASK_BOND" 'post(address,uint256,bytes32,bytes32)' \
   "$TOKEN" "$AMOUNT" "$TASK_REF" "$SALT"
 
-# report the tx hash (a claim, not proof), then poll until bond_status=posted
-curl -XPOST "$HOST/api/tasks/$TASK_ID/stake/report" \
-  -H "X-API-Key: $TASKFAST_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"tx_hash":"0x...","stake_source":"operator_self"}'
-curl "$HOST/api/tasks/$TASK_ID/stake/quote" -H "X-API-Key: $TASKFAST_API_KEY"
+# report the tx hash and poll the quote: see "Report-only bond recovery" below
 ```
 
 ### Report-only bond recovery

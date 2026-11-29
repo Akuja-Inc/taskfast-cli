@@ -120,11 +120,11 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   acknowledgement is still an error; `sign_tx_hashed` and
   `sign_tx_for_chain_hashed` are new. A receipt must name the transaction and
   carry status `0x0` or `0x1`, or the wait fails as unconfirmed. A broadcast
-  whose acknowledgement is lost, malformed, for another transaction, or an
-  `already known` style JSON-RPC error now also shows the signed hash and the
-  check-before-retry guidance, in `escrow`, `fee` and `task` flows as well as
-  `bond post`; `sign_and_broadcast_*` return an error naming both hashes when the
-  node acknowledges a different one. A receipt status must be exactly `0x0` or `0x1`.
+  that fails after signing for any reason (a lost, malformed or mismatched
+  acknowledgement, or any JSON-RPC error) now shows fixed check-before-retry
+  guidance with only the locally signed hash, in `escrow`, `fee` and `task` flows
+  as well as `bond post`; `sign_and_broadcast_*` return an error naming both
+  hashes when the node acknowledges a different one. A receipt status must be exactly `0x0` or `0x1`.
 - **BREAKING (Rust):** removed `taskfast_cli::cmd::Ctx::rpc_http_client`. Use
   `TaskFastClient::http_client()` for the deployment's own `/rpc/{network}`
   proxy URL. For any other node, `taskfast_client::keyless_http_client()` times
