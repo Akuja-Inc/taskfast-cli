@@ -852,7 +852,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(fake_channel(listener, vec![push(EVENT_A), push(EVENT_A)]));
-        let cfg = tempfile::tempdir().unwrap();
+        let cfg = crate::state_store::private_tempdir();
         let ctx = ctx_for(port, cfg.path());
         let shutdown = ShutdownToken::new();
         let mut writer = StopOn {
@@ -900,7 +900,7 @@ mod tests {
                 "data": {}
             }]))],
         ));
-        let cfg = tempfile::tempdir().unwrap();
+        let cfg = crate::state_store::private_tempdir();
         let ctx = ctx_for(port, cfg.path());
         let mut out: Vec<u8> = Vec::new();
 
@@ -943,7 +943,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(fake_channel(listener, vec![push(EVENT_A)]));
-        let cfg = tempfile::tempdir().unwrap();
+        let cfg = crate::state_store::private_tempdir();
         let ctx = ctx_for(port, cfg.path());
         let mut failing = EventFlushFails {
             last_was_event: false,
@@ -1020,7 +1020,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(join_once_then_refuse(listener));
-        let cfg = tempfile::tempdir().unwrap();
+        let cfg = crate::state_store::private_tempdir();
         let ctx = ctx_for(port, cfg.path());
         let shutdown = ShutdownToken::new();
         let mut writer = StopOn {
@@ -1072,7 +1072,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(join_then_drop(listener, 4));
-        let cfg = tempfile::tempdir().unwrap();
+        let cfg = crate::state_store::private_tempdir();
         let ctx = ctx_for(port, cfg.path());
         let shutdown = ShutdownToken::new();
         let mut writer = StopOn {
@@ -1124,7 +1124,7 @@ mod tests {
             drop(refused);
             fake_channel(listener, Vec::new()).await;
         });
-        let cfg = tempfile::tempdir().unwrap();
+        let cfg = crate::state_store::private_tempdir();
         let ctx = ctx_for(port, cfg.path());
         let shutdown = ShutdownToken::new();
         let mut writer = StopOn {
@@ -1162,7 +1162,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(fake_channel(listener, Vec::new()));
-        let cfg = tempfile::tempdir().unwrap();
+        let cfg = crate::state_store::private_tempdir();
         let ctx = ctx_for(port, cfg.path());
         let request = connection_target(&ctx).unwrap();
         let shutdown = ShutdownToken::new();
@@ -1265,7 +1265,7 @@ mod tests {
 
     #[tokio::test]
     async fn event_is_never_persisted_when_flush_fails_and_a_fresh_run_emits_it() {
-        let cfg = tempfile::tempdir().unwrap();
+        let cfg = crate::state_store::private_tempdir();
         let seen_path = cfg.path().join("events.seen");
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1309,7 +1309,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(fake_channel(listener, Vec::new()));
-        let cfg = tempfile::tempdir().unwrap();
+        let cfg = crate::state_store::private_tempdir();
         let ctx = ctx_for(port, cfg.path());
         let mut out = ConnectedWriteFails;
 
@@ -1334,7 +1334,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_api_key_envelope_goes_to_injected_writer() {
-        let cfg = tempfile::tempdir().unwrap();
+        let cfg = crate::state_store::private_tempdir();
         let ctx = Ctx {
             api_key: None,
             config_path: cfg.path().join("config.json"),
@@ -1358,7 +1358,7 @@ mod tests {
 
     #[tokio::test]
     async fn error_envelope_carries_security_warnings() {
-        let cfg = tempfile::tempdir().unwrap();
+        let cfg = crate::state_store::private_tempdir();
         let ctx = Ctx {
             api_key: None,
             allow_custom_endpoints: true,
@@ -1385,7 +1385,7 @@ mod tests {
 
     #[tokio::test]
     async fn unsupported_scheme_starts_no_live_io() {
-        let cfg = tempfile::tempdir().unwrap();
+        let cfg = crate::state_store::private_tempdir();
         let ctx = Ctx {
             api_key: Some("dummy-key".into()),
             allow_custom_endpoints: true,
@@ -1416,7 +1416,7 @@ mod tests {
             "ws://[::1]80/dummy-route-token",
             "ws://[::1]:/dummy-route-token",
         ] {
-            let cfg = tempfile::tempdir().unwrap();
+            let cfg = crate::state_store::private_tempdir();
             let ctx = Ctx {
                 api_key: Some("dummy-key".into()),
                 allow_custom_endpoints: true,

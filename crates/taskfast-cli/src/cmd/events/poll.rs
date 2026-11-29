@@ -115,7 +115,7 @@ mod tests {
 
     #[test]
     fn write_then_read_round_trips() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::state_store::private_tempdir();
         let cfg = dir.path().join("config.json");
         let ctx = ctx_with_config(cfg);
         let mut intake = EventIntake::from_ctx(&ctx, None);
@@ -136,7 +136,7 @@ mod tests {
 
     #[test]
     fn persist_none_preserves_last_known_cursor() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::state_store::private_tempdir();
         let cfg = dir.path().join("config.json");
         let ctx = ctx_with_config(cfg);
         let mut intake = EventIntake::from_ctx(&ctx, None);

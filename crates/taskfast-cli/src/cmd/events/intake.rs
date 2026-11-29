@@ -312,7 +312,6 @@ impl EventIntake {
 mod tests {
     use super::*;
     use serde_json::json;
-    use tempfile::TempDir;
 
     fn sample_event(id: &str, name: &str) -> AgentEvent {
         serde_json::from_value(json!({
@@ -326,7 +325,7 @@ mod tests {
 
     #[test]
     fn in_memory_cursor_and_seen_deduplication() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let store = StateStore::from_config_path(&tmp.path().join("config.json"));
         let mut intake = EventIntake::new(store.clone(), None, true);
 
@@ -408,7 +407,7 @@ mod tests {
 
     #[test]
     fn dash_sentinel_replays_all_seen_events() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let store = StateStore::from_config_path(&tmp.path().join("config.json"));
 
         let mut init_intake = EventIntake::new(store.clone(), None, true);
@@ -448,7 +447,7 @@ mod tests {
 
     #[test]
     fn uncommitted_batch_preserves_previous_state() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let store = StateStore::from_config_path(&tmp.path().join("config.json"));
         store.write_cursor(Some("initial_cursor")).unwrap();
 
@@ -477,7 +476,7 @@ mod tests {
 
     #[test]
     fn stream_payload_deduplication_and_drift_handling() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let store = StateStore::from_config_path(&tmp.path().join("config.json"));
         let mut intake = EventIntake::new(store, None, true);
 
@@ -511,7 +510,7 @@ mod tests {
 
     #[test]
     fn dash_sentinel_disables_persistence() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let store = StateStore::from_config_path(&tmp.path().join("config.json"));
         let intake = EventIntake::new(store, Some(DISABLE_SENTINEL), true);
 
@@ -554,7 +553,7 @@ mod tests {
 
     #[test]
     fn commit_cursor_write_failure_preserves_pending_state() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let store = StateStore::from_config_path(&tmp.path().join("config.json"));
         // Make the cursor path a directory so writing fails
         std::fs::create_dir_all(

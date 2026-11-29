@@ -83,19 +83,20 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 ### Fixed
 
 - `events poll` and `events stream` treat event state as belonging to the current
-  user: the state directory must be owned by you and not group- or world-writable
-  (a new `.taskfast` is 0700), and `events.cursor` / `events.seen` must be regular,
-  single-link files owned by you and not writable by others. Anything else, including
-  a symlink at either file, is refused instead of followed or replaced: `events poll`
-  fails with a usage error before the `GET` (also for `--cursor VALUE`, and for an
-  undecodable cursor) rather than starting without a cursor, and the stream no longer
-  loads seen IDs from such a file. `.taskfast` at any depth is checked from the first
-  `.taskfast` down, a directory or symlink named `.gitignore` is refused, and a FIFO
-  no longer blocks. `--cursor -` bypasses event state only once the config has
-  loaded, so if `.taskfast` is a file or FIFO, point `--config` at a valid path
-  instead. Default traces are opened relative to the verified directory and refuse a
-  symlinked `traces` directory or file. With `TASKFAST_NO_CURSOR_STATE=1` the stream
-  no longer loads `events.seen` from disk.
+  user. Fatal, before the `GET`: a state directory (and every `.taskfast` component
+  below the first, checked before it is changed) that is not owned by you or is
+  group- or world-writable; an `events.cursor` that is a symlink, FIFO, hard-linked,
+  not owned by you, writable by others or undecodable (also with `--cursor VALUE`); a
+  directory or symlink named `.gitignore`. A new custom state directory is created
+  0700. An unsafe `events.seen` is not fatal: poll and stream warn and continue
+  without disk deduplication, so duplicates can be printed, and writes to it are
+  refused. A FIFO no longer blocks. `--cursor -` bypasses event state only once the
+  config has loaded, so if `.taskfast` is a file or FIFO, point `--config` at a valid
+  path instead. Default traces are opened relative to the verified directory and
+  refuse a symlinked or group-writable `traces` directory and a trace file that is
+  linked, not owned by you or writable by others; accepted trace files become 0600.
+  With `TASKFAST_NO_CURSOR_STATE=1` the stream no longer loads `events.seen` from
+  disk.
 
 - **`events stream` pre-connect error envelopes carry `security_warnings`.** A
   missing API key or an unsupported base URL now reports the same

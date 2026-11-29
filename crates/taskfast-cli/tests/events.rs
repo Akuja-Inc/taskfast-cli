@@ -307,7 +307,7 @@ async fn poll_skips_event_already_printed() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let mut ctx = ctx_for(&server, Some("test-key"));
     ctx.config_path = dir.path().join("config.json");
     let poll = || PollArgs {
@@ -348,7 +348,7 @@ async fn poll_with_explicit_cursor_prints_seen_events() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let mut ctx = ctx_for(&server, Some("test-key"));
     ctx.config_path = dir.path().join("config.json");
     let args = |cursor: Option<&str>| PollArgs {
@@ -383,7 +383,7 @@ async fn poll_on_symlinked_taskfast_fails_before_get() {
         .mount(&server)
         .await;
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = private_tempdir();
     let outside = tmp.path().join("outside");
     std::fs::create_dir(&outside).unwrap();
     let link = tmp.path().join(".taskfast");
@@ -422,9 +422,13 @@ async fn poll_on_directory_gitignore_fails_before_get() {
         .mount(&server)
         .await;
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = private_tempdir();
     let dir = tmp.path().join(".taskfast");
     std::fs::create_dir_all(dir.join(".gitignore")).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let mut ctx = ctx_for(&server, Some("test-key"));
     ctx.config_path = dir.join("config.json");
 
@@ -457,7 +461,7 @@ async fn poll_with_refused_cursor_fails_before_get_and_keeps_the_link() {
         .mount(&server)
         .await;
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = private_tempdir();
     let target = tmp.path().join("saved");
     std::fs::write(&target, "saved-cursor").unwrap();
     let link = tmp.path().join("events.cursor");
@@ -518,7 +522,7 @@ async fn poll_in_group_writable_state_dir_fails_before_get() {
         })))
         .mount(&server)
         .await;
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = private_tempdir();
     std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o775)).unwrap();
     let mut ctx = ctx_for(&server, Some("test-key"));
     ctx.config_path = tmp.path().join("config.json");
@@ -550,11 +554,15 @@ async fn poll_in_group_writable_state_dir_fails_before_get() {
 #[cfg(unix)]
 #[test]
 fn binary_trace_refuses_symlinked_traces_dir() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = private_tempdir();
     let outside = tmp.path().join("outside");
     std::fs::create_dir(&outside).unwrap();
     let state = tmp.path().join(".taskfast");
     std::fs::create_dir(&state).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     std::os::unix::fs::symlink(&outside, state.join("traces")).unwrap();
 
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
@@ -574,7 +582,7 @@ fn binary_trace_refuses_symlinked_traces_dir() {
 #[cfg(unix)]
 #[test]
 fn binary_poll_on_symlinked_taskfast_writes_no_trace_under_the_target() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = private_tempdir();
     let outside = tmp.path().join("outside");
     std::fs::create_dir(&outside).unwrap();
     std::os::unix::fs::symlink(&outside, tmp.path().join(".taskfast")).unwrap();
@@ -591,4 +599,14 @@ fn binary_poll_on_symlinked_taskfast_writes_no_trace_under_the_target() {
 
     assert!(!out.status.success());
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+}
+
+fn private_tempdir() -> tempfile::TempDir {
+    let mut b = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        b.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    b.tempdir().unwrap()
 }

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File};
+use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
 
 use rustix::fd::OwnedFd;
@@ -126,8 +127,16 @@ pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDi
     if anchor.as_os_str().is_empty() {
         anchor.push(".");
     }
+    let anchor_only = below.is_empty();
     if create {
-        fs::create_dir_all(&anchor)?;
+        if anchor_only {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&anchor)?;
+        } else {
+            fs::create_dir_all(&anchor)?;
+        }
     }
     let mut fd = match openat(
         rustix::fs::CWD,
@@ -164,6 +173,7 @@ pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDi
             }
             Err(e) => return Err(os_err(dir, e)),
         };
+        trusted_state_dir(&next, &shown)?;
         if seg == TASKFAST_DIR {
             if create {
                 fchmod(&next, Mode::RWXU).map_err(|e| os_err(dir, e))?;
@@ -174,7 +184,9 @@ pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDi
         }
         fd = next;
     }
-    trusted_state_dir(&fd, &shown)?;
+    if anchor_only {
+        trusted_state_dir(&fd, &shown)?;
+    }
     Ok(Some(VerifiedDir(fd)))
 }
 
@@ -233,6 +245,7 @@ pub(super) fn stage(path: &Path) -> io::Result<Staged> {
         file_mode(),
     )
     .map_err(|e| os_err(path, e))?;
+    fchmod(&fd, file_mode()).map_err(|e| os_err(path, e))?;
     let staged = fstat(&fd).map_err(|e| os_err(path, e))?;
     Ok(Staged {
         dir,
@@ -332,9 +345,11 @@ pub(super) fn append_trace(dir: &Path, leaf: &str, line: &str) -> io::Result<()>
     }
     let traces_fd = openat(&root.0, "traces", dir_flags(), Mode::empty())
         .map_err(|_| refuse(&traces, "traces is a symlink or not a directory"))?;
+    trusted_state_dir(&traces_fd, &traces)?;
     let path = traces.join(leaf);
     let fd = open_append(&traces_fd, leaf, &path)?;
-    require_regular(&fstat(&fd).map_err(|e| os_err(&path, e))?, &path)?;
+    trusted_leaf(&fstat(&fd).map_err(|e| os_err(&path, e))?, &path)?;
+    fchmod(&fd, file_mode()).map_err(|e| os_err(&path, e))?;
     let written = File::from(fd).write(format!("{line}\n").as_bytes())?;
     if written != line.len() + 1 {
         return Err(io::Error::new(
