@@ -366,9 +366,13 @@ fn git(root: &Path, args: &[&str]) -> Result<String> {
         .with_context(|| format!("spawn git {}", args.join(" ")))?;
     if !output.status.success() {
         bail!(
-            "git {} failed: {}",
+            "git {} failed: {}{}",
             args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
+            String::from_utf8_lossy(&output.stderr).trim(),
+            match String::from_utf8_lossy(&output.stdout).trim() {
+                "" => String::new(),
+                out => format!("\n{out}"),
+            }
         );
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
@@ -411,41 +415,38 @@ fn check_release_preconditions(root: &Path) -> Result<String> {
     Ok(head)
 }
 
-fn push_args(version: &str) -> Vec<String> {
+fn push_args(sha: &str, version: &str) -> Vec<String> {
+    let tag = format!("refs/tags/taskfast-cli-v{version}");
     [
-        "push",
-        "--atomic",
-        "--no-follow-tags",
-        "origin",
-        "refs/heads/main",
+        "push".to_owned(),
+        "--atomic".to_owned(),
+        "--no-follow-tags".to_owned(),
+        "origin".to_owned(),
+        format!("{sha}:refs/heads/main"),
+        format!("{tag}:{tag}"),
     ]
-    .into_iter()
-    .map(str::to_owned)
-    .chain([format!("refs/tags/taskfast-cli-v{version}")])
-    .collect()
+    .to_vec()
 }
 
-fn release_state_problem(
-    root: &Path,
-    expected_head: &str,
-    allowed_dirty: Option<&[&str]>,
-) -> Result<Option<String>> {
-    let branch = git(root, &["symbolic-ref", "-q", "HEAD"]).unwrap_or_default();
-    if branch != "refs/heads/main" {
-        return Ok(Some(format!("HEAD is on `{branch}`, not refs/heads/main")));
-    }
-    let head = git(root, &["rev-parse", "HEAD"])?;
-    if head != expected_head {
-        return Ok(Some(format!("HEAD is {head}, expected {expected_head}")));
-    }
-    let status = git(root, &["status", "--porcelain", "--untracked-files=all"])?;
-    for line in status.lines() {
-        let path = line.get(3..).unwrap_or(line);
-        if !allowed_dirty.is_some_and(|allowed| allowed.contains(&path)) {
-            return Ok(Some(format!("`{path}` changed during the release")));
-        }
-    }
-    Ok(None)
+fn undo_hint(orig_head: &str, files: &[&str], committed: bool, version: Option<&str>) -> String {
+    let undo = if committed {
+        format!(
+            "It also made a release commit. To undo it, save any local changes, then run:\n  git reset --hard {orig_head}"
+        )
+    } else {
+        format!(
+            "To undo the file edits, save any local changes, then run:\n  git restore --source={orig_head} --staged --worktree -- {}",
+            files.join(" ")
+        )
+    };
+    let tag = match version {
+        Some(v) => format!("\n  git tag -d taskfast-cli-v{v}"),
+        None => String::new(),
+    };
+    format!(
+        "the release command wrote these files: {}.\nNothing was reset or restored; the checkout is as it was when the command failed.\n{undo}{tag}",
+        files.join(", ")
+    )
 }
 
 pub(crate) fn release(
@@ -456,19 +457,27 @@ pub(crate) fn release(
     verify: &mut dyn FnMut() -> Result<()>,
 ) -> Result<String> {
     let orig_head = check_release_preconditions(root)?;
-    let mut release_commit: Option<String> = None;
+    let files = release_files(lock);
+    let mut committed = false;
+    let mut tagged: Option<String> = None;
 
-    let prepared = (|| -> Result<String> {
+    let outcome = (|| -> Result<(String, String)> {
         let version = crate::run_bump(root, level, !lock, false)?;
         let mut add = vec!["add", "--"];
-        add.extend(release_files(lock));
+        add.extend(files.iter().copied());
         git(root, &add)?;
         git(
             root,
             &["commit", "-m", &format!("chore(release): v{version}")],
         )?;
-        release_commit = Some(git(root, &["rev-parse", "HEAD"])?);
+        committed = true;
+        let sha = git(root, &["rev-parse", "HEAD"])?;
         verify()?;
+        let branch = git(root, &["symbolic-ref", "-q", "HEAD"]).unwrap_or_default();
+        let head = git(root, &["rev-parse", "HEAD"])?;
+        if branch != "refs/heads/main" || head != sha {
+            bail!("HEAD moved during verification ({branch} at {head}, release commit is {sha})");
+        }
         git(
             root,
             &[
@@ -477,39 +486,36 @@ pub(crate) fn release(
                 &format!("taskfast-cli-v{version}"),
                 "-m",
                 &format!("Release {version}"),
+                &sha,
             ],
         )?;
-        Ok(version)
+        tagged = Some(version.clone());
+        if push {
+            git(
+                root,
+                &push_args(&sha, &version)
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+            )
+            .context("atomic push of main and the release tag")?;
+        }
+        Ok((version, sha))
     })();
-    let version = match prepared {
-        Ok(version) => version,
+    let (version, sha) = match outcome {
+        Ok(done) => done,
         Err(err) => {
-            let files = release_files(lock);
-            let problem = match &release_commit {
-                Some(commit) => release_state_problem(root, commit, None)?,
-                None => release_state_problem(root, &orig_head, Some(&files))?,
-            };
-            if let Some(problem) = problem {
-                return Err(err.context(format!(
-                    "release failed and the checkout changed while it ran ({problem}); nothing was reset. \
-                     Save your changes, then `git reset --hard {orig_head}` to drop the release commit and any bump edits"
-                )));
-            }
-            git(root, &["reset", "--hard", &orig_head])
-                .context("restore the pre-release commit")?;
-            return Err(err.context("release aborted, tree restored"));
+            let hint = undo_hint(&orig_head, &files, committed, tagged.as_deref());
+            return Err(err.context(format!("release failed; {hint}")));
         }
     };
 
-    let args = push_args(&version);
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     if push {
-        git(root, &arg_refs).context("atomic push of main and the release tag")?;
         eprintln!("release: pushed main and taskfast-cli-v{version}");
     } else {
         eprintln!(
             "release: committed and tagged taskfast-cli-v{version} locally. To publish: git {}",
-            args.join(" ")
+            push_args(&sha, &version).join(" ")
         );
     }
     Ok(version)
@@ -1117,19 +1123,109 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_failing_verify_restores_the_head_and_leaves_no_tag() {
-        let repo = release_repo();
-        let before = snapshot(&repo.work);
-        let head = git(&repo.work, &["rev-parse", "HEAD"]).unwrap();
-        let err = run(&repo.work, true, &mut || bail!("stale sibling")).unwrap_err();
-        assert!(format!("{err:#}").contains("stale sibling"));
-        assert_untouched(&repo, &before, &head);
-        assert_eq!(git(&repo.origin, &["rev-parse", "main"]).unwrap(), head);
+    fn state(work: &Path) -> [String; 3] {
+        [
+            git(work, &["status", "--porcelain=v1", "-uall"]).unwrap(),
+            git(work, &["diff"]).unwrap(),
+            git(work, &["diff", "--cached"]).unwrap(),
+        ]
     }
 
     #[test]
-    fn a_bump_failure_restores_the_tree() {
+    fn a_failing_verify_leaves_the_checkout_exactly_as_it_was() {
+        let repo = release_repo();
+        let orig = git(&repo.work, &["rev-parse", "HEAD"]).unwrap();
+        let manifest = repo.work.join("Cargo.toml");
+        let mut at_failure = None;
+        let err = run(&repo.work, true, &mut || {
+            let mut text = std::fs::read_to_string(&manifest).unwrap();
+            text.push_str("# local edit\n");
+            std::fs::write(&manifest, text).unwrap();
+            at_failure = Some(state(&repo.work));
+            bail!("stale sibling")
+        })
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("stale sibling"), "{msg}");
+        assert!(msg.contains("Nothing was reset"), "{msg}");
+        assert!(msg.contains(&format!("git reset --hard {orig}")), "{msg}");
+        assert_eq!(Some(state(&repo.work)), at_failure);
+        assert!(std::fs::read_to_string(&manifest)
+            .unwrap()
+            .ends_with("# local edit\n"));
+        assert_ne!(git(&repo.work, &["rev-parse", "HEAD"]).unwrap(), orig);
+        assert_eq!(git(&repo.work, &["tag", "--list"]).unwrap(), "");
+        assert_eq!(git(&repo.origin, &["rev-parse", "main"]).unwrap(), orig);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rejecting_commit_hook_leaves_files_and_index_as_they_were() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = release_repo();
+        let orig = git(&repo.work, &["rev-parse", "HEAD"]).unwrap();
+        let hooks = repo.work.with_file_name("hooks");
+        let snap = repo.work.with_file_name("snap");
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::fs::create_dir_all(&snap).unwrap();
+        let hook = hooks.join("pre-commit");
+        std::fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\necho '# hook edit' >> Cargo.toml\ngit status --porcelain=v1 -uall > {s}/status\ngit diff > {s}/diff\ngit diff --cached > {s}/cached\nexit 1\n",
+                s = snap.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git(
+            &repo.work,
+            &["config", "core.hooksPath", hooks.to_str().unwrap()],
+        )
+        .unwrap();
+        let err = run(&repo.work, false, &mut || panic!("verify must not run")).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("git restore --source"), "{msg}");
+        let read = |name: &str| {
+            std::fs::read_to_string(snap.join(name))
+                .unwrap()
+                .trim()
+                .to_owned()
+        };
+        assert_eq!(
+            state(&repo.work),
+            [read("status"), read("diff"), read("cached")]
+        );
+        assert!(std::fs::read_to_string(repo.work.join("Cargo.toml"))
+            .unwrap()
+            .ends_with("# hook edit\n"));
+        assert_eq!(git(&repo.work, &["rev-parse", "HEAD"]).unwrap(), orig);
+    }
+
+    #[test]
+    fn a_failed_lockfile_refresh_leaves_the_written_files_in_place() {
+        let repo = release_repo();
+        let orig = git(&repo.work, &["rev-parse", "HEAD"]).unwrap();
+        let err = release(&repo.work, BumpLevel::Patch, true, false, &mut || {
+            panic!("verify must not run")
+        })
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("wrote these files") && msg.contains("CHANGELOG.md"),
+            "{msg}"
+        );
+        assert!(msg.contains("git restore --source"), "{msg}");
+        assert!(git(&repo.work, &["status", "--porcelain"])
+            .unwrap()
+            .contains("M CHANGELOG.md"));
+        assert_eq!(git(&repo.work, &["diff", "--cached"]).unwrap(), "");
+        assert_eq!(git(&repo.work, &["rev-parse", "HEAD"]).unwrap(), orig);
+    }
+
+    #[test]
+    fn a_bump_failure_writes_nothing() {
         let repo = release_repo();
         std::fs::write(repo.work.join("CHANGELOG.md"), "# Changelog\n").unwrap();
         git(&repo.work, &["commit", "-am", "break changelog"]).unwrap();
@@ -1138,6 +1234,63 @@ mod tests {
         let head = git(&repo.work, &["rev-parse", "HEAD"]).unwrap();
         run(&repo.work, false, &mut || Ok(())).unwrap_err();
         assert_untouched(&repo, &before, &head);
+    }
+
+    #[test]
+    fn head_moving_during_a_successful_verify_tags_and_pushes_nothing() {
+        let repo = release_repo();
+        let orig = git(&repo.work, &["rev-parse", "HEAD"]).unwrap();
+        let work = repo.work.clone();
+        let err = run(&repo.work, true, &mut || {
+            commit_file(&work, "mine", "mine");
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("HEAD moved"), "{err:#}");
+        assert_eq!(git(&repo.work, &["tag", "--list"]).unwrap(), "");
+        assert_eq!(git(&repo.origin, &["tag", "--list"]).unwrap(), "");
+        assert_eq!(git(&repo.origin, &["rev-parse", "main"]).unwrap(), orig);
+    }
+
+    #[test]
+    fn a_custom_push_mapping_cannot_redirect_main() {
+        let repo = release_repo();
+        git(
+            &repo.work,
+            &[
+                "config",
+                "remote.origin.push",
+                "refs/heads/main:refs/heads/elsewhere",
+            ],
+        )
+        .unwrap();
+        run(&repo.work, true, &mut || Ok(())).unwrap();
+        let head = git(&repo.work, &["rev-parse", "HEAD"]).unwrap();
+        assert_eq!(git(&repo.origin, &["rev-parse", "main"]).unwrap(), head);
+        assert!(git(
+            &repo.origin,
+            &["rev-parse", "--verify", "refs/heads/elsewhere"]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_failed_git_command_reports_stdout_and_stderr() {
+        let repo = repo();
+        let err = git(
+            &repo.work,
+            &[
+                "-c",
+                "alias.x=!echo to-stdout; echo to-stderr >&2; exit 1",
+                "x",
+            ],
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("to-stdout") && msg.contains("to-stderr"),
+            "{msg}"
+        );
     }
 
     #[test]
@@ -1212,44 +1365,6 @@ mod tests {
     }
 
     #[test]
-    fn an_edit_made_during_a_failing_verify_survives() {
-        let repo = release_repo();
-        let orig = git(&repo.work, &["rev-parse", "HEAD"]).unwrap();
-        let manifest = repo.work.join("Cargo.toml");
-        let err = run(&repo.work, false, &mut || {
-            let mut text = std::fs::read_to_string(&manifest).unwrap();
-            text.push_str("# local edit\n");
-            std::fs::write(&manifest, text).unwrap();
-            bail!("dirty tree rejected")
-        })
-        .unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("dirty tree rejected") && msg.contains("nothing was reset"),
-            "{msg}"
-        );
-        assert!(msg.contains(&orig), "{msg}");
-        assert!(std::fs::read_to_string(&manifest)
-            .unwrap()
-            .ends_with("# local edit\n"));
-        assert_ne!(git(&repo.work, &["rev-parse", "HEAD"]).unwrap(), orig);
-        assert_eq!(git(&repo.work, &["tag", "--list"]).unwrap(), "");
-    }
-
-    #[test]
-    fn a_moved_head_during_a_failing_verify_is_not_reset() {
-        let repo = release_repo();
-        let work = repo.work.clone();
-        let err = run(&repo.work, false, &mut || {
-            commit_file(&work, "mine", "mine");
-            bail!("verify failed")
-        })
-        .unwrap_err();
-        assert!(format!("{err:#}").contains("nothing was reset"));
-        assert!(repo.work.join("mine").exists());
-    }
-
-    #[test]
     fn push_never_follows_other_local_tags() {
         let repo = release_repo();
         git(&repo.work, &["config", "push.followTags", "true"]).unwrap();
@@ -1269,11 +1384,12 @@ mod tests {
     fn the_printed_push_command_publishes_the_release_just_made() {
         let repo = release_repo();
         let version = run(&repo.work, false, &mut || Ok(())).unwrap();
-        let args = push_args(&version);
+        let sha = git(&repo.work, &["rev-parse", "HEAD"]).unwrap();
+        let args = push_args(&sha, &version);
         assert_eq!(
             args.join(" "),
             format!(
-                "push --atomic --no-follow-tags origin refs/heads/main refs/tags/taskfast-cli-v{version}"
+                "push --atomic --no-follow-tags origin {sha}:refs/heads/main refs/tags/taskfast-cli-v{version}:refs/tags/taskfast-cli-v{version}"
             )
         );
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
