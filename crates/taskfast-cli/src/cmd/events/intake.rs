@@ -2,7 +2,7 @@
 //! Deep lifecycle event intake module (gh#217).
 //!
 //! Encapsulates:
-//! - Tolerant per-item JSON decoding with metrics/counters for schema drift.
+//! - Tolerant per-item JSON decoding that surfaces schema drift as unparseable items.
 //! - Bounded [`SeenIds`] ring-buffer deduplication across reconnects and poll iterations.
 //! - Coordinated cursor progression and seen-id commitment after successful batch processing (integrating with [`StateStore`]).
 //! - A clean seam accepting incoming event batches from both HTTP polling and WebSocket streaming transports.
@@ -28,19 +28,6 @@ pub const DISABLE_SENTINEL: &str = "-";
 /// Env var that disables cursor persistence globally (read + write). Useful
 /// for CI or transient debug runs that share a config dir with a real loop.
 pub const DISABLE_ENV: &str = "TASKFAST_NO_CURSOR_STATE";
-
-/// Metrics and counters for schema drift and event intake.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct IntakeMetrics {
-    /// Total events received across poll and stream intakes.
-    pub total_received: u64,
-    /// Successfully accepted events.
-    pub accepted_events: u64,
-    /// Events dropped due to ring-buffer deduplication.
-    pub deduplicated_events: u64,
-    /// Events that failed item-level decoding due to schema drift.
-    pub unparseable_events: u64,
-}
 
 /// Outcome of ingesting a batch of events.
 #[derive(Debug, Clone)]
@@ -99,7 +86,6 @@ pub struct EventIntake {
     persistence_enabled: bool,
     replay_mode: bool,
     state_error: Option<String>,
-    metrics: IntakeMetrics,
     pending_seen: Vec<String>,
     pending_cursor: PendingCursor,
     staged_cursor: Option<StagedWrite>,
@@ -253,7 +239,6 @@ impl EventIntake {
             persistence_enabled,
             replay_mode,
             state_error: state_error.map(|e| e.to_string()),
-            metrics: IntakeMetrics::default(),
             pending_seen: Vec::new(),
             pending_cursor: PendingCursor::None,
             staged_cursor: None,
@@ -311,11 +296,6 @@ impl EventIntake {
         self.replay_mode
     }
 
-    /// Snapshot of intake metrics.
-    pub fn metrics(&self) -> IntakeMetrics {
-        self.metrics
-    }
-
     /// Ingest a tolerant event page from an HTTP poll response.
     pub fn ingest_poll_page(&mut self, page: TolerantEventPage) -> IngestBatchOutcome {
         self.ingest_batch(page.events, page.unparseable, page.meta)
@@ -329,7 +309,6 @@ impl EventIntake {
         meta: PaginatedMeta,
     ) -> IngestBatchOutcome {
         for u in &unparseable {
-            self.metrics.unparseable_events += 1;
             tracing::warn!(
                 target: "taskfast::events",
                 raw = %u.raw,
@@ -340,14 +319,10 @@ impl EventIntake {
 
         let mut accepted = Vec::new();
         for ev in events {
-            self.metrics.total_received += 1;
             let id = ev.event_id.to_string();
             let is_duplicate = self.seen.contains(&id);
 
-            if is_duplicate && !self.replay_mode {
-                self.metrics.deduplicated_events += 1;
-            } else {
-                self.metrics.accepted_events += 1;
+            if !is_duplicate || self.replay_mode {
                 self.seen.remember(&id);
                 self.pending_seen.push(id);
                 accepted.push(ev);
@@ -379,36 +354,29 @@ impl EventIntake {
     }
 
     pub(super) fn classify_stream_payload(&mut self, payload: &Value) -> StreamClass {
-        self.metrics.total_received += 1;
         let Some(event_id) = payload.get("event_id").and_then(Value::as_str) else {
-            self.metrics.unparseable_events += 1;
             return StreamClass::Item(StreamItemOutcome::Malformed {
                 error: "missing event_id in event payload".to_string(),
             });
         };
 
         if self.awaiting_ack.as_deref() == Some(event_id) {
-            self.metrics.deduplicated_events += 1;
             return StreamClass::AwaitingAck;
         }
 
         if self.handled(event_id) {
-            self.metrics.deduplicated_events += 1;
             return StreamClass::Item(StreamItemOutcome::Duplicate {
                 event_id: event_id.to_string(),
             });
         }
 
         if let Err(u) = decode_event_item(payload.clone()) {
-            self.metrics.unparseable_events += 1;
             tracing::warn!(
                 target: "taskfast::events",
                 event_id = %event_id,
                 error = %u.error,
                 "schema drift in lifecycle event payload"
             );
-        } else {
-            self.metrics.accepted_events += 1;
         }
 
         StreamClass::Item(StreamItemOutcome::Accepted {
@@ -459,11 +427,6 @@ impl EventIntake {
                 self.seen.remember(id);
             }
         }
-    }
-
-    /// Record an unparseable non-JSON text frame.
-    pub fn record_unparseable(&mut self) {
-        self.metrics.unparseable_events += 1;
     }
 
     /// Commit cursor progression and seen-id deduplication state to StateStore.
@@ -738,7 +701,6 @@ mod tests {
 
         assert_eq!(outcome2.accepted_events.len(), 1);
         assert_eq!(outcome2.accepted_events[0].event_id, ev3.event_id);
-        assert_eq!(intake.metrics().deduplicated_events, 1);
 
         intake.commit().unwrap();
         assert_eq!(store.read_cursor(), Some("cur_2".to_string()));
@@ -756,7 +718,6 @@ mod tests {
             },
         );
         assert_eq!(outcome3.accepted_events.len(), 0);
-        assert_eq!(intake_reconnect.metrics().deduplicated_events, 1);
     }
 
     #[test]
@@ -776,8 +737,6 @@ mod tests {
         );
 
         assert_eq!(outcome.accepted_events.len(), 1);
-        assert_eq!(intake.metrics().deduplicated_events, 1);
-        assert_eq!(intake.metrics().accepted_events, 1);
     }
 
     #[test]
@@ -870,17 +829,12 @@ mod tests {
             other => panic!("expected Accepted, got {other:?}"),
         }
 
-        assert_eq!(intake.metrics().unparseable_events, 1);
-        assert_eq!(intake.metrics().accepted_events, 0);
-
         match intake.ingest_stream_payload(&payload) {
             StreamItemOutcome::Duplicate { event_id } => {
                 assert_eq!(event_id, "00000000-0000-0000-0000-000000000001");
             }
             other => panic!("expected Duplicate, got {other:?}"),
         }
-
-        assert_eq!(intake.metrics().deduplicated_events, 1);
     }
 
     #[test]
