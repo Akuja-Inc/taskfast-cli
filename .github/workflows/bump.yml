@@ -109,7 +109,7 @@ jobs:
             [[ "$change" =~ ^M[[:space:]](Cargo\.toml|Cargo\.lock|CHANGELOG\.md|crates/[^/]+/Cargo\.toml)$ ]] || fail "the release commit has a change that is not an edit of a release file: $change"
           done <<<"$changes"
           BASE="$base" python3 -I - <<'PY'
-          import os, re, subprocess, sys, tomllib
+          import json, os, re, subprocess, sys, tomllib
 
           base, commit, level, tag = os.environ["BASE"], os.environ["COMMIT"], os.environ["LEVEL"], os.environ["TAG"]
 
@@ -168,6 +168,9 @@ jobs:
                       found[f"lock:{package['name']}"] = package["version"]
               return found
 
+          def canonical(data):
+              return json.dumps(data, sort_keys=True, default=lambda value: [type(value).__name__, str(value)])
+
           def neutral(rev, path):
               data = load(rev, path)
               if path == "Cargo.lock":
@@ -199,7 +202,7 @@ jobs:
           for path in changed:
               if path == "CHANGELOG.md":
                   continue
-              if neutral(base, path) != neutral(commit, path):
+              if canonical(neutral(base, path)) != canonical(neutral(commit, path)):
                   fail(f"{path} changes more than its release versions")
 
           if "CHANGELOG.md" not in changed:

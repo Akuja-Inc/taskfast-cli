@@ -608,7 +608,7 @@ const BASE_FILES: [(&str, &str); 7] = [
     ),
     (
         "crates/taskfast-chains/Cargo.toml",
-        "[package]\nname = \"taskfast-chains\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"1\"\n",
+        "[package]\nname = \"taskfast-chains\"\nversion = \"0.1.0\"\npublish = false\n\n[dependencies]\nserde = \"1\"\n",
     ),
     (
         "Cargo.lock",
@@ -888,6 +888,14 @@ fn the_push_job_verifies_the_bundle_and_pushes_exactly_the_recorded_ids() {
             ));
             edits
         }),
+        case(
+            "a boolean swapped for an integer",
+            bump_plus((
+                "crates/taskfast-chains/Cargo.toml",
+                "publish = false",
+                "publish = 0",
+            )),
+        ),
         case("a source file", vec![("f", "1", "2")]),
         case("a workflow file", vec![(".github/x.yml", "1", "2")]),
         case("a bump plus a source file", bump_plus(("f", "1", "2"))),
