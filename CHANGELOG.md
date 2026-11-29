@@ -55,6 +55,26 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   tags and the `crates-io` environment. The inline bash publisher and the bare `v*`
   tag trigger are gone, and CONTRIBUTING.md is the one release guide.
 
+- `taskfast fee retry` calls the API through `TaskFastClient::call`, and
+  `bond post --verify-timeout` bounds a quote request that stalls. The
+  JSON-RPC client for a non-proxy (`--rpc-url` or upstream) endpoint is now a
+  keyless safe client that refuses redirects: 15 s to connect, 30 s per request
+  for known read methods, and no total timeout for any other method, including
+  `eth_sendRawTransaction` and `cast rpc tempo_fundAddress`, so a slow answer
+  cannot hide an accepted write. The receipt wait is bounded by
+  `--receipt-timeout` as a whole, a receipt request that times out no longer
+  ends it, and a receipt error names the transaction hash.
+  `taskfast_agent::tempo_rpc::TempoRpcClient` gained `with_read_timeout`.
+  The exit 8 message of `task submit` and `task remedy`, and the agent skill guidance,
+  now say the review clock was not confirmed started: wait if the original
+  transaction is pending, stop if it succeeded, and retry only the chain step
+  after confirming it did not take effect.
+- **BREAKING (Rust):** removed `taskfast_cli::cmd::Ctx::rpc_http_client`. Use
+  `TaskFastClient::http_client()` for the deployment's own `/rpc/{network}`
+  proxy URL. For any other node, `taskfast_client::keyless_http_client()` times
+  out every request after 30 s, which can hide an accepted write: build a
+  client that refuses redirects and has a connect timeout but no total timeout,
+  and give `TempoRpcClient::with_read_timeout` the 30 s for reads.
 - `cargo xtask bump` now bumps `taskfast-chains` and `taskfast-codegen` with each
   release, so a release publishes the current fee-token allowlist. New
   `cargo xtask verify-publish` and `cargo xtask release <level> [--push]` check

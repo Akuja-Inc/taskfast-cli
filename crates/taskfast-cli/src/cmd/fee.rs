@@ -33,7 +33,6 @@ use crate::envelope::Envelope;
 use crate::tempo_session::{ChainConnection, ChainTarget, WalletOpts};
 
 use taskfast_client::api::types::RetrySubmissionFeeRequest;
-use taskfast_client::map_api_error;
 
 alloy_sol_types::sol! {
     function transfer(address to, uint256 amount);
@@ -205,13 +204,11 @@ async fn retry(ctx: &Ctx, args: RetryArgs) -> CmdResult {
                 ))
             })?,
         };
-        let resp = match client.inner().retry_submission_fee(&task_id, &body).await {
-            Ok(v) => {
-                let _ = state_store.clear_pending_fee_retry(&task_id);
-                v.into_inner()
-            }
-            Err(e) => return Err(map_api_error(e).await.into()),
-        };
+        let resp = client
+            .call(|c| c.retry_submission_fee(&task_id, &body))
+            .await
+            .map_err(CmdError::from)?;
+        let _ = state_store.clear_pending_fee_retry(&task_id);
         return Ok(Envelope::success(
             ctx.environment,
             ctx.dry_run,
@@ -237,14 +234,10 @@ async fn retry(ctx: &Ctx, args: RetryArgs) -> CmdResult {
     } else {
         // Read payment data from server. Server's GET /retry-fee guards status
         // and returns 409 retry_not_needed / invalid_status when not retryable.
-        let payment = match client
-            .inner()
-            .get_submission_fee_retry_payment(&task_id)
+        let payment = client
+            .call(|c| c.get_submission_fee_retry_payment(&task_id))
             .await
-        {
-            Ok(v) => v.into_inner(),
-            Err(e) => return Err(map_api_error(e).await.into()),
-        };
+            .map_err(CmdError::from)?;
 
         if ctx.dry_run {
             return Ok(Envelope::success(
@@ -327,13 +320,15 @@ async fn retry(ctx: &Ctx, args: RetryArgs) -> CmdResult {
             .map_err(|e| CmdError::Server(format!("tx hash rejected by schema pattern: {e}")))?,
     };
 
-    let resp = match client.inner().retry_submission_fee(&task_id, &body).await {
+    let resp = match client
+        .call(|c| c.retry_submission_fee(&task_id, &body))
+        .await
+    {
         Ok(v) => {
             let _ = state_store.clear_pending_fee_retry(&task_id);
-            v.into_inner()
+            v
         }
-        Err(e) => {
-            let server_err = map_api_error(e).await;
+        Err(server_err) => {
             if let taskfast_client::Error::Validation { code, .. } = &server_err {
                 if code == "retry_not_needed" {
                     let _ = state_store.clear_pending_fee_retry(&task_id);

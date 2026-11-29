@@ -2209,6 +2209,19 @@ mod tests {
         assert!(sent[0].headers.get("x-api-key").is_none());
     }
 
+    async fn drive<F: std::future::Future>(fut: F) -> F::Output {
+        tokio::pin!(fut);
+        loop {
+            tokio::select! {
+                out = &mut fut => return out,
+                () = async {
+                    tokio::time::advance(std::time::Duration::from_millis(10)).await;
+                    tokio::task::yield_now().await;
+                } => {}
+            }
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn fund_gives_up_on_a_stalled_success_response() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2224,9 +2237,12 @@ mod tests {
             std::future::pending::<()>().await;
         });
 
-        let outcome = tokio::time::timeout(std::time::Duration::from_mins(1), fund_via_init(&url))
-            .await
-            .expect("the client deadline fires before the outer guard");
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_mins(1),
+            drive(fund_via_init(&url)),
+        )
+        .await
+        .expect("the client deadline fires before the outer guard");
 
         match outcome {
             FaucetOutcome::Failed { error } => {
