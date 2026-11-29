@@ -35,10 +35,10 @@ enum Cmd {
         /// Don't write output; just report what would change. Exit 0.
         #[arg(long)]
         dry_run: bool,
-        /// For a spec unrelated to the TaskFast API: keep the client's
-        /// keep-required pairs the input declares, skip the rest and list them.
+        /// Fail when a custom `--input` lacks a client keep-required pair. The
+        /// bundled spec is always strict.
         #[arg(long)]
-        best_effort: bool,
+        strict: bool,
     },
     /// Bump every version group (see `version_groups()`) by `level`, then
     /// refresh `Cargo.lock`.
@@ -69,14 +69,17 @@ enum BumpLevel {
 }
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    run(Cli::parse())
+}
+
+fn run(cli: Cli) -> Result<()> {
     match cli.cmd {
         Cmd::SyncSpec {
             input,
             output,
             dry_run,
-            best_effort,
-        } => run_sync_spec(&input, &output, dry_run, best_effort),
+            strict,
+        } => run_sync_spec(&input, &output, dry_run, strict),
         Cmd::Bump {
             level,
             no_lock,
@@ -107,11 +110,28 @@ fn normalize_for_sync(
     Ok((normalized, report, skipped))
 }
 
+const BUNDLED_SPECS: &[&str] = &[
+    "spec/openapi.yaml",
+    "crates/taskfast-client/spec/openapi.yaml",
+];
+
+fn is_bundled_spec(input: &Path) -> bool {
+    let Ok(input) = input.canonicalize() else {
+        return false;
+    };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    BUNDLED_SPECS.iter().any(|spec| {
+        root.join(spec)
+            .canonicalize()
+            .is_ok_and(|spec| spec == input)
+    })
+}
+
 fn run_sync_spec(
     input: &std::path::Path,
     output: &std::path::Path,
     dry_run: bool,
-    best_effort: bool,
+    strict: bool,
 ) -> Result<()> {
     let src = std::fs::read_to_string(input)
         .with_context(|| format!("read spec from {}", input.display()))?;
@@ -119,7 +139,8 @@ fn run_sync_spec(
     let client_list: &[(&'static str, &'static str)] =
         include!("../../crates/taskfast-client/keep_required.rs");
     let (normalized, report, skipped) =
-        normalize_for_sync(&src, client_list, best_effort).context("normalize spec in-memory")?;
+        normalize_for_sync(&src, client_list, !(strict || is_bundled_spec(input)))
+            .context("normalize spec in-memory")?;
     if !skipped.is_empty() {
         eprintln!(
             "sync-spec: skipped keep-required pairs not declared by {}: {skipped:?}",
@@ -507,6 +528,38 @@ components:
         assert_eq!(skipped, [("Absent", "x")]);
         assert!(out.contains("required:\n      - id\n"), "got:\n{out}");
         assert!(!out.contains("- name"), "got:\n{out}");
+    }
+
+    const GOLDEN_INPUT: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../crates/taskfast-codegen/tests/golden/input.yaml"
+    );
+
+    fn sync(args: &[&str]) -> Result<()> {
+        let mut argv = vec!["xtask", "sync-spec", "--dry-run", "--input"];
+        argv.extend_from_slice(args);
+        run(Cli::try_parse_from(argv).unwrap())
+    }
+
+    #[test]
+    fn plain_sync_on_a_custom_input_succeeds() {
+        sync(&[GOLDEN_INPUT]).unwrap();
+    }
+
+    #[test]
+    fn strict_flag_makes_a_custom_input_fail() {
+        let err = sync(&[GOLDEN_INPUT, "--strict"]).unwrap_err();
+        assert!(format!("{err:#}").contains("keep_required"), "got: {err:#}");
+    }
+
+    #[test]
+    fn bundled_spec_is_strict_by_absolute_path_and_by_crate_copy() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for spec in BUNDLED_SPECS {
+            assert!(is_bundled_spec(&root.join(spec)), "{spec}");
+            sync(&[root.join(spec).to_str().unwrap()]).unwrap();
+        }
+        assert!(!is_bundled_spec(Path::new(GOLDEN_INPUT)));
     }
 
     #[test]

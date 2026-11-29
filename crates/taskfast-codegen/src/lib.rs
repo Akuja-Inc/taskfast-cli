@@ -165,10 +165,6 @@ fn structural_passes(doc: &mut Value) -> Result<Report> {
     // Pass 7: open closed objects (gh#172). See [`strip_closed_objects`].
     strip_closed_objects(doc);
 
-    // Pass 8: open response string enums (gh#176). See [`strip_response_enums`].
-    report.response_enums_stripped = strip_response_enums(doc);
-
-    // Pass 9: relax response `required` lists (gh#178). See [`relax_response_required`].
     Ok(report)
 }
 
@@ -183,15 +179,16 @@ fn structural_passes(doc: &mut Value) -> Result<Report> {
 /// out of scope, and removed null branches must not make schemas reachable.
 /// `nullable: true` is preserved even when the enum contains `null`, so typify
 /// still emits `Option<String>` for nullable response values.
-fn strip_response_enums(doc: &mut Value) -> usize {
-    let enums: Vec<_> = response_schema_paths(doc)
-        .into_iter()
+fn strip_response_enums(doc: &mut Value, paths: &BTreeSet<Vec<String>>) -> usize {
+    let enums: Vec<_> = paths
+        .iter()
         .filter(|path| {
             value_at_path(doc, path).is_some_and(|schema| {
                 schema.get("type").and_then(Value::as_str) == Some("string")
                     && schema.get("enum").is_some()
             })
         })
+        .cloned()
         .collect();
     let mut stripped = 0;
     for path in enums {
@@ -208,7 +205,9 @@ fn strip_response_enums(doc: &mut Value) -> usize {
 
 fn normalize_in_place(doc: &mut Value, keep_required: &[(&str, &str)]) -> Result<Report> {
     let mut report = structural_passes(doc)?;
-    report.response_required_relaxed = relax_response_required(doc, keep_required)?;
+    let paths = response_schema_paths(doc);
+    report.response_enums_stripped = strip_response_enums(doc, &paths);
+    report.response_required_relaxed = relax_response_required(doc, &paths, keep_required)?;
     Ok(report)
 }
 
@@ -222,7 +221,7 @@ pub fn declared_keep_required<'a>(
 ) -> Result<Vec<(&'a str, &'a str)>> {
     let mut doc: Value = serde_yaml::from_str(yaml).context("parse spec YAML")?;
     structural_passes(&mut doc)?;
-    let declared = declared_required_counts(&doc);
+    let declared = declared_required_counts(&doc, &response_schema_paths(&doc));
     Ok(keep_required
         .iter()
         .copied()
@@ -232,11 +231,14 @@ pub fn declared_keep_required<'a>(
         .collect())
 }
 
-fn declared_required_counts(doc: &Value) -> BTreeMap<(String, String), usize> {
+fn declared_required_counts(
+    doc: &Value,
+    paths: &BTreeSet<Vec<String>>,
+) -> BTreeMap<(String, String), usize> {
     let mut counts = BTreeMap::new();
-    for path in response_schema_paths(doc) {
-        let key = schema_key(doc, &path);
-        if let Some(required) = value_at_path(doc, &path)
+    for path in paths {
+        let key = schema_key(doc, path);
+        if let Some(required) = value_at_path(doc, path)
             .and_then(|schema| schema.get("required"))
             .and_then(Value::as_sequence)
         {
@@ -262,8 +264,12 @@ fn declared_required_counts(doc: &Value) -> BTreeMap<(String, String), usize> {
 /// with a request is relaxed too (the client only serializes request bodies, and
 /// an optional field it always sets serializes the same). Optional arrays become
 /// `#[serde(default)] Vec<T>`, not `Option`.
-fn relax_response_required(doc: &mut Value, keep_required: &[(&str, &str)]) -> Result<usize> {
-    let declared = declared_required_counts(doc);
+fn relax_response_required(
+    doc: &mut Value,
+    paths: &BTreeSet<Vec<String>>,
+    keep_required: &[(&str, &str)],
+) -> Result<usize> {
+    let declared = declared_required_counts(doc, paths);
     let ambiguous: Vec<_> = keep_required
         .iter()
         .filter(|(key, property)| {
@@ -284,11 +290,10 @@ fn relax_response_required(doc: &mut Value, keep_required: &[(&str, &str)]) -> R
     if !stale.is_empty() {
         bail!("keep_required pairs match no response-reachable required property: {stale:?}");
     }
-    let paths = response_schema_paths(doc);
     let mut relaxed = 0;
     for path in paths {
-        let key = schema_key(doc, &path);
-        let Some(map) = value_at_path_mut(doc, &path).and_then(Value::as_mapping_mut) else {
+        let key = schema_key(doc, path);
+        let Some(map) = value_at_path_mut(doc, path).and_then(Value::as_mapping_mut) else {
             continue;
         };
         let Some(Value::Sequence(required)) = map.get_mut("required") else {
