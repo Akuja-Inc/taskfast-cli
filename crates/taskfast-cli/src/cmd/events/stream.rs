@@ -1108,7 +1108,7 @@ mod tests {
 
     #[tokio::test]
     async fn api_key_unfit_for_a_subprotocol_is_a_preflight_usage_error() {
-        for (key, no_reconnect) in ["a b", "a,b", "caf\u{e9}", ""]
+        for (key, no_reconnect) in ["a b", "a,b", "k\u{e9}y", ""]
             .into_iter()
             .flat_map(|key| [(key, true), (key, false)])
         {
