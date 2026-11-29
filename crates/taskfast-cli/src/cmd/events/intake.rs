@@ -624,6 +624,52 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn state_directory_moved_to_another_parent_during_the_request_is_not_written() {
+        let tmp = crate::state_store::private_tempdir();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        private_dir(&a);
+        private_dir(&b);
+        let state = a.join("state");
+        let store = StateStore::from_config_path(&state.join("config.json"));
+        let mut intake = EventIntake::pinned_for_test(store, None);
+        intake.reserve_state().unwrap();
+        std::fs::rename(&state, b.join("state")).unwrap();
+        intake.ingest_poll_page(page_with_next("next"));
+        assert!(intake.commit().is_err());
+        assert!(!b.join("state/events.cursor").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nonempty_cursor_reservation_keeps_the_old_cursor() {
+        let tmp = crate::state_store::private_tempdir();
+        let state = tmp.path().join("state");
+        private_dir(&state);
+        std::fs::write(state.join("events.cursor"), "old-cursor").unwrap();
+        std::fs::set_permissions(
+            state.join("events.cursor"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .unwrap();
+        let store = StateStore::from_config_path(&state.join("config.json"));
+        let mut intake = EventIntake::pinned_for_test(store, None);
+        intake.reserve_state().unwrap();
+        let staged = std::fs::read_dir(&state)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.to_string_lossy().contains("events.cursor.tmp."))
+            .unwrap();
+        std::fs::write(&staged, "longer-garbage-bytes").unwrap();
+        intake.ingest_poll_page(page_with_next("n"));
+        assert!(intake.commit().is_err());
+        assert_eq!(
+            std::fs::read_to_string(state.join("events.cursor")).unwrap(),
+            "old-cursor"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn directory_made_group_writable_during_the_request_is_not_written() {
         let tmp = crate::state_store::private_tempdir();
         let state = tmp.path().join("state");

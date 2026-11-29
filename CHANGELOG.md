@@ -78,8 +78,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 - **BREAKING (refusals):** `events poll` (exit 2 before the `GET`) and the default
   traces (a warning, the trace is dropped) now refuse state under a directory that
   another user can write or own, where they used to work. Examples: a directory
-  shared through a group other than yours, a world-writable directory without the
-  sticky bit, and a directory owned by another non-root user. Use `--cursor -` for
+  that its group can write (also when that group is your own), a world-writable
+  directory without the sticky bit, and a directory owned by another non-root user.
+  The whole path from `/` is checked, so a private `.taskfast` can be refused
+  because of an ancestor. Use `--cursor -` for
   `events poll`, or keep the state in a directory only you can write (for example
   `--config ~/.config/taskfast/config.json`).
   `events stream` is affected too: under such a directory it refuses to persist

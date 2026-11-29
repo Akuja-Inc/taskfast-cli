@@ -762,6 +762,13 @@ pub(super) fn recheck_dir(dir_fd: &VerifiedDir) -> io::Result<()> {
             let ((parent, shown), (child, child_shown)) = (pair[0], pair[1]);
             let parent_st = fstat(parent).map_err(|e| os_err(shown, e))?;
             let child_st = fstat(child).map_err(|e| os_err(child_shown, e))?;
+            let up = statat(child, "..", AtFlags::empty()).map_err(|e| os_err(child_shown, e))?;
+            if !same_entry(&up, &parent_st) {
+                return refuse(
+                    child_shown,
+                    "directory was moved while the request was in flight",
+                );
+            }
             let name = child_shown.file_name().unwrap_or_default();
             if let Some(why) = replaceable(Meta::of(&parent_st), child_st.st_uid, &who()) {
                 return refuse(child_shown, &why.about_edge(shown, name));
@@ -836,6 +843,9 @@ impl Staged {
                 return refuse(&self.shown, "staged file was replaced before commit");
             }
             trusted_leaf(&staged, &self.shown)?;
+            if staged.st_size != 0 {
+                return refuse(&self.shown, "staged file was written to before commit");
+            }
             if Mode::from_raw_mode(staged.st_mode) != file_mode() {
                 return refuse(&self.shown, "staged file is no longer private (mode 0600)");
             }
