@@ -16,7 +16,7 @@ on:
       - 'taskfast-cli-v*'
 
 concurrency:
-  group: publish-crates-${{ github.ref }}
+  group: publish-crates-${{ github.ref }}${{ inputs.dry_run && '-dry-run' || '' }}
   cancel-in-progress: false
 
 jobs:

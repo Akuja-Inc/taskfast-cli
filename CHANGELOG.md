@@ -89,6 +89,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   unchanged regular-file modes and byte-exact line endings in `CHANGELOG.md`.
   Actions are pinned to commit SHAs, the CI test and coverage jobs install Python 3.12 for the workflow
   tests, and CONTRIBUTING.md is the one release guide.
+- **Caller changes for the crates.io publish:** a bare `vX.Y.Z` tag no longer publishes crates (only
+  `taskfast-cli-v*` does, though a bare tag can still start the binary release), and a manual
+  `publish-crates` dispatch from `main` can no longer upload: it only verifies, with `dry_run` or
+  `recover`, and uploads need the release tag. Dry runs queue separately from real runs.
 - **BREAKING (refusals):** `events poll` (exit 2 before the `GET`) and the default
   traces (a warning, the trace is dropped) now refuse state under a directory that
   another user can write or own, where they used to work. Examples: a directory

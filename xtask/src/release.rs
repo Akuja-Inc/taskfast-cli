@@ -412,7 +412,7 @@ fn local_env_vars() -> &'static [String] {
     })
 }
 
-fn git(root: &Path, args: &[&str]) -> Result<String> {
+fn git_raw(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let mut command = Command::new("git");
     command.args(args).current_dir(root);
     for var in local_env_vars() {
@@ -433,7 +433,13 @@ fn git(root: &Path, args: &[&str]) -> Result<String> {
             }
         );
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    Ok(output.stdout)
+}
+
+fn git(root: &Path, args: &[&str]) -> Result<String> {
+    Ok(String::from_utf8_lossy(&git_raw(root, args)?)
+        .trim()
+        .to_owned())
 }
 
 fn release_files(lock: bool) -> Vec<&'static str> {
@@ -756,13 +762,17 @@ fn check_output_handle(file: &std::fs::File, path: &Path) -> Result<()> {
 
 #[cfg(unix)]
 pub(crate) fn git_metadata_dirs(root: &Path) -> Result<Vec<PathBuf>> {
+    use std::os::unix::ffi::OsStringExt;
     let mut dirs: Vec<PathBuf> = Vec::new();
     for flag in ["--git-dir", "--git-common-dir"] {
-        let raw = git(root, &["rev-parse", flag])
+        let mut raw = git_raw(root, &["rev-parse", flag])
             .with_context(|| format!("resolve the git directory ({flag})"))?;
-        let found = Path::new(&raw);
+        if raw.last() == Some(&b'\n') {
+            raw.pop();
+        }
+        let found = PathBuf::from(std::ffi::OsString::from_vec(raw));
         let absolute = if found.is_absolute() {
-            found.to_path_buf()
+            found
         } else {
             root.join(found)
         };
@@ -1150,6 +1160,10 @@ mod tests {
         let meta = WorkspaceMeta::from_json(Path::new("."), json).unwrap();
         let flags: Vec<bool> = meta.members.iter().map(|m| m.publishable).collect();
         assert_eq!(flags, [true, false, false, true]);
+    }
+
+    fn spaced_dir() -> tempfile::TempDir {
+        tempfile::Builder::new().prefix("dir ").tempdir().unwrap()
     }
 
     struct Repo {
@@ -1981,6 +1995,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_unwritable_output_path_is_refused_before_any_release_change() {
         let repo = release_repo();
@@ -1992,6 +2007,7 @@ mod tests {
         assert_untouched(&repo, &before, &head);
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_output_path_inside_the_worktree_is_refused_without_creating_it() {
         let repo = release_repo();
@@ -2065,6 +2081,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_output_path_inside_a_linked_worktrees_git_directories_is_refused() {
         let repo = release_repo();
@@ -2117,6 +2134,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_release_runner_writes_the_outputs_of_the_release_it_made() {
         let repo = release_repo();
@@ -2144,6 +2162,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn verify_publish_output_inside_git_metadata_is_refused_before_any_work() {
         let repo = release_repo();
@@ -2165,6 +2184,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&shared).unwrap(), before);
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_git_metadata_directories_include_the_shared_directory_of_a_linked_worktree() {
         let repo = release_repo();
@@ -2249,6 +2269,43 @@ mod tests {
             "{err:#}"
         );
         output_platform_check(true, path).unwrap();
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn the_commands_refuse_output_files_off_unix_before_any_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        let err = run_release(dir.path(), BumpLevel::Patch, false, Some(&path)).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("only supported on Unix"),
+            "{err:#}"
+        );
+        let err = run_verify_publish(dir.path(), false, None, Some(&path)).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("only supported on Unix"),
+            "{err:#}"
+        );
+        assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_separate_git_directory_whose_name_ends_in_a_space_is_resolved_exactly() {
+        let dir = spaced_dir();
+        let work = dir.path().join("work");
+        let trimmed = dir.path().join("gitdir");
+        let spaced = dir.path().join("gitdir ");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&trimmed).unwrap();
+        git(
+            &work,
+            &["init", "-q", "--separate-git-dir", spaced.to_str().unwrap()],
+        )
+        .unwrap();
+        let dirs = git_metadata_dirs(&work).unwrap();
+        assert_eq!(dirs, [spaced.canonicalize().unwrap()]);
+        assert!(!dirs.contains(&trimmed.canonicalize().unwrap()));
     }
 
     #[test]

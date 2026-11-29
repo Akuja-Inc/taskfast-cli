@@ -97,7 +97,15 @@ fn bash(script: &str, dir: &Path, stubs: &Path, env: &[(&str, &str)]) -> std::pr
     for (key, value) in env {
         command.env(key, value);
     }
-    command.output().unwrap()
+    let mut output = command.output().unwrap();
+    for _ in 0..20 {
+        if !String::from_utf8_lossy(&output.stderr).contains("Text file busy") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        output = command.output().unwrap();
+    }
+    output
 }
 
 #[test]
@@ -235,12 +243,12 @@ fn the_upload_job_is_gated_on_verify_the_environment_and_a_release_tag() {
 }
 
 #[test]
-fn publish_runs_are_serialized_per_ref_and_never_cancelled() {
+fn publish_runs_of_the_same_mode_queue_per_ref_and_dry_runs_use_their_own_group() {
     let (_, doc) = publish();
     let concurrency = doc.get("concurrency").unwrap();
     assert_eq!(
         concurrency.get("group").and_then(Value::as_str),
-        Some("publish-crates-${{ github.ref }}")
+        Some("publish-crates-${{ github.ref }}${{ inputs.dry_run && '-dry-run' || '' }}")
     );
     assert_eq!(
         concurrency
@@ -415,7 +423,11 @@ fn the_upload_job_publishes_exactly_the_recomputed_crates() {
             ("ARGS_FILE", args_file.to_str().unwrap()),
         ],
     );
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert_eq!(
         std::fs::read_to_string(&args_file)
             .unwrap()
@@ -731,17 +743,19 @@ fn origin_with_release(
     let tag_object = git(&work, &["rev-parse", &format!("refs/tags/{tag}")]);
     let artifact = dir.path().join("runner/artifact");
     std::fs::create_dir_all(&artifact).unwrap();
-    git(
-        &work,
-        &[
-            "bundle",
-            "create",
-            artifact.join("release.bundle").to_str().unwrap(),
-            "refs/heads/main",
-            &format!("refs/tags/{tag}"),
-            "^refs/remotes/origin/main",
-        ],
+    let (_, bump_doc) = load("bump.yml");
+    let bundle_script = run_of(step_named(
+        job(&bump_doc, "release"),
+        "Bundle the release objects",
+    ));
+    let no_stubs = spaced_tempdir();
+    let bundled = bash(&bundle_script, &work, no_stubs.path(), &[("TAG", tag)]);
+    assert!(
+        bundled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bundled.stderr)
     );
+    std::fs::rename(work.join("release.bundle"), artifact.join("release.bundle")).unwrap();
     (
         Remote {
             dir,
@@ -1379,4 +1393,36 @@ fn the_verify_job_fetches_main_and_the_release_tag_itself() {
             assert_eq!(String::from_utf8_lossy(&tag.stdout).trim(), tag_object);
         }
     }
+}
+
+#[test]
+fn the_bundle_is_uploaded_and_downloaded_under_the_same_name_and_location() {
+    let (_, doc) = load("bump.yml");
+    let upload = steps(job(&doc, "release"))
+        .into_iter()
+        .find(|step| {
+            step.get("uses")
+                .and_then(Value::as_str)
+                .is_some_and(|uses| uses.starts_with("actions/upload-artifact@"))
+        })
+        .unwrap();
+    let download = steps(job(&doc, "push"))
+        .into_iter()
+        .find(|step| {
+            step.get("uses")
+                .and_then(Value::as_str)
+                .is_some_and(|uses| uses.starts_with("actions/download-artifact@"))
+        })
+        .unwrap();
+    let up = upload.get("with").unwrap();
+    let down = download.get("with").unwrap();
+    assert_eq!(
+        up.get("path").and_then(Value::as_str),
+        Some("release.bundle")
+    );
+    assert_eq!(up.get("name"), down.get("name"));
+    assert_eq!(
+        up.get("name").and_then(Value::as_str),
+        Some("release-bundle")
+    );
 }

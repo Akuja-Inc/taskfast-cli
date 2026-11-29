@@ -178,7 +178,8 @@ Two ways to run it:
   (organization admin); without it, ask an authorized operator to run the CI
   button.
 
-`publish-crates.yml` then runs on the tag. Job `verify` has no secrets and
+Note that bare `vX.Y.Z` tags no longer publish crates, and a manual dispatch from `main` can only
+verify (`dry_run` or `recover`), never upload. `publish-crates.yml` then runs on the tag. Job `verify` has no secrets and
 re-runs `verify-publish --require-tag`. Job `upload` runs only for a
 `taskfast-cli-v*` tag, in the `crates-io` environment, and publishes exactly the
 pending crates with `cargo publish --locked --no-verify`.
@@ -229,7 +230,9 @@ tag protection, then the environments, then the credentials.
 6. In `release-main`, add the environment secret `RELEASE_MAIN_PUSH_TOKEN`: a
    fine-grained PAT with `Contents: Read and write`, owned by an actor that may
    push `main` and the release tag.
-7. At cutover, delete the repository-level secrets `CARGO_REGISTRY_TOKEN` and
+7. At cutover, first finish any publish still running on the old workflow (a bare
+   `vX.Y.Z` tag or an earlier release whose crates are only partly on crates.io), because a
+   retry of a pre-cutover release uses the old workflow and its repository secret. Only then delete the repository-level secrets `CARGO_REGISTRY_TOKEN` and
    `RELEASE_PLZ_TOKEN` (Settings → Secrets and variables → Actions), and revoke
    the old crates.io token (API Tokens → Revoke).
 
