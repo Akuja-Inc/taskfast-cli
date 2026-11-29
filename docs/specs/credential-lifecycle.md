@@ -168,8 +168,8 @@ Each one can be checked from outside: requests seen by the mock server, bytes on
 - **I12. Pending files are ignored and never take a requested name [D3].** The pending dir is 0700. Its
   `.gitignore` is created with a no-replace rename, and its content is checked to be exactly `*`.
   `git check-ignore` matches every pending file. A config or secret destination that resolves (through the
-  destination pin) to `.taskfast-pending` or `.taskfast-config.lock` in the state root, or to anything inside
-  the pending directory, is refused before any request. (T2, T7)
+  destination pin) to `.taskfast-pending` or `.taskfast-config.lock` in the state root, or below any
+  `.taskfast-pending` directory (this config's or another's), is refused before any request. (T2, T7)
 - **I13. Report before the next fallible step.** Once a pending file holds a credential that this run will
   not activate, its path is on stderr before any later request. A failed stderr write never panics and never
   changes the envelope. (T14, T24, T26)
@@ -180,8 +180,8 @@ Each one can be checked from outside: requests seen by the mock server, bytes on
 - **I16. A null secret changes nothing.** `secret: null` leaves an existing secret file byte-identical and
   removes only this attempt's empty files. (T20)
 - **I17. The pending copy outlives the final copy.** A pending file is removed only after the destination's
-  rename and an `fsync` of the destination dir and of every parent whose entry the CLI created have all
-  succeeded. If any of them fails, the pending copy stays and its path is printed. (T19, T31)
+  rename and an `fsync` of the destination dir and of every directory on its resolved path have all
+  succeeded, including directories made earlier in the run or by another command. If any of them fails, the pending copy stays and its path is printed. (T19, T31)
 
 ### Stated limits
 

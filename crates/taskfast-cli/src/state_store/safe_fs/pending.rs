@@ -4,7 +4,8 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,7 +20,7 @@ use rustix::io::Errno;
 
 use super::{
     file_mode, leaf_of, open_dir, open_dir_pinned, os_err, owned_single_regular,
-    provision_gitignore, recheck_dir, refusal, same_entry, stage_in, sync_created, trusted_leaf,
+    provision_gitignore, recheck_dir, refusal, same_entry, stage_in, sync_chain, trusted_leaf,
     trusted_state_dir, Staged, VerifiedDir,
 };
 
@@ -29,7 +30,20 @@ const SECRET_PREFIX: &str = "secret-";
 const MAX_BASELINE: u64 = 64 * 1024;
 const LOCK_POLL: Duration = Duration::from_millis(20);
 
-static LOCK_WAIT_MS: AtomicU64 = AtomicU64::new(5000);
+const LOCK_WAIT_MS: u64 = 5000;
+
+#[cfg(test)]
+thread_local! {
+    static LOCK_WAIT_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+fn lock_wait_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(ms) = LOCK_WAIT_OVERRIDE.with(std::cell::Cell::get) {
+        return ms;
+    }
+    LOCK_WAIT_MS
+}
 
 #[cfg(test)]
 thread_local! {
@@ -41,7 +55,9 @@ thread_local! {
 pub(super) enum Point {
     PendingFile,
     PendingDir,
+    PendingAncestor,
     Destination,
+    DestinationAncestor,
 }
 
 #[cfg(test)]
@@ -61,13 +77,21 @@ fn sync_file(file: &File) -> io::Result<()> {
 fn sync_pending_dir(dir: &VerifiedDir) -> io::Result<()> {
     #[cfg(test)]
     injected(Point::PendingDir)?;
-    sync_created(dir)
+    sync_chain(dir, || {
+        #[cfg(test)]
+        injected(Point::PendingAncestor)?;
+        Ok(())
+    })
 }
 
 fn sync_destination(dir: &VerifiedDir) -> io::Result<()> {
     #[cfg(test)]
     injected(Point::Destination)?;
-    sync_created(dir)
+    sync_chain(dir, || {
+        #[cfg(test)]
+        injected(Point::DestinationAncestor)?;
+        Ok(())
+    })
 }
 
 struct Pending {
@@ -108,7 +132,7 @@ struct Locked<'a>(&'a OwnedFd);
 
 impl<'a> Locked<'a> {
     fn acquire(fd: &'a OwnedFd, shown: &Path) -> io::Result<Self> {
-        let deadline = Instant::now() + Duration::from_millis(LOCK_WAIT_MS.load(Ordering::Relaxed));
+        let deadline = Instant::now() + Duration::from_millis(lock_wait_ms());
         loop {
             match flock(fd, FlockOperation::NonBlockingLockExclusive) {
                 Ok(()) => return Ok(Self(fd)),
@@ -143,13 +167,14 @@ fn remove_own(dir: &VerifiedDir, name: &OsStr, ident: &Stat) -> io::Result<()> {
     }
 }
 
-fn named(dir: &VerifiedDir, name: &OsStr) -> String {
+fn named(dir: &VerifiedDir, name: &OsStr, ident: Option<&Stat>) -> String {
     let held = fstat(&dir.0).ok();
     let now = open_dir(&dir.1, false)
         .ok()
         .flatten()
         .and_then(|d| fstat(&d.0).ok());
-    let there = statat(&dir.0, name, AtFlags::SYMLINK_NOFOLLOW).is_ok();
+    let there = statat(&dir.0, name, AtFlags::SYMLINK_NOFOLLOW)
+        .is_ok_and(|now| ident.is_none_or(|ident| same_entry(&now, ident)));
     match (held, now) {
         (Some(held), Some(now)) if there && same_entry(&held, &now) => {
             dir.1.join(name).display().to_string()
@@ -215,7 +240,12 @@ fn within(dir: &VerifiedDir, other: &Stat) -> bool {
 fn guard_destination(pending: &VerifiedDir, dest: &VerifiedDir, leaf: &OsStr) -> io::Result<()> {
     let shown = dest.1.join(leaf);
     let pending_st = fstat(&pending.0).map_err(|e| os_err(&pending.1, e))?;
-    if within(dest, &pending_st) {
+    let below = dest.1.components().any(|c| {
+        c.as_os_str()
+            .as_bytes()
+            .eq_ignore_ascii_case(PENDING_DIR.as_bytes())
+    });
+    if below || within(dest, &pending_st) {
         return Err(refusal(
             &shown,
             "that path is inside the pending directory, which holds one-time credentials",
@@ -272,7 +302,7 @@ fn create_pending(dir: &Arc<VerifiedDir>, prefix: &str) -> io::Result<Pending> {
 fn unreadable(dir: &VerifiedDir, name: &OsStr) -> String {
     format!(
         "could not read the pending file {}; it is kept",
-        named(dir, name)
+        named(dir, name, None)
     )
 }
 
@@ -288,17 +318,22 @@ fn inspect(dir: &VerifiedDir, name: &OsStr) -> Option<String> {
         Err(Errno::NOENT) => return None,
         Err(_) => return Some(unreadable(dir, name)),
     };
-    let Ok(st) = fstat(&fd) else {
+    let Ok(first) = fstat(&fd) else {
         return Some(unreadable(dir, name));
     };
-    if owned_single_regular(&st, &path).is_err() {
+    if owned_single_regular(&first, &path).is_err() {
         return Some(unreadable(dir, name));
     }
+    #[cfg(test)]
+    run_scan_hook();
     match flock(&fd, FlockOperation::NonBlockingLockExclusive) {
         Ok(()) => {}
         Err(Errno::WOULDBLOCK) => return None,
         Err(_) => return Some(unreadable(dir, name)),
     }
+    let Ok(st) = fstat(&fd) else {
+        return Some(unreadable(dir, name));
+    };
     if st.st_size == 0 {
         let _ = remove_own(dir, name, &st);
         return Some(
@@ -321,7 +356,7 @@ fn inspect(dir: &VerifiedDir, name: &OsStr) -> Option<String> {
     if is_secret {
         Some(format!(
             "a webhook secret from an earlier run is kept at {}; its `secret` field is the value for your secret file, or run `taskfast webhook delete` and register again",
-            named(dir, name)
+            named(dir, name, Some(&st))
         ))
     } else {
         Some(unreadable(dir, name))
@@ -409,6 +444,8 @@ fn publish(dest: Destination, contents: &[u8]) -> io::Result<Arc<VerifiedDir>> {
                 staged.shown.display()
             )));
         }
+        #[cfg(test)]
+        run_checked_hook(&staged.shown);
         match baseline {
             None => rename_new(&dir.0, &staged.tmp, &staged.dest)?,
             Some(_) => {
@@ -418,6 +455,43 @@ fn publish(dest: Destination, contents: &[u8]) -> io::Result<Arc<VerifiedDir>> {
         staged.done = true;
     }
     Ok(dir)
+}
+
+enum Stored {
+    Lost(String),
+    Unsynced(String),
+}
+
+fn store(pending: &mut Pending, body: &[u8]) -> Result<(), Stored> {
+    for _ in 0..3 {
+        recheck_dir(&pending.dir).map_err(|e| {
+            Stored::Lost(format!("the pending directory is no longer trusted ({e})"))
+        })?;
+        let named_now = statat(&pending.dir.0, &pending.name, AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|now| same_entry(&now, &pending.ident));
+        if !named_now {
+            let dir = pending.dir.clone();
+            *pending = create_pending(&dir, SECRET_PREFIX)
+                .map_err(|e| Stored::Lost(format!("no pending file could be reserved ({e})")))?;
+        }
+        pending
+            .file
+            .write_all(body)
+            .map_err(|e| Stored::Lost(format!("the pending file could not be written ({e})")))?;
+        pending.holds = true;
+        sync_file(&pending.file)
+            .and_then(|()| sync_pending_dir(&pending.dir))
+            .map_err(|e| Stored::Unsynced(e.to_string()))?;
+        let mine = fstat(&pending.file).map_err(|e| Stored::Lost(e.to_string()))?;
+        if statat(&pending.dir.0, &pending.name, AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|now| same_entry(&now, &mine))
+        {
+            return Ok(());
+        }
+    }
+    Err(Stored::Lost(
+        "the pending file kept disappearing while it was written".into(),
+    ))
 }
 
 fn lost(reason: &str) -> io::Error {
@@ -444,33 +518,34 @@ impl SecretAttempt {
             "created": created,
         });
         let body = serde_json::to_vec(&record).map_err(io::Error::other)?;
-        self.pending
-            .file
-            .write_all(&body)
-            .map_err(|e| lost(&format!("the pending file could not be written ({e})")))?;
-        self.pending.holds = true;
         let use_it = destination_shown.as_ref().map_or_else(
             || "the value is its `secret` field".to_string(),
             |d| format!("put its `secret` field into {}", d.display()),
         );
         let kept = |pending: &Pending, reason: String| {
-            let at = named(&pending.dir, &pending.name);
+            let at = named(&pending.dir, &pending.name, Some(&pending.ident));
             io::Error::other(format!(
                 "the webhook secret is kept at {at}: {reason}; {use_it}, or run `taskfast webhook delete` and register again"
             ))
         };
-        sync_file(&self.pending.file)
-            .and_then(|()| sync_pending_dir(&self.pending.dir))
-            .map_err(|e| {
-                kept(
+        match store(&mut self.pending, &body) {
+            Ok(()) => {}
+            Err(Stored::Lost(reason)) => return Err(lost(&reason)),
+            Err(Stored::Unsynced(reason)) => {
+                return Err(kept(
                     &self.pending,
-                    format!("it was written but not synced ({e})"),
-                )
-            })?;
+                    format!("it was written but not synced ({reason})"),
+                ))
+            }
+        }
         let Some(destination) = self.destination.take() else {
             return Ok(Saved {
                 persisted: false,
-                pending: Some(named(&self.pending.dir, &self.pending.name)),
+                pending: Some(named(
+                    &self.pending.dir,
+                    &self.pending.name,
+                    Some(&self.pending.ident),
+                )),
                 warnings: Vec::new(),
             });
         };
@@ -490,7 +565,7 @@ impl SecretAttempt {
         if let Err(e) = remove_own(&self.pending.dir, &self.pending.name, &self.pending.ident) {
             warnings.push(format!(
                 "the secret is saved, but the pending copy at {} could not be removed ({e}); delete it by hand",
-                named(&self.pending.dir, &self.pending.name)
+                named(&self.pending.dir, &self.pending.name, Some(&self.pending.ident))
             ));
         }
         Ok(Saved {
@@ -502,13 +577,47 @@ impl SecretAttempt {
 }
 
 #[cfg(test)]
+thread_local! {
+    static SCAN_HOOK: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_scan_hook() {
+    SCAN_HOOK.with(|h| {
+        if let Some(hook) = h.borrow().as_ref() {
+            hook();
+        }
+    });
+}
+
+#[cfg(test)]
+type CheckedHook = Box<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
+static CHECKED_HOOKS: std::sync::Mutex<Vec<(PathBuf, CheckedHook)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn run_checked_hook(shown: &Path) {
+    let hooks = CHECKED_HOOKS.lock().unwrap();
+    if let Some((_, hook)) = hooks.iter().find(|(p, _)| p == shown) {
+        hook();
+    }
+}
+
+#[cfg(test)]
+pub(super) fn on_checked(shown: PathBuf, hook: CheckedHook) {
+    CHECKED_HOOKS.lock().unwrap().push((shown, hook));
+}
+
+#[cfg(test)]
 pub(super) fn fail_next(at: Option<Point>) {
     FAIL_AT.with(|f| f.set(at));
 }
 
 #[cfg(test)]
 pub(super) fn set_lock_wait_ms(ms: u64) {
-    LOCK_WAIT_MS.store(ms, Ordering::Relaxed);
+    LOCK_WAIT_OVERRIDE.with(|w| w.set(Some(ms)));
 }
 
 #[cfg(test)]
@@ -553,7 +662,7 @@ mod tests {
     impl Drop for Reset {
         fn drop(&mut self) {
             fail_next(None);
-            set_lock_wait_ms(5000);
+            LOCK_WAIT_OVERRIDE.with(|w| w.set(None));
         }
     }
 
@@ -650,14 +759,185 @@ mod tests {
     }
 
     #[test]
-    fn creating_destination_parents_is_tracked_so_each_new_entry_is_synced() {
+    fn a_destination_that_walks_back_out_of_directories_it_created_is_saved() {
         let tmp = private();
-        let nested = tmp.path().join("x/y/z");
-        let dir = open_dir_pinned(&nested).unwrap();
-        assert_eq!(dir.2.as_ref().unwrap().created.len(), 3);
-        sync_created(&dir).unwrap();
-        let again = open_dir_pinned(&nested).unwrap();
-        assert_eq!(again.2.as_ref().unwrap().created, Vec::<usize>::new());
+        let root = root_in(tmp.path(), "root");
+        let dest = tmp.path().join("scratch/deeper/../../hook.secret");
+        let saved = reserve(&root, Some(&dest)).unwrap().save("minted").unwrap();
+        assert!(saved.persisted);
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("hook.secret")).unwrap(),
+            "minted"
+        );
+        assert!(tmp.path().join("scratch/deeper").is_dir());
+    }
+
+    #[test]
+    fn a_failed_ancestor_sync_keeps_the_pending_copy_even_for_directories_made_earlier() {
+        let _reset = Reset;
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        fs::create_dir(tmp.path().join("made-earlier")).unwrap();
+        fs::set_permissions(
+            tmp.path().join("made-earlier"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        let dest = tmp.path().join("made-earlier/hook.secret");
+        let attempt = reserve(&root, Some(&dest)).unwrap();
+        fail_next(Some(Point::DestinationAncestor));
+
+        let err = attempt.save("minted").unwrap_err().to_string();
+
+        assert!(err.contains("may not be durable"), "{err}");
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "minted");
+        assert_eq!(secret_files(&root).len(), 1);
+    }
+
+    #[test]
+    fn a_failed_ancestor_sync_of_the_pending_directory_is_reported_as_not_synced() {
+        let _reset = Reset;
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        let attempt = reserve(&root, None).unwrap();
+        fail_next(Some(Point::PendingAncestor));
+
+        let err = attempt.save("minted").unwrap_err().to_string();
+
+        assert!(err.contains("written but not synced"), "{err}");
+        assert_eq!(secret_files(&root).len(), 1);
+    }
+
+    #[test]
+    fn a_pending_file_removed_during_the_request_is_replaced_and_the_new_path_is_reported() {
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        let attempt = reserve(&root, None).unwrap();
+        let old = root.join(PENDING_DIR).join(&attempt.pending.name);
+        fs::remove_file(&old).unwrap();
+        fs::write(&old, "someone else's file").unwrap();
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let saved = attempt.save("minted").unwrap();
+
+        let at = PathBuf::from(saved.pending.unwrap());
+        assert_ne!(
+            fs::canonicalize(&at).unwrap(),
+            fs::canonicalize(&old).unwrap()
+        );
+        assert!(fs::read_to_string(&at).unwrap().contains("minted"));
+        assert_eq!(fs::read_to_string(&old).unwrap(), "someone else's file");
+    }
+
+    #[test]
+    fn a_pending_file_that_vanishes_is_rewritten_before_the_path_is_reported() {
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        let attempt = reserve(&root, None).unwrap();
+        fs::remove_file(root.join(PENDING_DIR).join(&attempt.pending.name)).unwrap();
+
+        let saved = attempt.save("minted").unwrap();
+
+        let at = PathBuf::from(saved.pending.unwrap());
+        assert!(fs::read_to_string(&at).unwrap().contains("minted"));
+        assert_eq!(secret_files(&root).len(), 1);
+    }
+
+    #[test]
+    fn a_pending_directory_that_is_no_longer_trusted_reports_the_secret_lost() {
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        let attempt = reserve(&root, None).unwrap();
+        fs::set_permissions(root.join(PENDING_DIR), fs::Permissions::from_mode(0o770)).unwrap();
+
+        let err = attempt.save("minted").unwrap_err().to_string();
+
+        assert!(err.contains("was lost"), "{err}");
+        assert!(err.contains("taskfast webhook delete"), "{err}");
+    }
+
+    #[test]
+    fn the_scan_rereads_the_size_after_it_holds_the_lock() {
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        let dir = open_pending(&root).unwrap();
+        let writer = std::rc::Rc::new(std::cell::RefCell::new(Some(
+            create_pending(&dir, SECRET_PREFIX).unwrap(),
+        )));
+        let name = writer.borrow().as_ref().unwrap().name.clone();
+        let handle = writer.clone();
+        SCAN_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                if let Some(mut w) = handle.borrow_mut().take() {
+                    w.file
+                        .write_all(br#"{"kind":"secret","secret":"s"}"#)
+                        .unwrap();
+                    w.holds = true;
+                }
+            }));
+        });
+
+        let note = inspect(&dir, &name);
+
+        SCAN_HOOK.with(|h| *h.borrow_mut() = None);
+        let note = note.expect("a full file is reported");
+        assert!(note.contains("is kept at"), "{note}");
+        assert!(root.join(PENDING_DIR).join(&name).exists());
+        assert!(fs::read_to_string(root.join(PENDING_DIR).join(&name))
+            .unwrap()
+            .contains("\"secret\":\"s\""));
+    }
+
+    #[test]
+    fn two_secret_writers_on_one_file_overlap_and_only_one_publishes() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc::channel;
+        use std::sync::Mutex;
+
+        let tmp = private();
+        let (a, b) = (root_in(tmp.path(), "a"), root_in(tmp.path(), "b"));
+        let dest = tmp.path().join("shared.secret");
+        fs::write(&dest, "old").unwrap();
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o600)).unwrap();
+        let first = reserve(&a, Some(&dest)).unwrap();
+        let second = reserve(&b, Some(&dest)).unwrap();
+        let shown = first.destination.as_ref().unwrap().staged.shown.clone();
+
+        let (checked_tx, checked_rx) = channel();
+        let (go_tx, go_rx) = channel();
+        let (checked_tx, go_rx) = (Mutex::new(checked_tx), Mutex::new(go_rx));
+        let paused = AtomicBool::new(false);
+        on_checked(
+            shown,
+            Box::new(move || {
+                if !paused.swap(true, Ordering::SeqCst) {
+                    checked_tx.lock().unwrap().send(()).unwrap();
+                    go_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(20))
+                        .unwrap();
+                }
+            }),
+        );
+
+        let one = std::thread::spawn(move || first.save("secret-a").map(|s| s.persisted));
+        checked_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        let two = std::thread::spawn(move || second.save("secret-b").map(|s| s.persisted));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !two.is_finished(),
+            "the second writer must wait for the lock"
+        );
+        go_tx.send(()).unwrap();
+
+        assert!(one.join().unwrap().unwrap());
+        let err = two.join().unwrap().unwrap_err().to_string();
+        assert!(err.contains("changed while the command ran"), "{err}");
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "secret-a");
+        let kept = secret_files(&b);
+        assert_eq!(kept.len(), 1);
+        assert!(fs::read_to_string(&kept[0]).unwrap().contains("secret-b"));
     }
 
     #[test]
@@ -761,6 +1041,22 @@ mod tests {
         }
         assert_eq!(fs::read(pending.join(".gitignore")).unwrap(), b"*\n");
         assert_eq!(secret_files(&root), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_destination_below_another_roots_pending_directory_is_refused() {
+        let tmp = private();
+        let (a, b) = (root_in(tmp.path(), "a"), root_in(tmp.path(), "b"));
+        drop(reserve(&b, None).unwrap());
+        let theirs = b.join(PENDING_DIR).join(".gitignore");
+
+        let err = match reserve(&a, Some(&theirs)) {
+            Ok(_) => panic!("accepted"),
+            Err(e) => e.to_string(),
+        };
+
+        assert!(err.contains("inside the pending directory"), "{err}");
+        assert_eq!(fs::read(&theirs).unwrap(), b"*\n");
     }
 
     #[test]

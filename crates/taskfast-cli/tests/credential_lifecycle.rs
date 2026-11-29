@@ -218,6 +218,26 @@ async fn a_destination_inside_the_pending_directory_sends_no_request() {
 }
 
 #[tokio::test]
+async fn a_destination_below_another_roots_pending_directory_sends_no_request() {
+    let fx = Fixture::new().await;
+    fx.serve(json!("whsec_one_time")).await;
+    let other = fx.tmp.path().join("other");
+    fs::create_dir_all(other.join(".taskfast-pending")).unwrap();
+    for dir in [other.clone(), other.join(".taskfast-pending")] {
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let theirs = other.join(".taskfast-pending/.gitignore");
+    fs::write(&theirs, "*\n").unwrap();
+    fs::set_permissions(&theirs, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let err = fx.register(Some(&theirs)).await.unwrap_err().to_string();
+
+    assert!(err.contains("inside the pending directory"), "{err}");
+    assert_eq!(fx.puts().await, 0);
+    assert_eq!(fs::read(&theirs).unwrap(), b"*\n");
+}
+
+#[tokio::test]
 async fn a_destination_changed_during_the_request_is_kept_apart() {
     let fx = Fixture::new().await;
     let dest = fx.tmp.path().join("hook.secret");
