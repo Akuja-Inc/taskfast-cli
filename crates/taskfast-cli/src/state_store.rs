@@ -38,40 +38,64 @@ impl StagedWrite {
     }
 }
 
+#[cfg(unix)]
 #[derive(Clone)]
-#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) struct PinnedDir {
-    #[cfg(unix)]
     dir: std::sync::Arc<safe_fs::VerifiedDir>,
-    #[cfg(not(unix))]
-    store: StateStore,
 }
 
+#[cfg(not(unix))]
+#[derive(Clone)]
+pub(crate) enum PinnedDir {}
+
+#[cfg(not(unix))]
+impl PinnedDir {
+    pub(crate) fn stage_asset(&self, _asset: StateAsset) -> io::Result<StagedWrite> {
+        match *self {}
+    }
+
+    pub(crate) fn append_line(&self, _name: &str, _line: &str) -> io::Result<()> {
+        match *self {}
+    }
+
+    pub(crate) fn rewrite_lines(&self, _name: &str, _ids: &VecDeque<String>) -> io::Result<()> {
+        match *self {}
+    }
+
+    pub(crate) fn verify_leaf(&self, _asset: StateAsset) -> io::Result<()> {
+        match *self {}
+    }
+
+    pub(crate) fn recheck(&self) -> io::Result<()> {
+        match *self {}
+    }
+
+    pub(crate) fn read_cursor_strict(&self) -> io::Result<Option<String>> {
+        match *self {}
+    }
+
+    pub(crate) fn load_seen_lines(&self) -> io::Result<Vec<String>> {
+        match *self {}
+    }
+}
+
+#[cfg(unix)]
 impl PinnedDir {
     pub(crate) fn stage_asset(&self, asset: StateAsset) -> io::Result<StagedWrite> {
         self.stage_named(asset.filename())
     }
 
     fn stage_named(&self, name: &str) -> io::Result<StagedWrite> {
-        #[cfg(unix)]
-        return Ok(StagedWrite {
+        Ok(StagedWrite {
             disk: Some(safe_fs::stage_in(
                 self.dir.clone(),
                 std::ffi::OsStr::new(name),
             )?),
-        });
-        #[cfg(not(unix))]
-        match self.store.root_dir() {
-            Some(dir) => StateStore::stage_path(&dir.join(name)),
-            None => Ok(StagedWrite { disk: None }),
-        }
+        })
     }
 
     pub(crate) fn append_line(&self, name: &str, line: &str) -> io::Result<()> {
-        #[cfg(unix)]
-        return safe_fs::append_line_in(&self.dir, name, line);
-        #[cfg(not(unix))]
-        self.store.append_named(name, line)
+        safe_fs::append_line_in(&self.dir, name, line)
     }
 
     pub(crate) fn rewrite_lines(&self, name: &str, ids: &VecDeque<String>) -> io::Result<()> {
@@ -81,60 +105,25 @@ impl PinnedDir {
     }
 
     pub(crate) fn verify_leaf(&self, asset: StateAsset) -> io::Result<()> {
-        #[cfg(unix)]
-        return safe_fs::check_leaf_in(&self.dir, asset.filename());
-        #[cfg(not(unix))]
-        self.store.verify_leaf(asset)
+        safe_fs::check_leaf_in(&self.dir, asset.filename())
     }
 
     pub(crate) fn recheck(&self) -> io::Result<()> {
-        #[cfg(unix)]
-        return safe_fs::recheck_dir(&self.dir);
-        #[cfg(not(unix))]
-        Ok(())
+        safe_fs::recheck_dir(&self.dir)
     }
 
     pub(crate) fn read_cursor_strict(&self) -> io::Result<Option<String>> {
-        parse_cursor(self.read(StateAsset::EventsCursor.filename())?)
+        parse_cursor(safe_fs::read_regular_in(
+            &self.dir,
+            StateAsset::EventsCursor.filename(),
+        )?)
     }
 
     pub(crate) fn load_seen_lines(&self) -> io::Result<Vec<String>> {
-        parse_seen(self.read(StateAsset::EventsSeen.filename())?)
-    }
-
-    pub(crate) fn load_ack_lines(&self, name: &str) -> io::Result<Vec<String>> {
-        Ok(self
-            .load_lines(name)?
-            .into_iter()
-            .filter(|l| uuid::Uuid::parse_str(l).is_ok())
-            .collect())
-    }
-
-    pub(crate) fn append_ack_line(&self, name: &str, id: &str) -> io::Result<()> {
-        if uuid::Uuid::parse_str(id).is_err() {
-            return Ok(());
-        }
-        self.append_line(name, id)
-    }
-
-    pub(crate) fn rewrite_ack_lines(&self, name: &str, ids: &VecDeque<String>) -> io::Result<()> {
-        let valid: VecDeque<String> = ids
-            .iter()
-            .filter(|id| uuid::Uuid::parse_str(id).is_ok())
-            .cloned()
-            .collect();
-        self.rewrite_lines(name, &valid)
-    }
-
-    fn load_lines(&self, name: &str) -> io::Result<Vec<String>> {
-        parse_seen(self.read(name)?)
-    }
-
-    fn read(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
-        #[cfg(unix)]
-        return safe_fs::read_regular_in(&self.dir, name);
-        #[cfg(not(unix))]
-        self.store.read_named(name)
+        parse_seen(safe_fs::read_regular_in(
+            &self.dir,
+            StateAsset::EventsSeen.filename(),
+        )?)
     }
 }
 

@@ -71,6 +71,10 @@ enum PendingCursor {
     Update(Option<String>),
 }
 
+fn persists(store: &StateStore, cursor_arg: Option<&str>, env_disabled: bool) -> bool {
+    !env_disabled && cursor_arg != Some(DISABLE_SENTINEL) && !store.is_ephemeral()
+}
+
 fn unusable(e: &str) -> CmdError {
     CmdError::Usage(format!(
         "events state directory is not usable: {e}; pass `--cursor -` to run without persistence"
@@ -151,6 +155,11 @@ impl EventIntake {
     }
 
     #[cfg(test)]
+    fn pinned_before_setup(store: StateStore, pinned: io::Result<Option<PinnedDir>>) -> Self {
+        Self::build_with(store, None, true, false, None, String::new(), Some(pinned))
+    }
+
+    #[cfg(test)]
     fn pinned_for_test(store: StateStore, cursor_arg: Option<&str>) -> Self {
         Self::build(store, cursor_arg, true, false, None, String::new(), true)
     }
@@ -164,13 +173,35 @@ impl EventIntake {
         ack_file: String,
         pin: bool,
     ) -> Self {
+        let pinning = pin && persists(&store, cursor_arg, env_disabled);
+        let pinned = pinning.then(|| store.pin());
+        Self::build_with(
+            store,
+            cursor_arg,
+            quiet,
+            env_disabled,
+            stream_defer_acks,
+            ack_file,
+            pinned,
+        )
+    }
+
+    fn build_with(
+        store: StateStore,
+        cursor_arg: Option<&str>,
+        quiet: bool,
+        env_disabled: bool,
+        stream_defer_acks: Option<bool>,
+        ack_file: String,
+        pinned: Option<io::Result<Option<PinnedDir>>>,
+    ) -> Self {
         let sentinel = matches!(cursor_arg, Some(s) if s == DISABLE_SENTINEL);
         let persistence_enabled = !env_disabled && !sentinel && !store.is_ephemeral();
 
         let replay_mode = cursor_arg.is_some();
 
-        let (pinned, mut state_error) = if persistence_enabled && pin {
-            match store.pin() {
+        let (pinned, mut state_error) = if persistence_enabled {
+            match pinned.unwrap_or(Ok(None)) {
                 Ok(pinned) => (pinned, None),
                 Err(e) => (None, Some(e)),
             }
@@ -515,29 +546,35 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn alias_switched_during_setup_does_not_split_reads_and_writes() {
+    fn alias_switched_after_pinning_still_reads_and_writes_the_pinned_store() {
         let tmp = crate::state_store::private_tempdir();
         let (first, second) = (tmp.path().join("first"), tmp.path().join("second"));
-        private_dir(&first);
-        private_dir(&second);
-        std::fs::write(first.join("events.cursor"), "from-first").unwrap();
-        std::fs::write(second.join("events.cursor"), "from-second").unwrap();
-        for dir in [&first, &second] {
-            std::fs::set_permissions(
-                dir.join("events.cursor"),
-                std::os::unix::fs::PermissionsExt::from_mode(0o600),
-            )
-            .unwrap();
+        for (dir, cursor, seen) in [
+            (&first, "from-first", "seen-first\n"),
+            (&second, "from-second", "seen-second\n"),
+        ] {
+            private_dir(dir);
+            for (name, body) in [("events.cursor", cursor), ("events.seen", seen)] {
+                std::fs::write(dir.join(name), body).unwrap();
+                std::fs::set_permissions(
+                    dir.join(name),
+                    std::os::unix::fs::PermissionsExt::from_mode(0o600),
+                )
+                .unwrap();
+            }
         }
         let alias = tmp.path().join("alias");
         std::os::unix::fs::symlink(&first, &alias).unwrap();
 
         let store = StateStore::from_config_path(&alias.join("config.json"));
-        let mut intake = EventIntake::pinned_for_test(store, None);
+        let pinned = store.pin();
         std::fs::remove_file(&alias).unwrap();
         std::os::unix::fs::symlink(&second, &alias).unwrap();
+        let mut intake = EventIntake::pinned_before_setup(store, pinned);
         intake.reserve_state().unwrap();
         assert_eq!(intake.effective_cursor(), Some("from-first"));
+        assert!(intake.seen.contains("seen-first"));
+        assert!(!intake.seen.contains("seen-second"));
         intake.ingest_poll_page(page_with_next("next"));
         intake.commit().unwrap();
 

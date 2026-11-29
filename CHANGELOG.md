@@ -72,6 +72,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   sticky bit, and a directory owned by another non-root user. Use `--cursor -` for
   `events poll`, or keep the state in a directory only you can write (for example
   `--config ~/.config/taskfast/config.json`).
+  `events stream` is affected too: under such a directory it refuses to persist
+  seen IDs and ack IDs, warns once and keeps running, so events can be replayed
+  after a restart. Keep the state in a private directory, or set
+  `TASKFAST_NO_CURSOR_STATE=1` to run without persistence.
 - **BREAKING (containers):** a process running as root is refused under a directory
   owned by another uid, such as `docker run -v "$PWD":/w` as root over a directory
   owned by the host user. Run as that user (`--user "$(id -u)"`) or change the
@@ -170,6 +174,13 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   no-replace rename, creating it fails with a clear error instead. An existing one is
   checked and tightened without writing a temp file. `config set` and `init` still
   create it in place.
+- `events poll` opens or creates its state directory once, hardens it (0700 and
+  `.gitignore`) through that handle before any read, and reads and writes the cursor
+  and seen IDs through the same handle. After the request it restores a missing
+  `.gitignore` or a loosened mode through the held handles, and refuses a directory
+  that became group- or other-writable, before it writes. `events stream` keeps
+  validating each write by path. A relative `--config` path finds the `.taskfast`
+  boundary the same way an absolute one does.
 - New parent directories are created 0700 for a custom state path and at most
   0755 above `.taskfast`, whatever the umask. `..` in a state path now needs search
   permission on the directory it leaves.

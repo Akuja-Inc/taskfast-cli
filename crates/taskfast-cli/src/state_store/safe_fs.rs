@@ -21,7 +21,7 @@ const TASKFAST_DIR: &str = ".taskfast";
 const MAX_LINKS: usize = 40;
 const NO_CHILD: u32 = u32::MAX;
 
-pub(super) struct VerifiedDir(OwnedFd, PathBuf);
+pub(super) struct VerifiedDir(OwnedFd, PathBuf, Vec<(OwnedFd, PathBuf)>);
 
 pub(super) struct Staged {
     dir: Arc<VerifiedDir>,
@@ -482,8 +482,20 @@ pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDi
             verify_gitignore(&held.fd, &held.shown)?;
         }
     }
+    let mut kept = Vec::new();
+    if create {
+        for &at in &state_at {
+            let held = &stack[at];
+            kept.push((
+                held.fd.try_clone().map_err(|e| {
+                    io::Error::new(e.kind(), format!("{}: {e}", held.shown.display()))
+                })?,
+                held.shown.clone(),
+            ));
+        }
+    }
     let top = stack.pop().expect("root is never popped");
-    Ok(Some(VerifiedDir(top.fd, top.shown)))
+    Ok(Some(VerifiedDir(top.fd, top.shown, kept)))
 }
 
 fn no_atomic_publish() -> io::Error {
@@ -591,6 +603,11 @@ pub(super) fn check_leaf_in(dir_fd: &VerifiedDir, leaf: &str) -> io::Result<()> 
 }
 
 pub(super) fn recheck_dir(dir_fd: &VerifiedDir) -> io::Result<()> {
+    for (fd, shown) in &dir_fd.2 {
+        trusted_state_dir(fd, shown)?;
+        fchmod(fd, Mode::RWXU).map_err(|e| os_err(shown, e))?;
+        provision_gitignore(fd, shown)?;
+    }
     trusted_state_dir(&dir_fd.0, &dir_fd.1)
 }
 

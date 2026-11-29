@@ -70,8 +70,7 @@ impl SeenIds {
         let loaded = match (&kind, &pinned) {
             (Kind::Seen, Some(pinned)) => pinned.load_seen_lines(),
             (Kind::Seen, None) => store.load_seen_lines(),
-            (Kind::Acked(file), Some(pinned)) => pinned.load_ack_lines(file),
-            (Kind::Acked(file), None) => store.load_ack_lines(file),
+            (Kind::Acked(file), _) => store.load_ack_lines(file),
         };
         match loaded {
             Ok(lines) => {
@@ -128,8 +127,7 @@ impl SeenIds {
                     dir.rewrite_lines(StateAsset::EventsSeen.filename(), &self.order)
                 }
                 (Kind::Seen, None) => self.store.rewrite_seen_lines(&self.order),
-                (Kind::Acked(file), Some(dir)) => dir.rewrite_ack_lines(file, &self.order),
-                (Kind::Acked(file), None) => self.store.rewrite_ack_lines(file, &self.order),
+                (Kind::Acked(file), _) => self.store.rewrite_ack_lines(file, &self.order),
             };
             if res.is_ok() {
                 self.file_lines = self
@@ -147,8 +145,7 @@ impl SeenIds {
                         dir.append_line(StateAsset::EventsSeen.filename(), &id)
                     }
                     (Kind::Seen, None) => self.store.append_seen_line(&id),
-                    (Kind::Acked(file), Some(dir)) => dir.append_ack_line(file, &id),
-                    (Kind::Acked(file), None) => self.store.append_ack_line(file, &id),
+                    (Kind::Acked(file), _) => self.store.append_ack_line(file, &id),
                 };
                 if let Err(e) = appended {
                     write_err = Err(e);

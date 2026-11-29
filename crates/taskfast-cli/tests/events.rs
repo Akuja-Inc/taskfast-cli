@@ -1356,3 +1356,62 @@ fn relative_and_absolute_config_paths_agree_on_the_taskfast_boundary() {
     assert_eq!(relative.status.code(), Some(2));
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
 }
+
+#[cfg(unix)]
+struct StripsProtections {
+    state: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl wiremock::Respond for StripsProtections {
+    fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::remove_file(self.state.join(".gitignore")).unwrap();
+        std::fs::set_permissions(&self.state, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ResponseTemplate::new(200).set_body_json(json!({
+            "data": [],
+            "meta": { "next_cursor": "next-1", "has_more": false, "total_count": 0 },
+        }))
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn poll_restores_protections_removed_during_the_request() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = private_tempdir();
+    let state = tmp.path().join(".taskfast");
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me/events"))
+        .respond_with(StripsProtections {
+            state: state.clone(),
+        })
+        .mount(&server)
+        .await;
+    let mut ctx = ctx_for(&server, Some("test-key"));
+    ctx.config_path = state.join("config.json");
+
+    run(
+        &ctx,
+        Command::Poll(PollArgs {
+            cursor: None,
+            limit: 25,
+        }),
+    )
+    .await
+    .expect("poll succeeds");
+
+    assert_eq!(
+        std::fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::read_to_string(state.join(".gitignore")).unwrap(),
+        "*\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(state.join("events.cursor")).unwrap(),
+        "next-1"
+    );
+}
