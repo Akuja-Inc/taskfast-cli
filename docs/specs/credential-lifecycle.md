@@ -1,7 +1,7 @@
 # Spec: credential lifecycle for one-time keys and secrets
 
 Issue: #308. Part of #267. Follows #269 S2b (PR 307).
-Status: **draft for operator approval. No code until approved.**
+Status: **draft. D1 to D4 decided (2026-11-29). No code until the spec is approved.**
 
 ## Why
 
@@ -116,7 +116,7 @@ mint again, which is what 1a' was for. The PAT path gets the same protection (r2
 ## 2. Invariants
 
 Each one can be checked from outside: requests seen by the mock server, bytes on disk, stderr, or the envelope.
-**[D*n*]** marks an invariant that holds only under the recommended option of decision *n*.
+**[D*n*]** marks an invariant that depends on decision *n* (now decided, section 4).
 
 - **I1. Reserve before request.** No mint POST or webhook PUT is sent unless the pending file and both pins
   are reserved, and the stage too when there is a destination. A blocked pending dir, or a destination that
@@ -238,7 +238,9 @@ Not deferred (fixed in PR 307, outside this spec): r1 F1, F2, F6–F8; r2 F4, F6
 F5; r5 F3, F6; r6 F7; r7 F7, F9; r8 F1; r9 F1; r11 F1, F2; r12 F1–F3; r13 F1. The build must keep r1 F1
 (directory chain recheck before the move) and r13 F1 (a short `.tmp.<uuid>` name).
 
-## 4. Decisions needed
+## 4. Decisions
+
+All four were decided by the operator on 2026-11-29. Each one took the recommended option.
 
 Options from the issue are listed as given. Options I added are marked "(added)".
 
@@ -253,7 +255,7 @@ The endpoint guard in `cmd/mod.rs` explains why `api_base` is not persisted: a c
 | b. Never activate a key minted against a non-default endpoint | No new config field. Smallest change | Breaks local and dev flows that use `--api-base` with `--env staging`. The key stays pending for good |
 | c. (added) Bind, do not route: store a hash of the mint endpoint next to the key. Send the key only when the effective endpoint matches it | No redirect: a hostile config can cause only a refusal. Closes r5 F2, r6 F2, r7 F1. Prints nothing (ADR 0003) | New field and a schema bump. A custom-endpoint user must pass the same `--api-base` every run. An old config without the field counts as bound to the environment default |
 
-**Recommendation: c.** It fixes the wrong deployment without reopening the redirect.
+**Decided: c** (operator, 2026-11-29, via the Inbox). It fixes the wrong deployment without reopening the redirect.
 
 Under every option, a pending key record stores its mint endpoint, and a resume checks it before any
 request (I6, T30). The key exists before activation, so D1 decides only what `config.json` stores.
@@ -267,7 +269,7 @@ This fix does not change the recommendation.
 | b. `rustix::fs::flock` on `<state root>/.taskfast-config.lock`, held only around the check and the rename, by every config writer (`init`, `config set`, `config migrate`) | Closes the race for every CLI writer. Short hold, no network call under the lock. `rustix` 1.1.6 already has `flock` under the enabled `fs` feature | One more file. Advisory only (L2). Weak on some network filesystems |
 | c. (added) Hold the lock for the whole `init` run | Simplest reasoning | Blocks `config set` for the length of network calls and prompts |
 
-**Recommendation: b**, with a short busy timeout that ends in T18.
+**Decided: b** (operator, 2026-11-29), with a short busy timeout that ends in T18.
 
 ### D3. Pending-file naming and crash cleanup
 
@@ -277,7 +279,7 @@ This fix does not change the recommendation.
 | b. One dir `<state root>/.taskfast-pending/`, holding `key-<uuid>.json` and `secret-<uuid>.json`. Its own `.gitignore` is exactly `*`, checked. Each attempt holds `flock` on its own pending file. The next run removes an empty unlocked file (T22), resumes or reports a non-empty one (T23, T24), skips locked ones (T25), and never deletes a non-empty file | One known place to look. Ignore rules are checked. A live attempt can be told apart from a dead one. Activation is a fresh stage plus a rename, so the pending file can sit on another filesystem from the secret | New directory. Refuse destinations named `.taskfast-pending` (r10 F1). Leftover non-empty files need the operator to delete them |
 | c. (added) A fresh dir per attempt, `.taskfast-pending-<uuid>/` | No name collision at all | Litter. Harder for the next run to find. A `.gitignore` per attempt |
 
-**Recommendation: b.** The file holds JSON: kind, credential, agent id, claim link and expiry, the endpoint
+**Decided: b** (operator, 2026-11-29). The file holds JSON: kind, credential, agent id, claim link and expiry, the endpoint
 hash (D1), the exact destination path (the config path for a key; empty for a secret with no
 secret-file flag), and the creation time. The pending dir can be on a different filesystem from a secret's
 destination, so it has its own pin (I9).
@@ -289,7 +291,7 @@ destination, so it has its own pin (I9).
 | a. Here (I14) | The failure comes from this spec's activation step (T27). One state table covers it | `cmd/init.rs` conflicts with PR 302 (#272 S1) |
 | b. In #272 | #272 already moves wallet code into `Bootstrap` | #272 is a structural refactor. A behaviour fix there is easy to lose, and T27 would have no owner |
 
-**Recommendation: a** for the behaviour and its test row. Build it after PR 302 merges, so the code lands
+**Decided: a** (operator, 2026-11-29) for the behaviour and its test row. Build it after PR 302 merges, so the code lands
 wherever #272 puts wallet setup.
 
 ## 5. Model test plan
