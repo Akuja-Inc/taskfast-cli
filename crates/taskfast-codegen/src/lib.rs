@@ -34,7 +34,8 @@
 //!
 //! progenitor 0.9 can't codegen `multipart/form-data` request bodies. Rather
 //! than maintain a patched fork, the normalizer drops operations whose request
-//! body declares `multipart/form-data`, alone or beside other media types —
+//! body inline declares `multipart/form-data`, alone or beside other media types
+//! (`components.requestBodies` references are not followed) —
 //! today that is `POST /tasks/{task_id}/artifacts` (uploadArtifact). The upload path is
 //! hand-rolled in `taskfast-client` using `reqwest::multipart` directly; the
 //! Artifact *response* schema still comes through codegen because it's
@@ -203,7 +204,7 @@ pub struct Report {
     pub folded_aliases: Vec<String>,
     /// Count of `$ref` rewrites performed across the document.
     pub refs_rewritten: usize,
-    /// `operationId`s stripped because their request body declared
+    /// `operationId`s stripped because their inline request body declared
     /// multipart/form-data, alone or beside other media types (progenitor 0.9
     /// limitation).
     pub stripped_operations: Vec<String>,
@@ -610,8 +611,9 @@ fn strip_null_type_variants(doc: &mut Value) -> usize {
     count
 }
 
-/// Remove every operation whose request body declares `multipart/form-data`,
-/// whether alone or beside other media types. Returns the removed
+/// Remove every operation whose inline request body declares
+/// `multipart/form-data`, whether alone or beside other media types.
+/// `components.requestBodies` references are not followed. Returns the removed
 /// `operationId`s (stable order).
 ///
 /// progenitor 0.9 trips on multi-variant bodies (`more media types than
@@ -1320,8 +1322,7 @@ components:
         assert_eq!(report.response_enums_stripped, 1);
     }
 
-    #[test]
-    fn live_spec_response_enum_inventory_is_normalized() {
+    fn check_enum_inventory(src: &str) -> (usize, usize, usize) {
         // Independent inventory of the vendored spec, including transitive refs.
         // Counts are measured here, not used as limits by the production pass.
         fn enum_count(node: &Value) -> usize {
@@ -1360,7 +1361,6 @@ components:
                 _ => {}
             }
         }
-        let src = include_str!("../../../spec/openapi.yaml");
         let doc: Value = serde_yaml::from_str(src).unwrap();
         let schemas = doc["components"]["schemas"].as_mapping().unwrap();
         let mut response_refs = BTreeSet::new();
@@ -1368,14 +1368,17 @@ components:
         let mut inline_response_ops = 0;
         let mut inline_request_ops = 0;
         let mut inline_response_enums = 0;
-        for item in doc["paths"].as_mapping().unwrap().values() {
+        for (path, item) in doc["paths"].as_mapping().unwrap() {
+            if !path.as_str().is_some_and(|p| p.starts_with('/')) {
+                continue;
+            }
             refs(&item["parameters"], schemas, &mut request_refs);
-            for op in item
-                .as_mapping()
-                .unwrap()
-                .values()
-                .filter(|op| op.get("responses").is_some_and(Value::is_mapping))
-            {
+            for method in [
+                "get", "put", "post", "delete", "options", "head", "patch", "trace",
+            ] {
+                let Some(op) = item.get(method).filter(|op| op.is_mapping()) else {
+                    continue;
+                };
                 refs(&op["requestBody"], schemas, &mut request_refs);
                 refs(&op["parameters"], schemas, &mut request_refs);
                 inline_request_ops +=
@@ -1441,6 +1444,28 @@ components:
         let (again, report) = normalize_spec_with_report(&out).unwrap();
         assert_eq!(again, out);
         assert_eq!(report.response_enums_stripped, 0);
+        (
+            inline_response_ops,
+            inline_request_ops,
+            inline_response_enums,
+        )
+    }
+
+    #[test]
+    fn live_spec_response_enum_inventory_is_normalized() {
+        check_enum_inventory(include_str!("../../../spec/openapi.yaml"));
+    }
+
+    #[test]
+    fn enum_inventory_ignores_path_extensions() {
+        let src = include_str!("../../../spec/openapi.yaml");
+        let extended = src.replacen(
+            "\npaths:\n",
+            "\npaths:\n  x-source: server\n  x-ext:\n    responses:\n      '200':\n        description: ext\n        content:\n          application/json:\n            schema: { type: string, enum: [a, b] }\n",
+            1,
+        );
+        assert_ne!(src, extended);
+        assert_eq!(check_enum_inventory(src), check_enum_inventory(&extended));
     }
 
     #[test]
