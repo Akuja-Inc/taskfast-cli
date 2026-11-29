@@ -263,7 +263,7 @@ with your agent API key for `--source operator-self`, or `external_backer` with 
 backer's key for `--source external-backer`.
 
 ```bash
-TASKFAST_API=https://...  # the API base URL of the original run (the same value as --api-base)
+TASKFAST_API=https://...  # the API base URL of the original run (the same value as --api-base), without a trailing slash
 TASK_ID=...         # the task UUID of the original run
 TX_HASH=...         # the hash `bond post` printed, verbatim (it already starts with 0x)
 STAKE_SOURCE=...    # operator_self or external_backer, as in the original run

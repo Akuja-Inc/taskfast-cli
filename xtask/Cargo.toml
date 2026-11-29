@@ -22,3 +22,6 @@ clap.workspace = true
 taskfast-codegen.workspace = true
 tempfile = "3.27.0"
 toml_edit.workspace = true
+
+[dev-dependencies]
+serde_yaml.workspace = true

@@ -346,17 +346,10 @@ impl TempoRpcClient {
     /// `eth_sendRawTransaction(0x<rlp>)` → tx hash.
     pub async fn send_raw_transaction(&self, raw_tx: &[u8]) -> Result<TxHash, RpcError> {
         let hex_str = format!("0x{}", hex::encode(raw_tx));
-        let raw: String = self
+        let _acknowledgement: Value = self
             .call("eth_sendRawTransaction", json!([hex_str]))
             .await?;
-        let bytes = decode_0x(&raw)?;
-        if bytes.len() != 32 {
-            return Err(RpcError::Decode(format!(
-                "tx hash must be 32 bytes, got {}",
-                bytes.len()
-            )));
-        }
-        Ok(TxHash::from_slice(&bytes))
+        Ok(alloy_primitives::keccak256(raw_tx))
     }
 
     /// Raw JSON-RPC passthrough: `method` + `params` in, untyped `result` out.
@@ -748,7 +741,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_raw_transaction_returns_tx_hash() {
+    async fn a_mismatched_acknowledgement_cannot_become_the_returned_tx_hash() {
         let server = MockServer::start().await;
         let hash_hex = format!("0x{}", "aa".repeat(32));
         Mock::given(method("POST"))
@@ -761,7 +754,8 @@ mod tests {
             .await;
         let rpc = TempoRpcClient::with_default_client(server.uri());
         let h = rpc.send_raw_transaction(&[1u8, 2, 3]).await.unwrap();
-        assert_eq!(format!("{h:#x}"), hash_hex);
+        assert_eq!(h, alloy_primitives::keccak256([1u8, 2, 3]));
+        assert_ne!(format!("{h:#x}"), hash_hex);
     }
 
     #[tokio::test]

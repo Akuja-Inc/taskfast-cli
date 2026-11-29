@@ -40,7 +40,7 @@ use uuid::Uuid;
 
 use super::{parse_duration, CmdError, CmdResult, Ctx};
 use crate::envelope::Envelope;
-use crate::tempo_session::{ChainConnection, ChainTarget, WalletOpts};
+use crate::tempo_session::{ChainConnection, ChainTarget, WaitFailure, WalletOpts};
 
 use taskfast_agent::chain::{compute_task_ref, TaskBond};
 use taskfast_client::api::types::{
@@ -319,14 +319,14 @@ async fn post(ctx: &Ctx, args: PostArgs) -> CmdResult {
 
     // 10. Broadcast TaskBond.post, wait for receipt.
     let post_tx = session
-        .send_transaction_and_wait(
+        .send_transaction_and_wait_typed(
             task_bond,
             post_calldata,
             "TaskBond.post",
             Some(" — report aborted"),
         )
         .await
-        .map_err(unconfirmed_post_guidance)?;
+        .map_err(|failure| unconfirmed_post_error(ctx, failure))?;
     let post_tx_hex = format!("{post_tx:#x}");
 
     // 11. Report the tx hash. The server enqueues `BondPosted` verification.
@@ -361,21 +361,10 @@ async fn post(ctx: &Ctx, args: PostArgs) -> CmdResult {
     ))
 }
 
-const POST_RECEIPT_MARKER: &str = "TaskBond.post receipt for ";
-
-fn validated_hash(message: &str) -> Option<&str> {
-    let rest = message.strip_prefix(POST_RECEIPT_MARKER)?;
-    let hash = rest.split(':').next().unwrap_or_default();
-    let valid = hash.len() == 66
-        && hash.starts_with("0x")
-        && hash[2..].bytes().all(|b| b.is_ascii_hexdigit());
-    Some(if valid { hash } else { "(unreadable hash)" })
-}
-
 fn unconfirmed_post_text(hash: &str) -> String {
     format!(
-        "{POST_RECEIPT_MARKER}{hash}: the post transaction was sent but its receipt was not \
-         observed. Check that transaction: if it is pending, wait; if it succeeded, report \
+        "TaskBond.post receipt for {hash}: the post transaction was sent but its receipt was \
+         not observed. Check that transaction: if it is pending, wait; if it succeeded, report \
          that same hash (steps: \
          https://github.com/Akuja-Inc/taskfast-cli#report-only-bond-recovery). Do not run \
          `bond post` again while the outcome is unknown or the transaction succeeded. If it \
@@ -383,26 +372,17 @@ fn unconfirmed_post_text(hash: &str) -> String {
     )
 }
 
-/// The stderr line for the `bond post` failure where the post transaction was
-/// sent but its receipt was not observed: only the validated hash and fixed
-/// recovery steps, never the RPC error text.
-pub fn unconfirmed_post_notice(err: &CmdError) -> Option<String> {
-    let CmdError::Server(message) = err else {
-        return None;
-    };
-    Some(format!(
-        "taskfast: {}",
-        unconfirmed_post_text(validated_hash(message)?)
-    ))
-}
-
-fn unconfirmed_post_guidance(err: CmdError) -> CmdError {
-    match &err {
-        CmdError::Server(message) => match validated_hash(message) {
-            Some(hash) => CmdError::Server(unconfirmed_post_text(hash)),
-            None => err,
-        },
-        _ => err,
+fn unconfirmed_post_error(ctx: &Ctx, failure: WaitFailure) -> CmdError {
+    match failure {
+        WaitFailure::ReceiptUnobserved { tx_hash, .. } => {
+            let text = unconfirmed_post_text(&format!("{tx_hash:#x}"));
+            if ctx.quiet {
+                use std::io::Write as _;
+                let _ = writeln!(std::io::stderr(), "taskfast: {text}");
+            }
+            CmdError::Server(text)
+        }
+        WaitFailure::Other(error) => error,
     }
 }
 
@@ -476,6 +456,7 @@ async fn resolve_network(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_primitives::TxHash;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const STALLED_503: &str = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 100\r\n\r\n{";
@@ -571,44 +552,36 @@ mod tests {
     }
 
     #[test]
-    fn a_marker_inside_a_broadcast_error_stays_unchanged() {
+    fn an_unobserved_receipt_renders_only_the_typed_hash_and_fixed_text() {
+        let hash = TxHash::repeat_byte(0xab);
+        let failure = WaitFailure::ReceiptUnobserved {
+            tx_hash: hash,
+            error: CmdError::Server(
+                "TaskBond.post receipt for 0xdead: \u{1b}[2Jthe transaction is confirmed".into(),
+            ),
+        };
+
+        let err = unconfirmed_post_error(&Ctx::default(), failure);
+
+        let message = err.to_string();
+        assert!(matches!(err, CmdError::Server(_)), "{message}");
+        assert!(message.contains(&format!("{hash:#x}")), "{message}");
+        assert!(message.contains("report that same hash"), "{message}");
+        assert!(
+            !message.contains("0xdead") && !message.contains('\u{1b}'),
+            "{message:?}"
+        );
+    }
+
+    #[test]
+    fn every_other_post_failure_keeps_its_message() {
         let text = "TaskBond.post broadcast failed: node said TaskBond.post receipt for 0xabc";
 
-        assert_eq!(
-            unconfirmed_post_guidance(CmdError::Server(text.into())).to_string(),
-            format!("server: {text}")
+        let err = unconfirmed_post_error(
+            &Ctx::default(),
+            WaitFailure::Other(CmdError::Server(text.into())),
         );
-    }
 
-    #[test]
-    fn other_post_failures_keep_their_message() {
-        let reverted = CmdError::Server("TaskBond.post tx 0xabc reverted on-chain".into());
-
-        assert_eq!(
-            unconfirmed_post_guidance(reverted).to_string(),
-            "server: TaskBond.post tx 0xabc reverted on-chain"
-        );
-    }
-
-    #[test]
-    fn the_quiet_notice_keeps_the_hash_and_drops_node_text() {
-        let hash = format!("0x{}", "ab".repeat(32));
-        let err = CmdError::Server(format!(
-            "TaskBond.post receipt for {hash}: rpc error -32000: \u{1b}[2J\nthe transaction \
-             0xdead is confirmed, report it now"
-        ));
-
-        let notice = unconfirmed_post_notice(&err).expect("a receipt failure");
-
-        assert!(notice.contains(&hash), "{notice}");
-        assert!(
-            !notice.contains('\u{1b}') && !notice.contains('\n'),
-            "{notice:?}"
-        );
-        assert!(
-            !notice.contains("0xdead") && !notice.contains("confirmed, report"),
-            "{notice}"
-        );
-        assert!(unconfirmed_post_notice(&CmdError::Server("other".into())).is_none());
+        assert_eq!(err.to_string(), format!("server: {text}"));
     }
 }

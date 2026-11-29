@@ -85,5 +85,8 @@ mod check_then_retry_tests {
         assert!(guide.contains("Do not run `bond post` again while the outcome is unknown or the transaction succeeded"));
         assert!(guide.contains("If it is confirmed reverted, fix the cause or escalate"));
         assert!(guide.contains("#report-only-bond-recovery"));
+        assert!(
+            guide.contains("only if no earlier `bond post` attempt for this task is unresolved")
+        );
     }
 }

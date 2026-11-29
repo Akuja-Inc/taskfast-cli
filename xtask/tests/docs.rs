@@ -9,16 +9,14 @@ fn read(relative: &str) -> String {
 }
 
 fn stake_source_enum(spec: &str) -> Vec<String> {
-    let line = spec
-        .split("hash of the submitted `TaskBond.post` transaction.")
-        .nth(1)
-        .and_then(|rest| rest.lines().find(|l| l.contains("enum: [")))
-        .expect("stake report enum in the spec");
-    line.split(['[', ']'])
-        .nth(1)
-        .unwrap()
-        .split(", ")
-        .map(str::to_string)
+    let doc: serde_yaml::Value = serde_yaml::from_str(spec).unwrap();
+    let values = &doc["paths"]["/tasks/{task_id}/stake/report"]["post"]["requestBody"]["content"]
+        ["application/json"]["schema"]["properties"]["stake_source"]["enum"];
+    values
+        .as_sequence()
+        .expect("stake_source enum on the stake report request body")
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
         .collect()
 }
 
@@ -72,6 +70,7 @@ fn the_report_only_recovery_uses_the_spec_stake_sources_and_a_verbatim_hash() {
         !section.contains("$HOST"),
         "$HOST is the machine name in zsh"
     );
+    assert!(section.contains("without a trailing slash"));
     assert!(section.contains("TASKFAST_API=") && section.contains("TASK_ID="));
     assert!(section.contains("$TASKFAST_API/tasks/$TASK_ID/stake/report"));
 }

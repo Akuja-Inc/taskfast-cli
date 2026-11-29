@@ -164,6 +164,25 @@ pub(crate) fn validate_override_rpc_url(
     Ok(url)
 }
 
+/// Why [`TempoSession::send_transaction_and_wait_typed`] failed.
+#[derive(Debug)]
+pub enum WaitFailure {
+    /// The transaction was broadcast with this locally computed hash, but its
+    /// receipt was not observed. `error` is the full, node-text-bearing error.
+    ReceiptUnobserved { tx_hash: TxHash, error: CmdError },
+    /// Any other failure: before the broadcast, the broadcast itself, or an
+    /// on-chain revert.
+    Other(CmdError),
+}
+
+impl WaitFailure {
+    pub fn into_error(self) -> CmdError {
+        match self {
+            Self::ReceiptUnobserved { error, .. } | Self::Other(error) => error,
+        }
+    }
+}
+
 /// One entry of `GET /config/network`, selected for a [`ChainTarget`].
 struct Selected {
     entry: NetworkConfigEntry,
@@ -762,7 +781,21 @@ impl TempoSession {
         action: &str,
         revert_suffix: Option<&str>,
     ) -> Result<TxHash, CmdError> {
-        let _guard = self.acquire_lock()?;
+        self.send_transaction_and_wait_typed(to, calldata, action, revert_suffix)
+            .await
+            .map_err(WaitFailure::into_error)
+    }
+
+    /// [`Self::send_transaction_and_wait`], keeping the transaction hash typed
+    /// when the broadcast went out but its receipt was not observed.
+    pub async fn send_transaction_and_wait_typed(
+        &self,
+        to: Address,
+        calldata: Bytes,
+        action: &str,
+        revert_suffix: Option<&str>,
+    ) -> Result<TxHash, WaitFailure> {
+        let _guard = self.acquire_lock().map_err(WaitFailure::Other)?;
         let (broadcast_msg, receipt_msg, tx_prefix) = if action.is_empty() {
             (
                 "broadcast failed".to_string(),
@@ -779,16 +812,19 @@ impl TempoSession {
         let tx_hash = self
             .broadcast(to, calldata, self.chain.chain_id)
             .await
-            .map_err(|e| CmdError::Server(format!("{broadcast_msg}: {e}")))?;
-        let ok = self
-            .wait_for_receipt(tx_hash)
-            .await
-            .map_err(|e| CmdError::Server(format!("{receipt_msg} for {tx_hash:#x}: {e}")))?;
+            .map_err(|e| WaitFailure::Other(CmdError::Server(format!("{broadcast_msg}: {e}"))))?;
+        let ok =
+            self.wait_for_receipt(tx_hash)
+                .await
+                .map_err(|e| WaitFailure::ReceiptUnobserved {
+                    tx_hash,
+                    error: CmdError::Server(format!("{receipt_msg} for {tx_hash:#x}: {e}")),
+                })?;
         if !ok {
             let suffix = revert_suffix.unwrap_or("");
-            return Err(CmdError::Server(format!(
+            return Err(WaitFailure::Other(CmdError::Server(format!(
                 "{tx_prefix} {tx_hash:#x} reverted on-chain{suffix}"
-            )));
+            ))));
         }
         Ok(tx_hash)
     }
@@ -1861,8 +1897,6 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(tx, TxHash::repeat_byte(0xab));
-
         let seen = proxy_seen.lock().unwrap().clone();
         let methods: Vec<&str> = seen.iter().map(|r| r.0.as_str()).collect();
         assert_eq!(
@@ -1883,6 +1917,12 @@ mod tests {
         );
         let raw = hex::decode(seen[4].2.trim_start_matches("0x")).unwrap();
         assert_eq!(signed_tx_chain_id(&raw).unwrap(), Some(42431));
+        assert_eq!(tx, alloy_primitives::keccak256(&raw));
+        assert_ne!(
+            tx,
+            TxHash::repeat_byte(0xab),
+            "the node's ack is not the hash"
+        );
 
         Mock::given(method("POST"))
             .and(path("/rpc/testnet"))
@@ -2119,6 +2159,27 @@ mod tests {
     }
 
     impl Node {
+        fn sent_tx_hashes(&self) -> Vec<String> {
+            self.heads_of("eth_sendrawtransaction")
+                .iter()
+                .map(|entry| {
+                    let body = entry
+                        .split(
+                            "
+
+",
+                        )
+                        .nth(1)
+                        .unwrap();
+                    let rpc: serde_json::Value = serde_json::from_str(body).unwrap();
+                    let raw =
+                        hex::decode(rpc["params"][0].as_str().unwrap().trim_start_matches("0x"))
+                            .unwrap();
+                    format!("{:#x}", alloy_primitives::keccak256(raw))
+                })
+                .collect()
+        }
+
         fn heads_of(&self, method: &str) -> Vec<String> {
             self.heads
                 .lock()
@@ -2176,7 +2237,7 @@ mod tests {
                         .to_string();
                     let nth = {
                         let mut seen = heads.lock().unwrap();
-                        seen.push((method.clone(), head));
+                        seen.push((method.clone(), format!("{head}\n\n{body}")));
                         seen.iter().filter(|(m, _)| *m == method).count()
                     };
                     let response = match script(&method, nth) {
@@ -2273,7 +2334,7 @@ mod tests {
         .await
         .expect("raw route");
 
-        assert_eq!(format!("{hash:#x}"), HASH.trim_matches('"'));
+        assert_eq!(format!("{hash:#x}"), node.sent_tx_hashes()[0]);
         assert_eq!(raw, serde_json::json!(HASH.trim_matches('"')));
         let sends = node.heads_of("eth_sendrawtransaction");
         assert_eq!(sends.len(), 2);
@@ -2319,7 +2380,7 @@ mod tests {
             .await
             .expect("the second receipt poll finalizes");
 
-        assert_eq!(format!("{hash:#x}"), HASH.trim_matches('"'));
+        assert_eq!(format!("{hash:#x}"), node.sent_tx_hashes()[0]);
         assert_eq!(node.heads_of("eth_gettransactionreceipt").len(), 2);
     }
 
@@ -2340,7 +2401,8 @@ mod tests {
             .expect_err("a receipt without a status cannot finalize");
 
         let message = err.to_string();
-        assert!(message.contains(HASH.trim_matches('"')), "{message}");
+        assert!(message.contains(&node.sent_tx_hashes()[0]), "{message}");
+        assert!(!message.contains(HASH.trim_matches('"')), "{message}");
         assert!(
             message.contains("receipt missing status field"),
             "{message}"
@@ -2370,7 +2432,8 @@ mod tests {
             started.elapsed()
         );
         let message = err.to_string();
-        assert!(message.contains(HASH.trim_matches('"')), "{message}");
+        assert!(message.contains(&node.sent_tx_hashes()[0]), "{message}");
+        assert!(!message.contains(HASH.trim_matches('"')), "{message}");
         assert!(
             message.contains("not observed before the 35s deadline"),
             "{message}"

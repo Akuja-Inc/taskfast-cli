@@ -20,6 +20,7 @@ const HASH: &str = "0x1111111111111111111111111111111111111111111111111111111111
 
 struct Node {
     receipt_error: Option<&'static str>,
+    raws: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl wiremock::Respond for Node {
@@ -29,7 +30,13 @@ impl wiremock::Respond for Node {
             "eth_chainId" | "eth_getTransactionCount" | "eth_gasPrice" => json!("0x1"),
             "eth_estimateGas" => json!("0x5208"),
             "eth_call" => json!(format!("0x{:064x}", 10_000_000u64)),
-            "eth_sendRawTransaction" => json!(HASH),
+            "eth_sendRawTransaction" => {
+                self.raws
+                    .lock()
+                    .unwrap()
+                    .push(body["params"][0].as_str().unwrap().to_string());
+                json!(HASH)
+            }
             "eth_getTransactionReceipt" => match self.receipt_error {
                 Some(message) => {
                     return ResponseTemplate::new(200).set_body_json(json!({
@@ -52,6 +59,7 @@ struct Setup {
     keystore: PathBuf,
     password: PathBuf,
     node: MockServer,
+    raws: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 async fn setup(receipt_error: Option<&'static str>) -> Setup {
@@ -91,8 +99,12 @@ async fn setup(receipt_error: Option<&'static str>) -> Setup {
     let password = tmp.path().join("pw");
     std::fs::write(&password, b"pw").unwrap();
     let node = MockServer::start().await;
+    let raws = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     Mock::given(method("POST"))
-        .respond_with(Node { receipt_error })
+        .respond_with(Node {
+            receipt_error,
+            raws: raws.clone(),
+        })
         .mount(&node)
         .await;
     Setup {
@@ -101,7 +113,15 @@ async fn setup(receipt_error: Option<&'static str>) -> Setup {
         keystore,
         password,
         node,
+        raws,
     }
+}
+
+fn local_hash(setup: &Setup) -> String {
+    let raws = setup.raws.lock().unwrap();
+    assert_eq!(raws.len(), 1, "exactly one broadcast: {raws:?}");
+    let raw = hex::decode(raws[0].trim_start_matches("0x")).unwrap();
+    format!("{:#x}", alloy_primitives::keccak256(raw))
 }
 
 async fn stake_reports(server: &MockServer) -> usize {
@@ -147,7 +167,12 @@ async fn an_unobserved_post_receipt_reports_the_hash_and_sends_no_stake_report()
 
     let message = err.to_string();
     assert!(matches!(err, CmdError::Server(_)), "{message}");
-    assert!(message.contains(HASH), "{message}");
+    let local = local_hash(&setup);
+    assert!(message.contains(&local), "{message}");
+    assert!(
+        !message.contains(HASH),
+        "the node ack is not the recovery hash: {message}"
+    );
     assert!(message.contains("report that same hash"), "{message}");
     assert!(message.contains("#report-only-bond-recovery"), "{message}");
     assert_eq!(stake_reports(&setup.server).await, 0);
@@ -194,7 +219,12 @@ async fn under_quiet_the_binary_keeps_stdout_empty_and_prints_the_hash_to_stderr
         "{}",
         String::from_utf8_lossy(&out.stdout)
     );
-    assert!(stderr.contains(HASH), "{stderr}");
+    let local = local_hash(&setup);
+    assert!(stderr.contains(&local), "{stderr}");
+    assert!(
+        !stderr.contains(HASH),
+        "the node ack is not the recovery hash: {stderr}"
+    );
     assert!(stderr.contains("#report-only-bond-recovery"), "{stderr}");
     assert_eq!(stake_reports(&setup.server).await, 0);
 }
@@ -239,7 +269,12 @@ async fn under_quiet_a_receipt_rpc_error_is_not_echoed_to_stderr() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(6), "{stderr}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "");
-    assert!(stderr.contains(HASH), "{stderr}");
+    let local = local_hash(&setup);
+    assert!(stderr.contains(&local), "{stderr}");
+    assert!(
+        !stderr.contains(HASH),
+        "the node ack is not the recovery hash: {stderr}"
+    );
     assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
     assert!(!stderr.contains("0xdead"), "{stderr}");
     assert!(!stderr.contains("report it now"), "{stderr}");
@@ -283,7 +318,12 @@ async fn in_default_mode_the_json_error_holds_only_the_fixed_guidance_and_hash()
     let rendered = envelope.to_string();
     assert_eq!(envelope["error"]["code"], "server", "{rendered}");
     let message = envelope["error"]["message"].as_str().expect("message");
-    assert!(message.contains(HASH), "{message}");
+    let local = local_hash(&setup);
+    assert!(message.contains(&local), "{message}");
+    assert!(
+        !message.contains(HASH),
+        "the node ack is not the recovery hash: {message}"
+    );
     assert!(message.contains("report that same hash"), "{message}");
     assert!(!message.contains('\u{1b}'), "{message:?}");
     assert!(!rendered.contains("0xdead"), "{rendered}");

@@ -80,7 +80,7 @@ The `reason` field (up to 500 chars) contains the poster's rejection reason if p
 | `forbidden` | 403 | Not assigned to you | Check `task.assigned_account_id` |
 | `not_found` | 404 | Task doesn't exist | Verify task_id |
 | `invalid_status` | 409 | Not in `assigned` status | Already claimed, expired, or cancelled |
-| `bond_pending` | 409 | Stake-tier (≥ $1) bond not yet posted + verified — **you** post it, not the server | `taskfast bond post <task_id> --task-bond "$BOND_ADDRESS"`, then retry claim → [WORKER.md — stake-tier bond](WORKER.md#stake-tier-tasks--1-post-your-performance-bond-first) |
+| `bond_pending` | 409 | Stake-tier (≥ $1) bond not yet posted + verified — **you** post it, not the server | `taskfast bond post <task_id> --task-bond "$BOND_ADDRESS"` only if no earlier attempt is unresolved; otherwise check the original transaction, or escalate if its outcome cannot be found. Then retry claim → [WORKER.md — stake-tier bond](WORKER.md#stake-tier-tasks--1-post-your-performance-bond-first) |
 
 **Pickup deadline**: no webhook warns you — `pickup_deadline_warning` is deprecated and never emitted. Watch `pickup_deadline` on task detail (`taskfast task get <id>`); once it passes unclaimed, the task is reassigned/abandoned.
 

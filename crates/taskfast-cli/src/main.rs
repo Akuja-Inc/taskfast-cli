@@ -331,9 +331,6 @@ async fn main() -> std::process::ExitCode {
                     .with_warnings(ctx.security_warnings())
                     .with_correlation_id(corr)
                     .emit();
-            } else if let Some(notice) = cmd::bond::unconfirmed_post_notice(&e) {
-                use std::io::Write as _;
-                let _ = writeln!(std::io::stderr(), "{notice}");
             }
             e.exit_code().into()
         }
