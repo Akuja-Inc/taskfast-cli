@@ -486,9 +486,7 @@ fn walk_dir(
         let parent = stack.last().expect("root is never popped");
         let shown = parent.shown.join(&seg);
 
-        let aliases_state = !item.in_state
-            && !state_mode
-            && !is_taskfast(&seg)
+        let aliases_state = !is_taskfast(&seg)
             && statat(&parent.fd, &seg, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|entry| {
                 names_the_state_dir(
                     &entry,
@@ -834,7 +832,37 @@ pub(super) fn stage_in(dir: Arc<VerifiedDir>, leaf: &OsStr) -> io::Result<Staged
 }
 
 impl Staged {
-    pub(super) fn commit(mut self, contents: &[u8]) -> io::Result<()> {
+    pub(super) fn commit(self, contents: &[u8]) -> io::Result<()> {
+        self.finish(contents, false)
+    }
+
+    pub(super) fn commit_or_keep(self, contents: &[u8]) -> io::Result<()> {
+        self.finish(contents, true)
+    }
+
+    fn finish(mut self, contents: &[u8], keep: bool) -> io::Result<()> {
+        self.write_contents(contents)?;
+        match self.publish() {
+            Ok(()) => {
+                self.done = true;
+                Ok(())
+            }
+            Err(e) if keep => {
+                self.done = true;
+                let kept = self.shown.with_file_name(&self.tmp);
+                Err(io::Error::new(
+                    e.kind(),
+                    format!(
+                        "could not move {} into place: {e}; it holds the value, so move it there yourself",
+                        kept.display()
+                    ),
+                ))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn write_contents(&mut self, contents: &[u8]) -> io::Result<()> {
         if let Some(mut f) = self.file.take() {
             let staged = fstat(&f).map_err(io::Error::from)?;
             let named_now = statat(&self.dir.0, &self.tmp, AtFlags::SYMLINK_NOFOLLOW)
@@ -861,14 +889,16 @@ impl Staged {
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn publish(&self) -> io::Result<()> {
         match statat(&self.dir.0, &self.dest, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(st) => trusted_leaf(&st, &self.shown)?,
             Err(Errno::NOENT) => {}
             Err(e) => return Err(os_err(&self.shown, e)),
         }
-        renameat(&self.dir.0, &self.tmp, &self.dir.0, &self.dest).map_err(io::Error::from)?;
-        self.done = true;
-        Ok(())
+        renameat(&self.dir.0, &self.tmp, &self.dir.0, &self.dest).map_err(io::Error::from)
     }
 }
 

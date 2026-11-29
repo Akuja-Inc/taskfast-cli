@@ -322,7 +322,6 @@ fn redact(s: &str) -> String {
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use tempfile::TempDir;
 
     fn ctx_with(path: PathBuf, dry_run: bool) -> Ctx {
         Ctx {
@@ -420,7 +419,7 @@ mod tests {
 
     #[tokio::test]
     async fn show_redacts_api_key_by_default() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let path = tmp.path().join("config.json");
         Config {
             api_key: Some("am_live_secret0123".into()),
@@ -443,7 +442,7 @@ mod tests {
     async fn show_redacts_claim_token_by_default() {
         // gh#238 review: the claim link is a bearer capability; `config
         // show` output must not hand the agent to whoever reads it.
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let path = tmp.path().join("config.json");
         Config {
             api_key: Some("am_live_secret0123".into()),
@@ -471,7 +470,7 @@ mod tests {
 
     #[tokio::test]
     async fn show_reveal_prints_api_key_in_full() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let path = tmp.path().join("config.json");
         Config {
             api_key: Some("am_live_secret0123".into()),
@@ -492,7 +491,7 @@ mod tests {
 
     #[tokio::test]
     async fn show_reveal_prints_claim_url_in_full() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let path = tmp.path().join("config.json");
         let full = "https://staging.taskfast.app/new/claim?claim_token=abcdefghijklmnop";
         Config {
@@ -514,7 +513,7 @@ mod tests {
 
     #[tokio::test]
     async fn path_reports_existence() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let missing = tmp.path().join("config.json");
         let env = run(&ctx_with(missing.clone(), false), Command::Path)
             .await
@@ -530,7 +529,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_writes_and_persists() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let path = tmp.path().join(".taskfast").join("config.json");
         let env = run(
             &ctx_with(path.clone(), false),
@@ -552,7 +551,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_dry_run_does_not_persist() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let path = tmp.path().join(".taskfast").join("config.json");
         let env = run(
             &ctx_with(path.clone(), true),
@@ -572,7 +571,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_unset_clears_the_field() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let path = tmp.path().join("config.json");
         Config {
             wallet_address: Some("0xabc".into()),
@@ -598,9 +597,15 @@ mod tests {
 
     #[tokio::test]
     async fn migrate_strips_legacy_keys_and_bumps_schema() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let path = tmp.path().join(".taskfast").join("config.json");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            path.parent().unwrap(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
         let body = r#"{
             "schema_version": 1,
             "api_base": "https://api.taskfast.app",
@@ -608,6 +613,9 @@ mod tests {
             "wallet_address": "0xabc"
         }"#;
         std::fs::write(&path, body).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
 
         let env = run(&ctx_with(path.clone(), false), Command::Migrate)
             .await
@@ -625,7 +633,7 @@ mod tests {
 
     #[tokio::test]
     async fn migrate_is_idempotent() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let path = tmp.path().join("config.json");
         Config {
             wallet_address: Some("0xabc".into()),
@@ -642,7 +650,7 @@ mod tests {
 
     #[tokio::test]
     async fn migrate_no_config_file_is_noop() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let path = tmp.path().join("nonexistent.json");
         let env = run(&ctx_with(path, false), Command::Migrate).await.unwrap();
         let v = serde_json::to_value(&env).unwrap();
@@ -652,7 +660,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_api_key_shows_redacted_after_in_envelope() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let path = tmp.path().join("config.json");
         let env = run(
             &ctx_with(path, false),

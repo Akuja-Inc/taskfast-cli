@@ -246,6 +246,11 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
     // The key as it was on disk when the run started, for step 4's check
     // that a claim link saved earlier still belongs to the key in use.
     let config_api_key_on_start = cfg.api_key.clone();
+    let mut staged = if ctx.dry_run {
+        None
+    } else {
+        Some(Config::stage(&cfg_path)?)
+    };
 
     // 1a. Resolve the agent API key. If none is available, mint one:
     //     from a user PAT when the caller supplied one (or, on a TTY, typed
@@ -311,7 +316,11 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
         }
         cfg.claim_url = unclaimed.claim_url.clone();
         cfg.claim_expires_at = unclaimed.expires_at.map(|t| t.to_string());
-        cfg.save(&cfg_path)?;
+        let stage = match staged.take() {
+            Some(stage) => stage,
+            None => Config::stage(&cfg_path)?,
+        };
+        cfg.commit_staged_or_keep(stage)?;
     }
 
     // 1b. Interactive wallet-mode prompt. Only fires when this run just
@@ -433,7 +442,11 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
     let config_written = if ctx.dry_run {
         false
     } else {
-        cfg.save(&cfg_path)?;
+        let stage = match staged.take() {
+            Some(stage) => stage,
+            None => Config::stage(&cfg_path)?,
+        };
+        cfg.commit_staged(stage)?;
         true
     };
 

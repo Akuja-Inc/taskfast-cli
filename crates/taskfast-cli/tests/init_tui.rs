@@ -11,7 +11,6 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use serde_json::json;
-use tempfile::TempDir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -20,6 +19,19 @@ use taskfast_cli::cmd::init_tui::{Prompter, WalletMode};
 use taskfast_cli::cmd::{CmdError, Ctx};
 use taskfast_cli::config::Config;
 use taskfast_cli::{Envelope, Environment};
+
+#[cfg(unix)]
+fn private_tempdir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+#[cfg(not(unix))]
+fn private_tempdir() -> tempfile::TempDir {
+    tempfile::tempdir().unwrap()
+}
 
 const BYOW_ADDRESS: &str = "0xdEaDbEeF00000000000000000000000000000001";
 const MINTED_AGENT_ID: &str = "11111111-2222-3333-4444-555555555555";
@@ -248,7 +260,7 @@ async fn interactive_byow_path_mints_and_registers_wallet() {
         .mount(&server)
         .await;
 
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let cfg_path = config_path_in(tmp.path());
     let prompter = MockPrompter::new()
         .with_pat("tf_user_interactive_abc")
@@ -284,7 +296,7 @@ async fn interactive_skip_wallet_records_skipped_outcome() {
     mount_profile_active(&server).await;
     mount_readiness(&server, "not_configured", false).await;
 
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let cfg_path = config_path_in(tmp.path());
     let prompter = MockPrompter::new()
         .with_pat("tf_user_skipper")
@@ -319,7 +331,7 @@ async fn interactive_users_me_404_falls_back_to_neutral_greeting() {
     mount_readiness(&server, "not_configured", false).await;
     mount_post_wallet(&server, BYOW_ADDRESS).await;
 
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let cfg_path = config_path_in(tmp.path());
     let prompter = MockPrompter::new()
         .with_pat("tf_user_old_server")
@@ -360,7 +372,7 @@ async fn non_interactive_no_key_falls_through_to_post_new() {
         .mount(&server)
         .await;
 
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let cfg_path = config_path_in(tmp.path());
     let prompter = MockPrompter::new(); // empty — panics if touched
                                         // A wallet signal, as the preflight now demands before `POST /new`.
@@ -404,7 +416,7 @@ async fn interactive_generate_wallet_uses_prompted_password() {
         .mount(&server)
         .await;
 
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let cfg_path = config_path_in(tmp.path());
     let keystore_path = tmp.path().join("wallet.json");
 
@@ -436,7 +448,7 @@ async fn interactive_skipped_when_api_key_already_in_ctx() {
     mount_profile_active(&server).await;
     mount_readiness(&server, "complete", true).await;
 
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let cfg_path = config_path_in(tmp.path());
     let ctx = Ctx {
         api_key: Some(MINTED_KEY.into()),
@@ -458,7 +470,7 @@ async fn interactive_skipped_when_api_key_already_in_ctx() {
 
 #[tokio::test]
 async fn interactive_custom_api_base_prints_no_pat_link() {
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let cfg_path = config_path_in(tmp.path());
     let ctx = Ctx {
         api_key: None,
@@ -485,7 +497,7 @@ async fn interactive_custom_api_base_prints_no_pat_link() {
 
 #[tokio::test]
 async fn interactive_fixed_environment_keeps_its_pat_link() {
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let ctx = Ctx {
         api_key: None,
         environment: Environment::Prod,

@@ -2,11 +2,22 @@
 //! E2E sanity: `config set` then `config show` round-trips through the
 //! same JSON file, and redaction survives that round-trip.
 
-use tempfile::TempDir;
-
 use taskfast_cli::cmd::config::{run, Command, SetArgs, ShowArgs};
 use taskfast_cli::cmd::Ctx;
 use taskfast_cli::{Envelope, Environment};
+
+#[cfg(unix)]
+fn private_tempdir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+#[cfg(not(unix))]
+fn private_tempdir() -> tempfile::TempDir {
+    tempfile::tempdir().unwrap()
+}
 
 fn ctx_for(path: std::path::PathBuf) -> Ctx {
     Ctx {
@@ -26,7 +37,7 @@ fn env_value(e: &Envelope) -> serde_json::Value {
 
 #[tokio::test]
 async fn set_then_show_roundtrips_and_redacts_api_key() {
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let path = tmp.path().join(".taskfast").join("config.json");
     let ctx = ctx_for(path.clone());
 
@@ -67,7 +78,7 @@ async fn set_then_show_roundtrips_and_redacts_api_key() {
 
 #[tokio::test]
 async fn path_before_and_after_creation() {
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let path = tmp.path().join(".taskfast").join("config.json");
     let ctx = ctx_for(path.clone());
 

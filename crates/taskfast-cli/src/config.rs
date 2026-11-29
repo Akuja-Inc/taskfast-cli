@@ -85,6 +85,33 @@ pub enum ConfigError {
     LegacyFields { path: PathBuf, fields: Vec<String> },
 }
 
+pub(crate) struct ConfigStage {
+    path: PathBuf,
+    staged: Option<crate::state_store::StagedWrite>,
+}
+
+#[cfg(unix)]
+fn read_config_text(path: &Path) -> std::io::Result<String> {
+    use rustix::fs::{fcntl_getfl, fcntl_setfl, open, Mode, OFlags};
+    use std::io::Read;
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(std::io::Error::from)?;
+    let flags = fcntl_getfl(&fd).map_err(std::io::Error::from)?;
+    fcntl_setfl(&fd, flags - OFlags::NONBLOCK).map_err(std::io::Error::from)?;
+    let mut text = String::new();
+    std::fs::File::from(fd).read_to_string(&mut text)?;
+    Ok(text)
+}
+
+#[cfg(not(unix))]
+fn read_config_text(path: &Path) -> std::io::Result<String> {
+    std::fs::read_to_string(path)
+}
+
 /// On-disk config. Every runtime field is `Option` so the file stays
 /// small and a partially-configured project can still round-trip.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -170,7 +197,7 @@ impl Config {
     /// (currently `api_base` and `network`). Stale values would otherwise
     /// silently outrank the `Environment`-derived defaults.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let src = match std::fs::read_to_string(path) {
+        let src = match read_config_text(path) {
             Ok(s) => s,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(source) => {
@@ -219,32 +246,70 @@ impl Config {
     /// Atomic write: JSON-serialize, chmod `0600` on unix from creation, rename into place.
     /// Creates the parent directory if it doesn't exist and tightens to `0700`.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                crate::state_store::StateStore::ensure_dir_path(parent).map_err(|source| {
-                    ConfigError::Io {
-                        path: parent.to_path_buf(),
-                        source,
-                    }
-                })?;
-            }
+        self.commit_staged(Self::stage(path)?)
+    }
+
+    pub(crate) fn stage(path: &Path) -> Result<ConfigStage, ConfigError> {
+        let io = |source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        };
+        if crate::state_store::StateStore::from_config_path(path).is_ephemeral() {
+            return Ok(ConfigStage {
+                path: path.to_path_buf(),
+                staged: None,
+            });
         }
+        #[cfg(unix)]
+        let staged = Some(crate::state_store::StateStore::stage_path(path).map_err(io)?);
+        #[cfg(not(unix))]
+        let staged = {
+            let _ = io;
+            None
+        };
+        Ok(ConfigStage {
+            path: path.to_path_buf(),
+            staged,
+        })
+    }
+
+    pub(crate) fn commit_staged(&self, stage: ConfigStage) -> Result<(), ConfigError> {
+        self.commit_with(stage, false)
+    }
+
+    pub(crate) fn commit_staged_or_keep(&self, stage: ConfigStage) -> Result<(), ConfigError> {
+        self.commit_with(stage, true)
+    }
+
+    fn commit_with(&self, stage: ConfigStage, keep: bool) -> Result<(), ConfigError> {
+        let ConfigStage { path, staged } = stage;
         let mut to_write = self.clone();
         if to_write.schema_version == 0 {
             to_write.schema_version = CURRENT_SCHEMA_VERSION;
         }
         let body = serde_json::to_vec_pretty(&to_write).map_err(|source| ConfigError::Parse {
-            path: path.to_path_buf(),
+            path: path.clone(),
             source,
         })?;
-
-        crate::state_store::StateStore::atomic_write_file(path, &body).map_err(|source| {
-            ConfigError::Io {
-                path: path.to_path_buf(),
-                source,
+        let io = |source| ConfigError::Io {
+            path: path.clone(),
+            source,
+        };
+        match staged {
+            Some(staged) if keep => staged.commit_or_keep(&body).map_err(io),
+            Some(staged) => staged.commit(&body).map_err(io),
+            None => {
+                #[cfg(not(unix))]
+                {
+                    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                        crate::state_store::StateStore::ensure_dir_path(parent).map_err(io)?;
+                    }
+                    crate::state_store::StateStore::atomic_write_file(&path, &body).map_err(io)
+                }
+                #[cfg(unix)]
+                Ok(())
             }
-        })?;
-        Ok(())
+        }
     }
 
     /// Default file path, rooted in the caller's current working
@@ -287,7 +352,6 @@ impl<'de> Deserialize<'de> for Environment {
 mod tests {
     use super::*;
     use std::fs;
-    use tempfile::TempDir;
 
     fn sample() -> Config {
         Config {
@@ -309,7 +373,7 @@ mod tests {
 
     #[test]
     fn load_missing_file_returns_default() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let missing = tmp.path().join("nope.json");
         let cfg = Config::load(&missing).expect("missing file is default, not error");
         assert_eq!(cfg, Config::default());
@@ -317,7 +381,7 @@ mod tests {
 
     #[test]
     fn roundtrip_preserves_every_field() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let path = tmp.path().join("sub").join("config.json");
         let original = sample();
         original.save(&path).expect("save");
@@ -327,7 +391,7 @@ mod tests {
 
     #[test]
     fn save_zero_schema_version_is_normalized_to_current() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let path = tmp.path().join("config.json");
         let cfg = Config {
             wallet_address: Some("0xabc".into()),
@@ -341,7 +405,7 @@ mod tests {
 
     #[test]
     fn save_creates_missing_parent_dir() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let nested = tmp.path().join("a").join("b").join("config.json");
         sample().save(&nested).expect("save into nested path");
         assert!(nested.exists());
@@ -351,7 +415,7 @@ mod tests {
     #[test]
     fn save_tightens_parent_directory_to_0700() {
         use std::os::unix::fs::PermissionsExt;
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let cfg_dir = tmp.path().join(".taskfast");
         let path = cfg_dir.join("config.json");
         sample().save(&path).expect("save");
@@ -367,7 +431,7 @@ mod tests {
     fn save_writes_gitignore_star_in_config_dir() {
         // gh#78: the dir holding the plaintext api_key must be git-ignored
         // by default so a `taskfast init` inside a repo can't leak it.
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let cfg_dir = tmp.path().join(".taskfast");
         let path = cfg_dir.join("config.json");
         sample().save(&path).expect("save");
@@ -381,7 +445,7 @@ mod tests {
         // of `*` into an arbitrary dir (e.g. the repo root, which would
         // ignore the whole tree). Only the conventional `.taskfast/` dir is
         // auto-ignored.
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let dir = tmp.path().join("some-project");
         let path = dir.join("config.json");
         sample().save(&path).expect("save");
@@ -392,12 +456,59 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn save_nested_hardens_every_taskfast_ancestor() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = crate::state_store::private_tempdir();
+        let path = tmp.path().join(".taskfast/team/config.json");
+        sample().save(&path).expect("save");
+        let mode = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&tmp.path().join(".taskfast")), 0o700);
+        assert_eq!(mode(&tmp.path().join(".taskfast/team")), 0o700);
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(
+            fs::read_to_string(tmp.path().join(".taskfast/.gitignore")).unwrap(),
+            "*\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_does_not_block_on_a_fifo() {
+        let tmp = crate::state_store::private_tempdir();
+        let fifo = tmp.path().join("config.json");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(Config::load(&fifo).is_err());
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
+    }
+
+    #[test]
+    fn save_to_dev_null_writes_nothing() {
+        sample()
+            .save(Path::new("/dev/null"))
+            .expect("ephemeral save");
+    }
+
     #[test]
     fn save_does_not_clobber_existing_gitignore() {
         // A user who customized .gitignore keeps it — we only create when absent.
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let cfg_dir = tmp.path().join(".taskfast");
         fs::create_dir_all(&cfg_dir).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(
+            &cfg_dir,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
         fs::write(cfg_dir.join(".gitignore"), "# mine\nconfig.json\n").unwrap();
         sample().save(&cfg_dir.join("config.json")).expect("save");
         let gi = fs::read_to_string(cfg_dir.join(".gitignore")).unwrap();
@@ -406,7 +517,7 @@ mod tests {
 
     #[test]
     fn unknown_fields_are_tolerated() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let path = tmp.path().join("config.json");
         let body = r#"{
             "schema_version": 2,
@@ -421,7 +532,7 @@ mod tests {
 
     #[test]
     fn newer_schema_version_loads_with_warning() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let path = tmp.path().join("config.json");
         let body = format!(
             r#"{{ "schema_version": {}, "wallet_address": "0xabc" }}"#,
@@ -435,7 +546,7 @@ mod tests {
 
     #[test]
     fn legacy_api_base_field_hard_errors() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let path = tmp.path().join("config.json");
         let body = r#"{ "schema_version": 1, "api_base": "https://attacker.example" }"#;
         fs::write(&path, body).unwrap();
@@ -448,7 +559,7 @@ mod tests {
 
     #[test]
     fn legacy_network_field_hard_errors() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let path = tmp.path().join("config.json");
         let body = r#"{ "schema_version": 1, "network": "mainnet" }"#;
         fs::write(&path, body).unwrap();
@@ -461,7 +572,7 @@ mod tests {
 
     #[test]
     fn legacy_error_lists_both_fields_when_present() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let path = tmp.path().join("config.json");
         let body = r#"{ "api_base": "https://x", "network": "testnet" }"#;
         fs::write(&path, body).unwrap();
@@ -475,7 +586,7 @@ mod tests {
 
     #[test]
     fn legacy_error_message_names_migration_command() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let path = tmp.path().join("config.json");
         fs::write(&path, r#"{ "api_base": "https://x" }"#).unwrap();
         let msg = Config::load(&path).unwrap_err().to_string();
@@ -524,7 +635,7 @@ mod tests {
     #[test]
     fn save_writes_mode_0600_on_unix() {
         use std::os::unix::fs::PermissionsExt;
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let path = tmp.path().join("config.json");
         sample().save(&path).expect("save");
         let meta = fs::metadata(&path).unwrap();
@@ -534,7 +645,7 @@ mod tests {
 
     #[test]
     fn parse_error_includes_path() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::state_store::private_tempdir();
         let path = tmp.path().join("bad.json");
         fs::write(&path, "{ not json").unwrap();
         let err = Config::load(&path).unwrap_err();

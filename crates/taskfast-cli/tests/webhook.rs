@@ -9,13 +9,25 @@
 use std::fs;
 
 use serde_json::json;
-use tempfile::TempDir;
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use taskfast_cli::cmd::webhook::{self, Command, RegisterArgs, SubscribeArgs};
 use taskfast_cli::cmd::Ctx;
 use taskfast_cli::{Envelope, Environment};
+
+#[cfg(unix)]
+fn private_tempdir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+#[cfg(not(unix))]
+fn private_tempdir() -> tempfile::TempDir {
+    tempfile::tempdir().unwrap()
+}
 
 fn ctx_for(server: &MockServer, dry_run: bool) -> Ctx {
     Ctx {
@@ -64,7 +76,7 @@ async fn register_persists_fresh_secret_and_optionally_subscribes() {
         .mount(&server)
         .await;
 
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let secret_path = tmp.path().join("hook.secret");
 
     let env = webhook::run(
@@ -112,9 +124,15 @@ async fn register_leaves_existing_secret_file_untouched_when_server_returns_null
         .mount(&server)
         .await;
 
-    let tmp = TempDir::new().unwrap();
+    let tmp = private_tempdir();
     let secret_path = tmp.path().join("hook.secret");
     fs::write(&secret_path, "whsec_already_saved").unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(
+        &secret_path,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
 
     let env = webhook::run(
         &ctx_for(&server, false),
@@ -304,4 +322,149 @@ async fn delete_returns_action_deleted_on_204() {
         .expect("delete ok");
     let v = value(&env);
     assert_eq!(v["data"]["action"], "deleted");
+}
+
+#[cfg(unix)]
+mod hardening {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    fn mkdir(path: &std::path::Path, mode: u32) {
+        fs::create_dir_all(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn put_response(secret: serde_json::Value) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "created_at": "2026-04-13T00:00:00Z",
+            "updated_at": "2026-04-13T00:00:00Z",
+            "url": "https://example.com/hook",
+            "events": [],
+            "secret": secret,
+        }))
+    }
+
+    fn register(path: &std::path::Path) -> Command {
+        Command::Register(RegisterArgs {
+            url: "https://example.com/hook".into(),
+            secret_file: Some(path.to_path_buf()),
+            events: Vec::new(),
+        })
+    }
+
+    #[tokio::test]
+    async fn register_refuses_unsaveable_secret_with_zero_put() {
+        for case in [
+            "directory",
+            "trailing_slash",
+            "fifo",
+            "dev_null",
+            "symlinked_secret",
+            "world_writable_parent",
+        ] {
+            let tmp = private_tempdir();
+            let secret = match case {
+                "directory" => {
+                    mkdir(&tmp.path().join("hook.secret"), 0o700);
+                    tmp.path().join("hook.secret")
+                }
+                "trailing_slash" => {
+                    let mut p = tmp.path().join("hook.secret").into_os_string();
+                    p.push("/");
+                    p.into()
+                }
+                "fifo" => {
+                    let fifo = tmp.path().join("hook.secret");
+                    assert!(std::process::Command::new("mkfifo")
+                        .arg(&fifo)
+                        .status()
+                        .unwrap()
+                        .success());
+                    fifo
+                }
+                "dev_null" => std::path::PathBuf::from("/dev/null"),
+                "symlinked_secret" => {
+                    let target = tmp.path().join("target");
+                    fs::write(&target, "keep").unwrap();
+                    symlink(&target, tmp.path().join("hook.secret")).unwrap();
+                    tmp.path().join("hook.secret")
+                }
+                _ => {
+                    let shared = tmp.path().join("shared");
+                    mkdir(&shared, 0o777);
+                    shared.join("hook.secret")
+                }
+            };
+            let server = MockServer::start().await;
+            Mock::given(method("PUT"))
+                .and(path("/agents/me/webhooks"))
+                .respond_with(put_response(json!("whsec_new")))
+                .mount(&server)
+                .await;
+
+            let res = webhook::run(&ctx_for(&server, false), register(&secret)).await;
+
+            assert!(res.is_err(), "{case}");
+            assert_eq!(server.received_requests().await.unwrap().len(), 0, "{case}");
+        }
+    }
+
+    struct BlocksDestination(std::path::PathBuf);
+
+    impl wiremock::Respond for BlocksDestination {
+        fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+            fs::create_dir(&self.0).unwrap();
+            put_response(json!("whsec_one_time"))
+        }
+    }
+
+    #[tokio::test]
+    async fn register_secret_kept_when_commit_fails() {
+        let tmp = private_tempdir();
+        let secret = tmp.path().join("hook.secret");
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/agents/me/webhooks"))
+            .respond_with(BlocksDestination(secret.clone()))
+            .mount(&server)
+            .await;
+
+        let err = webhook::run(&ctx_for(&server, false), register(&secret))
+            .await
+            .expect_err("commit fails");
+
+        let msg = err.to_string();
+        assert!(msg.contains("hook.secret.tmp."), "{msg}");
+        let kept = fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.to_string_lossy().contains("hook.secret.tmp."))
+            .expect("temp kept");
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "whsec_one_time");
+        assert_eq!(
+            fs::metadata(&kept).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[tokio::test]
+    async fn register_update_with_null_secret_leaves_no_temp_and_the_file_untouched() {
+        let tmp = private_tempdir();
+        let secret = tmp.path().join("hook.secret");
+        fs::write(&secret, "old").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/agents/me/webhooks"))
+            .respond_with(put_response(json!(null)))
+            .mount(&server)
+            .await;
+
+        webhook::run(&ctx_for(&server, false), register(&secret))
+            .await
+            .expect("registers");
+
+        assert_eq!(fs::read_to_string(&secret).unwrap(), "old");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
 }

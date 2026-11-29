@@ -120,7 +120,7 @@ pub struct WebhookProvisionOutcome {
 
 /// Orchestrate the multi-step webhook provisioning flow:
 /// 1. Configure the webhook endpoint via `PUT /agents/me/webhooks`.
-/// 2. Persist the returned secret (if any and if path provided) via `persist_secret` with mode 0600.
+/// 2. Persist the returned secret (if any and if path provided) through a file reserved before the request, with mode 0600.
 /// 3. Replace subscriptions via `PUT /agents/me/webhooks/subscriptions` if non-empty events provided.
 pub async fn provision_webhook(
     client: &taskfast_client::TaskFastClient,
@@ -128,6 +128,12 @@ pub async fn provision_webhook(
     secret_file: Option<&std::path::Path>,
     events: &[String],
 ) -> Result<WebhookProvisionOutcome, CmdError> {
+    let staged = secret_file
+        .map(|path| {
+            crate::state_store::StateStore::stage_path(path)
+                .map_err(|e| CmdError::Usage(format!("write secret {}: {e}", path.display())))
+        })
+        .transpose()?;
     let body = WebhookConfigRequest {
         url: url.to_string(),
         secret: None,
@@ -142,9 +148,12 @@ pub async fn provision_webhook(
         .await
         .map_err(CmdError::from)?;
 
-    let secret_persisted = match (cfg.secret.as_deref(), secret_file) {
-        (Some(secret), Some(path)) => {
-            persist_secret(path, secret)?;
+    let secret_persisted = match (cfg.secret.as_deref(), staged) {
+        (Some(secret), Some(staged)) => {
+            let path = secret_file.map_or_else(String::new, |p| p.display().to_string());
+            staged
+                .commit_or_keep(secret.as_bytes())
+                .map_err(|e| CmdError::Usage(format!("write secret {path}: {e}")))?;
             true
         }
         _ => false,
@@ -339,34 +348,9 @@ async fn delete(ctx: &Ctx) -> CmdResult {
     ))
 }
 
-/// Persist the webhook signing secret atomically with 0600 perms on unix from file creation.
-///
-/// Delegates to [`crate::state_store::StateStore::atomic_write_file`], eliminating any umask
-/// window before permissions tightening.
-pub(crate) fn persist_secret(path: &std::path::Path, secret: &str) -> Result<(), CmdError> {
-    crate::state_store::StateStore::atomic_write_file(path, secret.as_bytes())
-        .map_err(|e| CmdError::Usage(format!("write secret {}: {e}", path.display())))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
-
-    #[test]
-    fn persist_secret_writes_file_with_tight_perms() {
-        let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join("hook.secret");
-        persist_secret(&path, "whsec_abc").unwrap();
-        let body = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(body, "whsec_abc");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "secret file must be 0600");
-        }
-    }
 
     #[test]
     fn default_worker_events_match_shell_script_list() {
