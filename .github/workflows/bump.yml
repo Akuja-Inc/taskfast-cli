@@ -73,6 +73,7 @@ jobs:
       TAG_OBJECT: ${{ needs.release.outputs.tag_object }}
       ORIGIN_URL: https://github.com/${{ github.repository }}.git
       LEVEL: ${{ inputs.level }}
+      DISPATCH_SHA: ${{ github.sha }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -102,6 +103,8 @@ jobs:
           [ "$(git cat-file -t "$TAG_OBJECT")" = "tag" ] || fail "the tag is not annotated"
           [ "$(git rev-parse "$TAG_OBJECT^{commit}")" = "$COMMIT" ] || fail "the tag does not point at the verified commit"
           base="$(git rev-parse refs/remotes/origin/main)"
+          [[ "$DISPATCH_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "bad dispatched commit id"
+          [ "$base" = "$DISPATCH_SHA" ] || fail "origin/main ($base) is not the commit this run was dispatched for ($DISPATCH_SHA)"
           [ "$(git rev-list --parents -n 1 "$COMMIT")" = "$COMMIT $base" ] || fail "the release commit is not a single commit on top of origin/main"
           changes="$(git diff --no-renames --raw "$base" "$COMMIT")"
           [ -n "$changes" ] || fail "the release commit changes nothing"
@@ -212,13 +215,19 @@ jobs:
 
           if "CHANGELOG.md" not in changed:
               fail("CHANGELOG.md was not rolled")
+          def is_unreleased(line):
+              try:
+                  return line.decode().rstrip() == "## Unreleased"
+              except UnicodeDecodeError:
+                  return False
+
           def split_lines(text):
               return re.findall(rb"[^\n]*\n|[^\n]+", text)
 
           old_text = show(base, "CHANGELOG.md")
           new_text = show(commit, "CHANGELOG.md")
           old_lines = split_lines(old_text)
-          index = next((i for i, line in enumerate(old_lines) if line.rstrip() == b"## Unreleased"), None)
+          index = next((i for i, line in enumerate(old_lines) if is_unreleased(line)), None)
           if index is None:
               fail("CHANGELOG.md has no Unreleased heading")
           newline = b"\r\n" if b"\r\n" in old_text else b"\n"

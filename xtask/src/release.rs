@@ -777,6 +777,7 @@ pub(crate) fn git_metadata_dirs(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(dirs)
 }
 
+#[cfg(not(unix))]
 fn reject_output_location(root: &Path, path: &Path) -> Result<()> {
     let git_dirs = git_metadata_dirs(root)?;
     let top = root
@@ -814,6 +815,7 @@ fn reject_output_location(root: &Path, path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(unix))]
 pub(crate) fn open_output(root: &Path, path: &Path) -> Result<std::fs::File> {
     reject_output_location(root, path)?;
     match std::fs::symlink_metadata(path) {
@@ -838,15 +840,102 @@ pub(crate) fn open_output(root: &Path, path: &Path) -> Result<std::fs::File> {
     Ok(file)
 }
 
+#[cfg(unix)]
+pub(crate) fn open_output(root: &Path, path: &Path) -> Result<std::fs::File> {
+    open_output_with(root, path, &mut || {})
+}
+
+#[cfg(unix)]
+fn open_output_with(
+    root: &Path,
+    path: &Path,
+    after_validation: &mut dyn FnMut(),
+) -> Result<std::fs::File> {
+    use std::os::unix::fs::MetadataExt;
+
+    use rustix::fs::{open, openat, Mode, OFlags};
+    use rustix::io::Errno;
+
+    let identity = |meta: &std::fs::Metadata| (meta.dev(), meta.ino());
+    let mut forbidden: Vec<((u64, u64), String)> = Vec::new();
+    for dir in git_metadata_dirs(root)? {
+        let meta = std::fs::metadata(&dir)
+            .with_context(|| format!("inspect the git directory {}", dir.display()))?;
+        forbidden.push((
+            identity(&meta),
+            format!("a git directory ({})", dir.display()),
+        ));
+    }
+    let top = std::fs::metadata(root).with_context(|| format!("inspect {}", root.display()))?;
+    forbidden.push((identity(&top), "the working tree".to_owned()));
+
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("current directory")?
+            .join(path)
+    };
+    let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) else {
+        bail!("--github-output {} has no file name", path.display());
+    };
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let dir = open(parent, dir_flags, Mode::empty()).with_context(|| {
+        format!(
+            "open the directory of --github-output {} before releasing",
+            path.display()
+        )
+    })?;
+    let dir = std::fs::File::from(dir);
+    let mut current = dir.try_clone().context("duplicate the directory handle")?;
+    loop {
+        let here = identity(&current.metadata().context("inspect the output directory")?);
+        if let Some((_, label)) = forbidden.iter().find(|(id, _)| *id == here) {
+            bail!(
+                "--github-output {} is inside {label}; use a path outside it, such as $GITHUB_OUTPUT",
+                path.display()
+            );
+        }
+        let up = openat(&current, "..", dir_flags, Mode::empty())
+            .context("walk up from the output directory")?;
+        let up = std::fs::File::from(up);
+        if identity(&up.metadata().context("inspect a parent directory")?) == here {
+            break;
+        }
+        current = up;
+    }
+
+    after_validation();
+
+    let fd = openat(
+        &dir,
+        name,
+        OFlags::RDWR | OFlags::APPEND | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o644),
+    )
+    .map_err(|errno| {
+        if errno == Errno::LOOP {
+            anyhow::anyhow!(
+                "--github-output {} is a symlink; use a regular file",
+                path.display()
+            )
+        } else {
+            anyhow::Error::new(std::io::Error::from(errno))
+                .context(format!("open {} before releasing", path.display()))
+        }
+    })?;
+    let file = std::fs::File::from(fd);
+    check_output_handle(&file, path)?;
+    Ok(file)
+}
+
 fn append_record(file: &mut std::fs::File, record: &str) -> std::io::Result<()> {
     use std::io::{Read, Seek, SeekFrom};
-    let length = file.metadata().map_or(0, |meta| meta.len());
-    if length > 0 {
+    if file.metadata()?.len() > 0 {
         let mut last = [0u8; 1];
-        let read = file
-            .seek(SeekFrom::End(-1))
-            .and_then(|_| file.read_exact(&mut last));
-        if read.is_ok() && last[0] != b'\n' {
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last)?;
+        if last[0] != b'\n' {
             file.write_all(b"\n")?;
         }
     }
@@ -2138,6 +2227,63 @@ mod tests {
         assert!(dirs.len() >= 2, "{dirs:?}");
         let outside = tempfile::tempdir().unwrap();
         assert!(git_metadata_dirs(outside.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_output_parent_swapped_for_a_symlink_after_validation_still_writes_outside_git() {
+        let repo = release_repo();
+        let outside = tempfile::tempdir().unwrap();
+        let dir = outside.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        let moved = outside.path().join("moved");
+        let git_dir = repo.work.join(".git");
+        let path = dir.join("out");
+        let mut swapped = false;
+        let mut file = open_output_with(&repo.work, &path, &mut || {
+            std::fs::rename(&dir, &moved).unwrap();
+            std::os::unix::fs::symlink(&git_dir, &dir).unwrap();
+            swapped = true;
+        })
+        .unwrap();
+        assert!(swapped);
+        append_record(&mut file, "k=v\n").unwrap();
+        assert!(!git_dir.join("out").exists());
+        assert_eq!(std::fs::read_to_string(moved.join("out")).unwrap(), "k=v\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_output_leaf_replaced_by_a_symlink_is_not_followed() {
+        let repo = release_repo();
+        let outside = tempfile::tempdir().unwrap();
+        let path = outside.path().join("out");
+        let target = repo.work.join("Cargo.toml");
+        let before = std::fs::read_to_string(&target).unwrap();
+        let err = open_output_with(&repo.work, &path, &mut || {
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("symlink"), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), before);
+    }
+
+    #[test]
+    fn an_unreadable_final_byte_fails_the_write_instead_of_gluing_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        std::fs::write(&path, "previous=ok").unwrap();
+        let mut write_only = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let outcome = ReleaseOutcome {
+            version: "1.2.3".to_owned(),
+            sha: "abc".to_owned(),
+            tag_object: "def".to_owned(),
+        };
+        assert!(write_release_output(&mut write_only, &path, &outcome).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous=ok");
     }
 
     #[test]

@@ -162,7 +162,7 @@ Two ways to run it:
   bundle. Job `push` runs no Cargo and no repo code. It unpacks the artifact into
   its own empty directory (which must hold only `release.bundle`), imports the
   bundle into a fresh repository under `RUNNER_TEMP` with system and global git
-  config off, and checks that the commit is one commit on `origin/main`, that the
+  config off, and checks that `origin/main` is still the commit the run was dispatched for, that the commit is one commit on it, that the
   tag object points at it, and that it only edits release files. A short
   `python3 -I` verifier (never code from the bundle) parses every manifest and
   `Cargo.lock` as TOML: every release version site (the workspace version, each

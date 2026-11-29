@@ -765,6 +765,7 @@ struct Case<'a> {
     advance_origin: bool,
     extra_artifact_file: bool,
     rewind_before_push: bool,
+    dispatched_earlier: bool,
     base: Vec<(&'a str, &'a str)>,
     level: &'a str,
     expect_push: bool,
@@ -782,6 +783,7 @@ fn case<'a>(label: &'a str, edits: Vec<Edit<'a>>) -> Case<'a> {
         advance_origin: false,
         extra_artifact_file: false,
         rewind_before_push: false,
+        dispatched_earlier: false,
         base: Vec::new(),
         level: "patch",
         expect_push: false,
@@ -992,6 +994,30 @@ fn the_push_job_verifies_the_bundle_and_pushes_exactly_the_recorded_ids() {
                 edits
             })
         },
+        case(
+            "a valid bump on a main newer than the dispatched commit",
+            REAL_BUMP.to_vec(),
+        ),
+        Case {
+            expect_push: true,
+            base: vec![(
+                "CHANGELOG.md",
+                "# Changelog\n\n## Unreleased\u{a0}\n\n- a change\n",
+            )],
+            ..case("a changelog heading ending in a non-breaking space", {
+                let mut edits: Vec<_> = REAL_BUMP
+                    .iter()
+                    .filter(|e| e.0 != "CHANGELOG.md")
+                    .copied()
+                    .collect();
+                edits.push((
+                    "CHANGELOG.md",
+                    "## Unreleased\u{a0}\n",
+                    "## Unreleased\u{a0}\n\n## [0.28.1] - 2026-01-01\n",
+                ));
+                edits
+            })
+        },
         case("a source file", vec![("f", "1", "2")]),
         case("a workflow file", vec![(".github/x.yml", "1", "2")]),
         case("a bump plus a source file", bump_plus(("f", "1", "2"))),
@@ -1056,6 +1082,9 @@ fn the_push_job_verifies_the_bundle_and_pushes_exactly_the_recorded_ids() {
             "origin moved on" => c.advance_origin = true,
             "an extra file in the artifact" => c.extra_artifact_file = true,
             "main rewound between verification and push" => c.rewind_before_push = true,
+            "a valid bump on a main newer than the dispatched commit" => {
+                c.dispatched_earlier = true
+            }
             "empty token" => c.token = "",
             "a tag that is not the bumped version" => c.tag = "taskfast-cli-v0.28.2",
             "a bump level that differs from the request" => c.level = "minor",
@@ -1097,6 +1126,11 @@ fn the_push_job_verifies_the_bundle_and_pushes_exactly_the_recorded_ids() {
         } else {
             c.tag_object
         };
+        let dispatch_sha = if c.dispatched_earlier {
+            git(&fixture.bare, &["rev-parse", "main~1"])
+        } else {
+            git(&fixture.bare, &["rev-parse", "main"])
+        };
         let env = [
             ("COMMIT", commit),
             ("TAG", c.tag),
@@ -1104,6 +1138,7 @@ fn the_push_job_verifies_the_bundle_and_pushes_exactly_the_recorded_ids() {
             ("ORIGIN_URL", fixture.bare.to_str().unwrap()),
             ("RUNNER_TEMP", runner.to_str().unwrap()),
             ("LEVEL", c.level),
+            ("DISPATCH_SHA", dispatch_sha.as_str()),
             ("GIT_ARGV_LOG", argv_log.to_str().unwrap()),
             ("REAL_GIT", real_git.as_str()),
         ];

@@ -5577,6 +5577,7 @@ dependencies = [
  "clap",
  "jiff",
  "reqwest",
+ "rustix",
  "serde_json",
  "serde_yaml",
  "taskfast-codegen",
