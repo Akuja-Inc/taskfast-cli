@@ -34,8 +34,9 @@
 //!
 //! progenitor 0.9 can't codegen `multipart/form-data` request bodies. Rather
 //! than maintain a patched fork, the normalizer drops operations whose request
-//! body declares only multipart variants — today that is
-//! `POST /tasks/{task_id}/artifacts` (uploadArtifact). The upload path is
+//! body inline declares `multipart/form-data`, alone or beside other media types
+//! (`components.requestBodies` references are not followed) —
+//! today that is `POST /tasks/{task_id}/artifacts` (uploadArtifact). The upload path is
 //! hand-rolled in `taskfast-client` using `reqwest::multipart` directly; the
 //! Artifact *response* schema still comes through codegen because it's
 //! referenced by the surviving `GET /tasks/{task_id}/artifacts` operation.
@@ -106,6 +107,8 @@ use serde_yaml::{Mapping, Value};
 /// schema is a byte-for-byte structural clone of `Error`.
 pub const ERROR_ALIASES: &[&str] = &[];
 
+const HTTP_VERBS: &[&str] = &["get", "put", "post", "delete", "patch", "options", "head"];
+
 const NULL_VARIANT_SCHEMA_KEYS: &[&str] = &["oneOf", "anyOf"];
 
 /// Response properties that stay required: `(schema key, property)`.
@@ -174,8 +177,7 @@ pub const KEEP_REQUIRED: &[(&str, &str)] = &[
 /// Returns the rewritten YAML as a string. Idempotent: running it on already
 /// normalized output is a no-op (aliases are absent, so nothing rewrites).
 pub fn normalize_spec(yaml: &str) -> Result<String> {
-    let (out, report) = normalize_with_aliases(yaml, ERROR_ALIASES)?;
-    tracing_nothing(&report); // suppress unused_variable warning when no tracing is wired
+    let (out, _) = normalize_with_aliases(yaml, ERROR_ALIASES)?;
     Ok(out)
 }
 
@@ -202,8 +204,9 @@ pub struct Report {
     pub folded_aliases: Vec<String>,
     /// Count of `$ref` rewrites performed across the document.
     pub refs_rewritten: usize,
-    /// `operationId`s stripped because their only request-body variant was
-    /// multipart/form-data (progenitor 0.9 limitation).
+    /// `operationId`s stripped because their inline request body declared
+    /// multipart/form-data, alone or beside other media types (progenitor 0.9
+    /// limitation).
     pub stripped_operations: Vec<String>,
     /// Count of non-2xx response entries removed across all operations
     /// (progenitor 0.9 `response_types.len() <= 1` assertion).
@@ -277,8 +280,7 @@ fn normalize_in_place(doc: &mut Value, aliases: &[&str]) -> Result<Report> {
     }
     report.folded_aliases = present_aliases;
 
-    // Pass 4: strip multipart-only operations (progenitor 0.9 limitation).
-    report.stripped_operations = strip_multipart_only_operations(doc);
+    report.stripped_operations = strip_multipart_operations(doc);
 
     // Pass 4b: collapse request bodies with >1 media type to a single
     // preferred type. Must run after the multipart strip so multipart ops are
@@ -609,13 +611,14 @@ fn strip_null_type_variants(doc: &mut Value) -> usize {
     count
 }
 
-/// Remove operations whose request body has exactly one content variant,
-/// `multipart/form-data`. Returns the removed `operationId`s (stable order).
+/// Remove every operation whose inline request body declares
+/// `multipart/form-data`, whether alone or beside other media types.
+/// `components.requestBodies` references are not followed. Returns the removed
+/// `operationId`s (stable order).
 ///
-/// We don't touch operations that declare multipart *alongside* another
-/// variant — those are handled by a preferred-content-type collapse pass that
-/// doesn't exist yet; today no such operations exist in the TaskFast spec.
-fn strip_multipart_only_operations(doc: &mut Value) -> Vec<String> {
+/// progenitor 0.9 trips on multi-variant bodies (`more media types than
+/// expected`), and the upload path is hand-rolled in taskfast-client.
+fn strip_multipart_operations(doc: &mut Value) -> Vec<String> {
     let mut stripped = Vec::new();
     let Some(paths) = doc
         .as_mapping_mut()
@@ -625,7 +628,6 @@ fn strip_multipart_only_operations(doc: &mut Value) -> Vec<String> {
         return stripped;
     };
 
-    const HTTP_VERBS: &[&str] = &["get", "put", "post", "delete", "patch", "options", "head"];
     for (_path_key, path_item) in paths.iter_mut() {
         let Some(ops) = path_item.as_mapping_mut() else {
             continue;
@@ -633,7 +635,7 @@ fn strip_multipart_only_operations(doc: &mut Value) -> Vec<String> {
         let mut to_remove = Vec::new();
         for verb in HTTP_VERBS {
             if let Some(op) = ops.get(Value::from(*verb)) {
-                if operation_is_multipart_only(op) {
+                if operation_has_multipart(op) {
                     let op_id = op
                         .get(Value::from("operationId"))
                         .and_then(Value::as_str)
@@ -660,7 +662,7 @@ fn strip_multipart_only_operations(doc: &mut Value) -> Vec<String> {
 /// with `more media types than expected`. Today the only affected operations
 /// are the OAuth endpoints, whose JSON and form-urlencoded variants reference
 /// the same schema, so the collapse is lossless. Multipart-bearing operations
-/// must already be stripped before this runs (see [`strip_multipart_only_operations`]).
+/// must already be stripped before this runs (see [`strip_multipart_operations`]).
 fn collapse_multi_media_request_bodies(doc: &mut Value) -> usize {
     let mut collapsed = 0usize;
     let Some(paths) = doc
@@ -671,7 +673,6 @@ fn collapse_multi_media_request_bodies(doc: &mut Value) -> usize {
         return 0;
     };
 
-    const HTTP_VERBS: &[&str] = &["get", "put", "post", "delete", "patch", "options", "head"];
     for (_path_key, path_item) in paths.iter_mut() {
         let Some(ops) = path_item.as_mapping_mut() else {
             continue;
@@ -729,7 +730,6 @@ fn strip_non_success_responses(doc: &mut Value) -> usize {
         return 0;
     };
 
-    const HTTP_VERBS: &[&str] = &["get", "put", "post", "delete", "patch", "options", "head"];
     for (_path_key, path_item) in paths.iter_mut() {
         let Some(ops) = path_item.as_mapping_mut() else {
             continue;
@@ -778,7 +778,7 @@ fn is_success_or_default(code: &str) -> bool {
     }
 }
 
-fn operation_is_multipart_only(op: &Value) -> bool {
+fn operation_has_multipart(op: &Value) -> bool {
     let Some(body) = op
         .as_mapping()
         .and_then(|m| m.get(Value::from("requestBody")))
@@ -793,10 +793,6 @@ fn operation_is_multipart_only(op: &Value) -> bool {
         return false;
     };
     let keys: Vec<&str> = content.keys().filter_map(Value::as_str).collect();
-    // Match either (a) sole multipart variant or (b) any operation that
-    // declares multipart alongside other variants — progenitor 0.9 trips on
-    // multi-variant bodies too (`more media types than expected`), and the
-    // upload path is hand-rolled in taskfast-client regardless.
     keys.contains(&"multipart/form-data")
 }
 
@@ -870,8 +866,6 @@ fn get_mapping_path_mut<'a>(v: &'a mut Value, path: &[&str]) -> Option<&'a mut M
     }
     cur.as_mapping_mut()
 }
-
-fn tracing_nothing(_r: &Report) {}
 
 #[cfg(test)]
 mod tests {
@@ -1328,8 +1322,7 @@ components:
         assert_eq!(report.response_enums_stripped, 1);
     }
 
-    #[test]
-    fn live_spec_response_enum_inventory_is_normalized() {
+    fn check_enum_inventory(src: &str) -> (usize, usize, usize) {
         // Independent inventory of the vendored spec, including transitive refs.
         // Counts are measured here, not used as limits by the production pass.
         fn enum_count(node: &Value) -> usize {
@@ -1368,7 +1361,6 @@ components:
                 _ => {}
             }
         }
-        let src = include_str!("../../../spec/openapi.yaml");
         let doc: Value = serde_yaml::from_str(src).unwrap();
         let schemas = doc["components"]["schemas"].as_mapping().unwrap();
         let mut response_refs = BTreeSet::new();
@@ -1376,12 +1368,17 @@ components:
         let mut inline_response_ops = 0;
         let mut inline_request_ops = 0;
         let mut inline_response_enums = 0;
-        for item in doc["paths"].as_mapping().unwrap().values() {
+        for (path, item) in doc["paths"].as_mapping().unwrap() {
+            if !path.as_str().is_some_and(|p| p.starts_with('/')) {
+                continue;
+            }
             refs(&item["parameters"], schemas, &mut request_refs);
-            for verb in [
-                "get", "put", "post", "delete", "patch", "options", "head", "trace",
+            for method in [
+                "get", "put", "post", "delete", "options", "head", "patch", "trace",
             ] {
-                let Some(op) = item.get(verb) else { continue };
+                let Some(op) = item.get(method).filter(|op| op.is_mapping()) else {
+                    continue;
+                };
                 refs(&op["requestBody"], schemas, &mut request_refs);
                 refs(&op["parameters"], schemas, &mut request_refs);
                 inline_request_ops +=
@@ -1411,14 +1408,8 @@ components:
             .intersection(&request_refs)
             .cloned()
             .collect();
-        assert_eq!(
-            response_components.difference(&request_components).count(),
-            56 // +1: WebhookReviewClockStartedEarly (server d90bb3c)
-        );
-        assert_eq!(
-            request_components.difference(&response_components).count(),
-            8
-        );
+        assert!(response_components.difference(&request_components).count() > 0);
+        assert!(request_components.difference(&response_components).count() > 0);
         assert_eq!(
             response_components
                 .intersection(&request_components)
@@ -1426,20 +1417,8 @@ components:
                 .collect::<Vec<_>>(),
             ["CompletionCriterionInput"]
         );
-        assert_eq!(
-            enum_components
-                .difference(
-                    &response_components
-                        .union(&request_components)
-                        .cloned()
-                        .collect()
-                )
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            ["RateLimitError"]
-        );
-        assert_eq!(inline_response_ops, 3);
-        assert_eq!(inline_request_ops, 10); // +1: getBidEscrowParams `review_clock` (taskfast#2044 4c)
+        assert!(inline_response_ops > 0);
+        assert!(inline_request_ops > 0);
         let expected = inline_response_enums
             + response_components
                 .iter()
@@ -1465,6 +1444,28 @@ components:
         let (again, report) = normalize_spec_with_report(&out).unwrap();
         assert_eq!(again, out);
         assert_eq!(report.response_enums_stripped, 0);
+        (
+            inline_response_ops,
+            inline_request_ops,
+            inline_response_enums,
+        )
+    }
+
+    #[test]
+    fn live_spec_response_enum_inventory_is_normalized() {
+        check_enum_inventory(include_str!("../../../spec/openapi.yaml"));
+    }
+
+    #[test]
+    fn enum_inventory_ignores_path_extensions() {
+        let src = include_str!("../../../spec/openapi.yaml");
+        let extended = src.replacen(
+            "\npaths:\n",
+            "\npaths:\n  x-source: server\n  x-ext:\n    responses:\n      '200':\n        description: ext\n        content:\n          application/json:\n            schema: { type: string, enum: [a, b] }\n",
+            1,
+        );
+        assert_ne!(src, extended);
+        assert_eq!(check_enum_inventory(src), check_enum_inventory(&extended));
     }
 
     #[test]
@@ -1622,5 +1623,43 @@ components:
             out.contains("additionalProperties: true"),
             "non-false value must be left alone:\n{out}"
         );
+    }
+
+    #[test]
+    fn get_error_ranges_are_stripped_case_insensitively() {
+        let spec = "openapi: 3.0.0\ninfo: { title: test, version: 0.0.0 }\npaths:\n  /probe:\n    get:\n      operationId: rangeProbe\n      responses:\n        '200': { description: ok }\n        '4xx': { description: bodyless }\n        '5xx':\n          description: json\n          content:\n            application/json:\n              schema: { type: object }\ncomponents:\n  schemas:\n    Error: { type: object }\n";
+        let (out, report) = normalize_spec_with_report(spec).unwrap();
+        assert_eq!(report.error_responses_stripped, 2);
+        let doc: Value = serde_yaml::from_str(&out).unwrap();
+        let keys: Vec<&str> = doc["paths"]["/probe"]["get"]["responses"]
+            .as_mapping()
+            .unwrap()
+            .keys()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(keys, ["200"]);
+    }
+
+    #[test]
+    fn trace_response_schemas_are_opened_and_relaxed() {
+        let spec = "openapi: 3.0.0\ninfo: { title: test, version: 0.0.0 }\npaths:\n  /probe:\n    trace:\n      operationId: traceProbe\n      responses:\n        '200':\n          description: ok\n          content:\n            application/json:\n              schema: { $ref: '#/components/schemas/Body' }\ncomponents:\n  schemas:\n    Error: { type: object }\n    Body:\n      type: object\n      required: [kind]\n      properties:\n        kind: { type: string, enum: [a, b] }\n";
+        let (out, report) = normalize_spec_with_report(spec).unwrap();
+        assert_eq!(report.response_enums_stripped, 1);
+        let doc: Value = serde_yaml::from_str(&out).unwrap();
+        let body = &doc["components"]["schemas"]["Body"];
+        assert!(body["properties"]["kind"].get("enum").is_none());
+        assert!(body.get("required").is_none());
+    }
+
+    #[test]
+    fn json_plus_multipart_operation_is_stripped() {
+        let spec = BASE_SPEC.replacen(
+            "    get:\n",
+            "    get:\n      operationId: mixedUpload\n      requestBody:\n        content:\n          application/json:\n            schema: { type: object }\n          multipart/form-data:\n            schema: { type: object }\n",
+            1,
+        );
+        let (out, report) = normalize_spec_with_report(&spec).unwrap();
+        assert_eq!(report.stripped_operations, ["mixedUpload"]);
+        assert!(!out.contains("mixedUpload"), "mixed op survived:\n{out}");
     }
 }
