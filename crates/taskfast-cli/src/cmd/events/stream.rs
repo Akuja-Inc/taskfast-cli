@@ -21,8 +21,10 @@
 //! done; `2` usage error (missing, empty or invalid API key; bad base URL; malformed
 //! WebSocket host or port);
 //! `3` auth (handshake 401/403, a missing, unoffered, duplicated or
-//! non-`taskfast.v1` subprotocol, or a join error; the `auth_failed` sentinel is best effort); `6` server/network (the
-//! connection dropped under `--no-reconnect`, or stdout closed).
+//! non-`taskfast.v1` subprotocol, or a join error; the `auth_failed` sentinel is best effort); `4` rate limited (HTTP 429 on
+//! the upgrade under `--no-reconnect`; otherwise it reconnects with backoff);
+//! `6` server/network (the connection dropped under `--no-reconnect`, or stdout
+//! closed).
 //!
 //! # Auth
 //!
@@ -199,6 +201,11 @@ async fn run_with(
             ConnectOutcome::OutputClosed => {
                 return crate::exit::ExitCode::Server.into();
             }
+            ConnectOutcome::RateLimited => {
+                if args.no_reconnect {
+                    return crate::exit::ExitCode::RateLimited.into();
+                }
+            }
             ConnectOutcome::Disconnected => {
                 // Fall through to reconnect loop below.
             }
@@ -226,6 +233,7 @@ async fn run_with(
 
 enum ConnectOutcome {
     AuthFailed,
+    RateLimited,
     Shutdown,
     OnceDone,
     OutputClosed,
@@ -248,6 +256,9 @@ async fn run_once(
         Err(e) => {
             if is_auth_error(&e) {
                 return ConnectOutcome::AuthFailed;
+            }
+            if is_rate_limited(&e) {
+                return ConnectOutcome::RateLimited;
             }
             return ConnectOutcome::Disconnected;
         }
@@ -560,6 +571,10 @@ fn is_auth_error(e: &tokio_tungstenite::tungstenite::Error) -> bool {
         TE::Utf8(_) => true,
         _ => false,
     }
+}
+
+fn is_rate_limited(e: &tokio_tungstenite::tungstenite::Error) -> bool {
+    matches!(e, tokio_tungstenite::tungstenite::Error::Http(resp) if resp.status().as_u16() == 429)
 }
 
 fn ws_url_from_base(base: &str) -> Result<String, CmdError> {
@@ -1134,9 +1149,14 @@ mod tests {
     async fn raw_non_ascii_upgrade(listener: TcpListener) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (mut tcp, _) = listener.accept().await.unwrap();
+        let mut raw = Vec::new();
         let mut buf = vec![0u8; 4096];
-        let n = tcp.read(&mut buf).await.unwrap();
-        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+        while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = tcp.read(&mut buf).await.unwrap();
+            assert!(n > 0, "client closed before finishing its request");
+            raw.extend_from_slice(&buf[..n]);
+        }
+        let req = String::from_utf8_lossy(&raw).to_string();
         let key = req
             .lines()
             .find_map(|l| {
@@ -1185,6 +1205,79 @@ mod tests {
             assert_eq!(code, ExitCode::from(3), "no_reconnect {no_reconnect}");
             assert!(lines(&out).contains(&json!({ "sentinel": "auth_failed" })));
         }
+    }
+
+    #[allow(clippy::result_large_err)]
+    async fn rate_limit_every_upgrade(listener: TcpListener) {
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let _ = tokio_tungstenite::accept_hdr_async(tcp, |_: &Request, _: Response| {
+                Err::<Response, _>(
+                    tokio_tungstenite::tungstenite::http::Response::builder()
+                        .status(429)
+                        .body(None)
+                        .unwrap(),
+                )
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn rate_limited_upgrade_exits_4_without_reconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(rate_limit_every_upgrade(listener));
+        let cfg = tempfile::tempdir().unwrap();
+        let ctx = ctx_for(port, cfg.path());
+        let mut out: Vec<u8> = Vec::new();
+
+        let code = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_with(&ctx, args(false), &mut out, || (None, ShutdownToken::new())),
+        )
+        .await
+        .expect("stream did not finish");
+
+        assert_eq!(code, crate::exit::ExitCode::RateLimited.into());
+        assert_eq!(code, ExitCode::from(4));
+        assert!(!lines(&out).contains(&json!({ "sentinel": "reconnecting" })));
+    }
+
+    #[tokio::test]
+    async fn rate_limited_upgrade_reconnects_with_backoff_by_default() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(rate_limit_every_upgrade(listener));
+        let cfg = tempfile::tempdir().unwrap();
+        let ctx = ctx_for(port, cfg.path());
+        let shutdown = ShutdownToken::new();
+        let mut writer = StopOn {
+            buf: Vec::new(),
+            shutdown: shutdown.clone(),
+            needle: "\"reconnecting\"",
+            stop_after: 2,
+            times: Vec::new(),
+        };
+
+        let code = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_with(
+                &ctx,
+                StreamArgs {
+                    once: false,
+                    no_reconnect: false,
+                    ack_stdin: false,
+                },
+                &mut writer,
+                || (None, shutdown),
+            ),
+        )
+        .await
+        .expect("stream did not finish");
+
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(sentinel_times(&writer.times, "reconnecting").len(), 2);
     }
 
     #[tokio::test]

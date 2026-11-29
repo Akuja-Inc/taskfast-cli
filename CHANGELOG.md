@@ -53,6 +53,11 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   must restart those streams. An API key that cannot be sent as a subprotocol
   (empty, or with a space, comma or non-ASCII byte) is a usage error (`2`)
   before any connection.
+- `events stream` exits `4` (rate limited) when the upgrade gets HTTP 429 under
+  `--no-reconnect`; by default it still reconnects with backoff.
+- `TempoRpcClient::without_error_bodies` (new): the CLI's RPC clients no longer
+  read a non-2xx body, so a proxy that stalls after sending a `502` cannot hang
+  the command. Library callers keep the default.
 - `events stream` rejects an empty WebSocket host and a bracketed host that is
   not an IPv6 literal before connecting (usage error, exit `2`).
 - `Prompter::pat` documents that an empty Accounts URL (a custom API base)

@@ -951,10 +951,10 @@ impl TempoRpcBackend {
         if let Some(mock) = registered_mock(rpc_url) {
             return Self::Mock(mock);
         }
-        Self::Client(TempoRpcClient::new(
-            rpc_http_client(ctx, client, rpc_url),
-            rpc_url,
-        ))
+        Self::Client(
+            TempoRpcClient::new(rpc_http_client(ctx, client, rpc_url), rpc_url)
+                .without_error_bodies(),
+        )
     }
 
     /// [`Self::for_url`] for an explicit `--rpc-url` with no deployment
@@ -970,7 +970,9 @@ impl TempoRpcBackend {
         } else {
             reqwest::Client::new()
         };
-        Ok(Self::Client(TempoRpcClient::new(http, url)))
+        Ok(Self::Client(
+            TempoRpcClient::new(http, url).without_error_bodies(),
+        ))
     }
 
     async fn chain_id(&self) -> Result<u64, RpcError> {

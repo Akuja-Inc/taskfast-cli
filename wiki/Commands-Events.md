@@ -58,6 +58,7 @@ The exit code is the contract. The `auth_failed` sentinel is best effort and is 
 | `0` | Clean shutdown (SIGINT/SIGTERM) or `--once` done |
 | `2` | Usage error: missing, empty or invalid API key; missing or malformed base URL, host or port |
 | `3` | Auth: handshake 401/403, a missing, unoffered, duplicated or non-`taskfast.v1` `Sec-WebSocket-Protocol`, or join rejected |
+| `4` | Rate limited: HTTP 429 on the upgrade under `--no-reconnect` (without it the stream reconnects with backoff) |
 | `6` | Server/network: connection dropped under `--no-reconnect`, or stdout closed |
 
 ## `events ack`

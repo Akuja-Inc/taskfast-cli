@@ -64,6 +64,7 @@ impl From<reqwest::Error> for RpcError {
 pub struct TempoRpcClient {
     http: reqwest::Client,
     url: String,
+    read_error_bodies: bool,
 }
 
 #[derive(Serialize)]
@@ -98,7 +99,17 @@ impl TempoRpcClient {
         Self {
             http,
             url: url.into(),
+            read_error_bodies: true,
         }
+    }
+
+    /// Report a non-2xx response by status only: [`RpcError::Http`] then
+    /// carries an empty body and the body is never read, so a peer that stalls
+    /// after the headers cannot hang the call.
+    #[must_use]
+    pub fn without_error_bodies(mut self) -> Self {
+        self.read_error_bodies = false;
+        self
     }
 
     /// Convenience: build with a fresh reqwest client. Tests use this.
@@ -323,7 +334,11 @@ impl TempoRpcClient {
                 tokio::time::sleep(delay).await;
                 continue;
             }
-            let body = resp.text().await.unwrap_or_default();
+            let body = if self.read_error_bodies {
+                resp.text().await.unwrap_or_default()
+            } else {
+                String::new()
+            };
             return Err(RpcError::Http {
                 status: status.as_u16(),
                 body,
@@ -580,6 +595,34 @@ mod tests {
         assert!(std::error::Error::source(&err).is_some());
         assert!(!err.to_string().contains("dummy-route-token"), "{err}");
         assert!(!format!("{err:?}").contains("dummy-route-token"), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn status_only_client_does_not_wait_for_a_stalled_error_body() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = std::io::Read::read(&mut tcp, &mut buf);
+            tcp.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 100\r\n\r\npartial")
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(10));
+        });
+        let client =
+            TempoRpcClient::new(reqwest::Client::new(), format!("http://127.0.0.1:{port}"))
+                .without_error_bodies();
+
+        let err = tokio::time::timeout(std::time::Duration::from_secs(3), client.chain_id())
+            .await
+            .expect("call waited for the error body")
+            .expect_err("502 is an error");
+
+        assert!(
+            matches!(&err, RpcError::Http { status: 502, body } if body.is_empty()),
+            "{err:?}"
+        );
     }
 
     fn rpc_ok(result: Value) -> ResponseTemplate {

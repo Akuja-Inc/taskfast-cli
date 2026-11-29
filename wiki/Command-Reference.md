@@ -112,10 +112,15 @@ For everything else, `taskfast <cmd> --help`.
 |:---:|---|
 | 0 | Success |
 | 2 | Usage (bad flag, invalid input, client-side validation) |
-| 3 | Auth (401, paused/suspended, invalid key) |
-| 4 | Validation (422 from server) |
-| 5 | Server (5xx, timeout, RPC failure) |
-| 6 | Not found (404) |
-| 7 | Conflict (409) |
+| 3 | Auth (401/403, paused/suspended, invalid key) |
+| 4 | Rate limited (429) |
+| 5 | Wallet, chain or signing |
+| 6 | Server (5xx after retries) or network |
+| 7 | Validation (422 and other 4xx) |
+| 8 | Work handed in, on-chain review clock not started |
+| 9 | Task approved, payout approval not recorded |
+| 70 | Unimplemented |
+
+The table follows `crates/taskfast-cli/src/exit.rs`. `events stream` uses the same codes for its own conditions: see [its exit codes](Commands-Events#exit-codes).
 
 All commands emit a JSON envelope on both success and failure (`{ok, data, meta, error}`) unless `--quiet`.
