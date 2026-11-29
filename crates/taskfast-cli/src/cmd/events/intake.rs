@@ -71,13 +71,8 @@ enum PendingCursor {
     Update(Option<String>),
 }
 
-fn ack_file_for(ctx: &Ctx) -> String {
-    let scope = format!(
-        "{}\0{}",
-        ctx.base_url().trim_end_matches('/'),
-        ctx.api_key.as_deref().unwrap_or_default()
-    );
-    let digest = alloy_primitives::keccak256(scope.as_bytes());
+pub(super) fn ack_file_name(ws_uri: &str, api_key: &str) -> String {
+    let digest = alloy_primitives::keccak256(format!("{ws_uri}\0{api_key}").as_bytes());
     format!("events.acked.{}", hex::encode(&digest[..8]))
 }
 
@@ -110,18 +105,14 @@ impl EventIntake {
         Self::new(store, cursor_arg, ctx.quiet)
     }
 
-    /// Construct the intake for `events stream`: it never reads `events.cursor`.
-    /// With `defer_acks`, an event counts as handled only once its id is acked
-    /// on stdin, recorded in the separate `events.acked` file; `events.seen` is
-    /// never read as an ack.
-    pub(crate) fn for_stream(ctx: &Ctx, defer_acks: bool) -> Self {
+    pub(crate) fn for_stream(ctx: &Ctx, defer_acks: bool, ws_uri: &str) -> Self {
         Self::build(
             ctx.state_store(),
             None,
             ctx.quiet,
             env_disabled(),
             Some(defer_acks),
-            ack_file_for(ctx),
+            ack_file_name(ws_uri, ctx.api_key.as_deref().unwrap_or_default()),
         )
     }
 
