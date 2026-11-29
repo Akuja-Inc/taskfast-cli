@@ -296,6 +296,9 @@ impl Config {
 
     fn commit_with(&self, stage: ConfigStage, keep: bool) -> Result<(), ConfigError> {
         let ConfigStage { path, staged } = stage;
+        if crate::state_store::StateStore::from_config_path(&path).is_ephemeral() {
+            return Ok(());
+        }
         let mut to_write = self.clone();
         if to_write.schema_version == 0 {
             to_write.schema_version = CURRENT_SCHEMA_VERSION;
