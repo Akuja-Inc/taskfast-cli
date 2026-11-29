@@ -117,7 +117,7 @@ For everything else, `taskfast <cmd> --help`.
 | 5 | Wallet, chain or signing |
 | 6 | Server (5xx after retries) or network |
 | 7 | Validation (422 and other 4xx) |
-| 8 | Work handed in, on-chain review clock not started |
+| 8 | Work handed in, on-chain review clock unconfirmed: check the original transaction before retrying |
 | 9 | Task approved, payout approval not recorded |
 | 70 | Unimplemented |
 

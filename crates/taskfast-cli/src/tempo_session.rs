@@ -2306,7 +2306,7 @@ mod tests {
     async fn a_receipt_request_timeout_does_not_end_the_receipt_wait() {
         let node = spawn_node(|method, nth| match (method, nth) {
             ("eth_sendRawTransaction", _) => Reply::Result(HASH),
-            ("eth_getTransactionReceipt", 1) => Reply::After(Duration::from_secs(45), "null"),
+            ("eth_getTransactionReceipt", 1) => Reply::After(Duration::from_mins(10), "null"),
             ("eth_getTransactionReceipt", _) => Reply::Result(r#"{"status":"0x1"}"#),
             (other, _) => chain_script(other).unwrap(),
         })

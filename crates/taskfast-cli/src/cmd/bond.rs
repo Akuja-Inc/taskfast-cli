@@ -325,7 +325,8 @@ async fn post(ctx: &Ctx, args: PostArgs) -> CmdResult {
             "TaskBond.post",
             Some(" — report aborted"),
         )
-        .await?;
+        .await
+        .map_err(unconfirmed_post_guidance)?;
     let post_tx_hex = format!("{post_tx:#x}");
 
     // 11. Report the tx hash. The server enqueues `BondPosted` verification.
@@ -358,6 +359,23 @@ async fn post(ctx: &Ctx, args: PostArgs) -> CmdResult {
             "salt": format!("{salt:#x}"),
         }),
     ))
+}
+
+const POST_RECEIPT_MARKER: &str = "TaskBond.post receipt for ";
+
+fn unconfirmed_post_guidance(err: CmdError) -> CmdError {
+    match err {
+        CmdError::Server(message) if message.contains(POST_RECEIPT_MARKER) => {
+            CmdError::Server(format!(
+                "{message}. The post transaction was sent but its receipt was not observed. \
+                 Check that transaction: if it is pending, wait; if it succeeded, report that \
+                 same hash with POST /tasks/<id>/stake/report (README: \
+                 https://github.com/Akuja-Inc/taskfast-cli#raw-bond-flow-fallback). Never run \
+                 `bond post` again: it would send a new transaction with a new salt"
+            ))
+        }
+        other => other,
+    }
 }
 
 /// Re-quote until `bond_status=posted` or `timeout` elapses. Returns the last
@@ -522,5 +540,32 @@ mod tests {
 
         assert_eq!(last.as_deref(), Some("posted"));
         assert_eq!(stalled.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn an_unobserved_post_receipt_names_the_hash_and_the_report_only_recovery() {
+        let sent = CmdError::Server(
+            "TaskBond.post receipt for 0xabc: receipt for 0xabc not observed before the 5s \
+             deadline; check the transaction before retrying"
+                .into(),
+        );
+
+        let message = unconfirmed_post_guidance(sent).to_string();
+
+        assert!(message.contains("0xabc"), "{message}");
+        assert!(message.contains("if it is pending, wait"), "{message}");
+        assert!(message.contains("report that same hash"), "{message}");
+        assert!(message.contains("#raw-bond-flow-fallback"), "{message}");
+        assert!(message.contains("Never run `bond post` again"), "{message}");
+    }
+
+    #[test]
+    fn other_post_failures_keep_their_message() {
+        let reverted = CmdError::Server("TaskBond.post tx 0xabc reverted on-chain".into());
+
+        assert_eq!(
+            unconfirmed_post_guidance(reverted).to_string(),
+            "server: TaskBond.post tx 0xabc reverted on-chain"
+        );
     }
 }

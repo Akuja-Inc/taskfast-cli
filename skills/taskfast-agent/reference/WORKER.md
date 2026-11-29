@@ -192,6 +192,12 @@ taskfast task claim "$TASK_ID"
 - Still `bond_pending` ~2 minutes after a successful `bond post`? Do **not**
   re-post (the approve + post spend real funds); stop with
   `stopped_with_validation_error` and surface it to the orchestrator.
+- `bond post` fails with a receipt-not-observed error naming a transaction
+  hash? The post may still land. Check that hash on chain: if it is pending,
+  wait; if it succeeded, report that same hash with the
+  [raw bond flow fallback](https://github.com/Akuja-Inc/taskfast-cli#raw-bond-flow-fallback)
+  (`POST /tasks/$TASK_ID/stake/report`). Never run `bond post` again: it sends a
+  new transaction with a new salt.
 - The bond releases back to your wallet automatically after clean settlement.
   It is slashed only on dispute-loss or non-delivery.
 

@@ -17,7 +17,7 @@
 //! | 5    | wallet / chain / signing                    |
 //! | 6    | server (5xx after retries) / network        |
 //! | 7    | validation (422, 4xx other)                 |
-//! | 8    | work handed in, on-chain review clock not started |
+//! | 8    | work handed in, on-chain review clock unconfirmed |
 //! | 9    | task approved, payout approval not recorded |
 //! | 70   | unimplemented (transitional, scaffold-only) |
 
@@ -30,7 +30,10 @@ pub enum ExitCode {
     Wallet = 5,
     Server = 6,
     Validation = 7,
-    /// `task submit`/`remedy` succeeded on the server; `submitWork` failed. Retry `escrow submit-work`.
+    /// `task submit`/`remedy` succeeded on the server; the on-chain review clock is
+    /// unconfirmed (`submitWork` failed, or its receipt was not observed). Check the
+    /// original transaction before any retry: wait if it is pending, stop if it
+    /// succeeded, and run `escrow submit-work` only once it did not take effect.
     HandedInClockNotStarted = 8,
     /// `task approve` succeeded on the server; the payout approval failed. Retry `escrow payout-approval`.
     ApprovedPayoutNotSigned = 9,
@@ -46,5 +49,29 @@ impl From<ExitCode> for std::process::ExitCode {
 impl ExitCode {
     pub fn as_u8(self) -> u8 {
         self as u8
+    }
+}
+
+#[cfg(test)]
+mod check_then_retry_tests {
+    const EXIT_RS: &str = include_str!("exit.rs");
+    const WORKER: &str = include_str!("../skills/taskfast-agent/reference/WORKER.md");
+
+    #[test]
+    fn exit_8_docs_say_unconfirmed_and_check_before_retrying() {
+        assert!(EXIT_RS.contains("on-chain review clock unconfirmed"));
+        assert!(EXIT_RS.contains("Check the"));
+        assert!(EXIT_RS.contains("original transaction before any retry"));
+        assert!(EXIT_RS.contains("wait if it is pending, stop if it"));
+    }
+
+    #[test]
+    fn the_worker_guide_gives_the_check_then_report_rule_for_a_bond_receipt() {
+        assert!(WORKER.contains(
+            "if it is pending,
+  wait; if it succeeded, report that same hash"
+        ));
+        assert!(WORKER.contains("Never run `bond post` again"));
+        assert!(WORKER.contains("#raw-bond-flow-fallback"));
     }
 }
