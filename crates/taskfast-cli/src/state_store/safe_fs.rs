@@ -1,24 +1,29 @@
 // SPDX-License-Identifier: MIT
+use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, DirBuilder, File};
+use std::fmt;
+use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 use rustix::fd::OwnedFd;
 use rustix::fs::{
-    fchmod, fstat, mkdirat, openat, renameat, statat, unlinkat, AtFlags, FileType, Mode, OFlags,
-    Stat,
+    fchmod, fstat, mkdirat, openat, readlinkat, renameat, renameat_with, statat, unlinkat, AtFlags,
+    FileType, Mode, OFlags, RenameFlags, Stat,
 };
 use rustix::io::Errno;
 
 const TASKFAST_DIR: &str = ".taskfast";
+const MAX_LINKS: usize = 40;
+const NO_CHILD: u32 = u32::MAX;
 
 pub(super) struct VerifiedDir(OwnedFd);
 
 pub(super) struct Staged {
     dir: VerifiedDir,
+    shown: PathBuf,
     dest: OsString,
     tmp: OsString,
     file: Option<File>,
@@ -26,15 +31,172 @@ pub(super) struct Staged {
     done: bool,
 }
 
+struct Who {
+    euid: u32,
+    egid: u32,
+    overflow: Option<u32>,
+}
+
+impl Who {
+    fn trusted_owner(&self, uid: u32) -> bool {
+        uid == 0 || uid == self.euid || self.overflow == Some(uid)
+    }
+
+    fn private_group(&self, gid: u32) -> bool {
+        gid == self.euid && gid == self.egid
+    }
+}
+
+fn who() -> &'static Who {
+    static WHO: OnceLock<Who> = OnceLock::new();
+    WHO.get_or_init(|| Who {
+        euid: rustix::process::geteuid().as_raw(),
+        egid: rustix::process::getegid().as_raw(),
+        overflow: std::fs::read_to_string("/proc/sys/kernel/overflowuid")
+            .ok()
+            .and_then(|raw| raw.trim().parse().ok()),
+    })
+}
+
+#[derive(Clone, Copy)]
+struct Meta {
+    uid: u32,
+    gid: u32,
+    mode: Mode,
+}
+
+impl Meta {
+    fn of(st: &Stat) -> Self {
+        Self {
+            uid: st.st_uid,
+            gid: st.st_gid,
+            mode: Mode::from_raw_mode(st.st_mode),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Why {
+    Owner(u32),
+    Group { gid: u32, mode: u32, owner: u32 },
+    Other { mode: u32, sticky: bool },
+}
+
+impl Why {
+    fn about_edge(&self, dir: &Path, child: &OsStr) -> String {
+        let (dir, child) = (dir.display(), child.to_string_lossy());
+        match self {
+            Why::Owner(uid) => format!(
+                "{dir} is owned by uid {uid}, so that user could replace {child}; keep the state in a directory you own"
+            ),
+            Why::Group { gid, mode, owner } => format!(
+                "{dir} is writable by group {gid} (mode {mode:04o}, owner {owner}), so another user could replace {child}; remove group write from {dir}, or keep the state in a directory only you can write"
+            ),
+            Why::Other { mode, sticky: false } => format!(
+                "{dir} is writable by others and not sticky (mode {mode:04o}), so another user could replace {child}; remove other write from {dir}, or keep the state in a directory only you can write"
+            ),
+            Why::Other { mode, sticky: true } => format!(
+                "{dir} is writable by others (mode {mode:04o}) and {child} belongs to another user, so that user could replace it; keep the state in a directory only you can write"
+            ),
+        }
+    }
+}
+
+impl fmt::Display for Why {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Why::Owner(uid) => write!(f, "owned by uid {uid}, not by you"),
+            Why::Group { gid, mode, .. } => write!(f, "writable by group {gid} (mode {mode:04o})"),
+            Why::Other { mode, .. } => write!(f, "writable by others (mode {mode:04o})"),
+        }
+    }
+}
+
+fn replaceable(
+    dir: Meta,
+    child_uid: u32,
+    who: &Who,
+    has_acl: impl FnOnce() -> bool,
+) -> Option<Why> {
+    if !who.trusted_owner(dir.uid) {
+        return Some(Why::Owner(dir.uid));
+    }
+    let mode = dir.mode.bits();
+    let sticky = dir.mode.contains(Mode::SVTX);
+    let child_safe = sticky && who.trusted_owner(child_uid);
+    if dir.mode.contains(Mode::WOTH) && !child_safe {
+        return Some(Why::Other { mode, sticky });
+    }
+    if dir.mode.contains(Mode::WGRP) && !child_safe && !(who.private_group(dir.gid) && !has_acl()) {
+        return Some(Why::Group {
+            gid: dir.gid,
+            mode,
+            owner: dir.uid,
+        });
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn dir_has_acl(dir: &OwnedFd) -> bool {
+    let Ok(readable) = openat(dir, ".", dir_flags(), Mode::empty()) else {
+        return true;
+    };
+    !matches!(
+        rustix::fs::fgetxattr_query(&readable, "system.posix_acl_access"),
+        Err(Errno::NODATA | Errno::NOTSUP)
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn dir_has_acl(_dir: &OwnedFd) -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn leaf_has_acl(dir: &OwnedFd, name: &OsStr) -> bool {
+    let Ok(fd) = openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return true;
+    };
+    !matches!(
+        rustix::fs::fgetxattr_query(&fd, "system.posix_acl_access"),
+        Err(Errno::NODATA | Errno::NOTSUP)
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn leaf_has_acl(_dir: &OwnedFd, _name: &OsStr) -> bool {
+    false
+}
+
 fn dir_flags() -> OFlags {
     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
+#[cfg(target_os = "linux")]
+fn search_flags() -> OFlags {
+    OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
+#[cfg(not(target_os = "linux"))]
+fn search_flags() -> OFlags {
+    dir_flags()
 }
 
 fn file_mode() -> Mode {
     Mode::RUSR | Mode::WUSR
 }
 
-fn refuse(dir: &Path, what: &str) -> io::Error {
+fn refuse(dir: &Path, what: &str) -> io::Result<()> {
+    Err(refusal(dir, what))
+}
+
+fn refusal(dir: &Path, what: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
         format!("refusing {}: {what}", dir.display()),
@@ -54,7 +216,7 @@ fn require_regular(st: &Stat, what: &Path) -> io::Result<()> {
     if is_regular(st) {
         Ok(())
     } else {
-        Err(refuse(what, "not a regular file"))
+        refuse(what, "not a regular file")
     }
 }
 
@@ -62,38 +224,43 @@ fn others_can_write(st: &Stat) -> bool {
     Mode::from_raw_mode(st.st_mode).intersects(Mode::WGRP | Mode::WOTH)
 }
 
-fn euid() -> u32 {
-    rustix::process::geteuid().as_raw()
-}
-
 fn trusted_state_dir(dir: &OwnedFd, shown: &Path) -> io::Result<()> {
     let st = fstat(dir).map_err(|e| os_err(shown, e))?;
-    if st.st_uid != euid() || others_can_write(&st) {
-        return Err(refuse(
+    let me = who();
+    let why = if st.st_uid == me.euid {
+        replaceable(Meta::of(&st), NO_CHILD, me, || dir_has_acl(dir))
+    } else {
+        Some(Why::Owner(st.st_uid))
+    };
+    match why {
+        Some(why) => refuse(
             shown,
-            "directory is owned by another user or writable by group or others",
-        ));
+            &format!("directory is {why}; keep the state in a directory only you can write"),
+        ),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 fn owned_single_regular(st: &Stat, what: &Path) -> io::Result<()> {
     require_regular(st, what)?;
     if st.st_nlink > 1 {
-        return Err(refuse(what, "file has more than one hard link"));
+        return refuse(what, "file has more than one hard link");
     }
-    if st.st_uid != euid() {
-        return Err(refuse(what, "file is owned by another user"));
+    if st.st_uid != who().euid {
+        return refuse(what, "file is owned by another user");
     }
     Ok(())
 }
 
-fn trusted_leaf(st: &Stat, what: &Path) -> io::Result<()> {
+fn trusted_leaf(dir: &OwnedFd, name: &OsStr, st: &Stat, what: &Path) -> io::Result<()> {
     owned_single_regular(st, what)?;
-    if others_can_write(st) {
-        return Err(refuse(what, "file is writable by group or others"));
+    match replaceable(Meta::of(st), NO_CHILD, who(), || leaf_has_acl(dir, name)) {
+        Some(why) => refuse(
+            what,
+            &format!("file is {why}; remove group and other write from the file"),
+        ),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 fn same_entry(a: &Stat, b: &Stat) -> bool {
@@ -110,100 +277,272 @@ fn verify_gitignore(dir: &OwnedFd, shown: &Path) -> io::Result<()> {
 }
 
 pub(super) fn open_dir_creating(dir: &Path) -> io::Result<VerifiedDir> {
-    open_dir(dir, true)?.ok_or_else(|| refuse(dir, "directory vanished"))
+    open_dir(dir, true)?.ok_or_else(|| refusal(dir, "directory vanished"))
+}
+
+struct Held {
+    fd: OwnedFd,
+    shown: PathBuf,
+    search_only: bool,
+}
+
+struct Item {
+    comp: Piece,
+    in_state: bool,
+}
+
+enum Piece {
+    Root,
+    Cur,
+    Parent,
+    Name(OsString),
+}
+
+fn pieces(path: &Path, in_state: bool, into: &mut Vec<Item>) {
+    for comp in path.components() {
+        let comp = match comp {
+            Component::RootDir | Component::Prefix(_) => Piece::Root,
+            Component::CurDir => Piece::Cur,
+            Component::ParentDir => Piece::Parent,
+            Component::Normal(seg) => Piece::Name(seg.to_os_string()),
+        };
+        into.push(Item { comp, in_state });
+    }
+}
+
+fn check_edge(parent: &Held, child_uid: u32, dir: &Path, child: &OsStr) -> io::Result<()> {
+    let st = fstat(&parent.fd).map_err(|e| os_err(&parent.shown, e))?;
+    match replaceable(Meta::of(&st), child_uid, who(), || dir_has_acl(&parent.fd)) {
+        Some(why) => refuse(dir, &why.about_edge(&parent.shown, child)),
+        None => Ok(()),
+    }
+}
+
+fn not_a_dir(dir: &Path, seg: &OsStr, e: Errno) -> io::Error {
+    refusal(
+        dir,
+        &format!(
+            "{} is a symlink or not a directory ({})",
+            seg.to_string_lossy(),
+            io::Error::from(e)
+        ),
+    )
 }
 
 pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDir>> {
-    let mut anchor = PathBuf::new();
-    let mut below: Vec<&OsStr> = Vec::new();
+    let mut items: Vec<Item> = Vec::new();
+    if dir.is_relative() {
+        pieces(&std::env::current_dir()?, false, &mut items);
+    }
     let mut in_state = false;
     for comp in dir.components() {
         match comp {
             Component::Normal(seg) if in_state || seg == TASKFAST_DIR => {
                 in_state = true;
-                below.push(seg);
+                items.push(Item {
+                    comp: Piece::Name(seg.to_os_string()),
+                    in_state: true,
+                });
             }
             Component::ParentDir if in_state => {
-                return Err(refuse(dir, "`..` inside a .taskfast path"));
+                return refuse(dir, "`..` inside a .taskfast path").map(|()| None);
             }
-            other => anchor.push(other.as_os_str()),
+            other => pieces(Path::new(other.as_os_str()), false, &mut items),
         }
     }
-    if anchor.as_os_str().is_empty() {
-        anchor.push(".");
-    }
-    if create {
-        if below.is_empty() {
-            DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&anchor)?;
-        } else {
-            fs::create_dir_all(&anchor)?;
+    let custom = !in_state;
+    let me = who();
+
+    let root = rustix::fs::open("/", search_flags(), Mode::empty()).map_err(|e| os_err(dir, e))?;
+    let mut stack = vec![Held {
+        fd: root,
+        shown: PathBuf::from("/"),
+        search_only: true,
+    }];
+    let mut state_at: Vec<usize> = Vec::new();
+    let mut first_state = true;
+    let mut queue: VecDeque<Item> = items.into();
+    let mut links = 0usize;
+
+    while let Some(item) = queue.pop_front() {
+        let last = queue.is_empty();
+        let seg = match item.comp {
+            Piece::Root => {
+                stack.truncate(1);
+                continue;
+            }
+            Piece::Cur => continue,
+            Piece::Parent => {
+                if stack.len() > 1 {
+                    stack.pop();
+                }
+                continue;
+            }
+            Piece::Name(seg) => seg,
+        };
+        let parent = stack.last().expect("root is never popped");
+        let shown = parent.shown.join(&seg);
+
+        if item.in_state {
+            let fd = match openat(&parent.fd, &seg, dir_flags(), Mode::empty()) {
+                Ok(fd) => fd,
+                Err(Errno::NOENT) if !create => return Ok(None),
+                Err(Errno::NOENT) => {
+                    if first_state {
+                        check_edge(parent, me.euid, dir, &seg)?;
+                    }
+                    match mkdirat(&parent.fd, &seg, Mode::RWXU) {
+                        Ok(()) | Err(Errno::EXIST) => {}
+                        Err(e) => return Err(os_err(dir, e)),
+                    }
+                    openat(&parent.fd, &seg, dir_flags(), Mode::empty())
+                        .map_err(|e| not_a_dir(dir, &seg, e))?
+                }
+                Err(e @ (Errno::LOOP | Errno::NOTDIR)) => return Err(not_a_dir(dir, &seg, e)),
+                Err(e) => return Err(os_err(dir, e)),
+            };
+            if first_state {
+                let st = fstat(&fd).map_err(|e| os_err(&shown, e))?;
+                check_edge(parent, st.st_uid, dir, &seg)?;
+                first_state = false;
+            }
+            trusted_state_dir(&fd, &shown)?;
+            if seg == TASKFAST_DIR {
+                state_at.push(stack.len());
+            }
+            stack.push(Held {
+                fd,
+                shown,
+                search_only: false,
+            });
+            continue;
         }
-    }
-    let anchor_fd = match openat(
-        rustix::fs::CWD,
-        &anchor,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(Errno::NOENT) if !create => return Ok(None),
-        Err(e) => return Err(os_err(dir, e)),
-    };
-    let mut shown = anchor.clone();
-    let mut chain: Vec<(OwnedFd, PathBuf, bool)> = Vec::new();
-    for seg in below {
-        shown.push(seg);
-        let fd = chain.last().map_or(&anchor_fd, |(handle, _, _)| handle);
-        let next = match openat(fd, seg, dir_flags(), Mode::empty()) {
-            Ok(next) => next,
+
+        let mut st = match statat(&parent.fd, &seg, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
             Err(Errno::NOENT) if !create => return Ok(None),
             Err(Errno::NOENT) => {
-                match mkdirat(fd, seg, Mode::RWXU) {
+                check_edge(parent, me.euid, dir, &seg)?;
+                let mode = if custom && last {
+                    Mode::RWXU
+                } else {
+                    Mode::RWXU | Mode::RWXG | Mode::RWXO
+                };
+                match mkdirat(&parent.fd, &seg, mode) {
                     Ok(()) | Err(Errno::EXIST) => {}
                     Err(e) => return Err(os_err(dir, e)),
                 }
-                openat(fd, seg, dir_flags(), Mode::empty()).map_err(|e| os_err(dir, e))?
+                statat(&parent.fd, &seg, AtFlags::SYMLINK_NOFOLLOW)
+                    .map_err(|e| os_err(&shown, e))?
             }
-            Err(e @ (Errno::LOOP | Errno::NOTDIR)) => {
-                return Err(refuse(
-                    dir,
-                    &format!(
-                        "{} is a symlink or not a directory ({})",
-                        seg.to_string_lossy(),
-                        io::Error::from(e)
-                    ),
-                ))
-            }
-            Err(e) => return Err(os_err(dir, e)),
+            Err(e) => return Err(os_err(&shown, e)),
         };
-        trusted_state_dir(&next, &shown)?;
-        chain.push((next, shown.clone(), seg == TASKFAST_DIR));
-    }
-    for (handle, at, is_state) in &chain {
-        if !is_state {
-            continue;
+        match FileType::from_raw_mode(st.st_mode) {
+            FileType::Directory => {
+                let flags = if custom && last {
+                    dir_flags()
+                } else {
+                    search_flags()
+                };
+                let fd = openat(&parent.fd, &seg, flags, Mode::empty())
+                    .map_err(|e| not_a_dir(dir, &seg, e))?;
+                st = fstat(&fd).map_err(|e| os_err(&shown, e))?;
+                check_edge(parent, st.st_uid, dir, &seg)?;
+                stack.push(Held {
+                    fd,
+                    shown,
+                    search_only: !(custom && last),
+                });
+            }
+            FileType::Symlink => {
+                check_edge(parent, st.st_uid, dir, &seg)?;
+                links += 1;
+                if links > MAX_LINKS {
+                    return refuse(dir, "too many levels of symbolic links").map(|()| None);
+                }
+                let target =
+                    readlinkat(&parent.fd, &seg, Vec::new()).map_err(|e| os_err(&shown, e))?;
+                let mut spliced = Vec::new();
+                pieces(
+                    Path::new(&OsString::from_vec(target.into_bytes())),
+                    false,
+                    &mut spliced,
+                );
+                for item in spliced.into_iter().rev() {
+                    queue.push_front(item);
+                }
+            }
+            _ => {
+                return refuse(dir, &format!("{} is not a directory", shown.display()))
+                    .map(|()| None)
+            }
         }
+    }
+
+    let mut top = stack.pop().expect("root is never popped");
+    if custom {
+        if top.search_only {
+            top.fd = openat(&top.fd, ".", dir_flags(), Mode::empty())
+                .map_err(|e| os_err(&top.shown, e))?;
+        }
+        trusted_state_dir(&top.fd, &top.shown)?;
+    }
+    stack.push(top);
+    for &at in &state_at {
+        let held = &stack[at];
         if create {
-            fchmod(handle, Mode::RWXU).map_err(|e| os_err(at, e))?;
-            provision_gitignore(handle, at)?;
+            fchmod(&held.fd, Mode::RWXU).map_err(|e| os_err(&held.shown, e))?;
+            provision_gitignore(&held.fd, &held.shown)?;
         } else {
-            verify_gitignore(handle, at)?;
+            verify_gitignore(&held.fd, &held.shown)?;
         }
     }
-    match chain.pop() {
-        Some((handle, _, _)) => Ok(Some(VerifiedDir(handle))),
-        None => {
-            trusted_state_dir(&anchor_fd, &shown)?;
-            Ok(Some(VerifiedDir(anchor_fd)))
-        }
+    let top = stack.pop().expect("root is never popped");
+    Ok(Some(VerifiedDir(top.fd)))
+}
+
+enum Published {
+    Done,
+    Exists,
+    Unsupported,
+}
+
+fn publish_gitignore(dir: &OwnedFd, tmp: &str) -> io::Result<Published> {
+    let fd = openat(
+        dir,
+        tmp,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        file_mode(),
+    )?;
+    File::from(fd).write_all(b"*\n")?;
+    match renameat_with(dir, tmp, dir, ".gitignore", RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(Published::Done),
+        Err(Errno::EXIST) => Ok(Published::Exists),
+        Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => Ok(Published::Unsupported),
+        Err(e) => Err(e.into()),
     }
 }
 
 fn provision_gitignore(dir: &OwnedFd, shown: &Path) -> io::Result<()> {
     let gitignore = shown.join(".gitignore");
+    let tmp = format!(".gitignore.tmp.{}", uuid::Uuid::new_v4().simple());
+    let published = publish_gitignore(dir, &tmp);
+    if !matches!(published, Ok(Published::Done)) {
+        let _ = unlinkat(dir, &tmp, AtFlags::empty());
+    }
+    match published
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", gitignore.display())))?
+    {
+        Published::Done => {}
+        Published::Exists => tighten_gitignore(dir, &gitignore)?,
+        Published::Unsupported => create_gitignore_in_place(dir, &gitignore)?,
+    }
+    let st =
+        statat(dir, ".gitignore", AtFlags::SYMLINK_NOFOLLOW).map_err(|e| os_err(&gitignore, e))?;
+    trusted_leaf(dir, OsStr::new(".gitignore"), &st, &gitignore)
+}
+
+fn create_gitignore_in_place(dir: &OwnedFd, gitignore: &Path) -> io::Result<()> {
     match openat(
         dir,
         ".gitignore",
@@ -215,13 +554,11 @@ fn provision_gitignore(dir: &OwnedFd, shown: &Path) -> io::Result<()> {
                 let _ = unlinkat(dir, ".gitignore", AtFlags::empty());
                 return Err(e);
             }
+            Ok(())
         }
-        Err(Errno::EXIST) => tighten_gitignore(dir, &gitignore)?,
-        Err(e) => return Err(os_err(&gitignore, e)),
+        Err(Errno::EXIST) => tighten_gitignore(dir, gitignore),
+        Err(e) => Err(os_err(gitignore, e)),
     }
-    let st =
-        statat(dir, ".gitignore", AtFlags::SYMLINK_NOFOLLOW).map_err(|e| os_err(&gitignore, e))?;
-    trusted_leaf(&st, &gitignore)
 }
 
 fn tighten_gitignore(dir: &OwnedFd, gitignore: &Path) -> io::Result<()> {
@@ -232,7 +569,7 @@ fn tighten_gitignore(dir: &OwnedFd, gitignore: &Path) -> io::Result<()> {
         Mode::empty(),
     ) {
         Ok(fd) => fd,
-        Err(Errno::LOOP) => return Err(refuse(gitignore, "not a regular file")),
+        Err(Errno::LOOP) => return refuse(gitignore, "not a regular file"),
         Err(e) => return Err(os_err(gitignore, e)),
     };
     let st = fstat(&fd).map_err(|e| os_err(gitignore, e))?;
@@ -248,7 +585,7 @@ pub(super) fn check_leaf(dir: &Path, leaf: &str) -> io::Result<()> {
         return Ok(());
     };
     match statat(&dir_fd.0, leaf, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(st) => trusted_leaf(&st, &dir.join(leaf)),
+        Ok(st) => trusted_leaf(&dir_fd.0, OsStr::new(leaf), &st, &dir.join(leaf)),
         Err(Errno::NOENT) => Ok(()),
         Err(e) => Err(os_err(&dir.join(leaf), e)),
     }
@@ -258,7 +595,7 @@ fn leaf_of(path: &Path) -> io::Result<&OsStr> {
     let bytes = path.as_os_str().as_bytes();
     let leaf = bytes.rsplit(|b| *b == b'/').next().unwrap_or(bytes);
     if leaf.is_empty() || leaf == b"." || leaf == b".." {
-        return Err(refuse(path, "destination is not a file name"));
+        return Err(refusal(path, "destination is not a file name"));
     }
     Ok(OsStr::from_bytes(leaf))
 }
@@ -267,7 +604,7 @@ pub(super) fn stage(path: &Path) -> io::Result<Staged> {
     let leaf = leaf_of(path)?;
     let dir = open_dir_creating(path.parent().unwrap_or(Path::new("")))?;
     match statat(&dir.0, leaf, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(st) => trusted_leaf(&st, path)?,
+        Ok(st) => trusted_leaf(&dir.0, leaf, &st, path)?,
         Err(Errno::NOENT) => {}
         Err(e) => return Err(os_err(path, e)),
     }
@@ -284,6 +621,7 @@ pub(super) fn stage(path: &Path) -> io::Result<Staged> {
     let staged = fstat(&fd).map_err(|e| os_err(path, e))?;
     Ok(Staged {
         dir,
+        shown: path.to_path_buf(),
         dest: leaf.to_os_string(),
         tmp,
         file: Some(File::from(fd)),
@@ -306,6 +644,11 @@ impl Staged {
                     "staged file was replaced before commit",
                 ));
             }
+        }
+        match statat(&self.dir.0, &self.dest, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => trusted_leaf(&self.dir.0, &self.dest, &st, &self.shown)?,
+            Err(Errno::NOENT) => {}
+            Err(e) => return Err(os_err(&self.shown, e)),
         }
         renameat(&self.dir.0, &self.tmp, &self.dir.0, &self.dest).map_err(io::Error::from)?;
         self.done = true;
@@ -341,7 +684,12 @@ pub(super) fn read_regular(dir: &Path, leaf: &str) -> io::Result<Option<Vec<u8>>
         Err(Errno::NOENT) => return Ok(None),
         Err(e) => return Err(os_err(&path, e)),
     };
-    trusted_leaf(&fstat(&fd).map_err(|e| os_err(&path, e))?, &path)?;
+    trusted_leaf(
+        &dir_fd.0,
+        OsStr::new(leaf),
+        &fstat(&fd).map_err(|e| os_err(&path, e))?,
+        &path,
+    )?;
     let mut buf = Vec::new();
     File::from(fd).read_to_end(&mut buf)?;
     Ok(Some(buf))
@@ -366,7 +714,12 @@ pub(super) fn append_line(dir: &Path, leaf: &str, line: &str) -> io::Result<()> 
     let dir_fd = open_dir_creating(dir)?;
     let path = dir.join(leaf);
     let fd = open_append(&dir_fd.0, leaf, &path)?;
-    trusted_leaf(&fstat(&fd).map_err(|e| os_err(&path, e))?, &path)?;
+    trusted_leaf(
+        &dir_fd.0,
+        OsStr::new(leaf),
+        &fstat(&fd).map_err(|e| os_err(&path, e))?,
+        &path,
+    )?;
     fchmod(&fd, file_mode()).map_err(|e| os_err(&path, e))?;
     File::from(fd).write_all(format!("{line}\n").as_bytes())
 }
@@ -379,11 +732,16 @@ pub(super) fn append_trace(dir: &Path, leaf: &str, line: &str) -> io::Result<()>
         Err(e) => return Err(os_err(&traces, e)),
     }
     let traces_fd = openat(&root.0, "traces", dir_flags(), Mode::empty())
-        .map_err(|_| refuse(&traces, "traces is a symlink or not a directory"))?;
+        .map_err(|_| refusal(&traces, "traces is a symlink or not a directory"))?;
     trusted_state_dir(&traces_fd, &traces)?;
     let path = traces.join(leaf);
     let fd = open_append(&traces_fd, leaf, &path)?;
-    trusted_leaf(&fstat(&fd).map_err(|e| os_err(&path, e))?, &path)?;
+    trusted_leaf(
+        &traces_fd,
+        OsStr::new(leaf),
+        &fstat(&fd).map_err(|e| os_err(&path, e))?,
+        &path,
+    )?;
     fchmod(&fd, file_mode()).map_err(|e| os_err(&path, e))?;
     let written = File::from(fd).write(format!("{line}\n").as_bytes())?;
     if written != line.len() + 1 {
@@ -393,4 +751,177 @@ pub(super) fn append_trace(dir: &Path, leaf: &str, line: &str) -> io::Result<()>
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn me(euid: u32, egid: u32) -> Who {
+        Who {
+            euid,
+            egid,
+            overflow: Some(65534),
+        }
+    }
+
+    fn dir(uid: u32, gid: u32, mode: u32) -> Meta {
+        Meta {
+            uid,
+            gid,
+            mode: Mode::from_bits_truncate(mode),
+        }
+    }
+
+    #[test]
+    fn replaceable_predicate_table() {
+        let user = me(1000, 1000);
+        let other_egid = me(1000, 20);
+        let root = me(0, 0);
+        let rows: Vec<(&str, Meta, u32, &Who, bool, Option<Why>)> = vec![
+            ("root 0755", dir(0, 0, 0o755), 1000, &user, false, None),
+            ("own 0700", dir(1000, 1000, 0o700), 1000, &user, false, None),
+            (
+                "other user 0755",
+                dir(1001, 1001, 0o755),
+                1000,
+                &user,
+                false,
+                Some(Why::Owner(1001)),
+            ),
+            (
+                "overflow uid owner",
+                dir(65534, 65534, 0o755),
+                1000,
+                &user,
+                false,
+                None,
+            ),
+            (
+                "world writable",
+                dir(0, 0, 0o777),
+                1000,
+                &user,
+                false,
+                Some(Why::Other {
+                    mode: 0o777,
+                    sticky: false,
+                }),
+            ),
+            (
+                "sticky, own child",
+                dir(0, 0, 0o1777),
+                1000,
+                &user,
+                false,
+                None,
+            ),
+            (
+                "sticky, root child",
+                dir(0, 0, 0o1777),
+                0,
+                &user,
+                false,
+                None,
+            ),
+            (
+                "sticky, foreign child",
+                dir(0, 0, 0o1777),
+                1001,
+                &user,
+                false,
+                Some(Why::Other {
+                    mode: 0o1777,
+                    sticky: true,
+                }),
+            ),
+            (
+                "shared group",
+                dir(1000, 1002, 0o2775),
+                1000,
+                &user,
+                false,
+                Some(Why::Group {
+                    gid: 1002,
+                    mode: 0o2775,
+                    owner: 1000,
+                }),
+            ),
+            (
+                "private group",
+                dir(1000, 1000, 0o775),
+                1000,
+                &user,
+                false,
+                None,
+            ),
+            (
+                "private group with acl",
+                dir(1000, 1000, 0o775),
+                1000,
+                &user,
+                true,
+                Some(Why::Group {
+                    gid: 1000,
+                    mode: 0o775,
+                    owner: 1000,
+                }),
+            ),
+            (
+                "gid equals uid but egid differs",
+                dir(1000, 1000, 0o775),
+                1000,
+                &other_egid,
+                false,
+                Some(Why::Group {
+                    gid: 1000,
+                    mode: 0o775,
+                    owner: 1000,
+                }),
+            ),
+            (
+                "root-owned group writable, gid 0",
+                dir(0, 0, 0o775),
+                1000,
+                &user,
+                false,
+                Some(Why::Group {
+                    gid: 0,
+                    mode: 0o775,
+                    owner: 0,
+                }),
+            ),
+            (
+                "sticky group writable, own child",
+                dir(1000, 1002, 0o1775),
+                1000,
+                &user,
+                false,
+                None,
+            ),
+            (
+                "euid 0 under uid 1000 dir",
+                dir(1000, 1000, 0o755),
+                0,
+                &root,
+                false,
+                Some(Why::Owner(1000)),
+            ),
+            ("euid 0, all root", dir(0, 0, 0o755), 0, &root, false, None),
+            (
+                "state dir probe: sticky never exempts",
+                dir(1000, 1000, 0o1777),
+                NO_CHILD,
+                &user,
+                false,
+                Some(Why::Other {
+                    mode: 0o1777,
+                    sticky: true,
+                }),
+            ),
+        ];
+        for (label, meta, child, who, acl, want) in rows {
+            assert_eq!(replaceable(meta, child, who, || acl), want, "{label}");
+        }
+    }
 }

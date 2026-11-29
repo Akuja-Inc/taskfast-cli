@@ -563,7 +563,7 @@ async fn poll_in_group_writable_state_dir_fails_before_get() {
         .mount(&server)
         .await;
     let tmp = private_tempdir();
-    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o775)).unwrap();
+    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o757)).unwrap();
     let mut ctx = ctx_for(&server, Some("test-key"));
     ctx.config_path = tmp.path().join("config.json");
 
@@ -827,7 +827,7 @@ fn refused_trace_dir_warns_with_the_fix_unless_quiet() {
     let traces = state.join("traces");
     std::fs::create_dir_all(&traces).unwrap();
     std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::set_permissions(&traces, std::fs::Permissions::from_mode(0o775)).unwrap();
+    std::fs::set_permissions(&traces, std::fs::Permissions::from_mode(0o757)).unwrap();
     std::fs::write(traces.join("old.jsonl"), "old\n").unwrap();
     let run_cli = |extra: &[&str]| {
         std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
