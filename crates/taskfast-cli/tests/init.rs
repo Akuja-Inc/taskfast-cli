@@ -1666,7 +1666,7 @@ async fn stale_key_hint_points_a_replacement_at_a_fresh_config_and_keeps_the_end
     let CmdError::Auth(msg) = err else {
         panic!("expected Auth, got {err:?}");
     };
-    assert!(msg.contains("--config <new path>"), "{msg}");
+    assert!(msg.contains("--config <new dir>/config.json"), "{msg}");
     assert!(msg.contains("Leave the original"), "{msg}");
     assert!(msg.contains("--keystore-path or omit it"), "{msg}");
     assert!(msg.contains("unset TASKFAST_API_KEY"), "{msg}");
@@ -1683,10 +1683,14 @@ async fn stale_key_hint_points_a_replacement_at_a_fresh_config_and_keeps_the_end
     );
     assert!(!msg.contains("--generate-wallet or"), "{msg}");
     assert!(msg.contains("TASKFAST_CONFIG"), "{msg}");
+    assert!(msg.contains("pass --config on every command"), "{msg}");
+    assert!(msg.contains(".taskfast/replacement/config.json"), "{msg}");
+    assert!(msg.contains("share events.cursor"), "{msg}");
     assert!(
-        msg.contains("--config <new path> on every command"),
+        msg.contains("because the config does not store them"),
         "{msg}"
     );
+    assert!(msg.contains("--keystore-path or omit it"), "{msg}");
     assert!(!msg.contains(&server.uri()), "{msg}");
 }
 
@@ -1725,7 +1729,10 @@ async fn a_rejected_override_is_blamed_before_the_stored_key() {
         "{msg}"
     );
     assert!(msg.contains("verify it belongs"), "{msg}");
-    assert!(msg.contains("separate --config <new path>"), "{msg}");
+    assert!(
+        msg.contains("separate --config <new dir>/config.json"),
+        "{msg}"
+    );
     assert!(msg.contains("--skip-wallet"), "{msg}");
     assert!(msg.contains("--env local"), "{msg}");
     assert!(msg.contains("TASKFAST_ALLOW_CUSTOM_ENDPOINTS"), "{msg}");
@@ -1737,10 +1744,14 @@ async fn a_rejected_override_is_blamed_before_the_stored_key() {
     );
     assert!(!msg.contains("--generate-wallet or"), "{msg}");
     assert!(msg.contains("TASKFAST_CONFIG"), "{msg}");
+    assert!(msg.contains("pass --config on every command"), "{msg}");
+    assert!(msg.contains(".taskfast/replacement/config.json"), "{msg}");
+    assert!(msg.contains("share events.cursor"), "{msg}");
     assert!(
-        msg.contains("--config <new path> on every command"),
+        msg.contains("because the config does not store them"),
         "{msg}"
     );
+    assert!(msg.contains("--keystore-path or omit it"), "{msg}");
     assert!(!msg.contains(&server.uri()), "{msg}");
 }
 
