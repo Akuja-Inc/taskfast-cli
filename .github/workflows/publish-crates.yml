@@ -28,6 +28,7 @@ jobs:
     outputs:
       pending: ${{ steps.verify.outputs.pending }}
       has_pending: ${{ steps.verify.outputs.has_pending }}
+      tag_object: ${{ steps.tag.outputs.tag_object }}
     env:
       CARGO_TERM_COLOR: always
     steps:
@@ -65,6 +66,17 @@ jobs:
           if [ "$DRY_RUN" != "true" ]; then args+=(--require-tag "$GITHUB_REF"); fi
           cargo run -p xtask --locked -- "${args[@]}"
 
+      - name: Record the verified release tag
+        id: tag
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          case "$REF" in
+            refs/tags/*) echo "tag_object=$(git rev-parse "$REF")" >> "$GITHUB_OUTPUT" ;;
+            *) echo "tag_object=" >> "$GITHUB_OUTPUT" ;;
+          esac
+
   upload:
     name: upload to crates.io
     needs: verify
@@ -82,6 +94,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
+
+      - name: Check the release tag is unchanged
+        env:
+          REF: ${{ github.ref }}
+          REPO: ${{ github.repository }}
+          TAG_OBJECT: ${{ needs.verify.outputs.tag_object }}
+        run: |
+          set -euo pipefail
+          live="$(git ls-remote "https://github.com/${REPO}.git" "$REF" | awk -v ref="$REF" '$2 == ref { print $1 }')"
+          if [ -z "$TAG_OBJECT" ] || [ -z "$live" ] || [ "$live" != "$TAG_OBJECT" ]; then
+            echo "::error::the release tag $REF is gone or no longer points at the verified tag object; rerun the workflow on the tag if the release is still wanted"
+            exit 1
+          fi
 
       - name: Recompute the pending crates
         id: pending
@@ -117,6 +142,10 @@ jobs:
                 ;;
             esac
           done
+          if [ "${still[*]:-}" != "$PENDING" ]; then
+            echo "::error::the pending set changed since verify (verified: ${PENDING}; now: ${still[*]:-}); rerun the workflow with recover=true on the tag"
+            exit 1
+          fi
           echo "pending=${still[*]:-}" >> "$GITHUB_OUTPUT"
 
       - name: Publish the verified crates

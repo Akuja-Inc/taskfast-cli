@@ -81,7 +81,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   the credential passed through `--config-env`. Before pushing it parses the manifests and lockfile as
   TOML and requires every release version site to be the requested bump, the rest of the data to be
   identical, the tag to match, and a dated heading right after `## Unreleased`. `publish-crates.yml` is
-  serialized per tag: `verify` only dry-runs, `upload` re-checks the registry and then publishes with
+  serialized per tag: `verify` only dry-runs, `upload` fails if the live release tag no longer points at the verified tag object or if the pending set changed since `verify`, re-checks the registry and then publishes with
   `cargo publish --locked --registry crates-io --no-verify`, using the environment-only secret
   `CRATES_IO_PUBLISH_TOKEN`. `release --github-output` and `verify-publish --github-output` refuse symlinks, non-regular and
   hard-linked files and paths inside the working tree or any git directory (and refuse when a git

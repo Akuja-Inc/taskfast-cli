@@ -340,7 +340,7 @@ fn the_upload_job_recomputes_the_pending_crates_from_the_registry() {
             ],
         )
     };
-    let output = run("taskfast-a taskfast-b taskfast-c");
+    let output = run("taskfast-a taskfast-c");
     assert!(
         output.status.success(),
         "{}",
@@ -351,11 +351,18 @@ fn the_upload_job_recomputes_the_pending_crates_from_the_registry() {
         "pending=taskfast-a taskfast-c\n"
     );
 
+    let output = run("taskfast-a taskfast-b taskfast-c");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("pending set changed since verify"));
+    assert!(!out.exists() || !std::fs::read_to_string(&out).unwrap().contains("pending="));
+
     index_entry(&fixture, "taskfast-a", "200", &["1.0.0"]);
     index_entry(&fixture, "taskfast-c", "200", &["3.0.0"]);
     let output = run("taskfast-a taskfast-c");
-    assert!(output.status.success());
-    assert_eq!(std::fs::read_to_string(&out).unwrap(), "pending=\n");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("pending set changed since verify"));
+    index_entry(&fixture, "taskfast-a", "404", &[]);
+    index_entry(&fixture, "taskfast-c", "200", &["2.9.0"]);
 
     assert!(!fixture.dir.path().join("index.json").exists());
     index_entry(&fixture, "taskfast-a", "503", &[]);
@@ -1654,4 +1661,70 @@ fn a_bump_and_lock_refresh_made_by_xtask_and_cargo_pass_the_push_gate() {
         "the push gate rejected a bump and lock refresh made by xtask and cargo: {}",
         String::from_utf8_lossy(&verified.stderr)
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_upload_job_stops_when_the_release_tag_is_gone_or_moved() {
+    let (_, doc) = publish();
+    let upload = job(&doc, "upload");
+    let step = step_named(upload, "Check the release tag is unchanged");
+    assert!(!dump(step).contains("secrets."));
+    assert_eq!(
+        step.get("env")
+            .and_then(|e| e.get("TAG_OBJECT"))
+            .and_then(Value::as_str),
+        Some("${{ needs.verify.outputs.tag_object }}")
+    );
+    assert_eq!(
+        job(&doc, "verify")
+            .get("outputs")
+            .and_then(|o| o.get("tag_object"))
+            .and_then(Value::as_str),
+        Some("${{ steps.tag.outputs.tag_object }}")
+    );
+    let script = run_of(step);
+    let dir = spaced_tempdir();
+    let stubs = dir.path().join("stubs");
+    std::fs::create_dir_all(&stubs).unwrap();
+    write_exec(&stubs.join("git"), "printf '%s' \"$LS_REMOTE_OUT\"\n");
+    let tag = "refs/tags/taskfast-cli-v1.2.3";
+    let verified = "a".repeat(40);
+    let moved = "b".repeat(40);
+    let cases = [
+        ("unchanged", format!("{verified}\t{tag}\n"), true),
+        (
+            "peeled line ignored",
+            format!("{verified}\t{tag}\n{moved}\t{tag}^{{}}\n"),
+            true,
+        ),
+        ("deleted", String::new(), false),
+        ("moved", format!("{moved}\t{tag}\n"), false),
+    ];
+    for (label, listing, ok) in cases {
+        let output = bash(
+            &script,
+            dir.path(),
+            &stubs,
+            &[
+                ("REF", tag),
+                ("REPO", "o/r"),
+                ("TAG_OBJECT", verified.as_str()),
+                ("LS_REMOTE_OUT", listing.as_str()),
+            ],
+        );
+        assert_eq!(output.status.success(), ok, "{label}");
+    }
+    let output = bash(
+        &script,
+        dir.path(),
+        &stubs,
+        &[
+            ("REF", "refs/heads/main"),
+            ("REPO", "o/r"),
+            ("TAG_OBJECT", ""),
+            ("LS_REMOTE_OUT", ""),
+        ],
+    );
+    assert!(!output.status.success(), "a branch ref never uploads");
 }
