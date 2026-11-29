@@ -656,7 +656,6 @@ async fn dry_run_human_api_key_reports_would_mint_and_skips_post() {
     let cfg_path = config_path_in(tmp.path());
     let mut args = base_args();
     args.human_api_key = Some("tf_user_test".into());
-    args.skip_wallet = true;
 
     let envelope = run(&ctx_for(&server, None, cfg_path.clone(), true), args)
         .await
@@ -1394,5 +1393,40 @@ async fn stale_key_hint_clears_only_the_credential_and_keeps_config_and_endpoint
         "{msg}"
     );
     assert!(msg.contains("--skip-wallet"), "{msg}");
+    assert!(!msg.contains(&server.uri()), "{msg}");
+}
+
+#[tokio::test]
+async fn a_rejected_override_is_blamed_before_the_stored_key() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": "unauthorized",
+            "message": "invalid api key",
+        })))
+        .mount(&server)
+        .await;
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = config_path_in(tmp.path());
+    let cfg = Config {
+        api_key: Some("am_live_stored".into()),
+        ..Config::default()
+    };
+    cfg.save(&cfg_path).unwrap();
+
+    let err = run(
+        &ctx_for(&server, Some("am_live_override"), cfg_path.clone(), false),
+        base_args(),
+    )
+    .await
+    .expect_err("the override is rejected");
+
+    let CmdError::Auth(msg) = err else {
+        panic!("expected Auth, got {err:?}");
+    };
+    assert!(msg.contains("TASKFAST_API_KEY"), "{msg}");
+    assert!(msg.contains("remove that override"), "{msg}");
+    assert!(!msg.contains("config set api_key --unset"), "{msg}");
     assert!(!msg.contains(&server.uri()), "{msg}");
 }
