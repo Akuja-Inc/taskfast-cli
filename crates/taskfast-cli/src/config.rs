@@ -295,6 +295,15 @@ impl Config {
         })
     }
 
+    pub(crate) fn recovery_path(path: &Path) -> PathBuf {
+        let mut name = path.file_name().map_or_else(
+            || std::ffi::OsString::from("config.json"),
+            std::ffi::OsString::from,
+        );
+        name.push(".unvalidated");
+        path.with_file_name(name)
+    }
+
     pub(crate) fn pin(stage: &ConfigStage) -> ConfigPin {
         ConfigPin {
             path: stage.path.clone(),

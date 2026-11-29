@@ -541,4 +541,39 @@ mod hardening {
         assert!(!second.join("hook.secret").exists());
         assert_eq!(fs::read_dir(&second).unwrap().count(), 0);
     }
+
+    #[tokio::test]
+    async fn register_writes_a_fresh_recovery_file_when_the_reserved_temp_disappears() {
+        let tmp = private_tempdir();
+        let dir = tmp.path().join("dir");
+        mkdir(&dir, 0o700);
+        let secret = dir.join("hook.secret");
+        let server = MockServer::start().await;
+        let scan = dir.clone();
+        Mock::given(method("PUT"))
+            .and(path("/agents/me/webhooks"))
+            .respond_with(Runs(Box::new(move || {
+                for e in fs::read_dir(&scan).unwrap() {
+                    let p = e.unwrap().path();
+                    if p.to_string_lossy().contains("hook.secret.tmp.") {
+                        fs::remove_file(p).unwrap();
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let err = webhook::run(&ctx_for(&server, false), register(&secret))
+            .await
+            .expect_err("recovery error");
+
+        assert!(err.to_string().contains("hook.secret.tmp."), "{err}");
+        let kept = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.to_string_lossy().contains("hook.secret.tmp."))
+            .expect("fresh recovery file");
+        assert_eq!(fs::read_to_string(kept).unwrap(), "whsec_one_time");
+        assert!(!secret.exists());
+    }
 }

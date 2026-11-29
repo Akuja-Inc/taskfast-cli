@@ -287,11 +287,20 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
         Err(e) => return Err(e),
     };
 
+    if let Some(note) = unclaimed_announcement(&agent_outcome) {
+        eprintln!("{note}");
+    }
     let effective_ctx = Ctx {
         api_key: Some(api_key.clone()),
         ..ctx.clone()
     };
     let client = effective_ctx.client()?;
+
+    let mint_unvalidated = matches!(agent_outcome, AgentOutcome::Minted(_))
+        && ctx.environment != crate::Environment::Local
+        && ctx.api_base.as_deref().is_some_and(|b| {
+            b.trim_end_matches('/') != ctx.environment.api_base().trim_end_matches('/')
+        });
 
     // 1a'. An unclaimed agent exists the moment `POST /new` answered 201,
     //      and its key and claim link exist nowhere else. Save both before
@@ -307,9 +316,6 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
     //      working directory is enough) — the note must not go down with
     //      it.
     if let AgentOutcome::Minted(MintedAgent::Live { id, unclaimed, .. }) = &agent_outcome {
-        if let Some(note) = unclaimed_announcement(&agent_outcome) {
-            eprintln!("{note}");
-        }
         cfg.environment = Some(ctx.environment);
         cfg.api_key = Some(api_key.clone());
         if let Some(id) = id {
@@ -319,13 +325,22 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
         cfg.claim_expires_at = unclaimed
             .as_ref()
             .and_then(|u| u.expires_at.map(|t| t.to_string()));
-        let stage = match staged.take() {
-            Some(stage) => stage,
-            None => Config::stage(&cfg_path)?,
-        };
-        let pin = Config::pin(&stage);
-        cfg.commit_staged_or_keep(stage)?;
-        staged = Some(Config::stage_again(&pin)?);
+        if mint_unvalidated {
+            let recovery = Config::recovery_path(&cfg_path);
+            cfg.commit_staged_or_keep(Config::stage(&recovery)?)?;
+            eprintln!(
+                "warning: the key was minted against a custom endpoint, so it is not active yet; it is kept in {} until the deployment checks out",
+                recovery.display()
+            );
+        } else {
+            let stage = match staged.take() {
+                Some(stage) => stage,
+                None => Config::stage(&cfg_path)?,
+            };
+            let pin = Config::pin(&stage);
+            cfg.commit_staged_or_keep(stage)?;
+            staged = Some(Config::stage_again(&pin)?);
+        }
     }
 
     // 1b. Interactive wallet-mode prompt. Only fires when this run just
@@ -377,6 +392,7 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
         .map_err(CmdError::from)?;
 
     if interactive
+        && !ctx.dry_run
         && !matches!(agent_outcome, AgentOutcome::Minted(_))
         && readiness.checks.wallet.status != WALLET_STATUS_COMPLETE
         && args.wallet_address.is_none()
@@ -459,6 +475,9 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
             cfg.commit_staged_or_keep(stage)?;
         } else {
             cfg.commit_staged(stage)?;
+        }
+        if mint_unvalidated {
+            let _ = std::fs::remove_file(Config::recovery_path(&cfg_path));
         }
         true
     };

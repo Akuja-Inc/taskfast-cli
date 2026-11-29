@@ -551,3 +551,26 @@ async fn interactive_pat_retry_after_a_failed_profile_resumes_wallet_setup() {
     let v = envelope_value(&envelope);
     assert_eq!(v["data"]["wallet"]["status"], "byo_registered");
 }
+
+#[tokio::test]
+async fn dry_run_with_an_incomplete_wallet_does_not_prompt() {
+    let server = MockServer::start().await;
+    mount_profile_active(&server).await;
+    mount_readiness(&server, "not_configured", false).await;
+    let tmp = private_tempdir();
+    let cfg_path = config_path_in(tmp.path());
+    Config {
+        api_key: Some("am_live_have".into()),
+        ..Config::default()
+    }
+    .save(&cfg_path)
+    .unwrap();
+    let mut ctx = ctx_for(&server, cfg_path);
+    ctx.dry_run = true;
+
+    let err = run_with_prompter(&ctx, base_args(), &MockPrompter::new(), true)
+        .await
+        .expect_err("a usage error, not a prompt");
+
+    assert!(!err.to_string().contains("unexpected"), "{err}");
+}

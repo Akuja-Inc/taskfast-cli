@@ -39,6 +39,8 @@ pub(super) struct Staged {
     requested: Option<PathBuf>,
     sync: fn(&File) -> io::Result<()>,
     unsynced: Option<io::Error>,
+    dest_ident: Option<Stat>,
+    lost: bool,
     dest: OsString,
     tmp: OsString,
     file: Option<File>,
@@ -833,11 +835,14 @@ pub(super) fn stage(path: &Path) -> io::Result<Staged> {
 pub(super) fn stage_in(dir: Arc<VerifiedDir>, leaf: &OsStr) -> io::Result<Staged> {
     let path = dir.1.join(leaf);
     let path = path.as_path();
-    match statat(&dir.0, leaf, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(st) => trusted_leaf(&st, path)?,
-        Err(Errno::NOENT) => {}
+    let dest_ident = match statat(&dir.0, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => {
+            trusted_leaf(&st, path)?;
+            Some(st)
+        }
+        Err(Errno::NOENT) => None,
         Err(e) => return Err(os_err(path, e)),
-    }
+    };
     let mut tmp = leaf.to_os_string();
     tmp.push(format!(".tmp.{}", uuid::Uuid::new_v4().simple()));
     let fd = openat(
@@ -855,6 +860,8 @@ pub(super) fn stage_in(dir: Arc<VerifiedDir>, leaf: &OsStr) -> io::Result<Staged
         requested: None,
         sync: File::sync_all,
         unsynced: None,
+        dest_ident,
+        lost: false,
         dest: leaf.to_os_string(),
         tmp,
         file: Some(File::from(fd)),
@@ -891,7 +898,12 @@ impl Staged {
     }
 
     fn finish(mut self, contents: &[u8], keep: bool, named: bool) -> io::Result<()> {
-        self.write_contents(contents)?;
+        if let Err(e) = self.write_contents(contents) {
+            if keep && self.lost {
+                return self.recover_lost(contents, &e);
+            }
+            return Err(e);
+        }
         if let Some(e) = self.unsynced.take() {
             if !keep {
                 return Err(e);
@@ -924,6 +936,33 @@ impl Staged {
         }
     }
 
+    fn recover_lost(mut self, contents: &[u8], cause: &io::Error) -> io::Result<()> {
+        recheck_dir(&self.dir)?;
+        let mut tmp = self.dest.clone();
+        tmp.push(format!(".tmp.{}", uuid::Uuid::new_v4().simple()));
+        let fd = openat(
+            &self.dir.0,
+            &tmp,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            file_mode(),
+        )
+        .map_err(|e| os_err(&self.shown, e))?;
+        fchmod(&fd, file_mode()).map_err(|e| os_err(&self.shown, e))?;
+        let mut file = File::from(fd);
+        file.write_all(contents)?;
+        file.sync_all()?;
+        self.ident = fstat(&file).map_err(io::Error::from)?;
+        self.tmp = tmp;
+        self.done = true;
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "the reserved temp file disappeared ({cause}); the value was written to a new private file instead: {}",
+                self.keep_note()
+            ),
+        ))
+    }
+
     fn keep_note(&self) -> String {
         let name = self.tmp.to_string_lossy();
         match self.verified_kept_path() {
@@ -950,8 +989,13 @@ impl Staged {
     fn write_contents(&mut self, contents: &[u8]) -> io::Result<()> {
         if let Some(mut f) = self.file.take() {
             let staged = fstat(&f).map_err(io::Error::from)?;
-            let named_now = statat(&self.dir.0, &self.tmp, AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(io::Error::from)?;
+            let named_now = match statat(&self.dir.0, &self.tmp, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => st,
+                Err(e) => {
+                    self.lost = e == Errno::NOENT;
+                    return Err(io::Error::from(e));
+                }
+            };
             if !same_entry(&staged, &named_now) {
                 return refuse(&self.shown, "staged file was replaced before commit");
             }
@@ -1025,6 +1069,15 @@ impl Staged {
         recheck_dir(&self.dir)?;
         if require_named {
             self.names_held_dir()?;
+            let now = statat(&self.dir.0, &self.dest, AtFlags::SYMLINK_NOFOLLOW);
+            let unchanged = match (&now, &self.dest_ident) {
+                (Err(Errno::NOENT), None) => true,
+                (Ok(now), Some(seen)) => same_entry(now, seen),
+                _ => false,
+            };
+            if !unchanged {
+                return refuse(&self.shown, "the destination changed after it was staged");
+            }
         }
         match statat(&self.dir.0, &self.dest, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(st) => trusted_leaf(&st, &self.shown)?,

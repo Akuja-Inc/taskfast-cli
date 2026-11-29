@@ -90,11 +90,15 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   or others can write, and a path under a directory another user can write or own.
   Keep the file private (`chmod 600`) or point `--config` / `--secret-file` into a
   directory only you can write.
-- **BREAKING:** other `/dev/*` config paths are no longer ephemeral: `--config
-  /dev/shm/config.json` keeps its event state and traces in `/dev/shm`. Event state and
-  traces stay in memory only for `/dev/null`, `/dev/stdin` and `/dev/fd/N`. A config
-  save is a no-op only for `/dev/null`; saving to `/dev/stdin` or `/dev/fd/N` is not
-  supported.
+- **BREAKING:** `--config /dev/fd/N` now keeps event state and traces in memory only,
+  like `/dev/null` and `/dev/stdin`; other `/dev/*` paths (for example
+  `/dev/shm/config.json`) keep using their own directory, as before. A config save is a
+  no-op only for `/dev/null`; saving to `/dev/stdin` or `/dev/fd/N` is not supported.
+- Interactive live `init` can now prompt to finish an incomplete wallet setup when it
+  runs with an existing key and no wallet flag; `--dry-run` never prompts.
+- A key minted against a custom endpoint (`--api-base` that is not the environment's
+  default, outside the local environment) is kept in `<config>.unvalidated` until the
+  deployment check passes, and is not activated in the config before then.
 - To update a webhook URL without rewriting a read-only secret file, omit
   `--secret-file`.
 - **BREAKING (refusals):** `events poll` (exit 2 before the `GET`) and the default

@@ -1692,4 +1692,102 @@ mod hardening {
             1
         );
     }
+
+    struct WritesOtherConfig(PathBuf);
+
+    impl wiremock::Respond for WritesOtherConfig {
+        fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+            fs::write(&self.0, "{\"api_key\": \"someone-else\"}").unwrap();
+            fs::set_permissions(&self.0, fs::Permissions::from_mode(0o600)).unwrap();
+            ResponseTemplate::new(201).set_body_json(new_agent_body())
+        }
+    }
+
+    #[tokio::test]
+    async fn init_never_publishes_over_a_config_saved_by_another_command_meanwhile() {
+        let tmp = private_tempdir();
+        let cfg_path = config_path_in(tmp.path());
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/new"))
+            .respond_with(WritesOtherConfig(cfg_path.clone()))
+            .mount(&server)
+            .await;
+
+        let res = run(
+            &ctx_for(&server, None, cfg_path.clone(), false),
+            keyless_args(),
+        )
+        .await;
+
+        let err = res.expect_err("publish refused");
+        assert!(err.to_string().contains("config.json.tmp."), "{err}");
+        assert_eq!(
+            fs::read_to_string(&cfg_path).unwrap(),
+            "{\"api_key\": \"someone-else\"}"
+        );
+        let kept = fs::read_dir(tmp.path().join(".taskfast"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.to_string_lossy().contains("config.json.tmp."))
+            .expect("minted key kept");
+        assert!(fs::read_to_string(kept).unwrap().contains(NEW_AGENT_KEY));
+    }
+
+    #[tokio::test]
+    async fn a_key_minted_against_a_custom_endpoint_is_not_activated_before_validation() {
+        let tmp = private_tempdir();
+        let cfg_path = config_path_in(tmp.path());
+        let server = MockServer::start().await;
+        mount_post_new(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/agents/me"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let mut ctx = ctx_for(&server, None, cfg_path.clone(), false);
+        ctx.environment = Environment::Staging;
+
+        let res = run(&ctx, keyless_args()).await;
+
+        assert!(res.is_err());
+        assert!(!cfg_path.exists());
+        let recovery =
+            fs::read_to_string(cfg_path.with_file_name("config.json.unvalidated")).unwrap();
+        assert!(recovery.contains(NEW_AGENT_KEY), "{recovery}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_malformed_minted_key_still_prints_the_claim_link() {
+    let tmp = private_tempdir();
+    let server = MockServer::start().await;
+    let mut body = new_agent_body();
+    body["api_key"] = json!("bad\nkey");
+    Mock::given(method("POST"))
+        .and(path("/new"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(body))
+        .mount(&server)
+        .await;
+    let base = server.uri();
+    let dir = tmp.path().to_path_buf();
+    let out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
+            .current_dir(&dir)
+            .env_clear()
+            .args(["--env", "local", "--allow-custom-endpoints", "--no-trace"])
+            .args(["--api-base", &base])
+            .args(["--config", ".taskfast/config.json"])
+            .args(["init", "--skip-wallet", "--no-interactive"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(CLAIM_URL), "{stderr}");
+    assert!(!tmp.path().join(".taskfast/config.json").exists());
 }
