@@ -316,11 +316,11 @@ impl TempoRpcClient {
             .get("status")
             .and_then(Value::as_str)
             .ok_or_else(|| RpcError::Decode("receipt missing status field".into()))?;
-        match parse_hex_u64(status)? {
-            1 => Ok(Some(true)),
-            0 => Ok(Some(false)),
+        match status {
+            "0x1" => Ok(Some(true)),
+            "0x0" => Ok(Some(false)),
             other => Err(RpcError::Decode(format!(
-                "receipt status must be 0x0 or 0x1, got {other:#x}"
+                "receipt status must be 0x0 or 0x1, got {other}"
             ))),
         }
     }
@@ -444,7 +444,18 @@ impl TempoRpcClient {
     }
 }
 
+fn acknowledged_as(hash: TxHash, acknowledged: TxHash) -> Result<TxHash, RpcError> {
+    if acknowledged == hash {
+        Ok(hash)
+    } else {
+        Err(RpcError::Decode(format!(
+            "node acknowledged {acknowledged:#x} for the signed transaction {hash:#x}"
+        )))
+    }
+}
+
 /// Sign `calldata` as a legacy tx targeting `to`, broadcast it, return tx hash.
+/// A node acknowledgement for a different hash is an error naming both.
 ///
 /// Generalization of `sign_and_broadcast_erc20_transfer`: used by the poster's
 /// `taskfast escrow sign` flow for both `IERC20.approve` (target = token) and
@@ -459,8 +470,7 @@ pub async fn sign_and_broadcast_tx(
     calldata: Bytes,
 ) -> Result<TxHash, RpcError> {
     let (hash, raw) = sign_tx_hashed(rpc, signer, to, calldata).await?;
-    rpc.send_raw_transaction(&raw).await?;
-    Ok(hash)
+    acknowledged_as(hash, rpc.send_raw_transaction(&raw).await?)
 }
 
 /// Sign `calldata` as a legacy tx for a chain id the caller has already
@@ -475,8 +485,7 @@ pub async fn sign_and_broadcast_tx_for_chain(
     chain_id: u64,
 ) -> Result<TxHash, RpcError> {
     let (hash, raw) = sign_tx_for_chain_hashed(rpc, signer, to, calldata, chain_id).await?;
-    rpc.send_raw_transaction(&raw).await?;
-    Ok(hash)
+    acknowledged_as(hash, rpc.send_raw_transaction(&raw).await?)
 }
 
 /// Build + sign a legacy tx targeting `to` without broadcasting. Returns the
@@ -808,8 +817,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn signing_helpers_return_the_canonical_hash_not_the_acknowledged_one() {
+    async fn signing_helper_node(
+        ack: Option<String>,
+    ) -> (MockServer, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         let server = MockServer::start().await;
         let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let seen = sent.clone();
@@ -823,10 +833,17 @@ mod tests {
                     "eth_gasPrice" => json!("0x1"),
                     "eth_estimateGas" => json!("0x5208"),
                     "eth_sendRawTransaction" => {
-                        seen.lock()
-                            .unwrap()
-                            .push(body["params"][0].as_str().unwrap().to_string());
-                        json!(format!("0x{}", "aa".repeat(32)))
+                        let raw = body["params"][0].as_str().unwrap().to_string();
+                        seen.lock().unwrap().push(raw.clone());
+                        match &ack {
+                            Some(ack) => json!(ack),
+                            None => json!(format!(
+                                "{:#x}",
+                                alloy_primitives::keccak256(
+                                    hex::decode(raw.trim_start_matches("0x")).unwrap()
+                                )
+                            )),
+                        }
                     }
                     m => panic!("unexpected method {m}"),
                 };
@@ -834,16 +851,50 @@ mod tests {
             })
             .mount(&server)
             .await;
-        let rpc = TempoRpcClient::with_default_client(server.uri());
-        let signer = PrivateKeySigner::random();
+        (server, sent)
+    }
 
-        let hash = sign_and_broadcast_tx(&rpc, &signer, Address::ZERO, Bytes::new())
-            .await
-            .unwrap();
+    #[tokio::test]
+    async fn signing_helpers_return_the_canonical_hash_when_the_ack_matches() {
+        let (server, sent) = signing_helper_node(None).await;
+        let rpc = TempoRpcClient::with_default_client(server.uri());
+
+        let hash = sign_and_broadcast_tx(
+            &rpc,
+            &PrivateKeySigner::random(),
+            Address::ZERO,
+            Bytes::new(),
+        )
+        .await
+        .unwrap();
 
         let raw = hex::decode(sent.lock().unwrap()[0].trim_start_matches("0x")).unwrap();
         assert_eq!(hash, alloy_primitives::keccak256(&raw));
-        assert_ne!(format!("{hash:#x}"), format!("0x{}", "aa".repeat(32)));
+    }
+
+    #[tokio::test]
+    async fn signing_helpers_reject_an_ack_for_another_transaction_naming_both_hashes() {
+        let other = format!("0x{}", "aa".repeat(32));
+        let (server, sent) = signing_helper_node(Some(other.clone())).await;
+        let rpc = TempoRpcClient::with_default_client(server.uri());
+
+        let err = sign_and_broadcast_tx(
+            &rpc,
+            &PrivateKeySigner::random(),
+            Address::ZERO,
+            Bytes::new(),
+        )
+        .await
+        .expect_err("a mismatched acknowledgement is not a success");
+
+        let raw = hex::decode(sent.lock().unwrap()[0].trim_start_matches("0x")).unwrap();
+        let message = err.to_string();
+        assert!(matches!(err, RpcError::Decode(_)), "{message}");
+        assert!(message.contains(&other), "{message}");
+        assert!(
+            message.contains(&format!("{:#x}", alloy_primitives::keccak256(&raw))),
+            "{message}"
+        );
     }
 
     #[tokio::test]
@@ -854,6 +905,7 @@ mod tests {
         let cases = [
             (json!({"transactionHash": other, "status": "0x1"}), false),
             (json!({"transactionHash": mine, "status": "0x2"}), false),
+            (json!({"transactionHash": mine, "status": "0x00"}), false),
             (json!({"status": "0x1"}), false),
             (json!({"transactionHash": mine, "status": "0x1"}), true),
             (json!({"transactionHash": mine, "status": "0x0"}), true),
@@ -870,6 +922,10 @@ mod tests {
             let result = rpc.transaction_receipt_status(hash).await;
 
             assert_eq!(result.is_ok(), valid, "{receipt}: {result:?}");
+            if valid {
+                let expected = receipt["status"] == "0x1";
+                assert_eq!(result.unwrap(), Some(expected), "{receipt}");
+            }
         }
     }
 

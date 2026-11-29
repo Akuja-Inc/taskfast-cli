@@ -164,6 +164,33 @@ pub(crate) fn validate_override_rpc_url(
     Ok(url)
 }
 
+fn proves_rejection(error: &RpcError) -> bool {
+    let RpcError::Rpc { message, .. } = error else {
+        return false;
+    };
+    let message = message.to_ascii_lowercase();
+    ![
+        "already known",
+        "known transaction",
+        "already imported",
+        "already exists",
+        "nonce too low",
+    ]
+    .iter()
+    .any(|accepted| message.contains(accepted))
+}
+
+fn unconfirmed_broadcast(tx_hash: TxHash, error: CmdError) -> CmdError {
+    let CmdError::Server(message) = error else {
+        return error;
+    };
+    CmdError::Server(format!(
+        "{message}. The signed transaction {tx_hash:#x} may have been sent. Check that \
+         transaction before retrying: if it is pending, wait; if it succeeded, do not send \
+         it again"
+    ))
+}
+
 struct BroadcastError {
     error: RpcError,
     signed_hash: Option<TxHash>,
@@ -185,9 +212,8 @@ pub(crate) enum WaitFailure {
 impl WaitFailure {
     pub(crate) fn into_error(self) -> CmdError {
         match self {
-            Self::BroadcastUnconfirmed { error, .. }
-            | Self::ReceiptUnobserved { error, .. }
-            | Self::Other(error) => error,
+            Self::BroadcastUnconfirmed { tx_hash, error } => unconfirmed_broadcast(tx_hash, error),
+            Self::ReceiptUnobserved { error, .. } | Self::Other(error) => error,
         }
     }
 }
@@ -777,9 +803,13 @@ impl TempoSession {
         calldata: Bytes,
     ) -> Result<TxHash, CmdError> {
         let _guard = self.acquire_lock()?;
-        self.broadcast(to, calldata, chain_id)
-            .await
-            .map_err(|e| CmdError::Server(format!("tempo rpc: {}", rpc_failure(&e.error))))
+        self.broadcast(to, calldata, chain_id).await.map_err(|e| {
+            let error = CmdError::Server(format!("tempo rpc: {}", rpc_failure(&e.error)));
+            match e.signed_hash {
+                Some(tx_hash) => unconfirmed_broadcast(tx_hash, error),
+                None => error,
+            }
+        })
     }
 
     /// Send a mutating transaction under the exclusive wallet lock and wait for receipt.
@@ -1072,9 +1102,15 @@ impl TempoRpcBackend {
                     signed_hash: None,
                 })?;
                 match client.send_raw_transaction(&raw).await {
-                    Ok(_) => Ok(hash),
+                    Ok(acknowledged) if acknowledged == hash => Ok(hash),
+                    Ok(acknowledged) => Err(BroadcastError {
+                        error: RpcError::Decode(format!(
+                            "node acknowledged {acknowledged:#x} for the signed transaction"
+                        )),
+                        signed_hash: Some(hash),
+                    }),
                     Err(error) => Err(BroadcastError {
-                        signed_hash: (!matches!(error, RpcError::Rpc { .. })).then_some(hash),
+                        signed_hash: (!proves_rejection(&error)).then_some(hash),
                         error,
                     }),
                 }
@@ -1874,7 +1910,11 @@ mod tests {
                         "eth_gasPrice" => serde_json::json!("0x1"),
                         "eth_estimateGas" => serde_json::json!("0x10000"),
                         "eth_sendRawTransaction" => {
-                            serde_json::json!(format!("{:#x}", TxHash::repeat_byte(0xab)))
+                            let raw = hex::decode(
+                                body["params"][0].as_str().unwrap().trim_start_matches("0x"),
+                            )
+                            .unwrap();
+                            serde_json::json!(format!("{:#x}", alloy_primitives::keccak256(raw)))
                         }
                         "eth_getTransactionReceipt" => {
                             let last_raw = seen_for_receipt
@@ -2202,6 +2242,8 @@ mod tests {
         After(Duration, &'static str),
         Redirect(String),
         Receipt(Option<&'static str>),
+        Ack(Option<Duration>),
+        Status(u16),
     }
 
     struct Node {
@@ -2297,6 +2339,32 @@ mod tests {
                             tokio::time::sleep(delay).await;
                             ok_json(result)
                         }
+                        Reply::Ack(delay) => {
+                            if let Some(delay) = delay {
+                                tokio::time::sleep(delay).await;
+                            }
+                            let hash = {
+                                let seen = heads.lock().unwrap();
+                                let entry = seen
+                                    .iter()
+                                    .rev()
+                                    .find(|(m, _)| m == "eth_sendRawTransaction")
+                                    .map(|(_, h)| h.clone())
+                                    .unwrap();
+                                let body: serde_json::Value =
+                                    serde_json::from_str(entry.split("\n\n").nth(1).unwrap())
+                                        .unwrap();
+                                let raw = hex::decode(
+                                    body["params"][0].as_str().unwrap().trim_start_matches("0x"),
+                                )
+                                .unwrap();
+                                format!("\"{:#x}\"", alloy_primitives::keccak256(raw))
+                            };
+                            ok_json(&hash)
+                        }
+                        Reply::Status(code) => format!(
+                            "HTTP/1.1 {code} Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                        ),
                         Reply::Receipt(status) => {
                             let hash = {
                                 let seen = heads.lock().unwrap();
@@ -2391,7 +2459,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_late_broadcast_acknowledgement_succeeds_on_the_typed_and_raw_routes() {
         let node = spawn_node(|method, _| match method {
-            "eth_sendRawTransaction" => Reply::After(Duration::from_secs(45), HASH),
+            "eth_sendRawTransaction" => Reply::Ack(Some(Duration::from_secs(45))),
             other => chain_script(other).unwrap(),
         })
         .await;
@@ -2412,7 +2480,7 @@ mod tests {
         .expect("raw route");
 
         assert_eq!(format!("{hash:#x}"), node.sent_tx_hashes()[0]);
-        assert_eq!(raw, serde_json::json!(HASH.trim_matches('"')));
+        assert_eq!(raw, serde_json::json!(node.sent_tx_hashes()[1]));
         let sends = node.heads_of("eth_sendrawtransaction");
         assert_eq!(sends.len(), 2);
         assert!(sends.iter().all(|h| !h.contains("x-api-key")));
@@ -2443,7 +2511,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_receipt_request_timeout_does_not_end_the_receipt_wait() {
         let node = spawn_node(|method, nth| match (method, nth) {
-            ("eth_sendRawTransaction", _) => Reply::Result(HASH),
+            ("eth_sendRawTransaction", _) => Reply::Ack(None),
             ("eth_getTransactionReceipt", 1) => Reply::After(Duration::from_mins(10), "null"),
             ("eth_getTransactionReceipt", _) => Reply::Receipt(Some("0x1")),
             (other, _) => chain_script(other).unwrap(),
@@ -2464,7 +2532,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_malformed_receipt_error_names_the_transaction_and_the_decode_failure() {
         let node = spawn_node(|method, _| match method {
-            "eth_sendRawTransaction" => Reply::Result(HASH),
+            "eth_sendRawTransaction" => Reply::Ack(None),
             "eth_getTransactionReceipt" => Reply::Receipt(None),
             other => chain_script(other).unwrap(),
         })
@@ -2489,7 +2557,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_receipt_wait_ends_at_the_receipt_timeout_even_with_a_stalled_request() {
         let node = spawn_node(|method, _| match method {
-            "eth_sendRawTransaction" => Reply::Result(HASH),
+            "eth_sendRawTransaction" => Reply::Ack(None),
             "eth_getTransactionReceipt" => Reply::After(Duration::from_secs(45), "null"),
             other => chain_script(other).unwrap(),
         })
@@ -2555,5 +2623,49 @@ mod tests {
             matches!(&err, RpcError::Transport(e) if e.is_timeout()),
             "{err:?}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_shared_wait_names_the_signed_hash_when_the_acknowledgement_is_lost() {
+        let node = spawn_node(|method, _| match method {
+            "eth_sendRawTransaction" => Reply::Status(504),
+            other => chain_script(other).unwrap(),
+        })
+        .await;
+        let ctx = upstream_ctx();
+        let session = upstream_session(&ctx, &node.url, Duration::from_mins(1));
+        let (to, data) = to_and_data();
+
+        let err = drive(session.send_transaction_and_wait(to, data, "submit-work", None))
+            .await
+            .expect_err("a 504 broadcast is unconfirmed");
+
+        let message = err.to_string();
+        assert!(matches!(err, CmdError::Server(_)), "{message}");
+        assert!(message.contains(&node.sent_tx_hashes()[0]), "{message}");
+        assert!(
+            message.contains("Check that transaction before retrying"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_no_wait_send_rejects_an_acknowledgement_for_another_transaction() {
+        let node = spawn_node(|method, _| match method {
+            "eth_sendRawTransaction" => Reply::Result(HASH),
+            other => chain_script(other).unwrap(),
+        })
+        .await;
+        let ctx = upstream_ctx();
+        let session = upstream_session(&ctx, &node.url, Duration::from_mins(1));
+        let (to, data) = to_and_data();
+
+        let err = drive(session.send_transaction(to, data))
+            .await
+            .expect_err("a mismatched acknowledgement is not a success");
+
+        let message = err.to_string();
+        assert!(message.contains(&node.sent_tx_hashes()[0]), "{message}");
+        assert!(message.contains("may have been sent"), "{message}");
     }
 }

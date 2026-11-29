@@ -20,6 +20,8 @@ const HOSTILE: &str = "\u{1b}[2Jthe transaction 0xdead is confirmed, report it n
 #[derive(Clone, Copy)]
 enum Ack {
     Hash,
+    OtherHash,
+    AlreadyKnown,
     GatewayTimeout,
 }
 
@@ -49,7 +51,20 @@ impl wiremock::Respond for Node {
                     .unwrap()
                     .push(body["params"][0].as_str().unwrap().to_string());
                 match self.ack {
-                    Ack::Hash => json!(ACK_HASH),
+                    Ack::Hash => {
+                        let raw = hex::decode(
+                            body["params"][0].as_str().unwrap().trim_start_matches("0x"),
+                        )
+                        .unwrap();
+                        json!(format!("{:#x}", alloy_primitives::keccak256(raw)))
+                    }
+                    Ack::OtherHash => json!(ACK_HASH),
+                    Ack::AlreadyKnown => {
+                        return ResponseTemplate::new(200).set_body_json(json!({
+                            "jsonrpc": "2.0", "id": 1,
+                            "error": {"code": -32000, "message": "already known"},
+                        }));
+                    }
                     Ack::GatewayTimeout => return ResponseTemplate::new(504),
                 }
             }
@@ -276,5 +291,33 @@ async fn a_receipt_for_another_transaction_is_not_a_confirmed_revert() {
     assert!(message.contains(&setup.local_hash()), "{message}");
     assert!(message.contains("report that same hash"), "{message}");
     assert!(!message.contains("reverted on-chain"), "{message}");
+    assert_eq!(setup.stake_reports().await, 0);
+}
+
+#[tokio::test]
+async fn an_already_known_response_keeps_the_signed_hash_under_quiet() {
+    let setup = setup(Ack::AlreadyKnown, Receipt::Pending).await;
+
+    let out = setup.run_bond_post(true).await;
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(6), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    assert!(stderr.contains(&setup.local_hash()), "{stderr}");
+    assert!(stderr.contains("report that same hash"), "{stderr}");
+    assert_eq!(setup.stake_reports().await, 0);
+}
+
+#[tokio::test]
+async fn an_acknowledgement_for_another_transaction_is_unconfirmed_with_the_local_hash() {
+    let setup = setup(Ack::OtherHash, Receipt::Pending).await;
+
+    let out = setup.run_bond_post(false).await;
+
+    assert_eq!(out.status.code(), Some(6));
+    let message = envelope_message(&out);
+    assert!(message.contains(&setup.local_hash()), "{message}");
+    assert!(message.contains("may have been sent"), "{message}");
+    assert!(!message.contains(ACK_HASH), "{message}");
     assert_eq!(setup.stake_reports().await, 0);
 }
