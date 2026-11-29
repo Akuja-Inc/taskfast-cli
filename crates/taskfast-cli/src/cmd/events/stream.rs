@@ -484,11 +484,20 @@ fn build_request(ws_url: &str, api_key: &str) -> Result<WsRequest, CmdError> {
     if !valid_port {
         return Err(invalid());
     }
+    if api_key.is_empty() || !api_key.bytes().all(is_subprotocol_token_byte) {
+        return Err(CmdError::Usage(
+            "api key cannot be sent as a WebSocket subprotocol".into(),
+        ));
+    }
     ClientRequestBuilder::new(uri)
         .with_sub_protocol("taskfast.v1")
         .with_sub_protocol(format!("bearer.{api_key}"))
         .into_client_request()
         .map_err(|e| CmdError::Usage(format!("ws request build failed: {e}")))
+}
+
+fn is_subprotocol_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
 fn authority_host_is_valid(authority: &str) -> bool {
@@ -549,6 +558,7 @@ fn is_auth_error(e: &tokio_tungstenite::tungstenite::Error) -> bool {
         TE::Protocol(ProtocolError::SecWebSocketSubProtocolError(
             SubProtocolError::NoSubProtocol | SubProtocolError::InvalidSubProtocol,
         )) => true,
+        TE::Utf8(_) => true,
         _ => false,
     }
 }
@@ -1052,13 +1062,16 @@ mod tests {
 
     #[tokio::test]
     async fn every_auth_failure_origin_exits_with_the_auth_code() {
-        for how in [
+        for (how, no_reconnect) in [
             Rejection::Http401,
             Rejection::WrongSubprotocol,
             Rejection::NoSubprotocol,
             Rejection::UnofferedSubprotocol,
             Rejection::JoinError,
-        ] {
+        ]
+        .into_iter()
+        .flat_map(|how| [(how, true), (how, false)])
+        {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             tokio::spawn(reject(listener, how));
@@ -1068,14 +1081,60 @@ mod tests {
 
             let code = tokio::time::timeout(
                 Duration::from_secs(5),
-                run_with(&ctx, args(false), &mut out, || (None, ShutdownToken::new())),
+                run_with(
+                    &ctx,
+                    StreamArgs {
+                        once: false,
+                        no_reconnect,
+                        ack_stdin: false,
+                    },
+                    &mut out,
+                    || (None, ShutdownToken::new()),
+                ),
             )
             .await
             .expect("stream did not finish");
 
-            assert_eq!(code, ExitCode::from(3), "origin {}", how as u8);
+            assert_eq!(
+                code,
+                ExitCode::from(3),
+                "origin {} no_reconnect {no_reconnect}",
+                how as u8
+            );
             assert_eq!(code, crate::exit::ExitCode::Auth.into());
             assert!(lines(&out).contains(&json!({ "sentinel": "auth_failed" })));
+        }
+    }
+
+    #[tokio::test]
+    async fn api_key_unfit_for_a_subprotocol_is_a_preflight_usage_error() {
+        for (key, no_reconnect) in ["a b", "a,b", "caf\u{e9}", ""]
+            .into_iter()
+            .flat_map(|key| [(key, true), (key, false)])
+        {
+            let cfg = tempfile::tempdir().unwrap();
+            let ctx = Ctx {
+                api_key: Some(key.into()),
+                allow_custom_endpoints: true,
+                api_base: Some("http://127.0.0.1:1".into()),
+                config_path: cfg.path().join("config.json"),
+                ..Default::default()
+            };
+            let mut out: Vec<u8> = Vec::new();
+
+            let code = run_with(
+                &ctx,
+                StreamArgs {
+                    once: false,
+                    no_reconnect,
+                    ack_stdin: false,
+                },
+                &mut out,
+                || panic!("live I/O must not start before validation"),
+            )
+            .await;
+
+            assert_eq!(code, ExitCode::from(2), "{key:?} {no_reconnect}");
         }
     }
 
