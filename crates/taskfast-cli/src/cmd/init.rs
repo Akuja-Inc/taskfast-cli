@@ -2230,7 +2230,7 @@ mod tests {
 
         match outcome {
             FaucetOutcome::Failed { error } => {
-                assert!(error.contains("faucet http request failed"), "{error}");
+                assert!(error.contains("error decoding response body"), "{error}");
             }
             _ => panic!("a stalled body must be a failed funding"),
         }
