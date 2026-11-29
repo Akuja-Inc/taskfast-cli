@@ -833,6 +833,16 @@ fn open_output_with(
     let top = std::fs::metadata(root).with_context(|| format!("inspect {}", root.display()))?;
     forbidden.push((identity(&top), "the working tree".to_owned()));
 
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = path.as_os_str().as_bytes();
+        if raw.ends_with(b"/") || raw.ends_with(b"/.") {
+            bail!(
+                "--github-output {} names a directory; give a file path",
+                path.display()
+            );
+        }
+    }
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -2357,6 +2367,24 @@ mod tests {
         entries.sort();
         assert_eq!(entries, [".git"]);
         assert_eq!(git(&linked, &["rev-parse", "HEAD"]).unwrap(), head);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_output_path_with_a_trailing_slash_is_refused_and_the_file_is_untouched() {
+        let repo = release_repo();
+        let outside = tempfile::tempdir().unwrap();
+        let file = outside.path().join("out");
+        std::fs::write(&file, "keep=1\n").unwrap();
+        for suffix in ["/", "/."] {
+            let path = PathBuf::from(format!("{}{suffix}", file.display()));
+            let err = open_output(&repo.work, &path).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("directory"),
+                "{suffix}: {err:#}"
+            );
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep=1\n");
+        }
     }
 
     #[test]

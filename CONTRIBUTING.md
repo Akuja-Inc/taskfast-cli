@@ -205,12 +205,13 @@ two inputs, in one place:
 - On an un-bumped commit a plain dry run fails by design, because every version is
   already published.
 
-Runs are serialized per ref, and `upload` re-checks the registry right before it
-publishes and skips the versions *visible in the sparse index*, so a stale
-**Re-run failed jobs** or an overlapping run does not upload an old list. The index
-can lag an accepted upload: if a run stopped right after an upload, wait a few
-minutes for it to appear before retrying, or the retry can try that crate again,
-be rejected as a duplicate, and stop before the remaining crates. GitHub replaces a
+Runs are serialized per ref. `upload` re-checks the registry and the release tag right
+before it publishes, and it stops (it does not skip and continue) if the pending list
+changed since `verify` or the tag moved. So **Re-run failed jobs** after a partial upload
+keeps failing: start a fresh dispatch on the tag with `recover=true`, which verifies and
+uploads only what is still missing. The sparse index can lag an accepted upload, so after
+a run stopped right after an upload wait a few minutes before that dispatch, or it can try
+that crate again, be rejected as a duplicate, and stop before the remaining crates. GitHub replaces a
 queued run in the same concurrency group with a newer one, so start a recovery only
 when `gh run list --workflow publish-crates.yml` shows no other run for that tag
 queued or running. `cargo xtask verify-publish [--recover]` runs the same check
@@ -256,11 +257,14 @@ tag protection, then the environments, then the credentials.
    `RELEASE_PLZ_TOKEN` (Settings → Secrets and variables → Actions), and revoke
    the old crates.io token (API Tokens → Revoke).
 
-Before cutover, run one token-free dry run on a bumped commit: dispatch `publish-crates` from a
-branch whose head is a `cargo xtask release` commit with `dry_run=true`, and confirm in the
-`verify` log that Cargo packages and builds the siblings together (one multi-crate
-`cargo publish --dry-run`, not a no-op recovery). This repository's tests replace Cargo
-with a recorder and cannot prove it.
+Before cutover, run one token-free dry run that uses the new workflow. `cargo xtask release`
+cannot do this before merge (it needs local `main` equal to `origin/main`, so its commit would
+carry the old workflow). Instead, on a temporary branch that contains this PR, run
+`cargo xtask bump patch`, commit the result, push the branch, and dispatch `publish-crates` on
+that branch with `dry_run=true`. Confirm in the `verify` log that Cargo packages and builds the
+siblings together (one multi-crate `cargo publish --dry-run`, not a no-op recovery) and that the
+run used the new `verify` job. This repository's tests replace Cargo with a recorder and cannot
+prove it. Delete the branch afterwards.
 
 Do steps 1 to 6 before the first release, and before merging the change that
 wires the workflows. Until step 6 the CI button cannot push (its `push` job fails
