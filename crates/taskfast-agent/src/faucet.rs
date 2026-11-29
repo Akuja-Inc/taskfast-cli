@@ -26,6 +26,35 @@ pub enum FaucetError {
     MalformedResponse,
 }
 
+/// Error of [`request_testnet_funds_from`].
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum FaucetFromError {
+    #[error("faucet http client could not be built: {0}")]
+    Client(#[source] taskfast_client::Error),
+    #[error("faucet response is larger than {MAX_FAUCET_BODY_BYTES} bytes")]
+    ResponseTooLarge,
+    #[error("faucet response is not valid JSON: {0}")]
+    Decode(#[source] serde_json::Error),
+    #[error(transparent)]
+    Faucet(#[from] FaucetError),
+}
+
+const MAX_FAUCET_BODY_BYTES: usize = 64 * 1024;
+
+async fn read_up_to_cap(mut resp: reqwest::Response) -> Result<(Vec<u8>, bool), reqwest::Error> {
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        let room = MAX_FAUCET_BODY_BYTES - body.len();
+        if chunk.len() > room {
+            body.extend_from_slice(&chunk[..room]);
+            return Ok((body, true));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok((body, false))
+}
+
 impl From<reqwest::Error> for FaucetError {
     fn from(e: reqwest::Error) -> Self {
         Self::Http(e.without_url())
@@ -60,6 +89,10 @@ pub struct FaucetDrop {
 /// POST to the Tempo moderato faucet for `address` and return a summary
 /// per dispensed token. The faucet response shape varies (gas token +
 /// USDC come back as separate entries), so we keep the return loose.
+///
+/// Pass [`taskfast_client::keyless_http_client`]. A 3xx status is reported as
+/// an error, but a client that follows redirects has already followed it, and
+/// an authenticated TaskFast client would send its `X-API-Key` to Tempo.
 pub async fn request_testnet_funds(
     http: &reqwest::Client,
     address: &str,
@@ -67,17 +100,41 @@ pub async fn request_testnet_funds(
     request_testnet_funds_at(http, TEMPO_TESTNET_FAUCET_URL, address).await
 }
 
-async fn request_testnet_funds_at(
+/// [`request_testnet_funds`] against a caller-chosen faucet `url`, with the
+/// shared keyless client (timeouts, no redirects, no `X-API-Key`) and response
+/// bodies capped at 64 KiB.
+pub async fn request_testnet_funds_from(
+    url: &str,
+    address: &str,
+) -> Result<Vec<FaucetDrop>, FaucetFromError> {
+    let http = taskfast_client::keyless_http_client().map_err(FaucetFromError::Client)?;
+    let resp = post(&http, url, address).await?;
+    let status = resp.status();
+    let (bytes, exceeded) = read_up_to_cap(resp).await.map_err(FaucetError::from)?;
+    if !status.is_success() {
+        return Err(FaucetError::Status {
+            status: status.as_u16(),
+            body: String::from_utf8_lossy(&bytes).into_owned(),
+        }
+        .into());
+    }
+    if exceeded {
+        return Err(FaucetFromError::ResponseTooLarge);
+    }
+    let parsed: FaucetResponse = serde_json::from_slice(&bytes).map_err(FaucetFromError::Decode)?;
+    Ok(into_drops(parsed)?)
+}
+
+async fn post(
     http: &reqwest::Client,
     url: &str,
     address: &str,
-) -> Result<Vec<FaucetDrop>, FaucetError> {
+) -> Result<reqwest::Response, FaucetError> {
     let resp = http
         .post(url)
         .json(&serde_json::json!({ "address": address }))
         .send()
         .await?;
-
     let status = resp.status();
     if status.is_redirection() {
         return Err(FaucetError::Status {
@@ -85,15 +142,10 @@ async fn request_testnet_funds_at(
             body: String::new(),
         });
     }
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(FaucetError::Status {
-            status: status.as_u16(),
-            body,
-        });
-    }
+    Ok(resp)
+}
 
-    let parsed: FaucetResponse = resp.json().await?;
+fn into_drops(parsed: FaucetResponse) -> Result<Vec<FaucetDrop>, FaucetError> {
     let entries = parsed.data.ok_or(FaucetError::MalformedResponse)?;
     Ok(entries
         .into_iter()
@@ -102,6 +154,24 @@ async fn request_testnet_funds_at(
             tx_hash: e.hash,
         })
         .collect())
+}
+
+async fn request_testnet_funds_at(
+    http: &reqwest::Client,
+    url: &str,
+    address: &str,
+) -> Result<Vec<FaucetDrop>, FaucetError> {
+    let resp = post(http, url, address).await?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(FaucetError::Status {
+            status: status.as_u16(),
+            body,
+        });
+    }
+    let parsed: FaucetResponse = resp.json().await?;
+    into_drops(parsed)
 }
 
 #[cfg(test)]
@@ -161,6 +231,121 @@ mod tests {
             "{err:?}"
         );
         assert!(!err.to_string().contains("body-secret-token"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_success_body_times_out_as_a_decode_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = tcp.read(&mut buf).await;
+            tcp.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{")
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        let err = tokio::time::timeout(
+            std::time::Duration::from_mins(2),
+            request_testnet_funds_from(&url, "0xabc"),
+        )
+        .await
+        .expect("the client deadline fires before the outer guard")
+        .expect_err("a stalled body is a failure");
+
+        let FaucetFromError::Faucet(FaucetError::Http(cause)) = err else {
+            panic!("{err:?}");
+        };
+        assert!(cause.is_timeout() && cause.is_decode(), "{cause:?}");
+    }
+
+    #[tokio::test]
+    async fn a_success_under_the_cap_returns_the_drops_for_the_posted_address() {
+        use wiremock::matchers::{body_json, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let faucet = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_json(serde_json::json!({ "address": "0xabc" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{ "token": "USDC", "hash": "0xfeed" }]
+            })))
+            .expect(1)
+            .mount(&faucet)
+            .await;
+
+        let drops = request_testnet_funds_from(&faucet.uri(), "0xabc")
+            .await
+            .expect("an ordinary response succeeds");
+
+        assert_eq!(drops.len(), 1);
+        assert_eq!(drops[0].token.as_deref(), Some("USDC"));
+        assert_eq!(drops[0].tx_hash.as_deref(), Some("0xfeed"));
+    }
+
+    #[tokio::test]
+    async fn the_legacy_function_still_reports_a_bad_data_shape_as_a_decode_error() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let faucet = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": {} })),
+            )
+            .mount(&faucet)
+            .await;
+        let http = taskfast_client::keyless_http_client().unwrap();
+
+        let err = request_testnet_funds_at(&http, &faucet.uri(), "0xabc")
+            .await
+            .expect_err("data is not an array");
+
+        assert!(
+            matches!(&err, FaucetError::Http(e) if e.is_decode()),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_oversized_success_body_is_refused() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let faucet = MockServer::start().await;
+        let body = format!("{{\"data\":[],\"pad\":\"{}\"}}", "a".repeat(1024 * 1024));
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&faucet)
+            .await;
+
+        let err = request_testnet_funds_from(&faucet.uri(), "0xabc")
+            .await
+            .expect_err("an oversized body is refused");
+
+        assert!(matches!(err, FaucetFromError::ResponseTooLarge), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn an_oversized_error_body_is_truncated() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let faucet = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("e".repeat(1024 * 1024)))
+            .mount(&faucet)
+            .await;
+
+        let err = request_testnet_funds_from(&faucet.uri(), "0xabc")
+            .await
+            .expect_err("500 is a failure");
+
+        match err {
+            FaucetFromError::Faucet(FaucetError::Status { status: 500, body }) => {
+                assert_eq!(body.len(), 64 * 1024);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[tokio::test]

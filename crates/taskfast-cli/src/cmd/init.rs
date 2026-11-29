@@ -85,7 +85,7 @@ use crate::envelope::Envelope;
 
 use alloy_signer_local::PrivateKeySigner;
 use taskfast_agent::bootstrap::create_agent_headless;
-use taskfast_agent::faucet::{request_testnet_funds, FaucetDrop};
+use taskfast_agent::faucet::{request_testnet_funds_from, FaucetDrop, TEMPO_TESTNET_FAUCET_URL};
 use taskfast_agent::keystore;
 use taskfast_agent::wallet;
 use taskfast_client::api::types::{
@@ -453,6 +453,7 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
         ctx.environment.network(),
         &wallet_outcome,
         ctx.dry_run,
+        TEMPO_TESTNET_FAUCET_URL,
     )
     .await;
 
@@ -1111,6 +1112,7 @@ async fn maybe_request_faucet(
     network: crate::Network,
     wallet: &WalletOutcome,
     dry_run: bool,
+    faucet_url: &str,
 ) -> FaucetOutcome {
     if dry_run {
         return FaucetOutcome::Skipped { reason: "dry_run" };
@@ -1132,15 +1134,7 @@ async fn maybe_request_faucet(
             };
         }
     };
-    let http = match taskfast_client::keyless_http_client() {
-        Ok(h) => h,
-        Err(e) => {
-            return FaucetOutcome::Failed {
-                error: e.to_string(),
-            }
-        }
-    };
-    match request_testnet_funds(&http, &address).await {
+    match request_testnet_funds_from(faucet_url, &address).await {
         Ok(drops) => FaucetOutcome::Requested { drops },
         Err(e) => FaucetOutcome::Failed {
             error: e.to_string(),
@@ -2174,5 +2168,71 @@ mod tests {
         );
         assert_eq!(data["agent"]["action"], "minted");
         assert!(data["agent"].get("claim_url").is_none());
+    }
+
+    async fn fund_via_init(faucet_url: &str) -> FaucetOutcome {
+        let args = Args {
+            fund: true,
+            ..base_args()
+        };
+        let wallet = WalletOutcome::Generated {
+            address: "0xabc".into(),
+            keystore_path: PathBuf::from("/dev/null"),
+        };
+        maybe_request_faucet(&args, crate::Network::Testnet, &wallet, false, faucet_url).await
+    }
+
+    #[tokio::test]
+    async fn fund_refuses_a_redirect_and_sends_no_api_key() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let target = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&target)
+            .await;
+        let faucet = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(308).insert_header("location", target.uri()))
+            .mount(&faucet)
+            .await;
+
+        let outcome = fund_via_init(&faucet.uri()).await;
+
+        match outcome {
+            FaucetOutcome::Failed { error } => assert!(error.contains("308"), "{error}"),
+            _ => panic!("a 3xx must be a failed funding"),
+        }
+        assert!(target.received_requests().await.unwrap().is_empty());
+        let sent = faucet.received_requests().await.unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].headers.get("x-api-key").is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fund_gives_up_on_a_stalled_success_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = tcp.read(&mut buf).await;
+            tcp.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{")
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        let outcome = tokio::time::timeout(std::time::Duration::from_mins(1), fund_via_init(&url))
+            .await
+            .expect("the client deadline fires before the outer guard");
+
+        match outcome {
+            FaucetOutcome::Failed { error } => {
+                assert!(error.contains("error decoding response body"), "{error}");
+            }
+            _ => panic!("a stalled body must be a failed funding"),
+        }
     }
 }
