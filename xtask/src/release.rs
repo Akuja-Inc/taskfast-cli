@@ -240,7 +240,7 @@ pub(crate) fn plan_publish(
     }
     if !published.is_empty() && !recover {
         bail!(
-            "already published at this version: {}. To resume an existing partial release, run `cargo xtask verify-publish --recover`; it cannot continue a failed bump, because those versions are already released",
+            "already published at this version: {}. To resume a partly published release, dispatch publish-crates on the release tag with recover=true (gh workflow run publish-crates.yml --ref taskfast-cli-vX.Y.Z -f recover=true); `verify-publish --recover` only checks locally and does not upload. A failed bump cannot be resumed, because those versions are already released",
             published.join(", ")
         );
     }
@@ -283,17 +283,14 @@ pub(crate) fn verify_publish(
     Ok(plan)
 }
 
-fn write_github_output(path: &Path, plan: &VerifyPlan) -> Result<()> {
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .with_context(|| format!("open {}", path.display()))?;
-    writeln!(
+fn write_github_output(file: &mut std::fs::File, path: &Path, plan: &VerifyPlan) -> Result<()> {
+    append_record(
         file,
-        "pending={}\nhas_pending={}",
-        plan.pending.join(" "),
-        !plan.pending.is_empty()
+        &format!(
+            "pending={}\nhas_pending={}\n",
+            plan.pending.join(" "),
+            !plan.pending.is_empty()
+        ),
     )
     .with_context(|| format!("write {}", path.display()))
 }
@@ -374,6 +371,9 @@ pub(crate) fn run_verify_publish(
     require_tag: Option<&str>,
     github_output: Option<&Path>,
 ) -> Result<()> {
+    let mut output_file = github_output
+        .map(|path| open_output(root, path))
+        .transpose()?;
     let index = SparseHttpIndex::new(CRATES_IO_INDEX)?;
     let target = default_target_dir(root);
     let sha = git(root, &["rev-parse", "HEAD^{commit}"])?;
@@ -390,8 +390,8 @@ pub(crate) fn run_verify_publish(
         plan.cli_version,
         plan.pending.join(" ")
     );
-    if let Some(path) = github_output {
-        write_github_output(path, &plan)?;
+    if let (Some(file), Some(path)) = (output_file.as_mut(), github_output) {
+        write_github_output(file, path, &plan)?;
     }
     Ok(())
 }
@@ -412,7 +412,7 @@ fn local_env_vars() -> &'static [String] {
     })
 }
 
-fn git(root: &Path, args: &[&str]) -> Result<String> {
+fn git_raw(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let mut command = Command::new("git");
     command.args(args).current_dir(root);
     for var in local_env_vars() {
@@ -433,7 +433,13 @@ fn git(root: &Path, args: &[&str]) -> Result<String> {
             }
         );
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    Ok(output.stdout)
+}
+
+fn git(root: &Path, args: &[&str]) -> Result<String> {
+    Ok(String::from_utf8_lossy(&git_raw(root, args)?)
+        .trim()
+        .to_owned())
 }
 
 fn release_files(lock: bool) -> Vec<&'static str> {
@@ -605,13 +611,20 @@ fn undo_hint(
     format!("{wrote}{steps}")
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ReleaseOutcome {
+    pub(crate) version: String,
+    pub(crate) sha: String,
+    pub(crate) tag_object: String,
+}
+
 pub(crate) fn release(
     root: &Path,
     level: BumpLevel,
     lock: bool,
     push: bool,
     verify: &mut dyn FnMut(&str) -> Result<String>,
-) -> Result<String> {
+) -> Result<ReleaseOutcome> {
     let orig_head = check_release_preconditions(root)?;
     let files = release_files(lock);
     let mut release_commit: Option<String> = None;
@@ -690,19 +703,245 @@ pub(crate) fn release(
             push_args(&sha, &tag_object, &version).join(" ")
         );
     }
-    Ok(version)
+    Ok(ReleaseOutcome {
+        version,
+        sha,
+        tag_object,
+    })
 }
 
-pub(crate) fn run_release(root: &Path, level: BumpLevel, push: bool) -> Result<()> {
+pub(crate) fn run_release(
+    root: &Path,
+    level: BumpLevel,
+    push: bool,
+    github_output: Option<&Path>,
+) -> Result<()> {
     let index = SparseHttpIndex::new(CRATES_IO_INDEX)?;
     let target = default_target_dir(root);
-    release(root, level, true, push, &mut |sha| {
+    run_release_with(root, level, true, push, github_output, &mut |sha| {
         verify_pinned(root, sha, &index, false, None, &mut |dir, args| {
             run_cargo_in(dir, &target, args)
         })
         .map(|plan| plan.cli_version)
     })
-    .map(|_| ())
+}
+
+pub(crate) fn run_release_with(
+    root: &Path,
+    level: BumpLevel,
+    lock: bool,
+    push: bool,
+    github_output: Option<&Path>,
+    verify: &mut dyn FnMut(&str) -> Result<String>,
+) -> Result<()> {
+    let mut output_file = github_output
+        .map(|path| open_output(root, path))
+        .transpose()?;
+    let outcome = release(root, level, lock, push, verify)?;
+    if let (Some(file), Some(path)) = (output_file.as_mut(), github_output) {
+        write_release_output(file, path, &outcome)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_output_handle(file: &std::fs::File, path: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        bail!("--github-output {} is not a regular file", path.display());
+    }
+    if meta.nlink() > 1 {
+        bail!(
+            "--github-output {} is a hard link shared with another path; use a file with one link",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn git_metadata_dirs(root: &Path) -> Result<Vec<PathBuf>> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for flag in ["--git-dir", "--git-common-dir"] {
+        let mut raw = git_raw(root, &["rev-parse", flag])
+            .with_context(|| format!("resolve the git directory ({flag})"))?;
+        if raw.last() == Some(&b'\n') {
+            raw.pop();
+        }
+        let found = PathBuf::from(std::ffi::OsString::from_vec(raw));
+        let absolute = if found.is_absolute() {
+            found
+        } else {
+            root.join(found)
+        };
+        let resolved = absolute
+            .canonicalize()
+            .with_context(|| format!("resolve the git directory {}", absolute.display()))?;
+        if !dirs.contains(&resolved) {
+            dirs.push(resolved);
+        }
+    }
+    Ok(dirs)
+}
+
+fn output_platform_check(is_unix: bool, path: &Path) -> Result<()> {
+    if !is_unix {
+        bail!(
+            "--github-output {} is only supported on Unix: the checked directory-relative open it needs is not available here",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn open_output(root: &Path, path: &Path) -> Result<std::fs::File> {
+    output_platform_check(cfg!(unix), path)?;
+    #[cfg(unix)]
+    {
+        open_output_with(root, path, &mut || {})
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+        bail!("--github-output is only supported on Unix")
+    }
+}
+
+#[cfg(unix)]
+fn open_output_with(
+    root: &Path,
+    path: &Path,
+    after_validation: &mut dyn FnMut(),
+) -> Result<std::fs::File> {
+    use std::os::unix::fs::MetadataExt;
+
+    use rustix::fs::{open, openat, Mode, OFlags};
+    use rustix::io::Errno;
+
+    let identity = |meta: &std::fs::Metadata| (meta.dev(), meta.ino());
+    let mut forbidden: Vec<((u64, u64), String)> = Vec::new();
+    for dir in git_metadata_dirs(root)? {
+        let meta = std::fs::metadata(&dir)
+            .with_context(|| format!("inspect the git directory {}", dir.display()))?;
+        forbidden.push((
+            identity(&meta),
+            format!("a git directory ({})", dir.display()),
+        ));
+    }
+    let top = std::fs::metadata(root).with_context(|| format!("inspect {}", root.display()))?;
+    forbidden.push((identity(&top), "the working tree".to_owned()));
+
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = path.as_os_str().as_bytes();
+        if raw.ends_with(b"/") || raw.ends_with(b"/.") {
+            bail!(
+                "--github-output {} names a directory; give a file path",
+                path.display()
+            );
+        }
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("current directory")?
+            .join(path)
+    };
+    let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) else {
+        bail!("--github-output {} has no file name", path.display());
+    };
+    if name.to_string_lossy().eq_ignore_ascii_case(".git") {
+        bail!(
+            "--github-output {} is a .git entry, which Git reads as repository metadata; use another file name",
+            path.display()
+        );
+    }
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let dir = open(parent, dir_flags, Mode::empty()).with_context(|| {
+        format!(
+            "open the directory of --github-output {} before releasing",
+            path.display()
+        )
+    })?;
+    let dir = std::fs::File::from(dir);
+    let mut current = dir.try_clone().context("duplicate the directory handle")?;
+    loop {
+        let here = identity(&current.metadata().context("inspect the output directory")?);
+        if let Some((_, label)) = forbidden.iter().find(|(id, _)| *id == here) {
+            bail!(
+                "--github-output {} is inside {label}; use a path outside it, such as $GITHUB_OUTPUT",
+                path.display()
+            );
+        }
+        let up = openat(&current, "..", dir_flags, Mode::empty())
+            .context("walk up from the output directory")?;
+        let up = std::fs::File::from(up);
+        if identity(&up.metadata().context("inspect a parent directory")?) == here {
+            break;
+        }
+        current = up;
+    }
+
+    after_validation();
+
+    let fd = openat(
+        &dir,
+        name,
+        OFlags::RDWR | OFlags::APPEND | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o644),
+    )
+    .map_err(|errno| {
+        if errno == Errno::LOOP {
+            anyhow::anyhow!(
+                "--github-output {} is a symlink; use a regular file",
+                path.display()
+            )
+        } else {
+            anyhow::Error::new(std::io::Error::from(errno))
+                .context(format!("open {} before releasing", path.display()))
+        }
+    })?;
+    let file = std::fs::File::from(fd);
+    check_output_handle(&file, path)?;
+    Ok(file)
+}
+
+fn append_record(file: &mut std::fs::File, record: &str) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    if file.metadata()?.len() > 0 {
+        let mut last = [0u8; 1];
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            file.write_all(b"\n")?;
+        }
+    }
+    file.write_all(record.as_bytes())
+}
+
+fn write_release_output(
+    file: &mut std::fs::File,
+    path: &Path,
+    outcome: &ReleaseOutcome,
+) -> Result<()> {
+    append_record(
+        file,
+        &format!(
+            "version={}\ncommit={}\ntag=taskfast-cli-v{}\ntag_object={}\n",
+            outcome.version, outcome.sha, outcome.version, outcome.tag_object
+        ),
+    )
+    .with_context(|| {
+        format!(
+            "write {} failed after release commit {} and tag taskfast-cli-v{} were created; they are not undone",
+            path.display(),
+            outcome.sha,
+            outcome.version
+        )
+    })
 }
 
 #[cfg(test)]
@@ -827,8 +1066,9 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(
             msg.contains("taskfast-chains")
-                && msg.contains("cargo xtask verify-publish --recover")
-                && msg.contains("cannot continue a failed bump"),
+                && msg.contains("gh workflow run publish-crates.yml --ref")
+                && msg.contains("recover=true")
+                && msg.contains("only checks locally"),
             "{msg}"
         );
     }
@@ -937,6 +1177,10 @@ mod tests {
         let meta = WorkspaceMeta::from_json(Path::new("."), json).unwrap();
         let flags: Vec<bool> = meta.members.iter().map(|m| m.publishable).collect();
         assert_eq!(flags, [true, false, false, true]);
+    }
+
+    fn spaced_dir() -> tempfile::TempDir {
+        tempfile::Builder::new().prefix("dir ").tempdir().unwrap()
     }
 
     struct Repo {
@@ -1176,12 +1420,18 @@ mod tests {
             cli_version: "1.2.3".to_owned(),
             pending: vec!["a".to_owned(), "b".to_owned()],
         };
-        write_github_output(&path, &plan).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        write_github_output(&mut file, &path, &plan).unwrap();
         let empty = VerifyPlan {
             cli_version: "1.2.3".to_owned(),
             pending: vec![],
         };
-        write_github_output(&path, &empty).unwrap();
+        write_github_output(&mut file, &path, &empty).unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "pending=a b\nhas_pending=true\npending=\nhas_pending=false\n"
@@ -1255,7 +1505,7 @@ mod tests {
     }
 
     fn run(work: &Path, push: bool, verify: &mut dyn FnMut() -> Result<()>) -> Result<String> {
-        release(work, BumpLevel::Patch, false, push, &mut |sha| {
+        let outcome = release(work, BumpLevel::Patch, false, push, &mut |sha| {
             verify()?;
             let manifest = git(work, &["show", &format!("{sha}:Cargo.toml")])?;
             let doc: toml_edit::DocumentMut = manifest.parse()?;
@@ -1263,7 +1513,8 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .to_owned())
-        })
+        })?;
+        Ok(outcome.version)
     }
 
     fn assert_untouched(repo: &Repo, before: &[String], head: &str) {
@@ -1714,6 +1965,425 @@ mod tests {
         assert!(hint.contains("git log --oneline"), "{hint}");
         for banned in ["git restore", "git reset", "No release commit"] {
             assert!(!hint.contains(banned), "{banned}: {hint}");
+        }
+    }
+
+    #[test]
+    fn release_output_names_the_exact_commit_and_tag_object() {
+        let repo = release_repo();
+        let expected = next_version(&repo.work);
+        let outcome = release(&repo.work, BumpLevel::Patch, false, false, &mut |_| {
+            Ok(expected.clone())
+        })
+        .unwrap();
+        assert_eq!(
+            outcome.sha,
+            git(&repo.work, &["rev-parse", "HEAD"]).unwrap()
+        );
+        let tag = format!("refs/tags/taskfast-cli-v{}", outcome.version);
+        assert_eq!(
+            outcome.tag_object,
+            git(&repo.work, &["rev-parse", &tag]).unwrap()
+        );
+        assert_eq!(
+            git(
+                &repo.work,
+                &["rev-parse", &format!("{}^{{commit}}", outcome.tag_object)]
+            )
+            .unwrap(),
+            outcome.sha
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        write_release_output(&mut file, &path, &outcome).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!(
+                "version={v}\ncommit={}\ntag=taskfast-cli-v{v}\ntag_object={}\n",
+                outcome.sha,
+                outcome.tag_object,
+                v = outcome.version
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unwritable_output_path_is_refused_before_any_release_change() {
+        let repo = release_repo();
+        let before = snapshot(&repo.work);
+        let head = git(&repo.work, &["rev-parse", "HEAD"]).unwrap();
+        let bad = repo.work.join("missing-dir/out");
+        let err = run_release(&repo.work, BumpLevel::Patch, false, Some(&bad)).unwrap_err();
+        assert!(format!("{err:#}").contains("before releasing"), "{err:#}");
+        assert_untouched(&repo, &before, &head);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_output_path_inside_the_worktree_is_refused_without_creating_it() {
+        let repo = release_repo();
+        let before = snapshot(&repo.work);
+        let head = git(&repo.work, &["rev-parse", "HEAD"]).unwrap();
+        let inside = repo.work.join("out");
+        let err = run_release(&repo.work, BumpLevel::Patch, false, Some(&inside)).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("inside the working tree"),
+            "{err:#}"
+        );
+        assert!(!inside.exists());
+        assert_untouched(&repo, &before, &head);
+        let nested = repo.work.join("crates/out");
+        assert!(run_release(&repo.work, BumpLevel::Patch, false, Some(&nested)).is_err());
+        assert!(!nested.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_output_symlink_to_a_tracked_file_is_refused_before_releasing() {
+        let repo = release_repo();
+        let before = snapshot(&repo.work);
+        let head = git(&repo.work, &["rev-parse", "HEAD"]).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let link = outside.path().join("out");
+        std::os::unix::fs::symlink(repo.work.join("Cargo.toml"), &link).unwrap();
+        let err = run_release(&repo.work, BumpLevel::Patch, false, Some(&link)).unwrap_err();
+        assert!(format!("{err:#}").contains("symlink"), "{err:#}");
+        assert_untouched(&repo, &before, &head);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_output_path_that_is_not_a_plain_file_is_refused_before_releasing() {
+        let repo = release_repo();
+        let before = snapshot(&repo.work);
+        let head = git(&repo.work, &["rev-parse", "HEAD"]).unwrap();
+        let err = run_release(
+            &repo.work,
+            BumpLevel::Patch,
+            false,
+            Some(Path::new("/dev/null")),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("regular file"), "{err:#}");
+        let outside = tempfile::tempdir().unwrap();
+        let link = outside.path().join("out");
+        std::fs::hard_link(repo.work.join("Cargo.toml"), &link).unwrap();
+        let err = run_release(&repo.work, BumpLevel::Patch, false, Some(&link)).unwrap_err();
+        assert!(format!("{err:#}").contains("hard link"), "{err:#}");
+        assert_untouched(&repo, &before, &head);
+    }
+
+    #[test]
+    fn a_failed_final_output_write_names_the_commit_and_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        std::fs::write(&path, "").unwrap();
+        let mut read_only = std::fs::File::open(&path).unwrap();
+        let outcome = ReleaseOutcome {
+            version: "1.2.3".to_owned(),
+            sha: "abc123".to_owned(),
+            tag_object: "def456".to_owned(),
+        };
+        let err = write_release_output(&mut read_only, &path, &outcome).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("abc123") && msg.contains("taskfast-cli-v1.2.3"),
+            "{msg}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_output_path_inside_a_linked_worktrees_git_directories_is_refused() {
+        let repo = release_repo();
+        git(&repo.work, &["checkout", "-q", "-b", "other"]).unwrap();
+        let linked = repo.work.with_file_name("linked");
+        git(
+            &repo.work,
+            &["worktree", "add", linked.to_str().unwrap(), "main"],
+        )
+        .unwrap();
+        let before = snapshot(&linked);
+        let head = git(&linked, &["rev-parse", "HEAD"]).unwrap();
+        let shared_config = repo.work.join(".git/config");
+        let own_dir = git(&linked, &["rev-parse", "--absolute-git-dir"]).unwrap();
+        for path in [shared_config, PathBuf::from(own_dir).join("out")] {
+            let err = run_release_with(
+                &linked,
+                BumpLevel::Patch,
+                false,
+                false,
+                Some(&path),
+                &mut |_| panic!("verify must not run"),
+            )
+            .unwrap_err();
+            assert!(format!("{err:#}").contains("git directory"), "{err:#}");
+        }
+        assert_eq!(snapshot(&linked), before);
+        assert_eq!(git(&linked, &["rev-parse", "HEAD"]).unwrap(), head);
+    }
+
+    #[test]
+    fn appended_output_starts_on_its_own_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        std::fs::write(&path, "previous=ok").unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let outcome = ReleaseOutcome {
+            version: "1.2.3".to_owned(),
+            sha: "abc".to_owned(),
+            tag_object: "def".to_owned(),
+        };
+        write_release_output(&mut file, &path, &outcome).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "previous=ok\nversion=1.2.3\ncommit=abc\ntag=taskfast-cli-v1.2.3\ntag_object=def\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_release_runner_writes_the_outputs_of_the_release_it_made() {
+        let repo = release_repo();
+        let expected = next_version(&repo.work);
+        let out = tempfile::tempdir().unwrap();
+        let path = out.path().join("out");
+        run_release_with(
+            &repo.work,
+            BumpLevel::Patch,
+            false,
+            false,
+            Some(&path),
+            &mut |_| Ok(expected.clone()),
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let sha = git(&repo.work, &["rev-parse", "HEAD"]).unwrap();
+        let tag = format!("refs/tags/taskfast-cli-v{expected}");
+        let tag_object = git(&repo.work, &["rev-parse", &tag]).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "version={expected}\ncommit={sha}\ntag=taskfast-cli-v{expected}\ntag_object={tag_object}\n"
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_publish_output_inside_git_metadata_is_refused_before_any_work() {
+        let repo = release_repo();
+        let config = repo.work.join(".git/config");
+        let before = std::fs::read_to_string(&config).unwrap();
+        let err = run_verify_publish(&repo.work, false, None, Some(&config)).unwrap_err();
+        assert!(format!("{err:#}").contains("inside"), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), before);
+        git(&repo.work, &["checkout", "-q", "-b", "other"]).unwrap();
+        let linked = repo.work.with_file_name("linked-verify");
+        git(
+            &repo.work,
+            &["worktree", "add", linked.to_str().unwrap(), "main"],
+        )
+        .unwrap();
+        let shared = repo.work.join(".git/config");
+        let err = run_verify_publish(&linked, false, None, Some(&shared)).unwrap_err();
+        assert!(format!("{err:#}").contains("git directory"), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&shared).unwrap(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_git_metadata_directories_include_the_shared_directory_of_a_linked_worktree() {
+        let repo = release_repo();
+        git(&repo.work, &["checkout", "-q", "-b", "other"]).unwrap();
+        let linked = repo.work.with_file_name("linked-dirs");
+        git(
+            &repo.work,
+            &["worktree", "add", linked.to_str().unwrap(), "main"],
+        )
+        .unwrap();
+        let dirs = git_metadata_dirs(&linked).unwrap();
+        let shared = repo.work.join(".git").canonicalize().unwrap();
+        assert!(dirs.contains(&shared), "{dirs:?}");
+        assert!(dirs.len() >= 2, "{dirs:?}");
+        let outside = tempfile::tempdir().unwrap();
+        assert!(git_metadata_dirs(outside.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_output_parent_swapped_for_a_symlink_after_validation_still_writes_outside_git() {
+        let repo = release_repo();
+        let outside = tempfile::tempdir().unwrap();
+        let dir = outside.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        let moved = outside.path().join("moved");
+        let git_dir = repo.work.join(".git");
+        let path = dir.join("out");
+        let mut swapped = false;
+        let mut file = open_output_with(&repo.work, &path, &mut || {
+            std::fs::rename(&dir, &moved).unwrap();
+            std::os::unix::fs::symlink(&git_dir, &dir).unwrap();
+            swapped = true;
+        })
+        .unwrap();
+        assert!(swapped);
+        append_record(&mut file, "k=v\n").unwrap();
+        assert!(!git_dir.join("out").exists());
+        assert_eq!(std::fs::read_to_string(moved.join("out")).unwrap(), "k=v\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_output_leaf_replaced_by_a_symlink_is_not_followed() {
+        let repo = release_repo();
+        let outside = tempfile::tempdir().unwrap();
+        let path = outside.path().join("out");
+        let target = repo.work.join("Cargo.toml");
+        let before = std::fs::read_to_string(&target).unwrap();
+        let err = open_output_with(&repo.work, &path, &mut || {
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("symlink"), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), before);
+    }
+
+    #[test]
+    fn an_unreadable_final_byte_fails_the_write_instead_of_gluing_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        std::fs::write(&path, "previous=ok").unwrap();
+        let mut write_only = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let outcome = ReleaseOutcome {
+            version: "1.2.3".to_owned(),
+            sha: "abc".to_owned(),
+            tag_object: "def".to_owned(),
+        };
+        assert!(write_release_output(&mut write_only, &path, &outcome).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous=ok");
+    }
+
+    #[test]
+    fn output_files_are_refused_on_platforms_without_the_checked_open() {
+        let path = Path::new("out");
+        let err = output_platform_check(false, path).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("only supported on Unix"),
+            "{err:#}"
+        );
+        output_platform_check(true, path).unwrap();
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn the_commands_refuse_output_files_off_unix_before_any_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        let err = run_release(dir.path(), BumpLevel::Patch, false, Some(&path)).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("only supported on Unix"),
+            "{err:#}"
+        );
+        let err = run_verify_publish(dir.path(), false, None, Some(&path)).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("only supported on Unix"),
+            "{err:#}"
+        );
+        assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_separate_git_directory_whose_name_ends_in_a_space_is_resolved_exactly() {
+        let dir = spaced_dir();
+        let work = dir.path().join("work");
+        let trimmed = dir.path().join("gitdir");
+        let spaced = dir.path().join("gitdir ");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&trimmed).unwrap();
+        git(
+            &work,
+            &["init", "-q", "--separate-git-dir", spaced.to_str().unwrap()],
+        )
+        .unwrap();
+        let dirs = git_metadata_dirs(&work).unwrap();
+        assert_eq!(dirs, [spaced.canonicalize().unwrap()]);
+        assert!(!dirs.contains(&trimmed.canonicalize().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_sibling_worktrees_git_pointer_file_is_refused_as_output() {
+        let repo = release_repo();
+        git(&repo.work, &["checkout", "-q", "-b", "other"]).unwrap();
+        let sibling = repo.work.with_file_name("sibling");
+        git(
+            &repo.work,
+            &["worktree", "add", "-b", "sib", sibling.to_str().unwrap()],
+        )
+        .unwrap();
+        let linked = repo.work.with_file_name("releaser");
+        git(
+            &repo.work,
+            &["worktree", "add", linked.to_str().unwrap(), "main"],
+        )
+        .unwrap();
+        let pointer = sibling.join(".git");
+        let before = std::fs::read_to_string(&pointer).unwrap();
+        let head = git(&linked, &["rev-parse", "HEAD"]).unwrap();
+        for spelling in [".git", ".GIT", ".Git"] {
+            let target = sibling.join(spelling);
+            let err = run_release_with(
+                &linked,
+                BumpLevel::Patch,
+                false,
+                false,
+                Some(&target),
+                &mut |_| panic!("verify must not run"),
+            )
+            .unwrap_err();
+            assert!(format!("{err:#}").contains(".git"), "{spelling}: {err:#}");
+        }
+        assert_eq!(std::fs::read_to_string(&pointer).unwrap(), before);
+        let mut entries: Vec<String> = std::fs::read_dir(&sibling)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_lowercase())
+            .filter(|n| n == ".git")
+            .collect();
+        entries.sort();
+        assert_eq!(entries, [".git"]);
+        assert_eq!(git(&linked, &["rev-parse", "HEAD"]).unwrap(), head);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_output_path_with_a_trailing_slash_is_refused_and_the_file_is_untouched() {
+        let repo = release_repo();
+        let outside = tempfile::tempdir().unwrap();
+        let file = outside.path().join("out");
+        std::fs::write(&file, "keep=1\n").unwrap();
+        for suffix in ["/", "/."] {
+            let path = PathBuf::from(format!("{}{suffix}", file.display()));
+            let err = open_output(&repo.work, &path).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("directory"),
+                "{suffix}: {err:#}"
+            );
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep=1\n");
         }
     }
 

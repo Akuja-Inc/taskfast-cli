@@ -102,6 +102,25 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   deployment check passes, and is not activated in the config before then.
 - To update a webhook URL without rewriting a read-only secret file, omit
   `--secret-file`.
+- Releases run through `cargo xtask release`. `bump.yml` runs it in a token-free `release` job and a
+  separate `push` job (no Cargo, `release-main` environment, secret `RELEASE_MAIN_PUSH_TOKEN`, runner
+  `ubuntu-24.04`) pushes the exact verified commit and tag object with `--atomic`, a lease on `main` and
+  the credential passed through `--config-env`. Before pushing it parses the manifests and lockfile as
+  TOML and requires every release version site to be the requested bump, the rest of the data to be
+  identical, the tag to match, and a dated heading right after `## Unreleased`. `publish-crates.yml` is
+  serialized per tag: `verify` only dry-runs, `upload` fails if the live release tag no longer points at the verified tag object or if the pending set changed since `verify`, re-checks the registry and then publishes with
+  `cargo publish --locked --registry crates-io --no-verify`, using the environment-only secret
+  `CRATES_IO_PUBLISH_TOKEN`. `release --github-output` and `verify-publish --github-output` refuse symlinks, non-regular and
+  hard-linked files and paths inside the working tree or any git directory (and refuse when a git
+  directory cannot be resolved), open the output file relative to a directory handle they checked, never following a symlink, and refuse any file named `.git` (any letter case), and start a new line when appending (failing if the previous byte cannot be read). The push gate also requires `origin/main` to be the commit the run was dispatched for. `--github-output` is refused on non-Unix platforms. The push gate also requires
+  unchanged regular-file modes and byte-exact line endings in `CHANGELOG.md`.
+  Actions are pinned to commit SHAs, the CI test and coverage jobs install Python 3.12 for the workflow
+  tests, and CONTRIBUTING.md is the one release guide.
+- **Caller changes for the crates.io publish:** a bare `vX.Y.Z` tag no longer publishes crates (only
+  `taskfast-cli-v*` does, though a bare tag can still start the binary release), and a manual
+  `publish-crates` dispatch from `main` can no longer upload: it only verifies (`dry_run=true`, with `recover` optional),
+  and uploads need the release tag. The push gate also requires the release commit message to be exactly
+  `chore(release): v<version>`. Dry runs queue separately from real runs.
 - **BREAKING (refusals):** `events poll` (exit 2 before the `GET`) and the default
   traces (a warning, the trace is dropped) now refuse state under a directory that
   another user can write or own, where they used to work. Examples: a directory
@@ -156,8 +175,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   checkout created without git hooks. The preflight fetch updates only
   `refs/remotes/origin/main`, and a release commit with unexpected files is
   reported by SHA for inspection. It also refuses a release commit whose parent is not the starting commit, and after a failed push it tells the operator to check both remote refs before retrying. `release` also refuses release paths hidden by `assume-unchanged` or `skip-worktree`, an `origin` whose push URL is not its single fetch URL, and never reads replacement objects. `verify-publish --require-tag` needs an annotated tag at
-  `HEAD`, and the dry run targets crates.io. `bump.yml` stages every crate
-  manifest. The workflows are otherwise unchanged.
+  `HEAD`, and the dry run targets crates.io.
 - `events stream` no longer reads `events.cursor` at startup, so an unreadable cursor file cannot affect it.
 - **BREAKING (exit code):** `events stream` exits through the shared exit-code
   table; update supervisors that branch on `2` or `1`. Details in
