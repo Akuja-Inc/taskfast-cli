@@ -1022,3 +1022,100 @@ async fn poll_on_unwritable_state_dir_sends_no_request() {
     assert!(matches!(err, CmdError::Usage(_)), "{err}");
     assert_eq!(server.received_requests().await.unwrap().len(), 0);
 }
+
+#[cfg(unix)]
+fn taskfast_in(dir: &std::path::Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"));
+    cmd.current_dir(dir)
+        .env_clear()
+        .args(["--env", "local", "--allow-custom-endpoints"])
+        .args(["--api-base", "http://127.0.0.1:1", "--api-key", "k"])
+        .args(["--config", ".taskfast/config.json"]);
+    cmd
+}
+
+#[cfg(unix)]
+fn symlinked_taskfast(tmp: &std::path::Path) {
+    let outside = tmp.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, tmp.join(".taskfast")).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn trace_warning_survives_closed_stderr() {
+    let tmp = private_tempdir();
+    symlinked_taskfast(tmp.path());
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+
+    let out = taskfast_in(tmp.path())
+        .args(["config", "path"])
+        .stderr(writer)
+        .output()
+        .unwrap();
+
+    assert!(out.status.success(), "{:?}", out.status);
+    let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(envelope["ok"], true);
+}
+
+#[cfg(unix)]
+#[test]
+fn trace_warning_fires_on_symlinked_leaf() {
+    let tmp = private_tempdir();
+    let state = tmp.path().join(".taskfast");
+    let traces = state.join("traces");
+    std::fs::create_dir_all(&traces).unwrap();
+    for dir in [&state, &traces] {
+        std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    }
+    let target = tmp.path().join("target");
+    std::fs::write(&target, "keep\n").unwrap();
+    let now = jiff::Timestamp::now();
+    for offset in [-86_400, 0, 86_400] {
+        let day = (now + jiff::SignedDuration::from_secs(offset)).strftime("%Y-%m-%d");
+        std::os::unix::fs::symlink(&target, traces.join(format!("trace-unknown-{day}.jsonl")))
+            .unwrap();
+    }
+
+    let out = taskfast_in(tmp.path())
+        .args(["config", "path"])
+        .output()
+        .unwrap();
+
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("trace not written"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_error_trace_warns_unless_quiet() {
+    let tmp = private_tempdir();
+    let state = tmp.path().join(".taskfast");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    std::fs::write(state.join("config.json"), r#"{"environment": 5}"#).unwrap();
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, state.join("traces")).unwrap();
+
+    let loud = taskfast_in(tmp.path())
+        .args(["config", "path"])
+        .output()
+        .unwrap();
+    assert!(!loud.status.success());
+    let stderr = String::from_utf8_lossy(&loud.stderr);
+    assert!(stderr.contains("trace not written"), "{stderr}");
+
+    let quiet = taskfast_in(tmp.path())
+        .args(["--quiet", "config", "path"])
+        .output()
+        .unwrap();
+    assert!(!quiet.status.success());
+    let stderr = String::from_utf8_lossy(&quiet.stderr);
+    assert!(!stderr.contains("trace not written"), "{stderr}");
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+}

@@ -15,6 +15,23 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Security
 
+- Local state (the events cursor and seen IDs, and the default traces) is checked
+  along its whole path from `/`, not only from `.taskfast`. A directory on the path
+  that another user could use to replace the next entry is refused: one owned by
+  another non-root user, or one writable by group or others without the sticky bit.
+  A sticky directory is accepted when the next entry is yours or root's. A symlink
+  is followed only when its parent directory passes; a symlink in an untrusted
+  parent is refused before it is read, so a custom state directory can no longer be
+  redirected through one. Nothing is created under a parent that is refused. The
+  error names the directory and the property to fix, and gives no shell command.
+  Read access is not needed on parent directories, only search.
+- A group-writable directory or file whose group is your own private group (group id
+  equal to your user id and primary group id, and on Linux no POSIX ACL) is
+  accepted, so a stock Ubuntu `mkdir` under umask 002 keeps working. With an ACL,
+  or with any other group, it is refused. macOS ACLs are not checked yet.
+- Moving a staged file into place checks the destination again and refuses a
+  symlink, a file that is not yours, or one writable by others.
+
 - Endpoint values are no longer printed in the errors and warnings the CLI
   formats itself (`custom_endpoints_allowed`, `events stream` URL errors, the
   `--allow-custom-endpoints` guard, `tempo_rpc_url` refusals, network-config,
@@ -38,6 +55,18 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Changed
 
+- **BREAKING (refusals):** `events poll` (exit 2 before the `GET`) and the default
+  traces (a warning, the trace is dropped) now refuse state under a directory that
+  another user can write or own, where they used to work. Examples: a directory
+  shared through a group other than yours, a world-writable directory without the
+  sticky bit, and a directory owned by another non-root user. Use `--cursor -` for
+  `events poll`, or keep the state in a directory only you can write (for example
+  `--config ~/.config/taskfast/config.json`).
+- **BREAKING (containers):** a process running as root is refused under a directory
+  owned by another uid, such as `docker run -v "$PWD":/w` as root over a directory
+  owned by the host user. Run as that user (`--user "$(id -u)"`) or change the
+  owner. In a user namespace the kernel overflow uid (usually 65534) counts as
+  root, so `/` there is accepted.
 - **BREAKING (exit code):** `events stream` exits through the shared exit-code
   table; update supervisors that branch on `2` or `1`. Details in
   `wiki/Commands-Events.md`.
@@ -107,6 +136,15 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
+- `events poll` reserves the cursor file before it sends the request, so an
+  unwritable state directory is refused with no request sent, and the cursor is
+  saved into the directory that was verified. A poll that is killed leaves an
+  `events.cursor.tmp.*` file behind.
+- A refused default trace no longer crashes when stderr is closed or a broken
+  pipe, and a symlinked trace file now prints the warning. Failures that happen
+  while the config loads, or while the context is built, print the warning too
+  unless `--quiet` is set.
+- `.taskfast/.gitignore` is published atomically, so it is never seen empty.
 - `events poll` and `events stream` treat event state as belonging to the current
   user. `events poll` fails with a usage error before the `GET` when the state
   directory (and every `.taskfast` component below the first, checked before any is

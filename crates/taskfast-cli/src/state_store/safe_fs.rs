@@ -127,12 +127,15 @@ fn replaceable(
     if dir.mode.contains(Mode::WOTH) && !child_safe {
         return Some(Why::Other { mode, sticky });
     }
-    if dir.mode.contains(Mode::WGRP) && !child_safe && !(who.private_group(dir.gid) && !has_acl()) {
-        return Some(Why::Group {
-            gid: dir.gid,
-            mode,
-            owner: dir.uid,
-        });
+    if dir.mode.contains(Mode::WGRP) && !child_safe {
+        let own_group = who.private_group(dir.gid) && !has_acl();
+        if !own_group {
+            return Some(Why::Group {
+                gid: dir.gid,
+                mode,
+                owner: dir.uid,
+            });
+        }
     }
     None
 }
@@ -682,6 +685,7 @@ pub(super) fn read_regular(dir: &Path, leaf: &str) -> io::Result<Option<Vec<u8>>
     ) {
         Ok(fd) => fd,
         Err(Errno::NOENT) => return Ok(None),
+        Err(Errno::LOOP) => return refuse(&path, "not a regular file").map(|()| None),
         Err(e) => return Err(os_err(&path, e)),
     };
     trusted_leaf(
@@ -707,7 +711,10 @@ fn open_append(dir: &OwnedFd, leaf: &str, path: &Path) -> io::Result<OwnedFd> {
             | OFlags::CLOEXEC,
         file_mode(),
     )
-    .map_err(|e| os_err(path, e))
+    .map_err(|e| match e {
+        Errno::LOOP => refusal(path, "not a regular file"),
+        e => os_err(path, e),
+    })
 }
 
 pub(super) fn append_line(dir: &Path, leaf: &str, line: &str) -> io::Result<()> {
@@ -778,7 +785,7 @@ mod tests {
         let user = me(1000, 1000);
         let other_egid = me(1000, 20);
         let root = me(0, 0);
-        let rows: Vec<(&str, Meta, u32, &Who, bool, Option<Why>)> = vec![
+        let rows = vec![
             ("root 0755", dir(0, 0, 0o755), 1000, &user, false, None),
             ("own 0700", dir(1000, 1000, 0o700), 1000, &user, false, None),
             (

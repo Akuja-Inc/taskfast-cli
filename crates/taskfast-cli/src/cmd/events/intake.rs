@@ -345,7 +345,11 @@ mod tests {
     #[test]
     fn explicit_cursor_does_not_read_saved_cursor() {
         let tmp = crate::state_store::private_tempdir();
-        std::fs::write(tmp.path().join("events.cursor"), [0xff, 0xfe]).unwrap();
+        let cursor = tmp.path().join("events.cursor");
+        std::fs::write(&cursor, [0xff, 0xfe]).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&cursor, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
         let store = StateStore::from_config_path(&tmp.path().join("config.json"));
         let intake = EventIntake::new(store, Some("abc"), true);
         assert_eq!(intake.effective_cursor(), Some("abc"));
