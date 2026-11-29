@@ -431,6 +431,7 @@ fn walk_dir(
     if cwd_len == Some(total) {
         items.push(check());
     }
+    let mut cwd_pending = cwd_st.is_some();
     let mut custom = !in_state;
     let mut state_mode = false;
     let me = who();
@@ -465,6 +466,7 @@ fn walk_dir(
                     )
                     .map(|()| None);
                 }
+                cwd_pending = false;
                 continue;
             }
             Piece::Parent if state_mode => {
@@ -498,7 +500,6 @@ fn walk_dir(
             custom = false;
             let fd = match openat(&parent.fd, &seg, dir_flags(), Mode::empty()) {
                 Ok(fd) => fd,
-                Err(Errno::NOENT) if !create => return Ok(None),
                 Err(Errno::NOENT) if item.spliced => {
                     return refuse(
                         dir,
@@ -506,6 +507,14 @@ fn walk_dir(
                     )
                     .map(|()| None);
                 }
+                Err(Errno::NOENT) if cwd_pending => {
+                    return refuse(
+                        dir,
+                        "the working directory vanished while its path was being resolved",
+                    )
+                    .map(|()| None);
+                }
+                Err(Errno::NOENT) if !create => return Ok(None),
                 Err(Errno::NOENT) => {
                     if first_state {
                         check_edge(parent, me.euid, dir, &seg)?;
@@ -539,7 +548,6 @@ fn walk_dir(
 
         let mut st = match statat(&parent.fd, &seg, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(st) => st,
-            Err(Errno::NOENT) if !create => return Ok(None),
             Err(Errno::NOENT) if item.spliced => {
                 return refuse(
                     dir,
@@ -547,6 +555,14 @@ fn walk_dir(
                 )
                 .map(|()| None);
             }
+            Err(Errno::NOENT) if cwd_pending => {
+                return refuse(
+                    dir,
+                    "the working directory vanished while its path was being resolved",
+                )
+                .map(|()| None);
+            }
+            Err(Errno::NOENT) if !create => return Ok(None),
             Err(Errno::NOENT) => {
                 check_edge(parent, me.euid, dir, &seg)?;
                 let mode = if custom {
@@ -1316,5 +1332,34 @@ mod tests {
             .expect("refused");
         assert!(err.to_string().contains("working directory"), "{err}");
         assert!(!proj.join("state").exists());
+    }
+
+    #[test]
+    fn a_vacated_working_directory_is_not_recreated() {
+        let tmp = crate::state_store::private_tempdir();
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir(&proj).unwrap();
+        std::fs::set_permissions(&proj, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        let held = rustix::fs::open(&proj, dir_flags(), Mode::empty()).unwrap();
+        std::fs::rename(&proj, tmp.path().join("proj.old")).unwrap();
+        let err = walk_dir(Path::new("state"), true, false, Some((held, proj.clone())))
+            .err()
+            .expect("refused");
+        assert!(err.to_string().contains("working directory"), "{err}");
+        assert!(!proj.exists());
+    }
+
+    #[test]
+    fn strict_reads_report_a_dangling_symlink_target_but_not_an_absent_directory() {
+        let tmp = crate::state_store::private_tempdir();
+        std::os::unix::fs::symlink("missing/.taskfast", tmp.path().join("alias")).unwrap();
+        let err = open_dir(&tmp.path().join("alias"), false)
+            .err()
+            .expect("refused");
+        assert!(err.to_string().contains("dangling"), "{err}");
+        assert!(open_dir(&tmp.path().join("absent/.taskfast"), false)
+            .unwrap()
+            .is_none());
     }
 }

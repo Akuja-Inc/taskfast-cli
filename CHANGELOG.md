@@ -222,8 +222,9 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   no-replace rename, creating it fails with a clear error instead. An existing one is
   checked and tightened without writing a temp file. `config set` and `init` still
   create it in place.
-- `events poll` opens or creates its state directory once, hardens it (0700 and
-  `.gitignore`) through that handle before any read, and reads and writes the cursor
+- `events poll` opens or creates its state directory once, hardens a `.taskfast`
+  directory (0700 and `.gitignore`) through that handle before any read (a custom
+  state directory with another name is checked, not hardened), and reads and writes the cursor
   and seen IDs through the same handle. After the request it restores a missing
   `.gitignore` or a loosened mode through the held handles, and refuses a directory
   that became group- or other-writable, before it writes. `events stream` keeps
@@ -233,7 +234,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   case-insensitive volume cannot reach it under another spelling and skip its
   `0700` mode, `.gitignore` and no-symlink rules (a directory named `.TaskFast` on a
   case-sensitive volume gets the same treatment).
-- Symlinks under procfs (such as `/proc/<pid>/root`) are refused, on Linux a
+- On Linux, symlinks under procfs (such as `/proc/<pid>/root`) are refused, and a
   symlink is read through a descriptor opened on the link itself so it cannot change
   between the ownership check and the read (macOS reads it by name and then checks
   the entry again), an entry with the same identity as a sibling `.taskfast`, of any

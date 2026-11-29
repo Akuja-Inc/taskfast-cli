@@ -1274,8 +1274,8 @@ async fn schema_body_over_the_cap_is_refused() {
 }
 
 #[cfg(unix)]
-#[test]
-fn refused_seen_file_warning_survives_a_broken_stderr() {
+#[tokio::test]
+async fn refused_seen_file_warning_survives_a_broken_stderr() {
     use std::os::unix::fs::PermissionsExt;
     let tmp = private_tempdir();
     let state = tmp.path().join(".taskfast");
@@ -1284,18 +1284,48 @@ fn refused_seen_file_warning_survives_a_broken_stderr() {
     let seen = state.join("events.seen");
     std::fs::write(&seen, "a\n").unwrap();
     std::fs::set_permissions(&seen, std::fs::Permissions::from_mode(0o666)).unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [],
+            "meta": { "next_cursor": null, "has_more": false, "total_count": 0 },
+        })))
+        .mount(&server)
+        .await;
+    let base = server.uri();
+    let dir = tmp.path().to_path_buf();
+    let run_poll = move |stderr: std::process::Stdio| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
+            .current_dir(&dir)
+            .env_clear()
+            .args(["--env", "local", "--allow-custom-endpoints", "--no-trace"])
+            .args(["--api-base", &base, "--api-key", "k"])
+            .args(["--config", ".taskfast/config.json"])
+            .args(["events", "poll"])
+            .stderr(stderr)
+            .output()
+            .unwrap()
+    };
+
+    let loud = tokio::task::spawn_blocking({
+        let run_poll = run_poll.clone();
+        move || run_poll(std::process::Stdio::piped())
+    })
+    .await
+    .unwrap();
+    let warning = String::from_utf8_lossy(&loud.stderr).into_owned();
+    assert!(warning.contains("seen-id file unusable"), "{warning}");
+
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
-
-    let out = taskfast_in(tmp.path())
-        .args(["--no-trace", "events", "poll"])
-        .stderr(writer)
-        .output()
+    let broken = tokio::task::spawn_blocking(move || run_poll(writer.into()))
+        .await
         .unwrap();
-
-    assert_ne!(out.status.code(), Some(101), "{:?}", out.status);
-    let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(envelope["ok"], false);
+    assert_ne!(broken.status.code(), Some(101), "{:?}", broken.status);
+    assert!(broken.status.success(), "{:?}", broken.status);
+    let envelope: serde_json::Value = serde_json::from_slice(&broken.stdout).unwrap();
+    assert_eq!(envelope["ok"], true);
 }
 
 #[cfg(unix)]
