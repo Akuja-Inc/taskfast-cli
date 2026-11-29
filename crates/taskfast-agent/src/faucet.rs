@@ -60,6 +60,10 @@ pub struct FaucetDrop {
 /// POST to the Tempo moderato faucet for `address` and return a summary
 /// per dispensed token. The faucet response shape varies (gas token +
 /// USDC come back as separate entries), so we keep the return loose.
+///
+/// Pass [`taskfast_client::keyless_http_client`]. A 3xx status is reported as
+/// an error, but a client that follows redirects has already followed it, and
+/// an authenticated TaskFast client would send its `X-API-Key` to Tempo.
 pub async fn request_testnet_funds(
     http: &reqwest::Client,
     address: &str,
@@ -67,7 +71,8 @@ pub async fn request_testnet_funds(
     request_testnet_funds_at(http, TEMPO_TESTNET_FAUCET_URL, address).await
 }
 
-async fn request_testnet_funds_at(
+/// [`request_testnet_funds`] against a caller-chosen faucet `url`.
+pub async fn request_testnet_funds_at(
     http: &reqwest::Client,
     url: &str,
     address: &str,
