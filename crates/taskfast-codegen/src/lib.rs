@@ -103,8 +103,27 @@ const NULL_VARIANT_SCHEMA_KEYS: &[&str] = &["oneOf", "anyOf"];
 /// optional. Fails when `components.schemas.Error` is missing or a pair names no
 /// response-reachable required property. Idempotent for a fixed `keep_required`.
 pub fn normalize_spec(yaml: &str, keep_required: &[(&str, &str)]) -> Result<(String, Report)> {
+    normalize(yaml, keep_required, false)
+}
+
+/// As [`normalize_spec`], for a spec the list was not written for: a pair that
+/// no response-reachable schema requires is skipped and returned in
+/// [`Report::skipped_keep_required`] instead of failing. A pair that more than
+/// one schema requires still fails.
+pub fn normalize_spec_best_effort(
+    yaml: &str,
+    keep_required: &[(&str, &str)],
+) -> Result<(String, Report)> {
+    normalize(yaml, keep_required, true)
+}
+
+fn normalize(
+    yaml: &str,
+    keep_required: &[(&str, &str)],
+    best_effort: bool,
+) -> Result<(String, Report)> {
     let mut doc: Value = serde_yaml::from_str(yaml).context("parse spec YAML")?;
-    let report = normalize_in_place(&mut doc, keep_required)?;
+    let report = normalize_in_place(&mut doc, keep_required, best_effort)?;
     let out = serde_yaml::to_string(&doc).context("re-serialize normalized spec")?;
     Ok((out, report))
 }
@@ -131,6 +150,9 @@ pub struct Report {
     /// Count of response properties dropped from `required` lists (not in
     /// the `keep_required` pairs).
     pub response_required_relaxed: usize,
+    /// `keep_required` pairs no response-reachable schema requires; only
+    /// [`normalize_spec_best_effort`] fills it.
+    pub skipped_keep_required: Vec<(String, String)>,
 }
 
 fn structural_passes(doc: &mut Value) -> Result<Report> {
@@ -203,32 +225,16 @@ fn strip_response_enums(doc: &mut Value, paths: &BTreeSet<Vec<String>>) -> usize
     stripped
 }
 
-fn normalize_in_place(doc: &mut Value, keep_required: &[(&str, &str)]) -> Result<Report> {
+fn normalize_in_place(
+    doc: &mut Value,
+    keep_required: &[(&str, &str)],
+    best_effort: bool,
+) -> Result<Report> {
     let mut report = structural_passes(doc)?;
     let paths = response_schema_paths(doc);
     report.response_enums_stripped = strip_response_enums(doc, &paths);
-    report.response_required_relaxed = relax_response_required(doc, &paths, keep_required)?;
+    relax_response_required(doc, &paths, keep_required, best_effort, &mut report)?;
     Ok(report)
-}
-
-/// The pairs of `keep_required` that exactly one response-reachable schema of
-/// `yaml` declares as required. For callers normalizing a spec that is not the
-/// one the list was written for: pass the result to [`normalize_spec`] and
-/// report the rest as skipped.
-pub fn declared_keep_required<'a>(
-    yaml: &str,
-    keep_required: &[(&'a str, &'a str)],
-) -> Result<Vec<(&'a str, &'a str)>> {
-    let mut doc: Value = serde_yaml::from_str(yaml).context("parse spec YAML")?;
-    structural_passes(&mut doc)?;
-    let declared = declared_required_counts(&doc, &response_schema_paths(&doc));
-    Ok(keep_required
-        .iter()
-        .copied()
-        .filter(|(key, property)| {
-            declared.get(&((*key).to_owned(), (*property).to_owned())) == Some(&1)
-        })
-        .collect())
 }
 
 fn declared_required_counts(
@@ -253,8 +259,9 @@ fn declared_required_counts(
 }
 
 /// Cut every `required` list in a response-reachable schema down to the
-/// properties named in `keep_required`. Returns how many entries were dropped,
-/// or an error naming every pair that matches no required property.
+/// properties named in `keep_required` and records how many entries were dropped.
+/// Fails on a pair that more than one schema requires, and on a pair that
+/// matches no required property unless `best_effort`.
 ///
 /// typify emits a required property as a plain field and an optional one as
 /// `Option`, so a required property the server stops sending fails decode in
@@ -268,7 +275,9 @@ fn relax_response_required(
     doc: &mut Value,
     paths: &BTreeSet<Vec<String>>,
     keep_required: &[(&str, &str)],
-) -> Result<usize> {
+    best_effort: bool,
+    report: &mut Report,
+) -> Result<()> {
     let declared = declared_required_counts(doc, paths);
     let ambiguous: Vec<_> = keep_required
         .iter()
@@ -287,9 +296,13 @@ fn relax_response_required(
             !declared.contains_key(&((*key).to_owned(), (*property).to_owned()))
         })
         .collect();
-    if !stale.is_empty() {
+    if !stale.is_empty() && !best_effort {
         bail!("keep_required pairs match no response-reachable required property: {stale:?}");
     }
+    report.skipped_keep_required = stale
+        .iter()
+        .map(|(key, property)| ((*key).to_owned(), (*property).to_owned()))
+        .collect();
     let mut relaxed = 0;
     for path in paths {
         let key = schema_key(doc, path);
@@ -310,7 +323,8 @@ fn relax_response_required(
             map.remove("required");
         }
     }
-    Ok(relaxed)
+    report.response_required_relaxed = relaxed;
+    Ok(())
 }
 
 /// The `keep_required` key for a schema path: where the schema is declared,
@@ -1324,12 +1338,32 @@ components:
     }
 
     #[test]
-    fn declared_keep_required_returns_only_pairs_one_schema_declares() {
+    fn best_effort_skips_missing_pairs_and_keeps_the_rest() {
         let keep = [("Reply", "id"), ("Reply", "absent"), ("Gone", "id")];
+        assert!(normalize_spec(RELAX_SPEC, &keep).is_err());
+        let (out, report) = normalize_spec_best_effort(RELAX_SPEC, &keep).unwrap();
         assert_eq!(
-            declared_keep_required(RELAX_SPEC, &keep).unwrap(),
-            [("Reply", "id")]
+            report.skipped_keep_required,
+            [
+                ("Reply".to_owned(), "absent".to_owned()),
+                ("Gone".to_owned(), "id".to_owned())
+            ]
         );
+        let doc: Value = serde_yaml::from_str(&out).unwrap();
+        assert_eq!(doc["components"]["schemas"]["Reply"]["required"][0], "id");
+    }
+
+    #[test]
+    fn best_effort_still_rejects_an_ambiguous_pair() {
+        let spec = RELAX_SPEC.replacen(
+            "              schema: { $ref: '#/components/schemas/Reply' }\n",
+            "              schema: { $ref: '#/components/schemas/Reply' }\n          application/vnd.alt+json:\n            schema: { $ref: '#/components/schemas/Reply' }\n",
+            1,
+        );
+        assert!(normalize_spec_best_effort(&spec, &[("Reply", "id")]).is_ok());
+        let inline = "openapi: 3.0.0\ninfo: { title: t, version: 0.0.0 }\npaths:\n  /q:\n    get:\n      operationId: getQuote\n      responses:\n        '200':\n          description: ok\n          content:\n            application/json:\n              schema: { type: object, required: [n], properties: { n: { type: integer } } }\n            application/vnd.alt+json:\n              schema: { type: object, required: [n], properties: { n: { type: integer } } }\ncomponents:\n  schemas:\n    Error: { type: object }\n";
+        let err = normalize_spec_best_effort(inline, &[("getQuote.200", "n")]).unwrap_err();
+        assert!(format!("{err:#}").contains("more than one"), "got: {err:#}");
     }
 
     #[test]

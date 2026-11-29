@@ -45,7 +45,6 @@ wiremock = "0.6.5"
 tokio = { workspace = true, features = ["macros", "rt", "net", "io-util", "test-util"] }
 http = "1.5.0"
 taskfast-codegen.workspace = true
-serde_yaml.workspace = true
 
 # Deps below appear only in build.rs-generated code ($OUT_DIR/codegen.rs,
 # produced by progenitor from spec/openapi.yaml). cargo-machete scans the

@@ -88,26 +88,16 @@ fn run(cli: Cli) -> Result<()> {
     }
 }
 
-type Pairs = Vec<(&'static str, &'static str)>;
-
 fn normalize_for_sync(
     src: &str,
-    client_list: &[(&'static str, &'static str)],
+    client_list: &[(&str, &str)],
     best_effort: bool,
-) -> Result<(String, taskfast_codegen::Report, Pairs)> {
-    let (keep_required, skipped) = if best_effort {
-        let kept = taskfast_codegen::declared_keep_required(src, client_list)?;
-        let skipped = client_list
-            .iter()
-            .copied()
-            .filter(|pair| !kept.contains(pair))
-            .collect();
-        (kept, skipped)
+) -> Result<(String, taskfast_codegen::Report)> {
+    if best_effort {
+        taskfast_codegen::normalize_spec_best_effort(src, client_list)
     } else {
-        (client_list.to_vec(), Vec::new())
-    };
-    let (normalized, report) = taskfast_codegen::normalize_spec(src, &keep_required)?;
-    Ok((normalized, report, skipped))
+        taskfast_codegen::normalize_spec(src, client_list)
+    }
 }
 
 const BUNDLED_SPECS: &[&str] = &[
@@ -133,18 +123,28 @@ fn run_sync_spec(
     dry_run: bool,
     strict: bool,
 ) -> Result<()> {
+    let client_list: &[(&str, &str)] = include!("../../crates/taskfast-client/keep_required.rs");
+    run_sync_spec_with(input, output, dry_run, strict, client_list)
+}
+
+fn run_sync_spec_with(
+    input: &std::path::Path,
+    output: &std::path::Path,
+    dry_run: bool,
+    strict: bool,
+    client_list: &[(&str, &str)],
+) -> Result<()> {
     let src = std::fs::read_to_string(input)
         .with_context(|| format!("read spec from {}", input.display()))?;
 
-    let client_list: &[(&'static str, &'static str)] =
-        include!("../../crates/taskfast-client/keep_required.rs");
-    let (normalized, report, skipped) =
+    let (normalized, report) =
         normalize_for_sync(&src, client_list, !(strict || is_bundled_spec(input)))
             .context("normalize spec in-memory")?;
-    if !skipped.is_empty() {
+    if !report.skipped_keep_required.is_empty() {
         eprintln!(
-            "sync-spec: skipped keep-required pairs not declared by {}: {skipped:?}",
-            input.display()
+            "sync-spec: skipped keep-required pairs not declared by {}: {:?}",
+            input.display(),
+            report.skipped_keep_required
         );
     }
 
@@ -524,8 +524,11 @@ components:
 
     #[test]
     fn best_effort_keeps_the_declared_pair_and_lists_the_rest() {
-        let (out, _, skipped) = normalize_for_sync(SPEC, LIST, true).unwrap();
-        assert_eq!(skipped, [("Absent", "x")]);
+        let (out, report) = normalize_for_sync(SPEC, LIST, true).unwrap();
+        assert_eq!(
+            report.skipped_keep_required,
+            [("Absent".to_owned(), "x".to_owned())]
+        );
         assert!(out.contains("required:\n      - id\n"), "got:\n{out}");
         assert!(!out.contains("- name"), "got:\n{out}");
     }
@@ -553,13 +556,58 @@ components:
     }
 
     #[test]
-    fn bundled_spec_is_strict_by_absolute_path_and_by_crate_copy() {
+    fn bundled_spec_dispatches_strict_by_absolute_path_and_by_crate_copy() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let stale: &[(&str, &str)] = &[("NoSuchSchema", "x")];
+        let out = Path::new("unused.yaml");
         for spec in BUNDLED_SPECS {
-            assert!(is_bundled_spec(&root.join(spec)), "{spec}");
-            sync(&[root.join(spec).to_str().unwrap()]).unwrap();
+            let path = root.join(spec);
+            assert!(is_bundled_spec(&path), "{spec}");
+            run_sync_spec(&path, out, true, false).unwrap();
+            let err = run_sync_spec_with(&path, out, true, false, stale).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("NoSuchSchema"),
+                "{spec}: {err:#}"
+            );
         }
+        run_sync_spec_with(Path::new(GOLDEN_INPUT), out, true, false, stale).unwrap();
         assert!(!is_bundled_spec(Path::new(GOLDEN_INPUT)));
+    }
+
+    const TWO_MEDIA: &str = "openapi: 3.0.0
+info: { title: t, version: 0.0.0 }
+paths:
+  /q:
+    get:
+      operationId: getStakeQuote
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [required_amount]
+                properties:
+                  required_amount: { type: integer }
+            application/vnd.alt+json:
+              schema:
+                type: object
+                required: [required_amount]
+                properties:
+                  required_amount: { type: integer }
+components:
+  schemas:
+    Error: { type: object }
+";
+
+    #[test]
+    fn an_ambiguous_keep_key_fails_in_best_effort_mode() {
+        let list: &[(&str, &str)] = &[("getStakeQuote.200", "required_amount")];
+        for best_effort in [true, false] {
+            let err = normalize_for_sync(TWO_MEDIA, list, best_effort).unwrap_err();
+            assert!(format!("{err:#}").contains("more than one"), "got: {err:#}");
+        }
     }
 
     #[test]
