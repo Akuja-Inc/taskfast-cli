@@ -1429,7 +1429,12 @@ async fn a_rejected_override_is_blamed_before_the_stored_key() {
         panic!("expected Auth, got {err:?}");
     };
     assert!(msg.contains("TASKFAST_API_KEY"), "{msg}");
-    assert!(msg.contains("remove that override"), "{msg}");
+    assert!(
+        msg.contains("replace that override with a valid key"),
+        "{msg}"
+    );
+    assert!(msg.contains("verify it belongs"), "{msg}");
+    assert!(!msg.contains("re-run the same command"), "{msg}");
     assert!(!msg.contains("config set api_key --unset"), "{msg}");
     assert!(!msg.contains(&server.uri()), "{msg}");
 }
@@ -1492,6 +1497,7 @@ impl wiremock::Respond for DeletesThenCreates {
 
 #[tokio::test]
 async fn a_pat_mint_reads_the_wallet_password_once_even_if_the_file_vanishes() {
+    std::env::remove_var("TASKFAST_WALLET_PASSWORD");
     let server = MockServer::start().await;
     let tmp = TempDir::new().unwrap();
     let password_file = tmp.path().join("one-shot-password");
@@ -1538,6 +1544,51 @@ async fn a_pat_mint_reads_the_wallet_password_once_even_if_the_file_vanishes() {
         envelope_value(&envelope)["data"]["wallet"]["status"],
         "generated"
     );
-    assert!(keystore_path.exists());
     assert!(!password_file.exists());
+    let source = taskfast_agent::keystore::KeySource::File {
+        path: keystore_path,
+    };
+    taskfast_agent::keystore::load(&source, "read-once")
+        .expect("the file's one read is the password that encrypts the keystore");
+    assert!(taskfast_agent::keystore::load(&source, "wrong").is_err());
+}
+
+#[tokio::test]
+async fn a_rejected_dev_override_is_not_told_to_fall_back_to_a_production_key() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": "unauthorized",
+            "message": "invalid api key",
+        })))
+        .mount(&server)
+        .await;
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = config_path_in(tmp.path());
+    Config {
+        environment: Some(Environment::Prod),
+        api_key: Some("am_live_production".into()),
+        ..Config::default()
+    }
+    .save(&cfg_path)
+    .unwrap();
+
+    let err = run(
+        &ctx_for(&server, Some("am_dev_override"), cfg_path, false),
+        base_args(),
+    )
+    .await
+    .expect_err("the dev override is rejected");
+
+    let CmdError::Auth(msg) = err else {
+        panic!("expected Auth, got {err:?}");
+    };
+    assert!(
+        msg.contains("replace that override with a valid key"),
+        "{msg}"
+    );
+    assert!(msg.contains("different agent or deployment"), "{msg}");
+    assert!(msg.contains("Do not simply drop it"), "{msg}");
+    assert!(!msg.contains("remove that override"), "{msg}");
 }

@@ -278,6 +278,7 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
     //     within 72 hours. The interactive prompt is TTY-only, so a script
     //     with no key at all goes straight to `POST /new`.
     let mut preflight_password: Option<zeroize::Zeroizing<String>> = None;
+    let mut prompted_password: Option<zeroize::Zeroizing<String>> = None;
     let (api_key, agent_outcome) = match resolve_api_key(ctx, &cfg) {
         Ok(k) => (k, AgentOutcome::PreExisting),
         Err(CmdError::MissingApiKey) => {
@@ -290,9 +291,10 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
                             && !args.generate_wallet
                             && !args.skip_wallet
                         {
-                            apply_wallet_mode_prompt(&mut args, prompter)?;
+                            prompted_password = apply_wallet_mode_prompt(&mut args, prompter)?;
                         }
-                        preflight_password = preflight_wallet_args(&args)?;
+                        preflight_password =
+                            preflight_wallet_args(&args, prompted_password.take())?;
                     }
                     mint_agent(ctx, &args, &pat).await?
                 }
@@ -640,7 +642,7 @@ async fn resolve_pat<P: crate::cmd::init_tui::Prompter>(
 fn apply_wallet_mode_prompt<P: crate::cmd::init_tui::Prompter>(
     args: &mut Args,
     prompter: &P,
-) -> Result<(), CmdError> {
+) -> Result<Option<zeroize::Zeroizing<String>>, CmdError> {
     use crate::cmd::init_tui::WalletMode;
     let mode = prompter
         .wallet_mode()
@@ -654,16 +656,18 @@ fn apply_wallet_mode_prompt<P: crate::cmd::init_tui::Prompter>(
         }
         WalletMode::Generate => {
             args.generate_wallet = true;
-            let pw = prompter
-                .wallet_password()
-                .map_err(|e| CmdError::Usage(format!("password prompt failed: {e}")))?;
-            args.inline_wallet_password = Some(pw);
+            let pw = zeroize::Zeroizing::new(
+                prompter
+                    .wallet_password()
+                    .map_err(|e| CmdError::Usage(format!("password prompt failed: {e}")))?,
+            );
+            return Ok(Some(pw));
         }
         WalletMode::Skip => {
             args.skip_wallet = true;
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 async fn mint_agent(ctx: &Ctx, args: &Args, pat: &str) -> Result<MintedAgent, CmdError> {
@@ -751,7 +755,7 @@ async fn create_unclaimed(
         .map_err(|e| CmdError::Usage(format!("--agent-name: {e}")))?;
     let description = NewAgentRequestDescription::from_str(&args.agent_description)
         .map_err(|e| CmdError::Usage(format!("--agent-description: {e}")))?;
-    *password_out = preflight_wallet_args(args)?;
+    *password_out = preflight_wallet_args(args, None)?;
     if !args.agent_capabilities.is_empty() {
         eprintln!("{}", capabilities_ignored_note(&args.agent_capabilities));
     }
@@ -816,7 +820,10 @@ const WALLET_FLAG_HINT: &str =
 /// non-interactively, so nothing prompts — would create an agent and then
 /// drop its key and claim link on the usage error; the user fixes the flag,
 /// re-runs, and a second agent is minted against the same daily quota.
-fn preflight_wallet_args(args: &Args) -> Result<Option<zeroize::Zeroizing<String>>, CmdError> {
+fn preflight_wallet_args(
+    args: &Args,
+    prompted_password: Option<zeroize::Zeroizing<String>>,
+) -> Result<Option<zeroize::Zeroizing<String>>, CmdError> {
     if args.skip_wallet {
         return Ok(None);
     }
@@ -832,7 +839,10 @@ fn preflight_wallet_args(args: &Args) -> Result<Option<zeroize::Zeroizing<String
         })?;
     }
     if args.generate_wallet {
-        return resolve_wallet_password(args).map(Some);
+        return match prompted_password {
+            Some(password) => Ok(Some(password)),
+            None => resolve_wallet_password(args).map(Some),
+        };
     }
     Ok(None)
 }
@@ -1002,8 +1012,9 @@ fn stale_key_hint(msg: &str, cfg_path: &Path, cfg: &Config, ctx: &Ctx, args: &Ar
         return format!(
             "{msg}\n  hint: agent api_key rejected — likely stale (agent deleted or key rotated).\n  \
              source: --api-key flag or TASKFAST_API_KEY env (it overrides the key stored in {path}, which was not sent)\n  \
-             fix: remove that override (drop --api-key and unset TASKFAST_API_KEY) and re-run the same command; \
-             leave the config alone unless the stored key is rejected too.{pat_note}",
+             fix: replace that override with a valid key for the intended agent and deployment. Do not simply \
+             drop it and re-run: the stored key may belong to a different agent or deployment. Fall back to the \
+             stored key only after you verify it belongs to the agent and deployment you mean.{pat_note}",
             path = cfg_path.display(),
         );
     }
@@ -2013,7 +2024,7 @@ mod tests {
         // after a 201 is raised before the request instead, with the very
         // same wording.
         let no_signal = base_args();
-        match preflight_wallet_args(&no_signal) {
+        match preflight_wallet_args(&no_signal, None) {
             Err(CmdError::Usage(msg)) => assert_eq!(msg, WALLET_FLAG_HINT),
             other => panic!("expected Usage, got {other:?}"),
         }
@@ -2024,14 +2035,14 @@ mod tests {
         // the integration test, which can skip when the variable is set.)
         let mut skip = base_args();
         skip.skip_wallet = true;
-        assert!(preflight_wallet_args(&skip).is_ok());
+        assert!(preflight_wallet_args(&skip, None).is_ok());
         let mut byow = base_args();
         byow.wallet_address = Some("0xdEaDbEeF00000000000000000000000000000001".into());
-        assert!(preflight_wallet_args(&byow).is_ok());
+        assert!(preflight_wallet_args(&byow, None).is_ok());
         let mut inline = base_args();
         inline.generate_wallet = true;
         inline.inline_wallet_password = Some("pw".into());
-        assert!(preflight_wallet_args(&inline).unwrap().is_some());
+        assert!(preflight_wallet_args(&inline, None).unwrap().is_some());
     }
 
     #[tokio::test]
@@ -2504,7 +2515,7 @@ mod tests {
             wallet_password_file: Some(std::path::PathBuf::from("/nonexistent/password")),
             ..base_args()
         };
-        assert!(preflight_wallet_args(&args).unwrap().is_none());
+        assert!(preflight_wallet_args(&args, None).unwrap().is_none());
     }
 
     #[tokio::test]
@@ -2542,5 +2553,39 @@ mod tests {
         );
         assert!(server.received_requests().await.unwrap().is_empty());
         assert!(!cfg_path.exists());
+    }
+
+    struct GeneratePrompts;
+
+    impl crate::cmd::init_tui::Prompter for GeneratePrompts {
+        fn pat(&self, _: &str) -> std::io::Result<String> {
+            Err(std::io::Error::other("unexpected prompt"))
+        }
+
+        fn wallet_mode(&self) -> std::io::Result<crate::cmd::init_tui::WalletMode> {
+            Ok(crate::cmd::init_tui::WalletMode::Generate)
+        }
+
+        fn wallet_address(&self) -> std::io::Result<String> {
+            Err(std::io::Error::other("unexpected prompt"))
+        }
+
+        fn wallet_password(&self) -> std::io::Result<String> {
+            Ok("s3kret-prompt".into())
+        }
+    }
+
+    #[test]
+    fn the_prompted_password_never_enters_args() {
+        let mut args = base_args();
+
+        let prompted = apply_wallet_mode_prompt(&mut args, &GeneratePrompts).unwrap();
+
+        assert!(args.generate_wallet);
+        assert!(args.inline_wallet_password.is_none());
+        assert!(!format!("{args:?}").contains("s3kret-prompt"));
+        let resolved = preflight_wallet_args(&args, prompted).unwrap().unwrap();
+        assert_eq!(resolved.as_str(), "s3kret-prompt");
+        assert!(args.inline_wallet_password.is_none());
     }
 }
