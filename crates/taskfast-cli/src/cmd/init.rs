@@ -627,7 +627,7 @@ async fn resolve_pat<P: crate::cmd::init_tui::Prompter>(
     if let Some(p) = args.human_api_key.as_deref().filter(|s| !s.is_empty()) {
         return Ok(p.to_string());
     }
-    if !interactive {
+    if !interactive || ctx.dry_run {
         return Err(CmdError::MissingApiKey);
     }
     let accounts_url = if crate::is_well_known_api_base(ctx.base_url()) {

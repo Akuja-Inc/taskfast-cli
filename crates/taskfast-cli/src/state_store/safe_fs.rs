@@ -997,6 +997,7 @@ impl Staged {
                 }
             };
             if !same_entry(&staged, &named_now) {
+                self.lost = true;
                 return refuse(&self.shown, "staged file was replaced before commit");
             }
             trusted_leaf(&staged, &self.shown)?;
@@ -1012,9 +1013,15 @@ impl Staged {
                 return Ok(());
             }
             let mine = fstat(&f).map_err(io::Error::from)?;
-            let named = statat(&self.dir.0, &self.tmp, AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(io::Error::from)?;
+            let named = match statat(&self.dir.0, &self.tmp, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => st,
+                Err(e) => {
+                    self.lost = e == Errno::NOENT;
+                    return Err(io::Error::from(e));
+                }
+            };
             if !same_entry(&mine, &named) {
+                self.lost = true;
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "staged file was replaced before commit",
@@ -1597,8 +1604,9 @@ mod tests {
         staged.sync = |_| Err(io::Error::other("no space left"));
         let err = staged.commit_or_keep(b"whsec").unwrap_err().to_string();
         assert!(err.contains("could not sync"), "{err}");
+        let canonical = std::fs::canonicalize(tmp.path()).unwrap();
         assert!(
-            err.contains(&format!("{}/hook.secret.tmp.", tmp.path().display())),
+            err.contains(&format!("{}/hook.secret.tmp.", canonical.display())),
             "{err}"
         );
         let kept: Vec<_> = std::fs::read_dir(tmp.path())
@@ -1613,5 +1621,41 @@ mod tests {
         plain.sync = |_| Err(io::Error::other("no space left"));
         assert!(plain.commit(b"c").is_err());
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    thread_local! {
+        static REMOVE_DURING_SYNC: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    fn remove_then_sync(f: &File) -> io::Result<()> {
+        REMOVE_DURING_SYNC.with(|p| std::fs::remove_file(p.borrow().as_ref().unwrap()))?;
+        f.sync_all()
+    }
+
+    #[test]
+    fn a_reservation_lost_during_sync_is_recovered_like_one_lost_before() {
+        let tmp = crate::state_store::private_tempdir();
+        let dest = tmp.path().join("hook.secret");
+        let mut staged = stage(&dest).unwrap();
+        let temp = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        REMOVE_DURING_SYNC.with(|p| *p.borrow_mut() = Some(temp));
+        staged.sync = remove_then_sync;
+
+        let err = staged.commit_or_keep(b"whsec").unwrap_err().to_string();
+
+        assert!(err.contains("disappeared"), "{err}");
+        let kept: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), "whsec");
+        assert!(!dest.exists());
     }
 }

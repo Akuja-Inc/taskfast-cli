@@ -574,3 +574,20 @@ async fn dry_run_with_an_incomplete_wallet_does_not_prompt() {
 
     assert!(!err.to_string().contains("unexpected"), "{err}");
 }
+
+#[tokio::test]
+async fn keyless_dry_run_does_not_prompt_for_a_pat() {
+    let server = MockServer::start().await;
+    let tmp = private_tempdir();
+    let mut ctx = ctx_for(&server, config_path_in(tmp.path()));
+    ctx.dry_run = true;
+    let mut args = base_args();
+    args.skip_wallet = true;
+
+    let envelope = run_with_prompter(&ctx, args, &MockPrompter::new(), true)
+        .await
+        .expect("a dry run needs no prompt");
+
+    assert_eq!(envelope_value(&envelope)["dry_run"], true);
+    assert!(server.received_requests().await.unwrap().is_empty());
+}

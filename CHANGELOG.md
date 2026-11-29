@@ -95,7 +95,8 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   `/dev/shm/config.json`) keep using their own directory, as before. A config save is a
   no-op only for `/dev/null`; saving to `/dev/stdin` or `/dev/fd/N` is not supported.
 - Interactive live `init` can now prompt to finish an incomplete wallet setup when it
-  runs with an existing key and no wallet flag; `--dry-run` never prompts.
+  runs with an existing key and no wallet flag; `--dry-run` never prompts (for a wallet
+  or, with no key, for a PAT).
 - A key minted against a custom endpoint (`--api-base` that is not the environment's
   default, outside the local environment) is kept in `<config>.unvalidated` until the
   deployment check passes, and is not activated in the config before then.
