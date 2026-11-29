@@ -54,7 +54,6 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   is now a secret-free `verify` job plus an `upload` job limited to `taskfast-cli-v*`
   tags and the `crates-io` environment. The inline bash publisher and the bare `v*`
   tag trigger are gone, and CONTRIBUTING.md is the one release guide.
-
 - `taskfast fee retry` calls the API through `TaskFastClient::call`, and
   `bond post --verify-timeout` bounds a quote request that stalls. The
   JSON-RPC client for a non-proxy (`--rpc-url` or upstream) endpoint is now a
