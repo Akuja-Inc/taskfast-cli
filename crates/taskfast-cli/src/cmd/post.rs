@@ -215,9 +215,16 @@ pub async fn run(ctx: &Ctx, args: Args) -> CmdResult {
     // validation. The node's chain id is pinned next: a `Node` target has no
     // server-issued chain to compare it against, and the fee guards key on it.
     let session = conn.into_session(ctx, &wallet, "submission fee").await?;
+    let draft_id = prep.draft_id.to_string();
+    let recovery = format!(
+        "This transfer pays the fee for draft {draft_id}; no task exists yet. Wait while it is pending. If it succeeded, submit that draft with this transaction hash as the voucher \
+         (`POST /task_drafts/{draft_id}/submit`, signature set to the hash; if the draft is gone, escalate with the draft id and the hash) instead of running \
+         `taskfast post` again. If it reverted on chain and the draft was never submitted, a fresh `taskfast post` is safe"
+    );
     let tx_hash = session
-        .send_fee_transfer(ctx, &prep.token_address, Bytes::from(calldata))
-        .await?;
+        .send_fee_transfer_with_recovery(ctx, &prep.token_address, Bytes::from(calldata), &recovery)
+        .await
+        .map_err(|e| e.with_draft_id(&draft_id))?;
     let tx_hash_hex = format!("{tx_hash:#x}");
 
     // Phase 2 — submit voucher. The field is named `signature` for historical
@@ -228,7 +235,8 @@ pub async fn run(ctx: &Ctx, args: Args) -> CmdResult {
     let submit_body = TaskDraftSubmitRequest { signature };
     let submitted = client
         .call(|c| c.submit_task_draft(&prep.draft_id, &submit_body))
-        .await?;
+        .await
+        .map_err(|e| voucher_submit_failed(&draft_id, &tx_hash_hex, CmdError::from(e)))?;
 
     // gh#156: a task created at `blocked_on_submission_fee_debt` looks like a
     // stalled post unless the envelope says otherwise. The draft-submit
@@ -440,6 +448,32 @@ fn parse_iso_opt(s: Option<&str>, flag: &str) -> Result<Option<jiff::Timestamp>,
             .map(Some)
             .map_err(|e| CmdError::Usage(format!("{flag} not a valid RFC3339 timestamp: {e}"))),
     }
+}
+
+fn voucher_submit_failed(draft_id: &str, tx_hash: &str, err: CmdError) -> CmdError {
+    let text = format!(
+        "The fee transfer {tx_hash} for draft {draft_id} was sent, but submitting the draft \
+         failed or its response was lost. Retry the submission of the same draft only on a \
+         transient failure (429, 5xx, network): `POST /task_drafts/{draft_id}/submit`, signature \
+         set to {tx_hash}; it is idempotent on the draft. If the draft is gone (404 \
+         `draft_not_found`), escalate with the draft id and the hash. Do not run `taskfast post` again while the transfer or the draft outcome is \
+         unknown: it would create a new draft and pay a second fee. Only if the transfer is \
+         confirmed reverted on chain and the API created no task is a fresh `taskfast post` safe"
+    );
+    CmdError::partial(
+        err,
+        crate::partial::Recovery {
+            summary: format!(
+                "The fee transfer {tx_hash} for draft {draft_id} was sent, but submitting the \
+                 draft failed or its response was lost"
+            ),
+            operation: "fee_transfer".to_string(),
+            state: "voucher_submit_failed",
+            signed_tx_hash: tx_hash.to_string(),
+            draft_id: Some(draft_id.to_string()),
+            text,
+        },
+    )
 }
 
 #[cfg(test)]

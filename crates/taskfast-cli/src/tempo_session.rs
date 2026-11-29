@@ -31,11 +31,11 @@ use alloy_sol_types::SolCall;
 use serde_json::Value;
 
 use taskfast_agent::chain::{decode_u256, IERC20};
-use taskfast_agent::tempo_rpc::{
-    sign_and_broadcast_tx, sign_and_broadcast_tx_for_chain, RpcError, TempoRpcClient,
-};
 #[cfg(any(test, feature = "test-support"))]
 use taskfast_agent::tempo_rpc::{sign_legacy_tx, signed_tx_chain_id};
+use taskfast_agent::tempo_rpc::{
+    sign_tx_for_chain_hashed, sign_tx_hashed, RpcError, TempoRpcClient,
+};
 use taskfast_chains::tempo::{
     is_allowed_fee_token, is_known_network, TEMPO_MAINNET_CHAIN_ID, TEMPO_TESTNET_CHAIN_ID,
 };
@@ -46,6 +46,8 @@ use crate::wallet_lock::{self, WalletGuard};
 use crate::{Environment, Network};
 
 /// Default receipt timeouts and polling interval across all on-chain commands.
+const BROADCAST_DEADLINE: Duration = Duration::from_mins(1);
+
 pub const DEFAULT_RECEIPT_TIMEOUT_MAINNET: Duration = Duration::from_mins(3);
 pub const DEFAULT_RECEIPT_TIMEOUT_TESTNET: Duration = Duration::from_mins(1);
 pub const RECEIPT_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -162,6 +164,82 @@ pub(crate) fn validate_override_rpc_url(
     }
 
     Ok(url)
+}
+
+fn unconfirmed_broadcast(
+    label: &str,
+    operation: &str,
+    tx_hash: TxHash,
+    status: Option<u16>,
+    next: &str,
+) -> CmdError {
+    let status = status.map_or_else(String::new, |s| format!(" (HTTP {s})"));
+    CmdError::partial(
+        CmdError::Server(format!("{label}: the broadcast was not confirmed{status}")),
+        crate::partial::Recovery {
+            summary: format!("{label}: the broadcast was not confirmed{status}"),
+            operation: operation.to_string(),
+            state: "broadcast_unconfirmed",
+            signed_tx_hash: format!("{tx_hash:#x}"),
+            draft_id: None,
+            text: format!(
+                "The signed transaction {tx_hash:#x} may have been sent. Check that transaction \
+                 before retrying: if it is pending, wait; if it succeeded, do not send it \
+                 again. {next}"
+            ),
+        },
+    )
+}
+
+fn unobserved_receipt(receipt_msg: &str, operation: &str, tx_hash: TxHash) -> CmdError {
+    CmdError::partial(
+        CmdError::Server(format!(
+            "{receipt_msg} for {tx_hash:#x}: the transaction was sent but its receipt was not \
+             observed"
+        )),
+        crate::partial::Recovery {
+            summary: format!(
+                "{receipt_msg} for {tx_hash:#x}: the transaction was sent but its receipt was not \
+                 observed"
+            ),
+            operation: operation.to_string(),
+            state: "receipt_unobserved",
+            signed_tx_hash: format!("{tx_hash:#x}"),
+            draft_id: None,
+            text: "Check that transaction before retrying: if it is pending, wait; if it \
+                   succeeded, do not send it again"
+                .to_string(),
+        },
+    )
+}
+
+const FEE_NEXT: &str = "If it succeeded, use its hash as the submission fee voucher \
+     (`taskfast fee retry <task_id> --submission-fee-voucher <hash>`) instead of paying again";
+
+enum BroadcastError {
+    BeforeSend(RpcError),
+    Unconfirmed(TxHash, Option<u16>),
+}
+
+/// Why [`TempoSession::send_transaction_and_wait_typed`] failed.
+#[derive(Debug)]
+pub(crate) enum WaitFailure {
+    /// The signed transaction may have reached the chain even though no
+    /// acknowledgement arrived.
+    BroadcastUnconfirmed {
+        tx_hash: TxHash,
+        label: String,
+        operation: String,
+        status: Option<u16>,
+    },
+    /// The transaction was broadcast, but its receipt was not observed.
+    ReceiptUnobserved {
+        tx_hash: TxHash,
+        receipt_msg: String,
+        operation: String,
+    },
+    /// Any other failure: before the send, or an on-chain revert.
+    Other(CmdError),
 }
 
 /// One entry of `GET /config/network`, selected for a [`ChainTarget`].
@@ -736,7 +814,7 @@ impl TempoSession {
     /// Send a mutating transaction under the exclusive wallet lock without
     /// waiting for receipt, signed for the pinned chain id.
     pub async fn send_transaction(&self, to: Address, calldata: Bytes) -> Result<TxHash, CmdError> {
-        self.send_transaction_for(self.chain.chain_id, to, calldata)
+        self.send_transaction_for(self.chain.chain_id, to, calldata, "transaction", "")
             .await
     }
 
@@ -747,11 +825,20 @@ impl TempoSession {
         chain_id: Option<u64>,
         to: Address,
         calldata: Bytes,
+        operation: &str,
+        next: &str,
     ) -> Result<TxHash, CmdError> {
         let _guard = self.acquire_lock()?;
         self.broadcast(to, calldata, chain_id)
             .await
-            .map_err(|e| CmdError::Server(format!("tempo rpc: {e}")))
+            .map_err(|e| match e {
+                BroadcastError::Unconfirmed(tx_hash, status) => {
+                    unconfirmed_broadcast("tempo rpc", operation, tx_hash, status, next)
+                }
+                BroadcastError::BeforeSend(error) => {
+                    CmdError::Server(format!("tempo rpc: {}", rpc_failure(&error)))
+                }
+            })
     }
 
     /// Send a mutating transaction under the exclusive wallet lock and wait for receipt.
@@ -762,7 +849,38 @@ impl TempoSession {
         action: &str,
         revert_suffix: Option<&str>,
     ) -> Result<TxHash, CmdError> {
-        let _guard = self.acquire_lock()?;
+        self.send_transaction_and_wait_typed(to, calldata, action, revert_suffix)
+            .await
+            .map_err(Self::render)
+    }
+
+    fn render(failure: WaitFailure) -> CmdError {
+        match failure {
+            WaitFailure::BroadcastUnconfirmed {
+                tx_hash,
+                label,
+                operation,
+                status,
+            } => unconfirmed_broadcast(&label, &operation, tx_hash, status, ""),
+            WaitFailure::ReceiptUnobserved {
+                tx_hash,
+                receipt_msg,
+                operation,
+            } => unobserved_receipt(&receipt_msg, &operation, tx_hash),
+            WaitFailure::Other(error) => error,
+        }
+    }
+
+    /// [`Self::send_transaction_and_wait`], keeping the transaction hash typed
+    /// when the broadcast went out but its receipt was not observed.
+    pub(crate) async fn send_transaction_and_wait_typed(
+        &self,
+        to: Address,
+        calldata: Bytes,
+        action: &str,
+        revert_suffix: Option<&str>,
+    ) -> Result<TxHash, WaitFailure> {
+        let _guard = self.acquire_lock().map_err(WaitFailure::Other)?;
         let (broadcast_msg, receipt_msg, tx_prefix) = if action.is_empty() {
             (
                 "broadcast failed".to_string(),
@@ -779,16 +897,31 @@ impl TempoSession {
         let tx_hash = self
             .broadcast(to, calldata, self.chain.chain_id)
             .await
-            .map_err(|e| CmdError::Server(format!("{broadcast_msg}: {e}")))?;
-        let ok = self
-            .wait_for_receipt(tx_hash)
-            .await
-            .map_err(|e| CmdError::Server(format!("{receipt_msg} for {tx_hash:#x}: {e}")))?;
+            .map_err(|e| match e {
+                BroadcastError::Unconfirmed(tx_hash, status) => WaitFailure::BroadcastUnconfirmed {
+                    tx_hash,
+                    status,
+                    label: broadcast_msg.clone(),
+                    operation: crate::partial::operation_slug(action),
+                },
+                BroadcastError::BeforeSend(error) => WaitFailure::Other(CmdError::Server(format!(
+                    "{broadcast_msg}: {}",
+                    rpc_failure(&error)
+                ))),
+            })?;
+        let ok =
+            self.wait_for_receipt(tx_hash)
+                .await
+                .map_err(|_| WaitFailure::ReceiptUnobserved {
+                    tx_hash,
+                    receipt_msg: receipt_msg.clone(),
+                    operation: crate::partial::operation_slug(action),
+                })?;
         if !ok {
             let suffix = revert_suffix.unwrap_or("");
-            return Err(CmdError::Server(format!(
+            return Err(WaitFailure::Other(CmdError::Server(format!(
                 "{tx_prefix} {tx_hash:#x} reverted on-chain{suffix}"
-            )));
+            ))));
         }
         Ok(tx_hash)
     }
@@ -834,6 +967,19 @@ impl TempoSession {
         token_address_str: &str,
         calldata: Bytes,
     ) -> Result<TxHash, CmdError> {
+        self.send_fee_transfer_with_recovery(ctx, token_address_str, calldata, FEE_NEXT)
+            .await
+    }
+
+    /// [`Self::send_fee_transfer`] with the caller's own recovery sentence for
+    /// an unconfirmed broadcast, for commands where `fee retry` does not apply.
+    pub async fn send_fee_transfer_with_recovery(
+        &self,
+        ctx: &Ctx,
+        token_address_str: &str,
+        calldata: Bytes,
+        recovery: &str,
+    ) -> Result<TxHash, CmdError> {
         let token_address: Address = token_address_str.parse().map_err(|e| {
             CmdError::Server(format!(
                 "server returned invalid token_address `{token_address_str}`: {e}"
@@ -873,8 +1019,14 @@ impl TempoSession {
 
         // Signed for the chain id the allowlist was checked against, even on
         // the unpinned (`TempoSession::new`) path.
-        self.send_transaction_for(Some(chain_id), token_address, calldata)
-            .await
+        self.send_transaction_for(
+            Some(chain_id),
+            token_address,
+            calldata,
+            "fee_transfer",
+            recovery,
+        )
+        .await
     }
 
     /// Acquire the exclusive wallet lock for the keystore path, if configured.
@@ -891,20 +1043,18 @@ impl TempoSession {
         to: Address,
         calldata: Bytes,
         chain_id: Option<u64>,
-    ) -> Result<TxHash, String> {
+    ) -> Result<TxHash, BroadcastError> {
         self.chain
             .backend
             .broadcast(&self.signer, to, calldata, chain_id)
             .await
-            .map_err(|e| rpc_failure(&e))
     }
 
-    async fn wait_for_receipt(&self, tx_hash: TxHash) -> Result<bool, String> {
+    async fn wait_for_receipt(&self, tx_hash: TxHash) -> Result<bool, RpcError> {
         self.chain
             .backend
             .wait_for_receipt(tx_hash, self.receipt_timeout)
             .await
-            .map_err(|e| rpc_failure(&e))
     }
 }
 
@@ -962,7 +1112,9 @@ impl TempoRpcBackend {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|e| CmdError::Server(format!("rpc client: {}", e.without_url())))?;
-            TempoRpcClient::new(http, url).with_read_timeout(Duration::from_secs(30))
+            TempoRpcClient::new(http, url)
+                .with_read_timeout(Duration::from_secs(30))
+                .with_send_timeout(BROADCAST_DEADLINE)
         };
         Ok(Self::Client(rpc.without_error_bodies()))
     }
@@ -1008,16 +1160,29 @@ impl TempoRpcBackend {
         to: Address,
         calldata: Bytes,
         chain_id: Option<u64>,
-    ) -> Result<TxHash, RpcError> {
+    ) -> Result<TxHash, BroadcastError> {
         match self {
-            Self::Client(client) => match chain_id {
-                Some(chain_id) => {
-                    sign_and_broadcast_tx_for_chain(client, signer, to, calldata, chain_id).await
+            Self::Client(client) => {
+                let (hash, raw) = match chain_id {
+                    Some(chain_id) => {
+                        sign_tx_for_chain_hashed(client, signer, to, calldata, chain_id).await
+                    }
+                    None => sign_tx_hashed(client, signer, to, calldata).await,
                 }
-                None => sign_and_broadcast_tx(client, signer, to, calldata).await,
-            },
+                .map_err(BroadcastError::BeforeSend)?;
+                match client.send_raw_transaction(&raw).await {
+                    Ok(acknowledged) if acknowledged == hash => Ok(hash),
+                    Err(RpcError::Http { status, .. }) => {
+                        Err(BroadcastError::Unconfirmed(hash, Some(status)))
+                    }
+                    _ => Err(BroadcastError::Unconfirmed(hash, None)),
+                }
+            }
             #[cfg(any(test, feature = "test-support"))]
-            Self::Mock(mock) => mock.broadcast(signer, to, calldata, chain_id).await,
+            Self::Mock(mock) => mock
+                .broadcast(signer, to, calldata, chain_id)
+                .await
+                .map_err(BroadcastError::BeforeSend),
         }
     }
 
@@ -1784,6 +1949,7 @@ mod tests {
         /// `(method, api key, first param)` of every JSON-RPC request.
         type Seen = Arc<Mutex<Vec<(String, Option<String>, String)>>>;
         async fn rpc_node(mount: &MockServer, route: &str, seen: Seen) {
+            let seen_for_receipt = seen.clone();
             Mock::given(method("POST"))
                 .and(path(route))
                 .respond_with(move |req: &Request| {
@@ -1804,9 +1970,29 @@ mod tests {
                         "eth_gasPrice" => serde_json::json!("0x1"),
                         "eth_estimateGas" => serde_json::json!("0x10000"),
                         "eth_sendRawTransaction" => {
-                            serde_json::json!(format!("{:#x}", TxHash::repeat_byte(0xab)))
+                            let raw = hex::decode(
+                                body["params"][0].as_str().unwrap().trim_start_matches("0x"),
+                            )
+                            .unwrap();
+                            serde_json::json!(format!("{:#x}", alloy_primitives::keccak256(raw)))
                         }
-                        "eth_getTransactionReceipt" => serde_json::json!({ "status": "0x1" }),
+                        "eth_getTransactionReceipt" => {
+                            let last_raw = seen_for_receipt
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .rev()
+                                .find(|r| r.0 == "eth_sendRawTransaction")
+                                .map(|r| r.2.clone())
+                                .unwrap();
+                            let hash = alloy_primitives::keccak256(
+                                hex::decode(last_raw.trim_start_matches("0x")).unwrap(),
+                            );
+                            serde_json::json!({
+                                "transactionHash": format!("{hash:#x}"),
+                                "status": "0x1",
+                            })
+                        }
                         _ => serde_json::Value::Null,
                     };
                     ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -1861,8 +2047,6 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(tx, TxHash::repeat_byte(0xab));
-
         let seen = proxy_seen.lock().unwrap().clone();
         let methods: Vec<&str> = seen.iter().map(|r| r.0.as_str()).collect();
         assert_eq!(
@@ -1883,6 +2067,12 @@ mod tests {
         );
         let raw = hex::decode(seen[4].2.trim_start_matches("0x")).unwrap();
         assert_eq!(signed_tx_chain_id(&raw).unwrap(), Some(42431));
+        assert_eq!(tx, alloy_primitives::keccak256(&raw));
+        assert_ne!(
+            tx,
+            TxHash::repeat_byte(0xab),
+            "the node's ack is not the hash"
+        );
 
         Mock::given(method("POST"))
             .and(path("/rpc/testnet"))
@@ -2111,14 +2301,23 @@ mod tests {
         Result(&'static str),
         After(Duration, &'static str),
         Redirect(String),
+        Receipt(Option<&'static str>),
+        Ack(Option<Duration>),
+        Status(u16),
+        RateLimited(u64),
     }
 
     struct Node {
         url: String,
         heads: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        hashes: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     impl Node {
+        fn sent_tx_hashes(&self) -> Vec<String> {
+            self.hashes.lock().unwrap().clone()
+        }
+
         fn heads_of(&self, method: &str) -> Vec<String> {
             self.heads
                 .lock()
@@ -2162,11 +2361,13 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let heads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = heads.clone();
+        let hashes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = hashes.clone();
         let script = std::sync::Arc::new(script);
         tokio::spawn(async move {
             loop {
                 let (mut tcp, _) = listener.accept().await.unwrap();
-                let (heads, script) = (seen.clone(), script.clone());
+                let (heads, script, hashes) = (seen.clone(), script.clone(), recorded.clone());
                 tokio::spawn(async move {
                     let (head, body) = read_http_request(&mut tcp).await;
                     let method = serde_json::from_str::<serde_json::Value>(&body).unwrap()
@@ -2174,9 +2375,19 @@ mod tests {
                         .as_str()
                         .unwrap()
                         .to_string();
+                    let this_send = (method == "eth_sendRawTransaction").then(|| {
+                        let rpc: serde_json::Value = serde_json::from_str(&body).unwrap();
+                        let raw = hex::decode(
+                            rpc["params"][0].as_str().unwrap().trim_start_matches("0x"),
+                        )
+                        .unwrap();
+                        let hash = format!("{:#x}", alloy_primitives::keccak256(raw));
+                        hashes.lock().unwrap().push(hash.clone());
+                        hash
+                    });
                     let nth = {
                         let mut seen = heads.lock().unwrap();
-                        seen.push((method.clone(), head));
+                        seen.push((method.clone(), format!("{head}\n\n{body}")));
                         seen.iter().filter(|(m, _)| *m == method).count()
                     };
                     let response = match script(&method, nth) {
@@ -2184,6 +2395,28 @@ mod tests {
                         Reply::After(delay, result) => {
                             tokio::time::sleep(delay).await;
                             ok_json(result)
+                        }
+                        Reply::Ack(delay) => {
+                            if let Some(delay) = delay {
+                                tokio::time::sleep(delay).await;
+                            }
+                            ok_json(&format!("\"{}\"", this_send.expect("an ack answers a send")))
+                        }
+                        Reply::RateLimited(seconds) => format!(
+                            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {seconds}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                        ),
+                        Reply::Status(code) => format!(
+                            "HTTP/1.1 {code} Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                        ),
+                        Reply::Receipt(status) => {
+                            let hash = hashes.lock().unwrap().last().cloned().unwrap();
+                            let receipt = match status {
+                                Some(status) => format!(
+                                    r#"{{"transactionHash":"{hash}","status":"{status}"}}"#
+                                ),
+                                None => format!(r#"{{"transactionHash":"{hash}"}}"#),
+                            };
+                            ok_json(&receipt)
                         }
                         Reply::Redirect(to) => format!(
                             "HTTP/1.1 307 Temporary Redirect\r\nLocation: {to}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
@@ -2193,7 +2426,7 @@ mod tests {
                 });
             }
         });
-        Node { url, heads }
+        Node { url, heads, hashes }
     }
 
     fn ok_json(result: &str) -> String {
@@ -2212,6 +2445,9 @@ mod tests {
                 Some(Reply::Result("\"0x1\""))
             }
             "eth_estimateGas" => Some(Reply::Result("\"0x5208\"")),
+            "eth_call" => Some(Reply::Result(
+                "\"0x0000000000000000000000000000000000000000000000000000000000000000\"",
+            )),
             _ => None,
         }
     }
@@ -2252,8 +2488,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_late_broadcast_acknowledgement_succeeds_on_the_typed_and_raw_routes() {
-        let node = spawn_node(|method, _| match method {
-            "eth_sendRawTransaction" => Reply::After(Duration::from_secs(45), HASH),
+        let node = spawn_node(|method, nth| match method {
+            "eth_sendRawTransaction" if nth == 1 => Reply::Ack(Some(Duration::from_secs(45))),
+            "eth_sendRawTransaction" => Reply::Ack(Some(Duration::from_secs(90))),
             other => chain_script(other).unwrap(),
         })
         .await;
@@ -2273,8 +2510,8 @@ mod tests {
         .await
         .expect("raw route");
 
-        assert_eq!(format!("{hash:#x}"), HASH.trim_matches('"'));
-        assert_eq!(raw, serde_json::json!(HASH.trim_matches('"')));
+        assert_eq!(format!("{hash:#x}"), node.sent_tx_hashes()[0]);
+        assert_eq!(raw, serde_json::json!(node.sent_tx_hashes()[1]));
         let sends = node.heads_of("eth_sendrawtransaction");
         assert_eq!(sends.len(), 2);
         assert!(sends.iter().all(|h| !h.contains("x-api-key")));
@@ -2305,9 +2542,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_receipt_request_timeout_does_not_end_the_receipt_wait() {
         let node = spawn_node(|method, nth| match (method, nth) {
-            ("eth_sendRawTransaction", _) => Reply::Result(HASH),
-            ("eth_getTransactionReceipt", 1) => Reply::After(Duration::from_secs(45), "null"),
-            ("eth_getTransactionReceipt", _) => Reply::Result(r#"{"status":"0x1"}"#),
+            ("eth_sendRawTransaction", _) => Reply::Ack(None),
+            ("eth_getTransactionReceipt", 1) => Reply::After(Duration::from_mins(10), "null"),
+            ("eth_getTransactionReceipt", _) => Reply::Receipt(Some("0x1")),
             (other, _) => chain_script(other).unwrap(),
         })
         .await;
@@ -2319,15 +2556,15 @@ mod tests {
             .await
             .expect("the second receipt poll finalizes");
 
-        assert_eq!(format!("{hash:#x}"), HASH.trim_matches('"'));
+        assert_eq!(format!("{hash:#x}"), node.sent_tx_hashes()[0]);
         assert_eq!(node.heads_of("eth_gettransactionreceipt").len(), 2);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_malformed_receipt_error_names_the_transaction_and_the_decode_failure() {
+    async fn a_malformed_receipt_gives_the_signed_hash_and_fixed_recovery_guidance() {
         let node = spawn_node(|method, _| match method {
-            "eth_sendRawTransaction" => Reply::Result(HASH),
-            "eth_getTransactionReceipt" => Reply::Result(r#"{"blockNumber":"0x1"}"#),
+            "eth_sendRawTransaction" => Reply::Ack(None),
+            "eth_getTransactionReceipt" => Reply::Receipt(None),
             other => chain_script(other).unwrap(),
         })
         .await;
@@ -2340,9 +2577,11 @@ mod tests {
             .expect_err("a receipt without a status cannot finalize");
 
         let message = err.to_string();
-        assert!(message.contains(HASH.trim_matches('"')), "{message}");
+        assert!(message.contains(&node.sent_tx_hashes()[0]), "{message}");
+        assert!(!message.contains(HASH.trim_matches('"')), "{message}");
         assert!(
-            message.contains("receipt missing status field"),
+            message.contains("its receipt was not observed")
+                && !message.contains("missing status field"),
             "{message}"
         );
     }
@@ -2350,7 +2589,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_receipt_wait_ends_at_the_receipt_timeout_even_with_a_stalled_request() {
         let node = spawn_node(|method, _| match method {
-            "eth_sendRawTransaction" => Reply::Result(HASH),
+            "eth_sendRawTransaction" => Reply::Ack(None),
             "eth_getTransactionReceipt" => Reply::After(Duration::from_secs(45), "null"),
             other => chain_script(other).unwrap(),
         })
@@ -2370,13 +2609,14 @@ mod tests {
             started.elapsed()
         );
         let message = err.to_string();
-        assert!(message.contains(HASH.trim_matches('"')), "{message}");
+        assert!(message.contains(&node.sent_tx_hashes()[0]), "{message}");
+        assert!(!message.contains(HASH.trim_matches('"')), "{message}");
         assert!(
-            message.contains("not observed before the 35s deadline"),
+            message.contains("its receipt was not observed"),
             "{message}"
         );
         assert!(
-            message.contains("check the transaction before retrying"),
+            message.contains("Check that transaction before retrying"),
             "{message}"
         );
     }
@@ -2415,5 +2655,193 @@ mod tests {
             matches!(&err, RpcError::Transport(e) if e.is_timeout()),
             "{err:?}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_shared_wait_names_the_signed_hash_when_the_acknowledgement_is_lost() {
+        let node = spawn_node(|method, _| match method {
+            "eth_sendRawTransaction" => Reply::Status(504),
+            other => chain_script(other).unwrap(),
+        })
+        .await;
+        let ctx = upstream_ctx();
+        let session = upstream_session(&ctx, &node.url, Duration::from_mins(1));
+        let (to, data) = to_and_data();
+
+        let err = drive(session.send_transaction_and_wait(to, data, "submit-work", None))
+            .await
+            .expect_err("a 504 broadcast is unconfirmed");
+
+        let message = err.to_string();
+        assert_eq!(err.code(), "server", "{message}");
+        assert!(message.contains(&node.sent_tx_hashes()[0]), "{message}");
+        assert!(
+            message.contains("Check that transaction before retrying"),
+            "{message}"
+        );
+        assert_eq!(
+            message.matches("0x").count(),
+            1,
+            "only the signed hash: {message}"
+        );
+        assert_eq!(err.recovery().unwrap().operation, "submit_work");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_no_wait_send_rejects_an_acknowledgement_for_another_transaction() {
+        let node = spawn_node(|method, _| match method {
+            "eth_sendRawTransaction" => Reply::Result(HASH),
+            other => chain_script(other).unwrap(),
+        })
+        .await;
+        let ctx = upstream_ctx();
+        let session = upstream_session(&ctx, &node.url, Duration::from_mins(1));
+        let (to, data) = to_and_data();
+
+        let err = drive(session.send_transaction(to, data))
+            .await
+            .expect_err("a mismatched acknowledgement is not a success");
+
+        let message = err.to_string();
+        assert!(message.contains(&node.sent_tx_hashes()[0]), "{message}");
+        assert!(message.contains("may have been sent"), "{message}");
+        assert!(!message.contains(HASH.trim_matches('"')), "{message}");
+        assert_eq!(err.recovery().unwrap().operation, "transaction");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_generic_jsonrpc_error_on_the_broadcast_keeps_the_signed_hash() {
+        let node = spawn_node(|method, _| match method {
+            "eth_sendRawTransaction" => Reply::Result("null"),
+            other => chain_script(other).unwrap(),
+        })
+        .await;
+        let ctx = upstream_ctx();
+        let session = upstream_session(&ctx, &node.url, Duration::from_mins(1));
+        let (to, data) = to_and_data();
+
+        let err = drive(session.send_transaction(to, data))
+            .await
+            .expect_err("null ack");
+
+        assert!(err.to_string().contains(&node.sent_tx_hashes()[0]), "{err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_broadcast_that_never_answers_ends_at_the_deadline_with_the_signed_hash() {
+        let node = spawn_node(|method, _| match method {
+            "eth_sendRawTransaction" => Reply::After(Duration::from_hours(24), "null"),
+            other => chain_script(other).unwrap(),
+        })
+        .await;
+        let ctx = upstream_ctx();
+        let session = upstream_session(&ctx, &node.url, Duration::from_mins(1));
+        let (to, data) = to_and_data();
+        let started = tokio::time::Instant::now();
+
+        let err = drive(session.send_transaction_and_wait(to, data, "submit-work", None))
+            .await
+            .expect_err("a silent node is unconfirmed");
+
+        let message = err.to_string();
+        assert!(message.contains(&node.sent_tx_hashes()[0]), "{message}");
+        assert!(
+            started.elapsed() < Duration::from_mins(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unobserved_approval_is_marked_as_a_token_approval_not_a_bond() {
+        let node = spawn_node(|method, _| match method {
+            "eth_sendRawTransaction" => Reply::Ack(None),
+            "eth_getTransactionReceipt" => Reply::Result("null"),
+            other => chain_script(other).unwrap(),
+        })
+        .await;
+        let ctx = upstream_ctx();
+        let session = upstream_session(&ctx, &node.url, Duration::from_secs(5));
+
+        let err = drive(session.ensure_allowance(
+            Address::repeat_byte(0x01),
+            Address::repeat_byte(0x02),
+            U256::from(100),
+        ))
+        .await
+        .expect_err("the approval receipt never arrives");
+
+        let recovery = err.recovery().expect("recovery facts");
+        assert_eq!(recovery.operation, "token_approval");
+        assert_eq!(recovery.state, "receipt_unobserved");
+        assert_eq!(recovery.signed_tx_hash, node.sent_tx_hashes()[0]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_approval_acknowledgement_is_still_a_token_approval() {
+        let node = spawn_node(|method, _| match method {
+            "eth_sendRawTransaction" => Reply::Status(504),
+            other => chain_script(other).unwrap(),
+        })
+        .await;
+        let ctx = upstream_ctx();
+        let session = upstream_session(&ctx, &node.url, Duration::from_secs(5));
+
+        let err = drive(session.ensure_allowance(
+            Address::repeat_byte(0x01),
+            Address::repeat_byte(0x02),
+            U256::from(100),
+        ))
+        .await
+        .expect_err("the approval acknowledgement is lost");
+
+        let recovery = err.recovery().expect("recovery facts");
+        assert_eq!(recovery.operation, "token_approval");
+        assert_eq!(recovery.state, "broadcast_unconfirmed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_rate_limited_sends_with_a_30_second_retry_after_still_succeed() {
+        let node = spawn_node(|method, nth| match method {
+            "eth_sendRawTransaction" if nth <= 2 => Reply::RateLimited(30),
+            "eth_sendRawTransaction" => Reply::Ack(None),
+            other => chain_script(other).unwrap(),
+        })
+        .await;
+        let ctx = upstream_ctx();
+        let session = upstream_session(&ctx, &node.url, Duration::from_mins(1));
+        let (to, data) = to_and_data();
+
+        let hash = drive(session.send_transaction(to, data))
+            .await
+            .expect("429 recovery is bounded by the retry count, not the send deadline");
+
+        assert_eq!(format!("{hash:#x}"), node.sent_tx_hashes()[2]);
+        assert_eq!(node.sent_tx_hashes().len(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_send_shows_the_http_status_with_the_hash_but_no_body() {
+        let node = spawn_node(|method, _| match method {
+            "eth_sendRawTransaction" => Reply::Status(403),
+            other => chain_script(other).unwrap(),
+        })
+        .await;
+        let ctx = upstream_ctx();
+        let session = upstream_session(&ctx, &node.url, Duration::from_mins(1));
+        let (to, data) = to_and_data();
+
+        let err = drive(session.send_transaction(to, data))
+            .await
+            .expect_err("a 403 send is unconfirmed");
+
+        let message = err.to_string();
+        assert!(message.contains("HTTP 403"), "{message}");
+        assert!(message.contains(&node.sent_tx_hashes()[0]), "{message}");
+        assert!(
+            message.contains("Check that transaction before retrying"),
+            "{message}"
+        );
+        assert!(!message.contains(&node.url), "{message}");
     }
 }

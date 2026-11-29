@@ -912,16 +912,40 @@ pub(super) async fn submit_work_after_handin(
     task_id: &Uuid,
     opts: &WalletOpts<'_>,
 ) -> Result<serde_json::Value, CmdError> {
-    submit_work(ctx, task_id, opts, true).await.map_err(|e| {
-        CmdError::HandedInClockNotStarted(format!(
-            "your work IS handed in (the server accepted it), but the on-chain review \
-                 clock was NOT confirmed started: {e}. Do not submit again. If this names a \
-                 transaction hash, check it on chain: if it is pending, wait; if it \
-                 succeeded, stop. Retry only the chain step, \
-                 `taskfast escrow submit-work {task_id}`, after you confirm the original \
-                 did not take effect"
-        ))
-    })
+    submit_work(ctx, task_id, opts, true)
+        .await
+        .map_err(|e| clock_unconfirmed(task_id, e))
+}
+
+const CLOCK_SUMMARY: &str = "your work IS handed in (the server accepted it), but the \
+     on-chain review clock was NOT confirmed started";
+
+fn clock_rules(task_id: &Uuid) -> String {
+    format!(
+        "Do not submit again. If `error.partial.signed_tx_hash` (or the recovery notice under \
+         --quiet) names a transaction hash, check only that transaction on chain, never a hash \
+         in diagnostic text: if it is pending, wait; if it succeeded, stop. Retry only the chain \
+         step, `taskfast escrow submit-work {task_id}`, after you confirm the original did not \
+         take effect"
+    )
+}
+
+fn clock_unconfirmed(task_id: &Uuid, e: CmdError) -> CmdError {
+    match e.recovery() {
+        Some(recovery) => {
+            let mut recovery = recovery.clone();
+            recovery.text = format!("{}. {}", recovery.notice(), clock_rules(task_id));
+            recovery.summary = CLOCK_SUMMARY.to_string();
+            CmdError::partial(
+                CmdError::HandedInClockNotStarted(CLOCK_SUMMARY.to_string()),
+                recovery,
+            )
+        }
+        None => CmdError::HandedInClockNotStarted(format!(
+            "{CLOCK_SUMMARY}: {e}. {}",
+            clock_rules(task_id)
+        )),
+    }
 }
 
 #[derive(Debug, Parser)]
@@ -1299,5 +1323,41 @@ mod tests {
         assert_eq!(&cd[4 + 32 * 8..], memo.as_slice());
         let no_memo = open_calldata(&f, None, Some(U256::from(1u64)));
         assert_eq!(&no_memo[4 + 32 * 8..], B256::ZERO.as_slice());
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    #[test]
+    fn a_lost_chain_ack_after_a_hand_in_keeps_exit_8_and_the_quiet_instruction() {
+        let task_id = Uuid::nil();
+        let hash = "0x".to_string() + &"ab".repeat(32);
+        let source = CmdError::partial(
+            CmdError::Server("submit-work broadcast was not confirmed".into()),
+            crate::partial::Recovery {
+                operation: "submit_work".into(),
+                state: "broadcast_unconfirmed",
+                signed_tx_hash: hash.clone(),
+                draft_id: None,
+                text: "generic".into(),
+                summary: "generic".into(),
+            },
+        );
+
+        let err = clock_unconfirmed(&task_id, source);
+
+        assert_eq!(err.exit_code().as_u8(), 8);
+        assert_eq!(err.code(), "handed_in_clock_not_started");
+        let recovery = err.recovery().expect("recovery facts survive the wrapper");
+        assert_eq!(recovery.signed_tx_hash, hash);
+        assert_eq!(recovery.operation, "submit_work");
+        let message = err.to_string();
+        assert!(message.contains("Do not submit again"), "{message}");
+        assert!(
+            message.contains(&format!("taskfast escrow submit-work {task_id}")),
+            "{message}"
+        );
     }
 }

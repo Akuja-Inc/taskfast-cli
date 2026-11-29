@@ -1848,3 +1848,56 @@ async fn a_rejected_dev_override_is_not_told_to_fall_back_to_a_production_key() 
     assert!(msg.contains("Do not simply drop it"), "{msg}");
     assert!(!msg.contains("remove that override"), "{msg}");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_new_agent_refusal_quoting_the_receipt_text_prints_no_bond_notice() {
+    let hash = format!("0x{}", "ab".repeat(32));
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/new"))
+        .respond_with(ResponseTemplate::new(503).set_body_json(json!({
+            "error": "try_later",
+            "message": format!("TaskBond.post receipt for {hash}: the post transaction was sent"),
+            "retry_after_seconds": 3600,
+        })))
+        .mount(&server)
+        .await;
+    let api_base = server.uri();
+    let home = tempfile::TempDir::new().unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let cwd = home.path().to_path_buf();
+
+    let out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
+            .current_dir(&cwd)
+            .env_clear()
+            .args([
+                "--quiet",
+                "--no-trace",
+                "--env",
+                "local",
+                "--allow-custom-endpoints",
+            ])
+            .args(["--api-base", &api_base])
+            .args(["--config", &cwd.join("config.json").display().to_string()])
+            .args(["init", "--skip-wallet", "--no-interactive"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(6),
+        "{stderr} {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(!stderr.contains("report-only-bond-recovery"), "{stderr}");
+    assert!(!stderr.contains("bond post"), "{stderr}");
+}
