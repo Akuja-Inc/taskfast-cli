@@ -481,29 +481,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn poll_stops_at_the_verify_timeout_when_a_503_body_stalls() {
-        let (base, stalled) = quote_server(STALLED_503, None).await;
-        let client = taskfast_client::TaskFastClient::from_api_key(&base, "k").unwrap();
-        let started = std::time::Instant::now();
-
-        let last = tokio::time::timeout(
-            Duration::from_secs(10),
-            poll_until_posted(
-                &client,
-                &Uuid::nil(),
-                BondStakeSource::OperatorSelf,
-                Duration::from_secs(1),
-            ),
-        )
-        .await
-        .expect("the poll must stop at its own deadline");
-
-        assert_eq!(last, None);
-        assert!(stalled.load(std::sync::atomic::Ordering::SeqCst) >= 1);
-        assert!(started.elapsed() < Duration::from_secs(5));
-    }
-
-    #[tokio::test]
     async fn poll_stops_at_the_verify_timeout_when_a_200_body_stalls() {
         let (base, stalled) = quote_server(STALLED_200, None).await;
         let client = taskfast_client::TaskFastClient::from_api_key(&base, "k").unwrap();

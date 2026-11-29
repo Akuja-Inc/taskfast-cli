@@ -160,10 +160,11 @@ impl TempoRpcClient {
         self
     }
 
-    /// Apply `timeout` to each request for a known read method only, on top
-    /// of whatever the client itself enforces. Every other method, including
-    /// writes, keeps no total timeout from this client, so a node that accepts
-    /// a transfer and answers late is not cut off.
+    /// Set the total timeout of each request for a known read method to
+    /// `timeout`, replacing the client's own total timeout for those requests
+    /// (it can lengthen as well as shorten it). Every other method keeps the
+    /// client's own total timeout unchanged; with a client that has none, a
+    /// node that accepts a write and answers late is not cut off.
     #[must_use]
     pub fn with_read_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.read_timeout = Some(timeout);

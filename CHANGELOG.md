@@ -52,16 +52,18 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 - `taskfast fee retry` calls the API through `TaskFastClient::call`, and
   `bond post --verify-timeout` bounds a quote request that stalls. The
-  JSON-RPC client for a non-proxy (`--rpc-url` or upstream) endpoint is now the
-  keyless safe client: 15 s connect and 30 s total timeouts, and a 3xx is no
-  longer followed. Only known read methods keep the 30 s total timeout; every write, including
-  `eth_sendRawTransaction` and `cast rpc tempo_fundAddress`, keeps none, so a
-  slow answer cannot hide an accepted write. The receipt wait is bounded by
-  `--receipt-timeout` as a whole. A receipt request that times out no longer ends the
-  receipt wait, and a receipt error names the transaction hash.
+  JSON-RPC client for a non-proxy (`--rpc-url` or upstream) endpoint is now a
+  keyless safe client that refuses redirects: 15 s to connect, 30 s per request
+  for known read methods, and no total timeout for any other method, including
+  `eth_sendRawTransaction` and `cast rpc tempo_fundAddress`, so a slow answer
+  cannot hide an accepted write. The receipt wait is bounded by
+  `--receipt-timeout` as a whole, a receipt request that times out no longer
+  ends it, and a receipt error names the transaction hash.
   `taskfast_agent::tempo_rpc::TempoRpcClient` gained `with_read_timeout`.
-  The exit 8 message of `task submit` and `task remedy` now says the review clock
-  was not confirmed started and to check any named transaction before retrying.
+  The exit 8 message of `task submit` and `task remedy`, and the agent skill guidance,
+  now say the review clock was not confirmed started: wait if the original
+  transaction is pending, stop if it succeeded, and retry only the chain step
+  after confirming it did not take effect.
 - **BREAKING (Rust):** removed `taskfast_cli::cmd::Ctx::rpc_http_client`. Use
   `TaskFastClient::http_client()` for the deployment's own `/rpc/{network}`
   proxy URL. For any other node, `taskfast_client::keyless_http_client()` times

@@ -916,9 +916,10 @@ pub(super) async fn submit_work_after_handin(
         CmdError::HandedInClockNotStarted(format!(
             "your work IS handed in (the server accepted it), but the on-chain review \
                  clock was NOT confirmed started: {e}. Do not submit again. If this names a \
-                 transaction hash, check that transaction on chain first; it may still be \
-                 pending or already mined. Then retry only the chain step: \
-                 `taskfast escrow submit-work {task_id}`"
+                 transaction hash, check it on chain: if it is pending, wait; if it \
+                 succeeded, stop. Retry only the chain step, \
+                 `taskfast escrow submit-work {task_id}`, after you confirm the original \
+                 did not take effect"
         ))
     })
 }

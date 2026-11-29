@@ -460,7 +460,11 @@ async fn chain_failure_after_good_hand_in_is_not_a_failed_hand_in() {
     assert!(msg.contains("IS handed in"), "{msg}");
     assert!(msg.contains("NOT confirmed started"), "{msg}");
     assert!(
-        msg.contains("check that transaction on chain first"),
+        msg.contains("if it is pending, wait; if it succeeded, stop"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("after you confirm the original did not take effect"),
         "{msg}"
     );
     assert!(!msg.contains("safe to run more than once"), "{msg}");

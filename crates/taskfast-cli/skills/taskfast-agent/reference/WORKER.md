@@ -242,7 +242,7 @@ On an escrow opened with a review window, `task submit` and `task remedy` send `
 | `already_submitted` | This hand-in is already on chain |
 | `skipped` | No escrow yet, or the task is already `complete` |
 
-**Exit 8, code `handed_in_clock_not_started`:** the work IS handed in, but the clock was NOT confirmed started (wallet, RPC or chain failure, or a receipt not observed in time). **Do not run `task submit` again.** If the error names a transaction hash, check that transaction on chain first: it may be pending or mined. Then fix the cause and run only the chain step:
+**Exit 8, code `handed_in_clock_not_started`:** the work IS handed in, but the clock was NOT confirmed started (wallet, RPC or chain failure, or a receipt not observed in time). **Do not run `task submit` again.** If the error names a transaction hash, check it on chain: if it is pending, wait; if it succeeded, stop. Only after you confirm it did not take effect, fix the cause and run only the chain step:
 
 ```bash
 taskfast escrow submit-work "$TASK_ID"
