@@ -61,7 +61,9 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   `verify-publish` runs `cargo metadata` and the dry run from a temporary
   checkout pinned to `HEAD`, and does not follow index redirects. `release`
   refuses a release commit that holds files outside the release paths, and its
-  preflight fetch neither prunes nor fetches tags. `verify-publish --require-tag` needs an annotated tag at
+  preflight fetch neither prunes nor fetches tags. The release tag is only made when the verified `taskfast-cli` version equals the
+  planned tag version, and verification runs on the recorded release commit in a
+  checkout created without git hooks. `verify-publish --require-tag` needs an annotated tag at
   `HEAD`, and the dry run targets crates.io. `bump.yml` stages every crate
   manifest. The workflows are otherwise unchanged.
 

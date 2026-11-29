@@ -312,16 +312,30 @@ fn run_cargo_in(dir: &Path, target_dir: &Path, args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn with_pinned_checkout<T>(root: &Path, f: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
-    let sha = git(root, &["rev-parse", "HEAD^{commit}"])?;
+fn with_pinned_checkout<T>(
+    root: &Path,
+    sha: &str,
+    f: impl FnOnce(&Path) -> Result<T>,
+) -> Result<T> {
     let dir = tempfile::Builder::new()
         .prefix("xtask-verify-")
         .tempdir()
         .context("create a temporary checkout directory")?;
     let checkout = dir.path().join("checkout");
     let checkout_arg = checkout.to_string_lossy().into_owned();
-    git(root, &["worktree", "add", "--detach", &checkout_arg, &sha])
-        .context("check out the verified commit")?;
+    git(
+        root,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "worktree",
+            "add",
+            "--detach",
+            &checkout_arg,
+            sha,
+        ],
+    )
+    .context("check out the verified commit")?;
     let result = f(&checkout);
     let removed = git(root, &["worktree", "remove", "--force", &checkout_arg]);
     let value = result?;
@@ -331,12 +345,13 @@ fn with_pinned_checkout<T>(root: &Path, f: impl FnOnce(&Path) -> Result<T>) -> R
 
 pub(crate) fn verify_pinned(
     root: &Path,
+    sha: &str,
     index: &dyn RegistryIndex,
     recover: bool,
     required_tag_ref: Option<&str>,
     run_cargo: &mut dyn FnMut(&Path, &[String]) -> Result<()>,
 ) -> Result<VerifyPlan> {
-    with_pinned_checkout(root, |checkout| {
+    with_pinned_checkout(root, sha, |checkout| {
         let meta = WorkspaceMeta::load(checkout)?;
         verify_publish(
             &meta,
@@ -361,9 +376,15 @@ pub(crate) fn run_verify_publish(
 ) -> Result<()> {
     let index = SparseHttpIndex::new(CRATES_IO_INDEX)?;
     let target = default_target_dir(root);
-    let plan = verify_pinned(root, &index, recover, require_tag, &mut |dir, args| {
-        run_cargo_in(dir, &target, args)
-    })?;
+    let sha = git(root, &["rev-parse", "HEAD^{commit}"])?;
+    let plan = verify_pinned(
+        root,
+        &sha,
+        &index,
+        recover,
+        require_tag,
+        &mut |dir, args| run_cargo_in(dir, &target, args),
+    )?;
     eprintln!(
         "verify-publish: taskfast-cli {} pending: [{}]",
         plan.cli_version,
@@ -459,6 +480,15 @@ fn check_release_preconditions(root: &Path) -> Result<String> {
     Ok(head)
 }
 
+fn ensure_main_at(root: &Path, tip: &str) -> Result<()> {
+    let branch = git(root, &["symbolic-ref", "-q", "HEAD"]).unwrap_or_default();
+    let head = git(root, &["rev-parse", "HEAD"])?;
+    if branch != "refs/heads/main" || head != tip {
+        bail!("expected refs/heads/main at {tip}, found `{branch}` at {head}");
+    }
+    Ok(())
+}
+
 fn check_commit_contents(root: &Path, files: &[&str]) -> Result<()> {
     let changed = git(
         root,
@@ -502,19 +532,26 @@ fn undo_hint(
     files: &[&str],
     version: Option<&str>,
 ) -> String {
-    let commit = match release_commit {
-        Some(sha) => format!("\nRelease commit: {sha}."),
-        None => String::new(),
+    let wrote = format!(
+        "the release command wrote these files: {}.\nNothing was reset or restored; the checkout is as it was when the command failed.\nStarting commit: {orig_head}.\nFirst check that you are on the branch you expect (git branch --show-current) and review git status.",
+        files.join(", ")
+    );
+    let steps = match release_commit {
+        None => format!(
+            "\nNo release commit was made. To put just these paths back, save any local changes to them, then run:\n  git restore --source={orig_head} --staged --worktree -- {}\nThen run the release command again.",
+            files.join(" ")
+        ),
+        Some(sha) => {
+            let tag = match version {
+                Some(v) => format!("\n  git tag -d taskfast-cli-v{v}"),
+                None => String::new(),
+            };
+            format!(
+                "\nRelease commit: {sha}. It leaves main ahead of origin/main, so the release command refuses to run again until main is back at {orig_head}.\nTo retry: confirm you are on main, that `git log --oneline {orig_head}..HEAD` lists only {sha}, and that git status is clean. Then run:\n  git reset --keep {orig_head}{tag}\nThen run the release command again. If other commits are listed, keep them and do not reset."
+            )
+        }
     };
-    let tag = match version {
-        Some(v) => format!("\nTo delete only the release tag: git tag -d taskfast-cli-v{v}"),
-        None => String::new(),
-    };
-    format!(
-        "the release command wrote these files: {}.\nNothing was reset or restored; the checkout is as it was when the command failed.\nStarting commit: {orig_head}.{commit}\nFirst check that you are on the branch you expect (git branch --show-current) and review git status. To put just these paths back to the starting commit, save any local changes to them, then run:\n  git restore --source={orig_head} --staged --worktree -- {}{tag}",
-        files.join(", "),
-        files.join(" ")
-    )
+    format!("{wrote}{steps}")
 }
 
 pub(crate) fn release(
@@ -522,7 +559,7 @@ pub(crate) fn release(
     level: BumpLevel,
     lock: bool,
     push: bool,
-    verify: &mut dyn FnMut() -> Result<()>,
+    verify: &mut dyn FnMut(&str) -> Result<String>,
 ) -> Result<String> {
     let orig_head = check_release_preconditions(root)?;
     let files = release_files(lock);
@@ -531,15 +568,20 @@ pub(crate) fn release(
 
     let outcome = (|| -> Result<(String, String, String)> {
         ensure_clean(root)?;
+        ensure_main_at(root, &orig_head)?;
         let version = crate::run_bump(root, level, !lock, false)?;
         let mut add = vec!["add", "--"];
         add.extend(files.iter().copied());
         git(root, &add)?;
+        ensure_main_at(root, &orig_head)?;
         commit_release(root, &files, &version)?;
         check_commit_contents(root, &files)?;
         let sha = git(root, &["rev-parse", "HEAD"])?;
         release_commit = Some(sha.clone());
-        verify()?;
+        let verified = verify(&sha)?;
+        if verified != version {
+            bail!("verified version {verified} differs from the release version {version}");
+        }
         let branch = git(root, &["symbolic-ref", "-q", "HEAD"]).unwrap_or_default();
         let head = git(root, &["rev-parse", "HEAD"])?;
         if branch != "refs/heads/main" || head != sha {
@@ -586,11 +628,11 @@ pub(crate) fn release(
 pub(crate) fn run_release(root: &Path, level: BumpLevel, push: bool) -> Result<()> {
     let index = SparseHttpIndex::new(CRATES_IO_INDEX)?;
     let target = default_target_dir(root);
-    release(root, level, true, push, &mut || {
-        verify_pinned(root, &index, false, None, &mut |dir, args| {
+    release(root, level, true, push, &mut |sha| {
+        verify_pinned(root, sha, &index, false, None, &mut |dir, args| {
             run_cargo_in(dir, &target, args)
         })
-        .map(|_| ())
+        .map(|plan| plan.cli_version)
     })
     .map(|_| ())
 }
@@ -1143,7 +1185,15 @@ mod tests {
     }
 
     fn run(work: &Path, push: bool, verify: &mut dyn FnMut() -> Result<()>) -> Result<String> {
-        release(work, BumpLevel::Patch, false, push, verify)
+        release(work, BumpLevel::Patch, false, push, &mut |sha| {
+            verify()?;
+            let manifest = git(work, &["show", &format!("{sha}:Cargo.toml")])?;
+            let doc: toml_edit::DocumentMut = manifest.parse()?;
+            Ok(doc["workspace"]["package"]["version"]
+                .as_str()
+                .unwrap()
+                .to_owned())
+        })
     }
 
     fn assert_untouched(repo: &Repo, before: &[String], head: &str) {
@@ -1219,10 +1269,8 @@ mod tests {
         assert!(msg.contains("stale sibling"), "{msg}");
         assert!(msg.contains("Nothing was reset"), "{msg}");
         assert!(!msg.contains("reset --hard"), "{msg}");
-        assert!(
-            msg.contains(&format!("git restore --source={orig}")),
-            "{msg}"
-        );
+        assert!(msg.contains(&format!("git reset --keep {orig}")), "{msg}");
+        assert!(msg.contains("lists only"), "{msg}");
         assert!(msg.contains("git branch --show-current"), "{msg}");
         assert_eq!(Some(state(&repo.work)), at_failure);
         assert!(std::fs::read_to_string(&manifest)
@@ -1282,7 +1330,7 @@ mod tests {
     fn a_failed_lockfile_refresh_leaves_the_written_files_in_place() {
         let repo = release_repo();
         let orig = git(&repo.work, &["rev-parse", "HEAD"]).unwrap();
-        let err = release(&repo.work, BumpLevel::Patch, true, false, &mut || {
+        let err = release(&repo.work, BumpLevel::Patch, true, false, &mut |_| {
             panic!("verify must not run")
         })
         .unwrap_err();
@@ -1591,7 +1639,7 @@ mod tests {
             moved: std::cell::Cell::new(false),
         };
         let mut runs = Vec::new();
-        let plan = verify_pinned(work, &index, true, Some(TAG), &mut |dir, args| {
+        let plan = verify_pinned(work, &pinned, &index, true, Some(TAG), &mut |dir, args| {
             runs.push((
                 dir.to_path_buf(),
                 args.to_vec(),
@@ -1682,6 +1730,62 @@ mod tests {
         std::fs::write(work.join("stray"), "x").unwrap();
         let err = run(work, false, &mut || panic!("verify must not run")).unwrap_err();
         assert!(format!("{err:#}").contains("not clean"), "{err:#}");
+    }
+
+    #[test]
+    fn a_verified_version_that_differs_from_the_tag_version_is_refused() {
+        let repo = release_repo();
+        let err = release(&repo.work, BumpLevel::Patch, false, true, &mut |_| {
+            Ok("9.9.9".to_owned())
+        })
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("differs from the release version"),
+            "{err:#}"
+        );
+        assert_eq!(git(&repo.work, &["tag", "--list"]).unwrap(), "");
+        assert_eq!(git(&repo.origin, &["tag", "--list"]).unwrap(), "");
+    }
+
+    #[test]
+    fn main_must_still_be_the_expected_tip() {
+        let repo = repo();
+        let work = &repo.work;
+        let tip = git(work, &["rev-parse", "HEAD"]).unwrap();
+        ensure_main_at(work, &tip).unwrap();
+        commit_file(work, "next", "next");
+        assert!(ensure_main_at(work, &tip).is_err());
+        git(work, &["checkout", "-q", "-b", "other", &tip]).unwrap();
+        assert!(ensure_main_at(work, &tip).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_checkout_hook_cannot_move_the_pinned_worktree() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = repo();
+        let work = &repo.work;
+        let first = git(work, &["rev-parse", "HEAD"]).unwrap();
+        commit_file(work, "second", "second");
+        let second = git(work, &["rev-parse", "HEAD"]).unwrap();
+        let hooks = work.with_file_name("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("post-checkout");
+        std::fs::write(
+            &hook,
+            format!("#!/bin/sh\ngit checkout -q --detach {first}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git(work, &["config", "core.hooksPath", hooks.to_str().unwrap()]).unwrap();
+        let mut seen = Vec::new();
+        with_pinned_checkout(work, &second, |dir| {
+            seen.push(git(dir, &["rev-parse", "HEAD"])?);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, [second]);
     }
 
     fn doc_of(work: &Path, file: &str) -> toml_edit::DocumentMut {

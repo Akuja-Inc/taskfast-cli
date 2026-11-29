@@ -1,21 +1,13 @@
 # Manually-triggered release-bump workflow.
 #
-# Click "Run workflow" in the Actions tab on the `main` branch, pick the bump
-# level (patch / minor / major — default patch). CI will:
-#   1. `cargo xtask bump <level>` (bumps the 3 synced version sites + Cargo.lock,
-#      and rolls `## Unreleased` -> dated `## [X.Y.Z]` in CHANGELOG.md — gh#102)
-#   2. commit the diff as `chore(release): vX.Y.Z`
-#   3. tag `taskfast-cli-vX.Y.Z` (annotated — lightweight tags get dropped by
-#      `git push --follow-tags`, which previously broke the 0.2.2 release)
-#   4. push commit + tag via the RELEASE_PLZ_TOKEN secret — the tag push re-triggers
-#      release.yml (cargo-dist). A default GITHUB_TOKEN push would NOT trigger
-#      another workflow (GitHub anti-loop), hence the PAT.
+# This workflow does not run `cargo xtask verify-publish`. Until a later change
+# wires it in, cut releases with the gated local command instead:
+#   cargo xtask release <patch|minor|major> [--push]
+# (see CONTRIBUTING.md, "Release flow").
 #
-# Prefer local control? Run:
-#   cargo xtask bump <patch|minor|major>
-#   git commit -am "chore(release): vX.Y.Z"
-#   git tag -a taskfast-cli-vX.Y.Z -m "Release X.Y.Z"
-#   git push --follow-tags
+# The push uses the RELEASE_PLZ_TOKEN secret: the tag push re-triggers
+# release.yml (cargo-dist), and a default GITHUB_TOKEN push would not (GitHub
+# anti-loop).
 #
 # Required secret: RELEASE_PLZ_TOKEN
 #   Fine-grained PAT with `Contents: Read and write` on this repo, owned by a
