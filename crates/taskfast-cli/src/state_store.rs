@@ -189,6 +189,15 @@ impl PinnedDir {
     }
 }
 
+pub(crate) fn is_stream_alias(path: &Path) -> bool {
+    path == Path::new("/dev/stdin")
+        || (path.parent() == Some(Path::new("/dev/fd"))
+            && path
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+}
+
 fn lines_body(ids: &VecDeque<String>) -> String {
     let mut body = String::new();
     for id in ids {
@@ -253,11 +262,11 @@ pub struct StateStore {
 impl StateStore {
     /// Construct a store from a config path.
     ///
-    /// When `config_path` is `/dev/null`, creates an ephemeral
+    /// When `config_path` is `/dev/null`, `/dev/stdin` or `/dev/fd/N`, creates an ephemeral
     /// store that never touches the filesystem. Otherwise, creates a disk-backed
     /// store rooted at the parent directory of `config_path`.
     pub fn from_config_path(config_path: &Path) -> Self {
-        if config_path == Path::new("/dev/null") {
+        if config_path == Path::new("/dev/null") || is_stream_alias(config_path) {
             return Self::ephemeral();
         }
 
@@ -764,9 +773,17 @@ mod tests {
     }
 
     #[test]
-    fn from_config_path_only_dev_null_is_ephemeral() {
-        assert!(StateStore::from_config_path(Path::new("/dev/null")).is_ephemeral());
-        for path in ["/dev/stdin", "/dev/fd/3", "/dev/shm/config.json"] {
+    fn from_config_path_is_ephemeral_only_for_dev_null_and_stream_aliases() {
+        for path in ["/dev/null", "/dev/stdin", "/dev/fd/3"] {
+            assert!(
+                StateStore::from_config_path(Path::new(path)).is_ephemeral(),
+                "{path}"
+            );
+        }
+        for no in ["/dev/fd/x", "/dev/fd/", "/dev/stdout"] {
+            assert!(!super::is_stream_alias(Path::new(no)), "{no}");
+        }
+        for path in ["/dev/shm/config.json", "/dev/stdout"] {
             let store = StateStore::from_config_path(Path::new(path));
             assert!(!store.is_ephemeral(), "{path}");
             assert_eq!(store.root_dir(), Path::new(path).parent(), "{path}");

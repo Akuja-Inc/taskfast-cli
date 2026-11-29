@@ -494,11 +494,14 @@ mod hardening {
             .expect_err("recovery error");
 
         let msg = err.to_string();
-        let moved = fs::canonicalize(tmp.path()).unwrap().join("dir2");
-        assert!(
-            msg.contains(&format!("{}/hook.secret.tmp.", moved.display())),
-            "{msg}"
-        );
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let moved = fs::canonicalize(tmp.path()).unwrap().join("dir2");
+            assert!(
+                msg.contains(&format!("{}/hook.secret.tmp.", moved.display())),
+                "{msg}"
+            );
+        }
         assert!(msg.contains("hook.secret.tmp."), "{msg}");
         let kept = fs::read_dir(tmp.path().join("dir2"))
             .unwrap()

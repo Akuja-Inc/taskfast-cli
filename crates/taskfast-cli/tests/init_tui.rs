@@ -507,3 +507,47 @@ async fn interactive_fixed_environment_keeps_its_pat_link() {
         vec!["https://taskfast.app/accounts#personal-api-key".to_string()]
     );
 }
+
+#[tokio::test]
+async fn interactive_pat_retry_after_a_failed_profile_resumes_wallet_setup() {
+    let server = MockServer::start().await;
+    mount_users_me(&server, "Alice Smith", "alice@example.com").await;
+    mount_post_agents(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me"))
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    mount_profile_active(&server).await;
+    mount_readiness(&server, "not_configured", false).await;
+    mount_post_wallet(&server, BYOW_ADDRESS).await;
+    let tmp = private_tempdir();
+    let cfg_path = config_path_in(tmp.path());
+
+    let first = run_with_prompter(
+        &ctx_for(&server, cfg_path.clone()),
+        base_args(),
+        &MockPrompter::new()
+            .with_pat("tf_user_interactive_abc")
+            .with_wallet_mode(WalletMode::Byow)
+            .with_wallet_address(BYOW_ADDRESS),
+        true,
+    )
+    .await;
+    assert!(first.is_err());
+
+    let envelope = run_with_prompter(
+        &ctx_for(&server, cfg_path.clone()),
+        base_args(),
+        &MockPrompter::new()
+            .with_wallet_mode(WalletMode::Byow)
+            .with_wallet_address(BYOW_ADDRESS),
+        true,
+    )
+    .await
+    .expect("the retry resumes wallet setup");
+
+    let v = envelope_value(&envelope);
+    assert_eq!(v["data"]["wallet"]["status"], "byo_registered");
+}

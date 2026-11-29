@@ -96,16 +96,6 @@ pub(crate) struct ConfigStage {
 }
 
 #[cfg(unix)]
-fn is_stream_alias(path: &Path) -> bool {
-    path == Path::new("/dev/stdin")
-        || (path.parent() == Some(Path::new("/dev/fd"))
-            && path
-                .file_name()
-                .and_then(std::ffi::OsStr::to_str)
-                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
-}
-
-#[cfg(unix)]
 fn read_config_text(path: &Path) -> std::io::Result<String> {
     use rustix::fs::{fcntl_getfl, fcntl_setfl, open, Mode, OFlags};
     use std::io::Read;
@@ -120,7 +110,7 @@ fn read_config_text(path: &Path) -> std::io::Result<String> {
         .st_mode
         & 0o170_000
         == 0o010_000
-        && !is_stream_alias(path)
+        && !crate::state_store::is_stream_alias(path)
     {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -286,7 +276,7 @@ impl Config {
             path: path.to_path_buf(),
             source,
         };
-        if crate::state_store::StateStore::from_config_path(path).is_ephemeral() {
+        if path == Path::new("/dev/null") {
             return Ok(ConfigStage {
                 path: path.to_path_buf(),
                 staged: None,
@@ -342,7 +332,7 @@ impl Config {
 
     fn commit_with(&self, stage: ConfigStage, keep: bool) -> Result<(), ConfigError> {
         let ConfigStage { path, staged } = stage;
-        if crate::state_store::StateStore::from_config_path(&path).is_ephemeral() {
+        if path == Path::new("/dev/null") {
             return Ok(());
         }
         let mut to_write = self.clone();
@@ -604,23 +594,6 @@ mod tests {
         drop(writer);
         let _ = fs::remove_file(&fifo);
         assert!(refused.unwrap());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn stream_aliases_are_only_stdin_and_fd_numbers() {
-        for ok in ["/dev/stdin", "/dev/fd/0", "/dev/fd/63"] {
-            assert!(super::is_stream_alias(Path::new(ok)), "{ok}");
-        }
-        for no in [
-            "/dev/shm/x",
-            "/dev/fd/x",
-            "/dev/fd/",
-            "/dev/fd/3/y",
-            "/dev/stdout",
-        ] {
-            assert!(!super::is_stream_alias(Path::new(no)), "{no}");
-        }
     }
 
     #[test]

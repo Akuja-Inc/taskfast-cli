@@ -287,6 +287,12 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
         Err(e) => return Err(e),
     };
 
+    let effective_ctx = Ctx {
+        api_key: Some(api_key.clone()),
+        ..ctx.clone()
+    };
+    let client = effective_ctx.client()?;
+
     // 1a'. An unclaimed agent exists the moment `POST /new` answered 201,
     //      and its key and claim link exist nowhere else. Save both before
     //      anything else can fail and tell the human now (gh#238 review,
@@ -337,12 +343,6 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
         apply_wallet_mode_prompt(&mut args, prompter)?;
     }
 
-    let effective_ctx = Ctx {
-        api_key: Some(api_key.clone()),
-        ..ctx.clone()
-    };
-    let client = effective_ctx.client()?;
-
     // 2. Validate auth + fetch readiness.
     //    On Auth failure with a PreExisting key, rewrite the error with a
     //    remediation hint — the common cause is a stale api_key left over in
@@ -375,6 +375,16 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
         .call(|c| c.get_agent_readiness())
         .await
         .map_err(CmdError::from)?;
+
+    if interactive
+        && !matches!(agent_outcome, AgentOutcome::Minted(_))
+        && readiness.checks.wallet.status != WALLET_STATUS_COMPLETE
+        && args.wallet_address.is_none()
+        && !args.generate_wallet
+        && !args.skip_wallet
+    {
+        apply_wallet_mode_prompt(&mut args, prompter)?;
+    }
 
     // 3. Wallet provisioning.
     let wallet_outcome = if args.skip_wallet {

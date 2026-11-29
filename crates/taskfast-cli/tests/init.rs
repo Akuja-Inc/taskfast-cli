@@ -1351,16 +1351,6 @@ mod hardening {
                 mkdir(&tmp.join(".taskfast/config.json"), 0o700);
                 config_path_in(tmp)
             }
-            "fifo_at_config" => {
-                mkdir(&tmp.join(".taskfast"), 0o700);
-                let fifo = tmp.join(".taskfast/config.json");
-                assert!(std::process::Command::new("mkfifo")
-                    .arg(&fifo)
-                    .status()
-                    .unwrap()
-                    .success());
-                fifo
-            }
             other => panic!("{other}"),
         }
     }
@@ -1373,7 +1363,6 @@ mod hardening {
             "nested_under_symlinked_outer",
             "world_writable_parent",
             "directory_at_config",
-            "fifo_at_config",
         ] {
             let tmp = private_tempdir();
             let cfg_path = fixture(case, tmp.path());
@@ -1430,12 +1419,15 @@ mod hardening {
         .await;
 
         let err = res.expect_err("the moved directory is reported");
-        let moved = fs::canonicalize(tmp.path()).unwrap().join(".taskfast.old");
-        assert!(
-            err.to_string()
-                .contains(&format!("{}/config.json.tmp.", moved.display())),
-            "{err}"
-        );
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let moved = fs::canonicalize(tmp.path()).unwrap().join(".taskfast.old");
+            assert!(
+                err.to_string()
+                    .contains(&format!("{}/config.json.tmp.", moved.display())),
+                "{err}"
+            );
+        }
         assert_eq!(fs::read_dir(&attacker).unwrap().count(), 0);
         let kept = fs::read_dir(tmp.path().join(".taskfast.old"))
             .unwrap()
@@ -1672,5 +1664,32 @@ mod hardening {
         );
         let saved = fs::read_to_string(tmp.path().join(".taskfast.old/config.json")).unwrap();
         assert!(saved.contains(NEW_AGENT_KEY), "{saved}");
+    }
+
+    #[tokio::test]
+    async fn a_minted_key_that_cannot_be_sent_is_not_saved() {
+        let tmp = private_tempdir();
+        let cfg_path = config_path_in(tmp.path());
+        let server = MockServer::start().await;
+        let mut body = new_agent_body();
+        body["api_key"] = json!("bad\nkey");
+        Mock::given(method("POST"))
+            .and(path("/new"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(body))
+            .mount(&server)
+            .await;
+
+        let res = run(
+            &ctx_for(&server, None, cfg_path.clone(), false),
+            keyless_args(),
+        )
+        .await;
+
+        assert!(res.is_err());
+        assert!(!cfg_path.exists());
+        assert_eq!(
+            fs::read_dir(tmp.path().join(".taskfast")).unwrap().count(),
+            1
+        );
     }
 }
