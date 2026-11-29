@@ -18,7 +18,7 @@ mod safe_fs;
 /// A destination file reserved before the action that produces its contents.
 #[cfg(unix)]
 pub(crate) struct StagedWrite {
-    disk: Option<safe_fs::Staged>,
+    disk: safe_fs::Staged,
 }
 
 #[cfg(not(unix))]
@@ -26,19 +26,40 @@ pub(crate) enum StagedWrite {}
 
 #[cfg(unix)]
 impl StagedWrite {
-    pub(crate) fn commit(self, contents: &[u8]) -> io::Result<bool> {
-        match self.disk {
-            Some(disk) => disk.commit(contents).map(|()| true),
-            None => Ok(false),
-        }
+    pub(crate) fn commit(self, contents: &[u8]) -> io::Result<()> {
+        self.disk.commit(contents)
     }
 }
 
 #[cfg(not(unix))]
 impl StagedWrite {
-    pub(crate) fn commit(self, _contents: &[u8]) -> io::Result<bool> {
+    pub(crate) fn commit(self, _contents: &[u8]) -> io::Result<()> {
         match self {}
     }
+}
+
+#[cfg(unix)]
+pub(crate) type SecretWrite = StagedWrite;
+
+#[cfg(not(unix))]
+pub(crate) struct SecretWrite(PathBuf);
+
+#[cfg(not(unix))]
+impl SecretWrite {
+    pub(crate) fn commit(self, contents: &[u8]) -> io::Result<()> {
+        StateStore::atomic_write_file(&self.0, contents)
+    }
+}
+
+pub(crate) fn is_stream_alias(path: &Path) -> bool {
+    let numbered = |dir: &str| {
+        path.parent() == Some(Path::new(dir))
+            && path
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    path == Path::new("/dev/stdin") || numbered("/dev/fd") || numbered("/proc/self/fd")
 }
 
 #[cfg(unix)]
@@ -94,10 +115,7 @@ impl PinnedDir {
 
     fn stage_named(&self, name: &str) -> io::Result<StagedWrite> {
         Ok(StagedWrite {
-            disk: Some(safe_fs::stage_in(
-                self.dir.clone(),
-                std::ffi::OsStr::new(name),
-            )?),
+            disk: safe_fs::stage_in(self.dir.clone(), std::ffi::OsStr::new(name))?,
         })
     }
 
@@ -106,9 +124,7 @@ impl PinnedDir {
     }
 
     pub(crate) fn rewrite_lines(&self, name: &str, ids: &VecDeque<String>) -> io::Result<()> {
-        self.stage_named(name)?
-            .commit(lines_body(ids).as_bytes())
-            .map(|_| ())
+        self.stage_named(name)?.commit(lines_body(ids).as_bytes())
     }
 
     pub(crate) fn verify_leaf(&self, asset: StateAsset) -> io::Result<()> {
@@ -202,12 +218,11 @@ pub struct StateStore {
 impl StateStore {
     /// Construct a store from a config path.
     ///
-    /// When `config_path` is `/dev/null` or within `/dev/`, creates an ephemeral
+    /// When `config_path` is `/dev/null`, `/dev/stdin` or `/dev/fd/N`, creates an ephemeral
     /// store that never touches the filesystem. Otherwise, creates a disk-backed
     /// store rooted at the parent directory of `config_path`.
     pub fn from_config_path(config_path: &Path) -> Self {
-        if config_path == Path::new("/dev/null") || config_path.parent() == Some(Path::new("/dev"))
-        {
+        if config_path == Path::new("/dev/null") || is_stream_alias(config_path) {
             return Self::ephemeral();
         }
 
@@ -339,18 +354,24 @@ impl StateStore {
 
     /// Stage a write to the path of `asset`; ephemeral stores stage nothing.
     #[cfg(all(unix, test))]
-    pub(crate) fn stage_asset(&self, asset: StateAsset) -> io::Result<StagedWrite> {
-        match self.path_for(asset) {
-            Some(path) => Self::stage_path(&path),
-            None => Ok(StagedWrite { disk: None }),
-        }
+    pub(crate) fn stage_asset(&self, asset: StateAsset) -> io::Result<Option<StagedWrite>> {
+        self.path_for(asset)
+            .map(|path| Self::stage_path(&path))
+            .transpose()
+    }
+
+    pub(crate) fn stage_secret(path: &Path) -> io::Result<SecretWrite> {
+        #[cfg(unix)]
+        return Self::stage_path(path);
+        #[cfg(not(unix))]
+        Ok(SecretWrite(path.to_path_buf()))
     }
 
     /// Reserve `path` for a later atomic write, always on disk.
     #[cfg(unix)]
     pub(crate) fn stage_path(path: &Path) -> io::Result<StagedWrite> {
         Ok(StagedWrite {
-            disk: Some(safe_fs::stage(path)?),
+            disk: safe_fs::stage(path)?,
         })
     }
 
@@ -367,9 +388,7 @@ impl StateStore {
             return Ok(());
         };
         #[cfg(unix)]
-        return Self::stage_path(&dir.join(name))?
-            .commit(contents)
-            .map(|_| ());
+        return Self::stage_path(&dir.join(name))?.commit(contents);
         #[cfg(not(unix))]
         Self::atomic_write_file(&dir.join(name), contents)
     }
@@ -710,6 +729,30 @@ mod tests {
     }
 
     #[test]
+    fn from_config_path_is_ephemeral_only_for_dev_null_and_stream_aliases() {
+        for path in ["/dev/null", "/dev/stdin", "/dev/fd/3", "/proc/self/fd/3"] {
+            assert!(
+                StateStore::from_config_path(Path::new(path)).is_ephemeral(),
+                "{path}"
+            );
+        }
+        for no in [
+            "/dev/fd/x",
+            "/dev/fd/",
+            "/dev/stdout",
+            "/proc/self/fd/x",
+            "/proc/self/fd/3/y",
+        ] {
+            assert!(!is_stream_alias(Path::new(no)), "{no}");
+        }
+        for path in ["/dev/shm/config.json", "/dev/stdout"] {
+            let store = StateStore::from_config_path(Path::new(path));
+            assert!(!store.is_ephemeral(), "{path}");
+            assert_eq!(store.root_dir(), Path::new(path).parent(), "{path}");
+        }
+    }
+
+    #[test]
     fn staged_write_is_send() {
         fn assert_send<T: Send>() {}
         assert_send::<StagedWrite>();
@@ -885,7 +928,10 @@ mod tests {
         fn staged_write_survives_dir_swap() {
             let tmp = private_tempdir();
             let store = StateStore::from_config_path(&tmp.path().join(".taskfast/config.json"));
-            let staged = store.stage_asset(StateAsset::EventsCursor).unwrap();
+            let staged = store
+                .stage_asset(StateAsset::EventsCursor)
+                .unwrap()
+                .unwrap();
             let attacker = tmp.path().join("attacker");
             fs::create_dir(&attacker).unwrap();
             fs::rename(
@@ -894,7 +940,7 @@ mod tests {
             )
             .unwrap();
             symlink(&attacker, tmp.path().join(".taskfast")).unwrap();
-            assert!(staged.commit(b"x").unwrap());
+            staged.commit(b"x").unwrap();
             assert_eq!(
                 fs::read(tmp.path().join(".taskfast.old/events.cursor")).unwrap(),
                 b"x"
@@ -937,7 +983,7 @@ mod tests {
             }
             let dir = tmp.path().join(".taskfast");
             assert_eq!(fs::read_to_string(dir.join(".gitignore")).unwrap(), "*\n");
-            assert!(names(&dir).iter().all(|n| !n.contains(".tmp.")));
+            assert!(names(&dir).iter().all(|n| !n.contains(".tmp")));
 
             let tmp = private_tempdir();
             let dir = tmp.path().join(".taskfast");
@@ -1051,6 +1097,16 @@ mod tests {
         }
 
         #[test]
+        fn a_250_byte_destination_name_can_be_staged_and_committed() {
+            let tmp = private_tempdir();
+            let dest = tmp.path().join("a".repeat(250));
+            let staged = StateStore::stage_path(&dest).unwrap();
+            staged.commit(b"s").unwrap();
+            assert_eq!(fs::read(&dest).unwrap(), b"s");
+            assert_eq!(names(tmp.path()).len(), 1);
+        }
+
+        #[test]
         fn stage_path_commits_and_drop_cleans_up() {
             let tmp = private_tempdir();
             let dest = tmp.path().join("secret");
@@ -1060,18 +1116,20 @@ mod tests {
             assert_eq!(names(tmp.path()).len(), 0);
 
             let staged = StateStore::stage_path(&dest).unwrap();
-            assert!(staged.commit(b"s3").unwrap());
+            staged.commit(b"s3").unwrap();
             assert_eq!(fs::read(&dest).unwrap(), b"s3");
             assert_eq!(mode_of(&dest), 0o600);
             assert_eq!(names(tmp.path()), vec!["secret"]);
         }
 
         #[test]
-        fn ephemeral_stage_commits_nothing() {
-            let staged = StateStore::ephemeral()
+        fn ephemeral_store_stages_and_pins_nothing() {
+            let store = StateStore::ephemeral();
+            assert!(store
                 .stage_asset(StateAsset::EventsCursor)
-                .unwrap();
-            assert!(!staged.commit(b"x").unwrap());
+                .unwrap()
+                .is_none());
+            assert!(store.pin().unwrap().is_none());
         }
 
         #[test]
@@ -1080,7 +1138,7 @@ mod tests {
             let dest = tmp.path().join("secret");
             let staged = StateStore::stage_path(&dest).unwrap();
             let tmp_name = names(tmp.path()).pop().unwrap();
-            assert!(tmp_name.contains(".tmp."));
+            assert!(tmp_name.contains(".tmp"));
             fs::rename(tmp.path().join(&tmp_name), tmp.path().join("moved")).unwrap();
             fs::write(tmp.path().join(&tmp_name), "attacker").unwrap();
             assert!(staged.commit(b"s3").is_err());

@@ -15,6 +15,16 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Security
 
+- `init`, `webhook register` and `init --webhook-url` reserve the config file or the
+  secret file before they mint an agent, call the server or register a webhook, and
+  refuse first if the path is unusable (a symlinked `.taskfast`, a directory or FIFO
+  in the way, a trailing slash, a parent that others can write). The key from a
+  `POST /new` and the one-time webhook secret are written into the reserved file, in
+  the directory that was verified, whose directory chain is checked again before the
+  move. If the final move fails, the temp file is deleted and the error says the key or
+  secret was lost and could not be saved, naming the destination (a lost webhook
+  secret cannot be fetched again: fix the path, run `taskfast webhook delete`, then register again). `config set` and every other config save go
+  through the same checks, and `.taskfast` is hardened at every level of the path.
 - Local state (the events cursor and seen IDs, and the default traces) is checked
   along its whole path from `/`, not only from `.taskfast`. A directory on the path
   that another user could use to replace the next entry is refused: one owned by
@@ -75,6 +85,20 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Changed
 
+- **BREAKING (refusals):** `init`, `config set`, `webhook register` and every other
+  config or secret write now refuse a symlinked `config.json` or secret file (it was
+  silently replaced by a regular file), an existing config or secret file that group
+  or others can write, and a path under a directory another user can write or own.
+  Keep the file private (`chmod 600`) or point `--config` / `--secret-file` into a
+  directory only you can write.
+- **BREAKING:** `--config` paths that are direct children of `/dev` other than `/dev/null`,
+  `/dev/stdin` and `/dev/fd/N` (for example `/dev/tty`) now use `/dev` as their state
+  directory instead of keeping state in memory; `/dev/stdin`, `/dev/fd/N` and `/proc/self/fd/N` keep event state
+  and traces in memory only, like `/dev/null`. Nested paths such as `/dev/shm/config.json`
+  are unchanged. A config save to these ephemeral paths writes nothing, and `config set`,
+  `config migrate` and `init` report `written: false`.
+- To update a webhook URL without rewriting a read-only secret file, omit
+  `--secret-file`.
 - Releases run through `cargo xtask release`. `bump.yml` runs it in a token-free `release` job and a
   separate `push` job (no Cargo, `release-main` environment, secret `RELEASE_MAIN_PUSH_TOKEN`, runner
   `ubuntu-24.04`) pushes the exact verified commit and tag object with `--atomic`, a lease on `main` and
@@ -227,6 +251,8 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
+- A FIFO at an ordinary config path no longer hangs every command: it is refused with an
+  I/O error before it is read. `/dev/stdin`, `/dev/fd/N` and `/proc/self/fd/N` are read as streams as before, and a terminal such as `/dev/tty` still waits for input.
 - On Unix, `events poll` reserves the cursor file before it sends the request, so an
   unwritable state directory is refused with no request sent, and the cursor is
   saved, with the seen IDs, into the directory that was verified, which is also where the saved cursor and seen IDs are read from. The retained directory chain (every ancestor on its path and the state directory) is checked again through the held handles after the request, so a directory made group-writable meanwhile is not written. A state symlink switched meanwhile cannot split the files. A poll that is killed leaves an
