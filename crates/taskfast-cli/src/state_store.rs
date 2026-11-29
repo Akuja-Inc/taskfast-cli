@@ -41,6 +41,47 @@ impl StagedWrite {
     }
 }
 
+/// A state directory verified once and held open, so every later write of one poll lands in the same store.
+#[derive(Clone)]
+pub(crate) struct PinnedDir {
+    #[cfg(not(unix))]
+    store: StateStore,
+    #[cfg(unix)]
+    dir: std::sync::Arc<safe_fs::VerifiedDir>,
+}
+
+impl PinnedDir {
+    pub(crate) fn stage_asset(&self, asset: StateAsset) -> io::Result<StagedWrite> {
+        #[cfg(unix)]
+        return Ok(StagedWrite {
+            disk: Some(safe_fs::stage_in(
+                self.dir.clone(),
+                std::ffi::OsStr::new(asset.filename()),
+            )?),
+        });
+        #[cfg(not(unix))]
+        self.store.stage_asset(asset)
+    }
+
+    pub(crate) fn append_seen_line(&self, id: &str) -> io::Result<()> {
+        #[cfg(unix)]
+        return safe_fs::append_line_in(&self.dir, StateAsset::EventsSeen.filename(), id);
+        #[cfg(not(unix))]
+        self.store.append_seen_line(id)
+    }
+
+    pub(crate) fn rewrite_seen_lines(&self, ids: &VecDeque<String>) -> io::Result<()> {
+        let mut body = String::new();
+        for id in ids {
+            body.push_str(id);
+            body.push('\n');
+        }
+        self.stage_asset(StateAsset::EventsSeen)?
+            .commit(body.as_bytes())
+            .map(|_| ())
+    }
+}
+
 /// Typed assets managed within the local `.taskfast/` state directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StateAsset {
@@ -196,6 +237,25 @@ impl StateStore {
             let _ = fs::remove_file(&tmp);
         }
         write_res
+    }
+
+    pub(crate) fn pin(&self) -> io::Result<Option<PinnedDir>> {
+        let Some(dir) = self.root_dir() else {
+            return Ok(None);
+        };
+        #[cfg(unix)]
+        let pinned = PinnedDir {
+            dir: std::sync::Arc::new(safe_fs::open_dir_creating(dir)?),
+        };
+        #[cfg(not(unix))]
+        let pinned = {
+            let _ = dir;
+            self.ensure_dir()?;
+            PinnedDir {
+                store: self.clone(),
+            }
+        };
+        Ok(Some(pinned))
     }
 
     /// Stage a write to the path of `asset`; ephemeral stores stage nothing.
@@ -1292,6 +1352,17 @@ mod tests {
             fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
             assert!(res.is_err());
             assert_eq!(names(&tmp.path().join("c")).len(), 0);
+        }
+
+        #[test]
+        fn custom_alias_to_a_missing_taskfast_is_refused() {
+            let tmp = private_tempdir();
+            symlink("missing/.taskfast", tmp.path().join("alias")).unwrap();
+            let store = StateStore::from_config_path(&tmp.path().join("alias/config.json"));
+            assert!(store.write_cursor(Some("c")).is_err());
+            assert!(store.append_seen_line("e").is_err());
+            assert_eq!(names(tmp.path()), vec!["alias"]);
+            assert_eq!(store.read_cursor(), None);
         }
 
         #[test]

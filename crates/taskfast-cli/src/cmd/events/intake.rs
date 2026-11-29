@@ -159,15 +159,22 @@ impl EventIntake {
         }
     }
 
-    /// Verify the state directory and reserve the cursor file before any request is sent.
-    pub fn reserve_state(&mut self) -> Result<(), CmdError> {
+    /// Verify the state directory, then pin it and reserve the cursor file, before any request is sent.
+    ///
+    /// The cursor and seen-ID writes of this run go through the pinned directory. On non-Unix
+    /// platforms nothing is opened here, so an unwritable destination is found after the request.
+    pub(super) fn reserve_state(&mut self) -> Result<(), CmdError> {
         self.verify_state_dir()?;
         if self.persistence_enabled {
-            let staged = self
-                .store
-                .stage_asset(StateAsset::EventsCursor)
-                .map_err(|e| unusable(&e.to_string()))?;
-            self.staged_cursor = Some(staged);
+            let unusable = |e: std::io::Error| unusable(&e.to_string());
+            if let Some(pinned) = self.store.pin().map_err(unusable)? {
+                self.staged_cursor = Some(
+                    pinned
+                        .stage_asset(StateAsset::EventsCursor)
+                        .map_err(unusable)?,
+                );
+                self.seen.pin(pinned);
+            }
         }
         Ok(())
     }

@@ -6,12 +6,12 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::Arc;
 
 use rustix::fd::OwnedFd;
 use rustix::fs::{
-    accessat, fchmod, fstat, linkat, mkdirat, openat, readlinkat, renameat, statat, unlinkat,
-    Access, AtFlags, FileType, Mode, OFlags, RawMode, Stat,
+    accessat, fchmod, fstat, mkdirat, openat, readlinkat, renameat, statat, unlinkat, Access,
+    AtFlags, FileType, Mode, OFlags, RawMode, Stat,
 };
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 use rustix::fs::{renameat_with, RenameFlags};
@@ -21,10 +21,10 @@ const TASKFAST_DIR: &str = ".taskfast";
 const MAX_LINKS: usize = 40;
 const NO_CHILD: u32 = u32::MAX;
 
-pub(super) struct VerifiedDir(OwnedFd);
+pub(super) struct VerifiedDir(OwnedFd, PathBuf);
 
 pub(super) struct Staged {
-    dir: VerifiedDir,
+    dir: Arc<VerifiedDir>,
     shown: PathBuf,
     dest: OsString,
     tmp: OsString,
@@ -43,11 +43,10 @@ impl Who {
     }
 }
 
-fn who() -> &'static Who {
-    static WHO: OnceLock<Who> = OnceLock::new();
-    WHO.get_or_init(|| Who {
+fn who() -> Who {
+    Who {
         euid: rustix::process::geteuid().as_raw(),
-    })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -180,7 +179,7 @@ fn trusted_state_dir(dir: &OwnedFd, shown: &Path) -> io::Result<()> {
     let st = fstat(dir).map_err(|e| os_err(shown, e))?;
     let me = who();
     let why = if st.st_uid == me.euid {
-        replaceable(Meta::of(&st), NO_CHILD, me)
+        replaceable(Meta::of(&st), NO_CHILD, &me)
     } else {
         Some(Why::Owner(st.st_uid))
     };
@@ -206,7 +205,7 @@ fn owned_single_regular(st: &Stat, what: &Path) -> io::Result<()> {
 
 fn trusted_leaf(st: &Stat, what: &Path) -> io::Result<()> {
     owned_single_regular(st, what)?;
-    match replaceable(Meta::of(st), NO_CHILD, who()) {
+    match replaceable(Meta::of(st), NO_CHILD, &who()) {
         Some(why) => refuse(
             what,
             &format!("file is {why}; remove group and other write from the file"),
@@ -241,6 +240,7 @@ struct Held {
 struct Item {
     comp: Piece,
     in_state: bool,
+    spliced: bool,
 }
 
 enum Piece {
@@ -258,13 +258,17 @@ fn pieces(path: &Path, in_state: bool, into: &mut Vec<Item>) {
             Component::ParentDir => Piece::Parent,
             Component::Normal(seg) => Piece::Name(seg.to_os_string()),
         };
-        into.push(Item { comp, in_state });
+        into.push(Item {
+            comp,
+            in_state,
+            spliced: false,
+        });
     }
 }
 
 fn check_edge(parent: &Held, child_uid: u32, dir: &Path, child: &OsStr) -> io::Result<()> {
     let st = fstat(&parent.fd).map_err(|e| os_err(&parent.shown, e))?;
-    match replaceable(Meta::of(&st), child_uid, who()) {
+    match replaceable(Meta::of(&st), child_uid, &who()) {
         Some(why) => refuse(dir, &why.about_edge(&parent.shown, child)),
         None => Ok(()),
     }
@@ -294,6 +298,7 @@ pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDi
                 items.push(Item {
                     comp: Piece::Name(seg.to_os_string()),
                     in_state: true,
+                    spliced: false,
                 });
             }
             Component::ParentDir if in_state => {
@@ -327,7 +332,7 @@ pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDi
             Piece::Parent => {
                 if stack.len() > 1 {
                     let top = stack.last().expect("root is never popped");
-                    accessat(&top.fd, ".", Access::EXEC_OK, AtFlags::empty())
+                    accessat(&top.fd, ".", Access::EXEC_OK, AtFlags::EACCESS)
                         .map_err(|e| os_err(&top.shown, e))?;
                     stack.pop();
                 }
@@ -376,6 +381,13 @@ pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDi
         let mut st = match statat(&parent.fd, &seg, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(st) => st,
             Err(Errno::NOENT) if !create => return Ok(None),
+            Err(Errno::NOENT) if item.spliced => {
+                return refuse(
+                    dir,
+                    &format!("{} is a dangling symlink target", shown.display()),
+                )
+                .map(|()| None);
+            }
             Err(Errno::NOENT) => {
                 check_edge(parent, me.euid, dir, &seg)?;
                 let mode = if custom {
@@ -423,7 +435,8 @@ pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDi
                     false,
                     &mut spliced,
                 );
-                for item in spliced.into_iter().rev() {
+                for mut item in spliced.into_iter().rev() {
+                    item.spliced = true;
                     queue.push_front(item);
                 }
             }
@@ -453,40 +466,42 @@ pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDi
         }
     }
     let top = stack.pop().expect("root is never popped");
-    Ok(Some(VerifiedDir(top.fd)))
+    Ok(Some(VerifiedDir(top.fd, top.shown)))
+}
+
+fn no_atomic_publish() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "no atomic no-replace rename here, so .taskfast/.gitignore cannot be created safely; create it with the single line `*` and run again",
+    )
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-fn rename_no_replace(dir: &OwnedFd, tmp: &str) -> Result<Published, Errno> {
+fn rename_no_replace(dir: &OwnedFd, tmp: &str) -> io::Result<Published> {
     match renameat_with(dir, tmp, dir, ".gitignore", RenameFlags::NOREPLACE) {
         Ok(()) => Ok(Published::Done),
         Err(Errno::EXIST) => Ok(Published::Exists),
         Err(e) if [Errno::INVAL, Errno::NOSYS, Errno::OPNOTSUPP, Errno::NOTSUP].contains(&e) => {
-            link_no_replace(dir, tmp)
+            Err(no_atomic_publish())
         }
-        Err(e) => Err(e),
+        Err(e) => Err(e.into()),
     }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
-fn rename_no_replace(dir: &OwnedFd, tmp: &str) -> Result<Published, Errno> {
-    link_no_replace(dir, tmp)
+fn rename_no_replace(_dir: &OwnedFd, _tmp: &str) -> io::Result<Published> {
+    Err(no_atomic_publish())
 }
 
-fn link_no_replace(dir: &OwnedFd, tmp: &str) -> Result<Published, Errno> {
-    match linkat(dir, tmp, dir, ".gitignore", AtFlags::empty()) {
-        Ok(()) => Ok(Published::Done),
-        Err(Errno::EXIST) => Ok(Published::Exists),
-        Err(_) => renameat(dir, tmp, dir, ".gitignore").map(|()| Published::Done),
-    }
-}
-
+#[derive(Debug, PartialEq, Eq)]
 enum Published {
     Done,
     Exists,
 }
 
-fn publish_gitignore(dir: &OwnedFd, tmp: &str) -> io::Result<Published> {
+type Publisher = fn(&OwnedFd, &str) -> io::Result<Published>;
+
+fn publish_gitignore(dir: &OwnedFd, tmp: &str, publish: Publisher) -> io::Result<Published> {
     let fd = openat(
         dir,
         tmp,
@@ -494,16 +509,20 @@ fn publish_gitignore(dir: &OwnedFd, tmp: &str) -> io::Result<Published> {
         file_mode(),
     )?;
     File::from(fd).write_all(b"*\n")?;
-    Ok(rename_no_replace(dir, tmp)?)
+    publish(dir, tmp)
 }
 
 fn provision_gitignore(dir: &OwnedFd, shown: &Path) -> io::Result<()> {
+    provision_gitignore_with(dir, shown, rename_no_replace)
+}
+
+fn provision_gitignore_with(dir: &OwnedFd, shown: &Path, publish: Publisher) -> io::Result<()> {
     let gitignore = shown.join(".gitignore");
     match statat(dir, ".gitignore", AtFlags::SYMLINK_NOFOLLOW) {
         Ok(_) => tighten_gitignore(dir, &gitignore)?,
         Err(Errno::NOENT) => {
             let tmp = format!(".gitignore.tmp.{}", uuid::Uuid::new_v4().simple());
-            let published = publish_gitignore(dir, &tmp);
+            let published = publish_gitignore(dir, &tmp, publish);
             let _ = unlinkat(dir, &tmp, AtFlags::empty());
             match published
                 .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", gitignore.display())))?
@@ -561,6 +580,12 @@ fn leaf_of(path: &Path) -> io::Result<&OsStr> {
 pub(super) fn stage(path: &Path) -> io::Result<Staged> {
     let leaf = leaf_of(path)?;
     let dir = open_dir_creating(path.parent().unwrap_or(Path::new("")))?;
+    stage_in(Arc::new(dir), leaf)
+}
+
+pub(super) fn stage_in(dir: Arc<VerifiedDir>, leaf: &OsStr) -> io::Result<Staged> {
+    let path = dir.1.join(leaf);
+    let path = path.as_path();
     match statat(&dir.0, leaf, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(st) => trusted_leaf(&st, path)?,
         Err(Errno::NOENT) => {}
@@ -668,8 +693,11 @@ fn open_append(dir: &OwnedFd, leaf: &str, path: &Path) -> io::Result<OwnedFd> {
 }
 
 pub(super) fn append_line(dir: &Path, leaf: &str, line: &str) -> io::Result<()> {
-    let dir_fd = open_dir_creating(dir)?;
-    let path = dir.join(leaf);
+    append_line_in(&open_dir_creating(dir)?, leaf, line)
+}
+
+pub(super) fn append_line_in(dir_fd: &VerifiedDir, leaf: &str, line: &str) -> io::Result<()> {
+    let path = dir_fd.1.join(leaf);
     let fd = open_append(&dir_fd.0, leaf, &path)?;
     trusted_leaf(&fstat(&fd).map_err(|e| os_err(&path, e))?, &path)?;
     fchmod(&fd, file_mode()).map_err(|e| os_err(&path, e))?;
@@ -819,5 +847,69 @@ mod tests {
         for (label, meta, child, who, want) in rows {
             assert_eq!(replaceable(meta, child, who), want, "{label}");
         }
+    }
+
+    fn unsupported(dir: &OwnedFd, _tmp: &str) -> io::Result<Published> {
+        let _ = dir;
+        Err(no_atomic_publish())
+    }
+
+    fn racing_writer(dir: &OwnedFd, _tmp: &str) -> io::Result<Published> {
+        let fd = openat(
+            dir,
+            ".gitignore",
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+            file_mode(),
+        )?;
+        File::from(fd).write_all(b"mine\n")?;
+        Err(no_atomic_publish())
+    }
+
+    fn state_dir() -> (tempfile::TempDir, OwnedFd) {
+        let tmp = crate::state_store::private_tempdir();
+        let fd = rustix::fs::open(tmp.path(), dir_flags(), Mode::empty()).unwrap();
+        (tmp, fd)
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn gitignore_without_atomic_publish_errors_and_leaves_nothing() {
+        let (tmp, fd) = state_dir();
+        let err = provision_gitignore_with(&fd, tmp.path(), unsupported).unwrap_err();
+        assert!(
+            err.to_string().contains("no atomic no-replace rename"),
+            "{err}"
+        );
+        assert_eq!(names(tmp.path()).len(), 0);
+    }
+
+    #[test]
+    fn gitignore_created_while_publishing_keeps_its_rules() {
+        let (tmp, fd) = state_dir();
+        assert!(provision_gitignore_with(&fd, tmp.path(), racing_writer).is_err());
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join(".gitignore")).unwrap(),
+            "mine\n"
+        );
+        assert_eq!(names(tmp.path()), vec![".gitignore"]);
+    }
+
+    #[test]
+    fn existing_gitignore_is_not_republished() {
+        let (tmp, fd) = state_dir();
+        std::fs::write(tmp.path().join(".gitignore"), "mine\n").unwrap();
+        provision_gitignore_with(&fd, tmp.path(), unsupported).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join(".gitignore")).unwrap(),
+            "mine\n"
+        );
     }
 }

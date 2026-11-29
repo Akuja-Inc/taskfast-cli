@@ -20,7 +20,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   that another user could use to replace the next entry is refused: one owned by
   another non-root user, or one writable by group or others without the sticky bit.
   A sticky directory is accepted when the next entry is yours or root's. A symlink
-  is followed only when its parent directory passes; a symlink in an untrusted
+  is followed only when its parent directory passes and its target exists; a symlink in an untrusted
   parent is refused before it is read, so a custom state directory can no longer be
   redirected through one. Nothing is created under a parent that is refused. The
   error names the directory and the property to fix, and gives no shell command.
@@ -151,18 +151,21 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
-- `events poll` reserves the cursor file before it sends the request, so an
+- On Unix, `events poll` reserves the cursor file before it sends the request, so an
   unwritable state directory is refused with no request sent, and the cursor is
-  saved into the directory that was verified. A poll that is killed leaves an
+  saved, with the seen IDs, into the directory that was verified (a state symlink switched during the request cannot split them). A poll that is killed leaves an
   `events.cursor.tmp.*` file behind.
 - A refused default trace no longer crashes when stderr is a broken pipe (a closed
   descriptor was already tolerated), and a symlinked trace file now prints the
   warning. Failures that happen
   while the config loads, or while the context is built, print the warning too
   unless `--quiet` is set.
-- `.taskfast/.gitignore` is published atomically (a temp file moved into place
-  with no-replace rename, else a hard link, else a rename), so it is never seen
-  empty. An existing one is checked and tightened without writing a temp file.
+- For event state and default traces, `.taskfast/.gitignore` is published atomically
+  (a temp file moved into place with no-replace rename), so it is never seen empty
+  and an existing one is never overwritten. Where the platform or filesystem has no
+  no-replace rename, creating it fails with a clear error instead. An existing one is
+  checked and tightened without writing a temp file. `config set` and `init` still
+  create it in place.
 - New parent directories are created 0700 for a custom state path and at most
   0755 above `.taskfast`, whatever the umask. `..` in a state path now needs search
   permission on the directory it leaves.

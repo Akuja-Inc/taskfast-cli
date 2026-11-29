@@ -567,7 +567,7 @@ async fn poll_in_group_writable_state_dir_fails_before_get() {
         .mount(&server)
         .await;
     let tmp = private_tempdir();
-    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o757)).unwrap();
+    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o775)).unwrap();
     let mut ctx = ctx_for(&server, Some("test-key"));
     ctx.config_path = tmp.path().join("config.json");
 
@@ -831,7 +831,7 @@ fn refused_trace_dir_warns_with_the_fix_unless_quiet() {
     let traces = state.join("traces");
     std::fs::create_dir_all(&traces).unwrap();
     std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::set_permissions(&traces, std::fs::Permissions::from_mode(0o757)).unwrap();
+    std::fs::set_permissions(&traces, std::fs::Permissions::from_mode(0o775)).unwrap();
     std::fs::write(traces.join("old.jsonl"), "old\n").unwrap();
     let run_cli = |extra: &[&str]| {
         std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
@@ -1150,4 +1150,76 @@ fn new_ancestors_ignore_a_permissive_umask() {
     assert_eq!(mode(tmp.path().join("plain")), 0o755);
     assert_eq!(mode(tmp.path().join("plain/mid")), 0o755);
     assert_eq!(mode(tmp.path().join("plain/mid/.taskfast")), 0o700);
+}
+
+#[cfg(unix)]
+struct SwitchesAlias {
+    alias: std::path::PathBuf,
+    to: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl wiremock::Respond for SwitchesAlias {
+    fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+        std::fs::remove_file(&self.alias).unwrap();
+        std::os::unix::fs::symlink(&self.to, &self.alias).unwrap();
+        ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{
+                "event_id": "00000000-0000-0000-0000-0000000000e1",
+                "event": "task_disputed",
+                "occurred_at": "2026-04-13T21:00:00Z",
+                "task_id": "00000000-0000-0000-0000-0000000000aa",
+                "data": {},
+            }],
+            "meta": { "next_cursor": "next-1", "has_more": false, "total_count": 1 },
+        }))
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn poll_writes_cursor_and_seen_ids_to_the_store_it_verified() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = private_tempdir();
+    let (first, second) = (tmp.path().join("first"), tmp.path().join("second"));
+    for dir in [&first, &second] {
+        std::fs::create_dir(dir).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let alias = tmp.path().join("alias");
+    std::os::unix::fs::symlink(&first, &alias).unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me/events"))
+        .respond_with(SwitchesAlias {
+            alias: alias.clone(),
+            to: second.clone(),
+        })
+        .mount(&server)
+        .await;
+    let mut ctx = ctx_for(&server, Some("test-key"));
+    ctx.config_path = alias.join("config.json");
+
+    run(
+        &ctx,
+        Command::Poll(PollArgs {
+            cursor: None,
+            limit: 25,
+        }),
+    )
+    .await
+    .expect("poll succeeds");
+
+    assert_eq!(
+        std::fs::read_to_string(first.join("events.cursor")).unwrap(),
+        "next-1"
+    );
+    assert_eq!(
+        std::fs::read_to_string(first.join("events.seen"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    assert_eq!(state_names(&second).len(), 0);
 }

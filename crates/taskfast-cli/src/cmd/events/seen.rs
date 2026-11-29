@@ -11,12 +11,13 @@
 
 use std::collections::{HashSet, VecDeque};
 
-use crate::state_store::{StateAsset, StateStore};
+use crate::state_store::{PinnedDir, StateAsset, StateStore};
 
 const CAP: usize = 10_000;
 
 pub struct SeenIds {
     store: StateStore,
+    pinned: Option<PinnedDir>,
     order: VecDeque<String>,
     set: HashSet<String>,
     /// Lines currently in the file; compact once it exceeds `2 * CAP`.
@@ -29,6 +30,7 @@ impl SeenIds {
     pub fn new(store: StateStore, quiet: bool) -> Self {
         let mut s = Self {
             store: store.clone(),
+            pinned: None,
             order: VecDeque::new(),
             set: HashSet::new(),
             file_lines: 0,
@@ -50,6 +52,10 @@ impl SeenIds {
             }
         }
         s
+    }
+
+    pub(super) fn pin(&mut self, dir: PinnedDir) {
+        self.pinned = Some(dir);
     }
 
     /// Check if `id` has already been seen.
@@ -79,7 +85,10 @@ impl SeenIds {
         }
 
         let res = if self.file_lines + ids.len() >= 2 * CAP {
-            let res = self.store.rewrite_seen_lines(&self.order);
+            let res = match &self.pinned {
+                Some(dir) => dir.rewrite_seen_lines(&self.order),
+                None => self.store.rewrite_seen_lines(&self.order),
+            };
             if res.is_ok() {
                 self.file_lines = self.order.len();
             }
@@ -87,7 +96,11 @@ impl SeenIds {
         } else {
             let mut write_err = Ok(());
             for id in ids {
-                if let Err(e) = self.store.append_seen_line(id) {
+                let appended = match &self.pinned {
+                    Some(dir) => dir.append_seen_line(id),
+                    None => self.store.append_seen_line(id),
+                };
+                if let Err(e) = appended {
                     write_err = Err(e);
                     break;
                 }
