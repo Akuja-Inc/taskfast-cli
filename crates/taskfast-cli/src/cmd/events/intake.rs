@@ -111,7 +111,6 @@ impl EventIntake {
             env_disabled(),
             Some(defer_acks),
             ack_file_name(ws_uri, ctx.api_key.as_deref().unwrap_or_default()),
-            false,
         )
     }
 
@@ -124,20 +123,26 @@ impl EventIntake {
             env_disabled(),
             None,
             String::new(),
-            false,
         )
     }
 
-    pub(super) fn for_poll(ctx: &Ctx, cursor_arg: Option<&str>) -> Self {
-        Self::build(
-            ctx.state_store(),
+    pub(super) fn for_poll(ctx: &Ctx, cursor_arg: Option<&str>) -> Result<Self, CmdError> {
+        let store = ctx.state_store();
+        let env_disabled = env_disabled();
+        let pinned = if persists(&store, cursor_arg, env_disabled) {
+            store.pin().map_err(|e| unusable(&e.to_string()))?
+        } else {
+            None
+        };
+        Ok(Self::build_with(
+            store,
             cursor_arg,
             ctx.quiet,
-            env_disabled(),
+            env_disabled,
             None,
             String::new(),
-            true,
-        )
+            Some(Ok(pinned)),
+        ))
     }
 
     #[cfg(test)]
@@ -147,7 +152,15 @@ impl EventIntake {
 
     #[cfg(test)]
     fn pinned_for_test(store: StateStore, cursor_arg: Option<&str>) -> Self {
-        Self::build(store, cursor_arg, true, false, None, String::new(), true)
+        Self::build_with(
+            store.clone(),
+            cursor_arg,
+            true,
+            false,
+            None,
+            String::new(),
+            Some(store.pin()),
+        )
     }
 
     fn build(
@@ -157,10 +170,7 @@ impl EventIntake {
         env_disabled: bool,
         stream_defer_acks: Option<bool>,
         ack_file: String,
-        pin: bool,
     ) -> Self {
-        let pinning = pin && persists(&store, cursor_arg, env_disabled);
-        let pinned = pinning.then(|| store.pin());
         Self::build_with(
             store,
             cursor_arg,
@@ -168,7 +178,7 @@ impl EventIntake {
             env_disabled,
             stream_defer_acks,
             ack_file,
-            pinned,
+            None,
         )
     }
 
@@ -647,6 +657,24 @@ mod tests {
         assert!(!state.join("events.seen").exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn for_poll_returns_the_pin_error_before_touching_state() {
+        let tmp = crate::state_store::private_tempdir();
+        let shared = tmp.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::os::unix::fs::PermissionsExt::from_mode(0o777))
+            .unwrap();
+        let ctx = Ctx {
+            config_path: shared.join("config.json"),
+            quiet: true,
+            ..Default::default()
+        };
+        let err = EventIntake::for_poll(&ctx, None).err().expect("refused");
+        assert!(matches!(err, CmdError::Usage(_)), "{err}");
+        assert_eq!(std::fs::read_dir(&shared).unwrap().count(), 0);
+    }
+
     #[test]
     fn explicit_cursor_does_not_read_saved_cursor() {
         let tmp = crate::state_store::private_tempdir();
@@ -956,7 +984,6 @@ mod tests {
                 true,
                 Some(defer),
                 ACK_FILE.to_string(),
-                false,
             );
             assert!(!intake.persistence_enabled());
             let p = stream_payload(ID_A);
@@ -980,26 +1007,11 @@ mod tests {
         )
         .unwrap();
 
-        let poll = EventIntake::build(
-            store.clone(),
-            None,
-            true,
-            false,
-            None,
-            ACK_FILE.to_string(),
-            false,
-        );
+        let poll = EventIntake::build(store.clone(), None, true, false, None, ACK_FILE.to_string());
         assert!(poll.verify_state_dir().is_err());
 
-        let stream = EventIntake::build(
-            store,
-            None,
-            true,
-            false,
-            Some(false),
-            ACK_FILE.to_string(),
-            false,
-        );
+        let stream =
+            EventIntake::build(store, None, true, false, Some(false), ACK_FILE.to_string());
         assert!(stream.verify_state_dir().is_ok());
         assert_eq!(stream.effective_cursor(), None);
     }
@@ -1015,7 +1027,6 @@ mod tests {
             false,
             Some(true),
             ACK_FILE.to_string(),
-            false,
         );
         let p = stream_payload(ID_A);
 
@@ -1043,15 +1054,8 @@ mod tests {
             StreamClass::Item(StreamItemOutcome::Duplicate { .. })
         ));
 
-        let mut restarted = EventIntake::build(
-            store,
-            None,
-            true,
-            false,
-            Some(true),
-            ACK_FILE.to_string(),
-            false,
-        );
+        let mut restarted =
+            EventIntake::build(store, None, true, false, Some(true), ACK_FILE.to_string());
         assert!(matches!(
             restarted.classify_stream_payload(&p),
             StreamClass::Item(StreamItemOutcome::Duplicate { .. })
@@ -1075,21 +1079,13 @@ mod tests {
             false,
             Some(true),
             ACK_FILE.to_string(),
-            false,
         );
         assert!(matches!(
             deferred.classify_stream_payload(&stream_payload(ID_A)),
             StreamClass::Item(StreamItemOutcome::Accepted { .. })
         ));
-        let mut plain = EventIntake::build(
-            store,
-            None,
-            true,
-            false,
-            Some(false),
-            ACK_FILE.to_string(),
-            false,
-        );
+        let mut plain =
+            EventIntake::build(store, None, true, false, Some(false), ACK_FILE.to_string());
         assert!(matches!(
             plain.classify_stream_payload(&stream_payload(ID_A)),
             StreamClass::Item(StreamItemOutcome::Duplicate { .. })
@@ -1108,20 +1104,12 @@ mod tests {
             false,
             Some(true),
             ACK_FILE.to_string(),
-            false,
         );
         first.ingest_stream_payload(&p);
         drop(first);
 
-        let mut second = EventIntake::build(
-            store,
-            None,
-            true,
-            false,
-            Some(true),
-            ACK_FILE.to_string(),
-            false,
-        );
+        let mut second =
+            EventIntake::build(store, None, true, false, Some(true), ACK_FILE.to_string());
         assert!(matches!(
             second.classify_stream_payload(&p),
             StreamClass::Item(StreamItemOutcome::Accepted { .. })
@@ -1168,7 +1156,6 @@ mod tests {
             false,
             Some(true),
             ACK_FILE.to_string(),
-            false,
         );
         assert!(matches!(
             intake.classify_stream_payload(&stream_payload(ID_A)),
@@ -1187,7 +1174,6 @@ mod tests {
             false,
             Some(true),
             ACK_FILE.to_string(),
-            false,
         );
         let odd = "not-a-uuid";
         intake.ingest_stream_payload(&stream_payload(odd));
@@ -1223,7 +1209,6 @@ mod tests {
             false,
             Some(true),
             ACK_FILE.to_string(),
-            false,
         );
         intake.ingest_stream_payload(&stream_payload(ID_A));
         intake.ingest_stream_payload(&stream_payload(ID_B));

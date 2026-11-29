@@ -280,6 +280,16 @@ fn check_edge(parent: &Held, child_uid: u32, dir: &Path, child: &OsStr) -> io::R
 }
 
 fn not_a_dir(dir: &Path, seg: &OsStr, e: Errno) -> io::Error {
+    if matches!(e, Errno::ACCESS | Errno::PERM) {
+        return refusal(
+            dir,
+            &format!(
+                "cannot open {}: {}; the state path needs search permission on every directory above the state directory",
+                seg.to_string_lossy(),
+                io::Error::from(e)
+            ),
+        );
+    }
     refusal(
         dir,
         &format!(
@@ -542,6 +552,7 @@ fn publish_gitignore(dir: &OwnedFd, tmp: &str, publish: Publisher) -> io::Result
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         file_mode(),
     )?;
+    fchmod(&fd, file_mode())?;
     File::from(fd).write_all(b"*\n")?;
     publish(dir, tmp)
 }
@@ -986,5 +997,23 @@ mod tests {
             "*\n"
         );
         assert_eq!(names(tmp.path()), vec![".gitignore"]);
+    }
+
+    #[test]
+    fn unreadable_state_directory_reports_the_permission_problem() {
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let tmp = crate::state_store::private_tempdir();
+        let state = tmp.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o300))
+            .unwrap();
+        let err = open_dir(&state, false).err();
+        std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        let msg = err.expect("refused").to_string();
+        assert!(msg.contains("search permission"), "{msg}");
+        assert!(!msg.contains("symlink"), "{msg}");
     }
 }

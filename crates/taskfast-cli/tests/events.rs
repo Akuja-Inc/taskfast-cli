@@ -1415,3 +1415,37 @@ async fn poll_restores_protections_removed_during_the_request() {
         "next-1"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn first_poll_under_an_owner_read_masking_umask_still_provisions_gitignore() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = private_tempdir();
+    let state = tmp.path().join(".taskfast");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let out = std::process::Command::new("sh")
+        .current_dir(tmp.path())
+        .env_clear()
+        .args(["-c", "umask 0477; exec \"$0\" \"$@\""])
+        .arg(env!("CARGO_BIN_EXE_taskfast"))
+        .args(["--env", "local", "--allow-custom-endpoints", "--no-trace"])
+        .args(["--api-base", "http://127.0.0.1:1", "--api-key", "k"])
+        .args(["--config", ".taskfast/config.json"])
+        .args(["events", "poll"])
+        .output()
+        .unwrap();
+
+    assert_ne!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let gitignore = state.join(".gitignore");
+    assert_eq!(
+        std::fs::metadata(&gitignore).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
