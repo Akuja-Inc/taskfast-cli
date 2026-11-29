@@ -122,13 +122,9 @@ pub fn emit_reporting(
     if quiet || e.kind() != std::io::ErrorKind::PermissionDenied {
         return;
     }
-    let store = crate::state_store::StateStore::from_config_path(config_path);
-    if let Some(root) = store.root_dir() {
-        eprintln!(
-            "warning: trace not written: {e}. Existing traces are kept. To restore tracing run: chmod -R go-w {}",
-            root.join("traces").display()
-        );
-    }
+    eprintln!(
+        "warning: trace not written: {e}. Existing traces are kept. Check that the directory and file are owned by you, not writable by group or others, and not symlinks."
+    );
 }
 
 fn try_emit(
@@ -167,15 +163,24 @@ fn try_emit(
     };
     let mut line = line;
     line.push('\n');
-    std::fs::create_dir_all(&dir)?;
+    let at = |path: &Path| {
+        let shown = path.display().to_string();
+        move |e: std::io::Error| std::io::Error::new(e.kind(), format!("{shown}: {e}"))
+    };
+    std::fs::create_dir_all(&dir).map_err(at(&dir))?;
     let file = dir.join(file_name);
+    let at_file = at(&file);
     // O_APPEND makes a single write(2) atomic across processes (the line is
     // ~200 B, well under PIPE_BUF = 4096). `write_all` could split into several
     // write(2)s on a short write and interleave with a concurrent agent, so we
     // issue exactly one write and treat a short write as an error — swallowed
     // by `emit`, since the trace is best-effort.
-    let mut f = OpenOptions::new().create(true).append(true).open(file)?;
-    let written = f.write(line.as_bytes())?;
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file)
+        .map_err(&at_file)?;
+    let written = f.write(line.as_bytes()).map_err(&at_file)?;
     if written != line.len() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::WriteZero,

@@ -735,24 +735,47 @@ async fn first_poll_after_upgrade_with_legacy_gitignore_sends_the_saved_cursor()
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn poll_without_a_key_reports_it_and_creates_no_state() {
-    let server = MockServer::start().await;
+#[test]
+fn poll_without_a_key_reads_and_creates_no_event_state() {
+    use std::os::unix::fs::PermissionsExt;
     let tmp = private_tempdir();
-    let mut ctx = ctx_for(&server, None);
-    ctx.config_path = tmp.path().join(".taskfast/config.json");
-
-    let err = run(
-        &ctx,
-        Command::Poll(PollArgs {
-            cursor: None,
-            limit: 25,
-        }),
+    let dir = tmp.path().join(".taskfast");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(dir.join("events.cursor"), "saved").unwrap();
+    std::fs::set_permissions(
+        dir.join("events.cursor"),
+        std::fs::Permissions::from_mode(0o600),
     )
-    .await
-    .expect_err("no key");
-    assert!(matches!(err, CmdError::MissingApiKey), "{err}");
-    assert!(!tmp.path().join(".taskfast").exists());
+    .unwrap();
+    std::fs::write(dir.join("events.seen"), "e1\n").unwrap();
+    std::fs::set_permissions(
+        dir.join("events.seen"),
+        std::fs::Permissions::from_mode(0o666),
+    )
+    .unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
+        .current_dir(tmp.path())
+        .env_clear()
+        .arg("--no-trace")
+        .args(["--env", "local", "--allow-custom-endpoints"])
+        .args(["--api-base", "http://127.0.0.1:1"])
+        .args(["--config", ".taskfast/config.json"])
+        .args(["events", "poll"])
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stdout.contains("missing API key"), "{stdout}");
+    assert!(!stderr.contains("seen-id"), "{stderr}");
+    assert!(!stdout.contains("not usable"), "{stdout}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("events.cursor")).unwrap(),
+        "saved"
+    );
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
 }
 
 #[cfg(unix)]
@@ -780,8 +803,9 @@ fn refused_trace_dir_warns_with_the_fix_unless_quiet() {
     };
     let loud = run_cli(&[]);
     let err = String::from_utf8_lossy(&loud.stderr);
-    assert!(err.contains("chmod -R go-w"), "{err}");
-    assert!(err.contains("traces"), "{err}");
+    assert!(!err.contains("chmod"), "{err}");
+    assert!(err.contains("owned by you"), "{err}");
+    assert!(err.contains(".taskfast/traces"), "{err}");
     assert_eq!(
         std::fs::read_to_string(traces.join("old.jsonl")).unwrap(),
         "old\n"
@@ -789,5 +813,22 @@ fn refused_trace_dir_warns_with_the_fix_unless_quiet() {
     assert_eq!(std::fs::read_dir(&traces).unwrap().count(), 1);
 
     let quiet = run_cli(&["--quiet"]);
-    assert!(!String::from_utf8_lossy(&quiet.stderr).contains("chmod"));
+    assert!(!String::from_utf8_lossy(&quiet.stderr).contains("trace not written"));
+
+    let ro = tmp.path().join("ro");
+    std::fs::create_dir(&ro).unwrap();
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let over = std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
+        .current_dir(tmp.path())
+        .env_clear()
+        .env("TASKFAST_TRACE_DIR", ro.join("sub"))
+        .args(["--env", "local", "--allow-custom-endpoints"])
+        .args(["--api-base", "http://127.0.0.1:1", "--api-key", "k"])
+        .args(["--config", ".taskfast/config.json"])
+        .args(["events", "poll", "--cursor", "-"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&over.stderr);
+    assert!(err.contains(ro.join("sub").to_str().unwrap()), "{err}");
+    assert!(!err.contains("chmod"), "{err}");
 }

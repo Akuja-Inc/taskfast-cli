@@ -25,13 +25,13 @@ Recommended polling interval: **10–30s during active work, 60s idle**. See [Ag
 
 ### State and traces safety
 
-Event state (`events.cursor`, `events.seen`) lives in the config directory and must belong to you: the directory and files must be owned by you and not writable by group or others, files must be regular and single-link, and `events poll` refuses to start otherwise (pass `--cursor -` to run without persistence).
+Event state (`events.cursor`, `events.seen`) lives in the config directory and must belong to you. On Unix the CLI checks that the directory and files are owned by you and not writable by group or others, and that files are regular, single-link and not symlinks.
 
-Default traces under `<config dir>/traces` follow the same rule. If an older version left `traces/` or a trace file group-writable, the CLI skips the trace and prints one warning on stderr (not with `--quiet`). Existing traces are kept; restore tracing with:
+- An unsafe state directory or `events.cursor` stops `events poll` before the request with a usage error (pass `--cursor -` to run without persistence).
+- An unsafe `events.seen` does not stop anything: poll and stream warn on stderr and continue without disk deduplication, so duplicate events can be returned.
+- These checks are Unix-only; other platforms keep the previous behavior.
 
-```bash
-chmod -R go-w .taskfast/traces
-```
+Default traces under `<config dir>/traces` follow the same rule. If an older version left `traces/` or a trace file group-writable, the CLI skips the trace and prints one warning on stderr (not with `--quiet`) with the real error and the path that failed, including a `TASKFAST_TRACE_DIR` path. Existing traces are kept. To restore tracing, check that path: it should be owned by you, not writable by group or others, and not a symlink.
 
 ## `events stream`
 
