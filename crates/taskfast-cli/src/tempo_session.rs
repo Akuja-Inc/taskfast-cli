@@ -166,17 +166,17 @@ pub(crate) fn validate_override_rpc_url(
 
 /// The reqwest client for a JSON-RPC URL: this deployment's authenticated
 /// client (carrying `X-API-Key`) when the URL's origin is `api_base`'s, a
-/// bare client otherwise, so the key never leaves the deployment. Selected
+/// keyless safe client otherwise, so the key never leaves the deployment. Selected
 /// by origin, not by how the URL was resolved.
 pub(crate) fn rpc_http_client(
     ctx: &Ctx,
     client: &TaskFastClient,
     rpc_url: &str,
-) -> reqwest::Client {
+) -> Result<reqwest::Client, CmdError> {
     if is_proxy_rpc_url(rpc_url, ctx.base_url()) {
-        client.http_client()
+        Ok(client.http_client())
     } else {
-        reqwest::Client::new()
+        taskfast_client::keyless_http_client().map_err(CmdError::from)
     }
 }
 
@@ -480,7 +480,7 @@ impl ChainConnection {
                 ));
             }
         };
-        let backend = TempoRpcBackend::for_url(ctx, client, &rpc_url);
+        let backend = TempoRpcBackend::for_url(ctx, client, &rpc_url)?;
         Ok(Self {
             backend,
             rpc_url,
@@ -946,15 +946,15 @@ pub(crate) enum TempoRpcBackend {
 impl TempoRpcBackend {
     /// A registered in-memory node (test support), else a live client with
     /// the client the URL's origin calls for.
-    fn for_url(ctx: &Ctx, client: &TaskFastClient, rpc_url: &str) -> Self {
+    fn for_url(ctx: &Ctx, client: &TaskFastClient, rpc_url: &str) -> Result<Self, CmdError> {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(mock) = registered_mock(rpc_url) {
-            return Self::Mock(mock);
+            return Ok(Self::Mock(mock));
         }
-        Self::Client(
-            TempoRpcClient::new(rpc_http_client(ctx, client, rpc_url), rpc_url)
+        Ok(Self::Client(
+            TempoRpcClient::new(rpc_http_client(ctx, client, rpc_url)?, rpc_url)
                 .without_error_bodies(),
-        )
+        ))
     }
 
     /// [`Self::for_url`] for an explicit `--rpc-url` with no deployment
@@ -968,7 +968,7 @@ impl TempoRpcBackend {
         let http = if is_proxy_rpc_url(url, ctx.base_url()) {
             ctx.client()?.http_client()
         } else {
-            reqwest::Client::new()
+            taskfast_client::keyless_http_client().map_err(CmdError::from)?
         };
         Ok(Self::Client(
             TempoRpcClient::new(http, url).without_error_bodies(),
@@ -2028,5 +2028,36 @@ mod tests {
             matches!(&err, CmdError::RateLimited { .. } if err.retry_after().is_some()),
             "a throttled config fetch must stay retryable: {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn upstream_rpc_client_refuses_redirects_and_sends_no_api_key() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let target = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&target)
+            .await;
+        let upstream = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(307).insert_header("location", target.uri()))
+            .mount(&upstream)
+            .await;
+        let ctx = Ctx {
+            api_key: Some("k".into()),
+            environment: Environment::Local,
+            api_base: Some("http://127.0.0.1:9".into()),
+            ..Default::default()
+        };
+        let client = ctx.client().unwrap();
+
+        let http = rpc_http_client(&ctx, &client, &upstream.uri()).unwrap();
+        let resp = http.post(upstream.uri()).send().await.unwrap();
+
+        assert_eq!(resp.status().as_u16(), 307);
+        assert!(target.received_requests().await.unwrap().is_empty());
+        let sent = &upstream.received_requests().await.unwrap()[0];
+        assert!(sent.headers.get("x-api-key").is_none());
     }
 }

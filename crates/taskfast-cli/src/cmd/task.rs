@@ -577,7 +577,7 @@ async fn current_status_if(
     task_id: &Uuid,
     keep: fn(&str) -> bool,
 ) -> Option<String> {
-    let task = client.inner().get_task(task_id).await.ok()?.into_inner();
+    let task = client.call(|c| c.get_task(task_id)).await.ok()?;
     let status = task.status?;
     keep(&status).then_some(status)
 }

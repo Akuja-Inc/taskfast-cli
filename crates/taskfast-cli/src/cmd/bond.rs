@@ -373,11 +373,10 @@ async fn poll_until_posted(
     let mut last: Option<String> = None;
     loop {
         if let Ok(v) = client
-            .inner()
-            .get_stake_quote(task_id, Some(source.to_quote()))
+            .call(|c| c.get_stake_quote(task_id, Some(source.to_quote())))
             .await
         {
-            last = v.into_inner().bond_status;
+            last = v.bond_status;
             if last.as_deref() == Some("posted") {
                 return last;
             }

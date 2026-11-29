@@ -47,6 +47,12 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Changed
 
+- `taskfast fee retry`, `task`, `escrow`, `bond` and `settle` call the API
+  through `TaskFastClient::call`. The JSON-RPC client for a non-proxy
+  (`--rpc-url` or upstream) endpoint is now the keyless safe client: 15 s
+  connect and 30 s total timeouts, and a 3xx is no longer followed. Removed
+  the unused `Ctx::rpc_http_client`.
+
 - **BREAKING (exit code):** `events stream` exits through the shared exit-code
   table; update supervisors that branch on `2` or `1`. Details in
   `wiki/Commands-Events.md`.
