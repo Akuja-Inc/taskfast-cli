@@ -365,13 +365,15 @@ const POST_RECEIPT_MARKER: &str = "TaskBond.post receipt for ";
 
 fn unconfirmed_post_guidance(err: CmdError) -> CmdError {
     match err {
-        CmdError::Server(message) if message.contains(POST_RECEIPT_MARKER) => {
+        CmdError::Server(message) if message.starts_with(POST_RECEIPT_MARKER) => {
             CmdError::Server(format!(
                 "{message}. The post transaction was sent but its receipt was not observed. \
                  Check that transaction: if it is pending, wait; if it succeeded, report that \
-                 same hash with POST /tasks/<id>/stake/report (README: \
-                 https://github.com/Akuja-Inc/taskfast-cli#raw-bond-flow-fallback). Never run \
-                 `bond post` again: it would send a new transaction with a new salt"
+                 same hash (steps: \
+                 https://github.com/Akuja-Inc/taskfast-cli#report-only-bond-recovery). Do not \
+                 run `bond post` again while the outcome is unknown or the transaction \
+                 succeeded: it would send a new transaction with a new salt. If it is \
+                 confirmed reverted, fix the cause or escalate"
             ))
         }
         other => other,
@@ -543,20 +545,44 @@ mod tests {
     }
 
     #[test]
-    fn an_unobserved_post_receipt_names_the_hash_and_the_report_only_recovery() {
-        let sent = CmdError::Server(
-            "TaskBond.post receipt for 0xabc: receipt for 0xabc not observed before the 5s \
-             deadline; check the transaction before retrying"
-                .into(),
+    fn a_marker_inside_a_broadcast_error_stays_unchanged() {
+        let text = "TaskBond.post broadcast failed: node said TaskBond.post receipt for 0xabc";
+
+        assert_eq!(
+            unconfirmed_post_guidance(CmdError::Server(text.into())).to_string(),
+            format!("server: {text}")
         );
+    }
 
-        let message = unconfirmed_post_guidance(sent).to_string();
-
-        assert!(message.contains("0xabc"), "{message}");
-        assert!(message.contains("if it is pending, wait"), "{message}");
-        assert!(message.contains("report that same hash"), "{message}");
-        assert!(message.contains("#raw-bond-flow-fallback"), "{message}");
-        assert!(message.contains("Never run `bond post` again"), "{message}");
+    #[test]
+    fn the_documented_stake_sources_match_the_spec_enum() {
+        const SPEC: &str = include_str!("../../../taskfast-client/spec/openapi.yaml");
+        const README: &str = include_str!("../../../../README.md");
+        let enum_line = SPEC
+            .split("hash of the submitted `TaskBond.post` transaction.")
+            .nth(1)
+            .and_then(|rest| rest.lines().find(|l| l.contains("enum: [")))
+            .expect("spec enum");
+        let values: Vec<&str> = enum_line
+            .split(['[', ']'])
+            .nth(1)
+            .unwrap()
+            .split(", ")
+            .collect();
+        assert_eq!(values, ["operator_self", "external_backer"]);
+        let section = README
+            .split("### Report-only bond recovery")
+            .nth(1)
+            .expect("report-only section");
+        for value in &values {
+            assert!(section.contains(value), "{value}");
+        }
+        for line in README.lines().filter(|l| l.contains("\"stake_source\"")) {
+            let used = line.split("\"stake_source\":\"").nth(1).unwrap();
+            let used = used.split('"').next().unwrap();
+            assert!(values.contains(&used), "{used}");
+        }
+        assert!(section.contains("Content-Type: application/json"));
     }
 
     #[test]

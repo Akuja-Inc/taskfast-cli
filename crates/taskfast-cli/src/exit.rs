@@ -57,21 +57,30 @@ mod check_then_retry_tests {
     const EXIT_RS: &str = include_str!("exit.rs");
     const WORKER: &str = include_str!("../skills/taskfast-agent/reference/WORKER.md");
 
+    fn rustdoc() -> String {
+        EXIT_RS
+            .lines()
+            .map(str::trim_start)
+            .filter_map(|l| l.strip_prefix("///").or_else(|| l.strip_prefix("//!")))
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     #[test]
     fn exit_8_docs_say_unconfirmed_and_check_before_retrying() {
-        assert!(EXIT_RS.contains("on-chain review clock unconfirmed"));
-        assert!(EXIT_RS.contains("Check the"));
-        assert!(EXIT_RS.contains("original transaction before any retry"));
-        assert!(EXIT_RS.contains("wait if it is pending, stop if it"));
+        let docs = rustdoc();
+        assert!(docs.contains("on-chain review clock unconfirmed"));
+        assert!(docs.contains("Check the original transaction before any retry"));
+        assert!(docs.contains("wait if it is pending, stop if it succeeded"));
     }
 
     #[test]
     fn the_worker_guide_gives_the_check_then_report_rule_for_a_bond_receipt() {
-        assert!(WORKER.contains(
-            "if it is pending,
-  wait; if it succeeded, report that same hash"
-        ));
-        assert!(WORKER.contains("Never run `bond post` again"));
-        assert!(WORKER.contains("#raw-bond-flow-fallback"));
+        let guide = WORKER.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(guide.contains("if it is pending, wait; if it succeeded, report that same hash"));
+        assert!(guide.contains("Do not run `bond post` again while the outcome is unknown or the transaction succeeded"));
+        assert!(guide.contains("If it is confirmed reverted, fix the cause or escalate"));
+        assert!(guide.contains("#report-only-bond-recovery"));
     }
 }

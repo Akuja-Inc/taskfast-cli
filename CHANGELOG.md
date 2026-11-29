@@ -65,8 +65,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   transaction is pending, stop if it succeeded, and retry only the chain step
   after confirming it did not take effect.
   A `bond post` whose post receipt is not observed names the transaction and says
-  to wait if it is pending and report that same hash if it succeeded, never to
-  post again.
+  to wait if it is pending and report that same hash if it succeeded (README:
+  "Report-only bond recovery"), and not to post again unless it is confirmed
+  reverted. The README's raw bond flow now sends `stake_source` as `operator_self`
+  with a JSON content type.
 - **BREAKING (Rust):** removed `taskfast_cli::cmd::Ctx::rpc_http_client`. Use
   `TaskFastClient::http_client()` for the deployment's own `/rpc/{network}`
   proxy URL. For any other node, `taskfast_client::keyless_http_client()` times
