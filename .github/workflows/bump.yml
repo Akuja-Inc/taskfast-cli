@@ -1,17 +1,10 @@
-# Manually-triggered release-bump workflow.
+# Manually-triggered release workflow: runs `cargo xtask release <level> --push`
+# on main (bump, commit, verify-publish, tag, atomic push). The tag push starts
+# release.yml, docker.yml and publish-crates.yml. See CONTRIBUTING.md, "Release flow".
 #
-# This workflow does not run `cargo xtask verify-publish`. Until a later change
-# wires it in, cut releases with the gated local command instead:
-#   cargo xtask release <patch|minor|major> [--push]
-# (see CONTRIBUTING.md, "Release flow").
-#
-# The push uses the RELEASE_PLZ_TOKEN secret: the tag push re-triggers
-# release.yml (cargo-dist), and a default GITHUB_TOKEN push would not (GitHub
-# anti-loop).
-#
-# Required secret: RELEASE_PLZ_TOKEN
-#   Fine-grained PAT with `Contents: Read and write` on this repo, owned by a
-#   user/bot that is exempt from branch protection on `main`. Rotate periodically.
+# RELEASE_PLZ_TOKEN: fine-grained PAT with `Contents: Read and write`, owned by
+# an actor that may push to main and to the release tag. A GITHUB_TOKEN push
+# would not start the tag workflows (GitHub anti-loop).
 
 name: Release bump
 
@@ -28,7 +21,6 @@ on:
           - minor
           - major
 
-# Prevent two clicks racing.
 concurrency:
   group: release-bump
   cancel-in-progress: false
@@ -38,14 +30,11 @@ permissions:
 
 jobs:
   bump:
-    # Guard against accidental dispatch from a feature branch: a bump from
-    # non-main would still tag+push, publishing a release off the wrong commit.
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6.0.2
         with:
-          # PAT (not GITHUB_TOKEN) so the subsequent tag push fires release.yml.
           token: ${{ secrets.RELEASE_PLZ_TOKEN }}
           fetch-depth: 0
 
@@ -56,41 +45,7 @@ jobs:
           git config user.name 'taskfast-release-bot'
           git config user.email 'taskfast-release-bot@users.noreply.github.com'
 
-      - name: Bump version
+      - name: Release
         env:
-          # Passed via env to avoid direct `${{ inputs.* }}` interpolation in
-          # the shell script. The `choice` input is already constrained to
-          # patch/minor/major, but env-var indirection is the documented safe
-          # pattern for workflow inputs.
           LEVEL: ${{ inputs.level }}
-        run: cargo xtask bump "$LEVEL"
-
-      - name: Read new version
-        id: version
-        run: |
-          V=$(cargo metadata --no-deps --format-version 1 \
-            | jq -r '.packages[] | select(.name == "taskfast-cli") | .version')
-          if [ -z "$V" ]; then
-            echo "failed to read taskfast-cli version from cargo metadata" >&2
-            exit 1
-          fi
-          echo "version=$V" >> "$GITHUB_OUTPUT"
-
-      - name: Commit, tag, push
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          # CHANGELOG.md is included because `cargo xtask bump` rolls
-          # `## Unreleased` into the dated release section (gh#102) — the
-          # release commit must carry that roll or cargo-dist can't match the
-          # tagged version's Release notes.
-          git add Cargo.toml Cargo.lock 'crates/*/Cargo.toml' CHANGELOG.md
-          git commit -m "chore(release): v$VERSION"
-          # Annotated tag (-a) — `git push --follow-tags` silently skips
-          # lightweight tags, which previously caused release.yml to never
-          # fire and left an orphaned commit on main. See 0.2.2 postmortem.
-          git tag -a "taskfast-cli-v$VERSION" -m "Release $VERSION"
-          # Push branch + tag explicitly (belt and suspenders — the annotated
-          # tag would ride --follow-tags, but being explicit makes the intent
-          # obvious and survives future refactors).
-          git push origin main "taskfast-cli-v$VERSION"
+        run: cargo xtask release "$LEVEL" --push

@@ -5577,6 +5577,7 @@ dependencies = [
  "jiff",
  "reqwest",
  "serde_json",
+ "serde_yaml",
  "taskfast-codegen",
  "tempfile",
  "toml_edit",

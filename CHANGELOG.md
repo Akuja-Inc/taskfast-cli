@@ -50,6 +50,11 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Changed
 
+- Releases run through `cargo xtask release`: `bump.yml` calls it, and `publish-crates.yml`
+  is now a secret-free `verify` job plus an `upload` job limited to `taskfast-cli-v*`
+  tags and the `crates-io` environment. The inline bash publisher and the bare `v*`
+  tag trigger are gone, and CONTRIBUTING.md is the one release guide.
+
 - `cargo xtask bump` now bumps `taskfast-chains` and `taskfast-codegen` with each
   release, so a release publishes the current fee-token allowlist. New
   `cargo xtask verify-publish` and `cargo xtask release <level> [--push]` check
