@@ -146,8 +146,8 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
-- The stale-key hint printed by `taskfast init` now names `--env prod` (it printed `--env production`, which clap rejects); `staging` and `local` are unchanged.
-- `taskfast init` and `taskfast skills` prompt only when stdin, stdout and stderr are all terminals. Before, stdout and stdin were enough, so a redirected stderr turned the PAT prompt into a "stderr is not a terminal" usage error. Now `taskfast init` with only stderr redirected and no key stops with a usage error that names `--human-api-key` and `--no-interactive`, instead of silently creating an unclaimed agent through `POST /new`.
+- The stale-key hint printed by `taskfast init` now names `--env prod` (it printed `--env production`, which clap rejects); `staging` and `local` are unchanged. The hint no longer tells you to delete the whole config file: it says to clear only the stale credential (`taskfast config set api_key --unset`) and to re-run with the same `--config` and `--api-base` flags, so the PAT goes to the deployment you meant.
+- `taskfast init` and `taskfast skills` prompt only when stdin, stdout and stderr are all terminals. Before, stdout and stdin were enough, so a redirected stderr turned the PAT prompt into a "stderr is not a terminal" usage error. Now `taskfast init` with only stderr redirected and no key stops with a usage error that names `--human-api-key` and `--no-interactive`, instead of silently creating an unclaimed agent through `POST /new`. A live PAT mint with no way to prompt for a wallet now needs a wallet option (`--wallet-address`, `--generate-wallet` or `--skip-wallet`) up front, so the agent is not created and then lost to a usage error before its key is saved.
 - `taskfast-codegen` now picks a response's schema the way Progenitor 0.17
   does: the first `application/json` or `application/json;…` entry, with no
   fallback to a non-JSON entry. The bundled spec normalizes to the same bytes.

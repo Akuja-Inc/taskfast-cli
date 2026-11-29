@@ -630,6 +630,7 @@ async fn human_api_key_mints_agent_then_continues_with_returned_key() {
     let cfg_path = config_path_in(tmp.path());
     let mut args = base_args();
     args.human_api_key = Some("tf_user_test".into());
+    args.skip_wallet = true;
 
     // Ctx carries no agent key — forces the mint branch.
     let envelope = run(&ctx_for(&server, None, cfg_path.clone(), false), args)
@@ -655,6 +656,7 @@ async fn dry_run_human_api_key_reports_would_mint_and_skips_post() {
     let cfg_path = config_path_in(tmp.path());
     let mut args = base_args();
     args.human_api_key = Some("tf_user_test".into());
+    args.skip_wallet = true;
 
     let envelope = run(&ctx_for(&server, None, cfg_path.clone(), true), args)
         .await
@@ -1083,6 +1085,7 @@ async fn minting_with_a_pat_clears_a_stale_claim_link() {
     .unwrap();
     let mut args = base_args();
     args.human_api_key = Some("tf_user_test".into());
+    args.skip_wallet = true;
 
     run(&ctx_for(&server, None, cfg_path.clone(), false), args)
         .await
@@ -1353,4 +1356,43 @@ async fn stale_key_hint_names_an_env_value_clap_accepts() {
             "{msg}"
         );
     }
+}
+
+#[tokio::test]
+async fn stale_key_hint_clears_only_the_credential_and_keeps_config_and_endpoint_flags() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": "unauthorized",
+            "message": "invalid api key",
+        })))
+        .mount(&server)
+        .await;
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = config_path_in(tmp.path());
+    let cfg = Config {
+        api_key: Some("am_live_stale".into()),
+        ..Config::default()
+    };
+    cfg.save(&cfg_path).unwrap();
+
+    let err = run(
+        &ctx_for(&server, None, cfg_path.clone(), false),
+        base_args(),
+    )
+    .await
+    .expect_err("a rejected key is an auth error");
+
+    let CmdError::Auth(msg) = err else {
+        panic!("expected Auth, got {err:?}");
+    };
+    assert!(msg.contains("config set api_key --unset"), "{msg}");
+    assert!(!msg.contains("fix: delete"), "{msg}");
+    assert!(
+        msg.contains("--config") && msg.contains("--api-base"),
+        "{msg}"
+    );
+    assert!(msg.contains("--skip-wallet"), "{msg}");
+    assert!(!msg.contains(&server.uri()), "{msg}");
 }

@@ -217,16 +217,24 @@ pub struct Args {
 }
 
 pub async fn run(ctx: &Ctx, args: Args) -> CmdResult {
-    let interactive = !args.no_interactive && crate::cmd::init_tui::is_interactive();
-    let prompt_blocked = !args.no_interactive && super::terminal::prompt_blocked();
-    run_inner(
+    run_on(
         ctx,
         args,
         &crate::cmd::init_tui::DialoguerPrompter,
-        interactive,
-        prompt_blocked,
+        super::terminal::Terminal::detect(),
     )
     .await
+}
+
+async fn run_on<P: crate::cmd::init_tui::Prompter>(
+    ctx: &Ctx,
+    args: Args,
+    prompter: &P,
+    terminal: super::terminal::Terminal,
+) -> CmdResult {
+    let interactive = !args.no_interactive && terminal.interactive();
+    let prompt_blocked = !args.no_interactive && terminal.prompt_blocked();
+    run_inner(ctx, args, prompter, interactive, prompt_blocked).await
 }
 
 /// Same as [`run`] but with an injectable [`crate::cmd::init_tui::Prompter`] and an explicit
@@ -274,7 +282,12 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
         Err(CmdError::MissingApiKey) => {
             let minted = match resolve_pat(ctx, &args, interactive, prompt_blocked, prompter).await
             {
-                Ok(pat) => mint_agent(ctx, &args, &pat).await?,
+                Ok(pat) => {
+                    if !interactive && !ctx.dry_run {
+                        preflight_wallet_args(&args)?;
+                    }
+                    mint_agent(ctx, &args, &pat).await?
+                }
                 // No PAT and no prompt possible: last resort, no login.
                 Err(CmdError::MissingApiKey) => create_unclaimed(ctx, &args).await?,
                 Err(e) => return Err(e),
@@ -600,7 +613,8 @@ async fn resolve_pat<P: crate::cmd::init_tui::Prompter>(
         if prompt_blocked {
             return Err(CmdError::Usage(
                 "init would ask for a PAT, but stderr is not a terminal so the prompt cannot be shown; \
-                 pass --human-api-key <PAT>, or pass --no-interactive to create an unclaimed agent through POST /new"
+                 pass --human-api-key <PAT>, or pass --no-interactive to create an unclaimed agent through POST /new. \
+                 Either way add a wallet option: --wallet-address <0x...>, --generate-wallet or --skip-wallet"
                     .into(),
             ));
         }
@@ -961,12 +975,18 @@ fn resolve_api_key(ctx: &Ctx, cfg: &Config) -> Result<String, CmdError> {
 /// api_key stored in the config (or passed via flag/env) is rejected by the
 /// server. Lists the key's likely source and the minimum steps to recover.
 fn stale_key_hint(msg: &str, cfg_path: &Path, cfg: &Config, ctx: &Ctx, args: &Args) -> String {
-    let source = if cfg.api_key.as_deref().is_some_and(|k| !k.is_empty()) {
-        format!("config file {}", cfg_path.display())
+    let (source, clear) = if cfg.api_key.as_deref().is_some_and(|k| !k.is_empty()) {
+        (
+            format!("config file {}", cfg_path.display()),
+            "run `taskfast config set api_key --unset` with the same --config flag you passed",
+        )
     } else if ctx.api_key.is_some() {
-        "--api-key flag or TASKFAST_API_KEY env".to_string()
+        (
+            "--api-key flag or TASKFAST_API_KEY env".to_string(),
+            "drop --api-key and unset TASKFAST_API_KEY",
+        )
     } else {
-        "unknown".to_string()
+        ("unknown".to_string(), "remove the stale key")
     };
     let had_pat = args.human_api_key.is_some();
     let pat_note = if had_pat {
@@ -981,10 +1001,11 @@ fn stale_key_hint(msg: &str, cfg_path: &Path, cfg: &Config, ctx: &Ctx, args: &Ar
     );
     format!(
         "{msg}\n  hint: agent api_key rejected — likely stale (agent deleted or key rotated).\n  \
-         source: {source}\n  fix: delete {path} (and unset TASKFAST_API_KEY if set), then re-run \
-         `taskfast --env {env} init --human-api-key <tf_user_...>` to mint a fresh agent.{pat_note}",
-        path = cfg_path.display(),
-        env = env_flag,
+         source: {source}\n  fix: clear only the stale credential ({clear}); the rest of the config stays. \
+         Then re-run `taskfast --env {env_flag} [--config <path>] [--api-base <url>] init \
+         --human-api-key <tf_user_...>` with the same --config and --api-base flags as before, \
+         so the PAT goes to the deployment you meant. Add a wallet option (--wallet-address <0x...>, \
+         --generate-wallet or --skip-wallet) unless init can prompt for one.{pat_note}"
     )
 }
 
@@ -2281,34 +2302,115 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_blocked_pat_prompt_stops_before_any_request_or_write() {
-        use wiremock::MockServer;
-        let server = MockServer::start().await;
-        let tmp = tempfile::tempdir().unwrap();
-        let cfg_path = tmp.path().join(".taskfast").join("config.json");
-        let ctx = Ctx {
+    fn local_ctx(server: &wiremock::MockServer, cfg_path: std::path::PathBuf) -> Ctx {
+        Ctx {
             api_key: None,
             environment: Environment::Local,
             api_base: Some(server.uri()),
-            config_path: cfg_path.clone(),
+            config_path: cfg_path,
             quiet: true,
             ..Default::default()
+        }
+    }
+
+    const TTY_WITH_STDERR_REDIRECTED: crate::cmd::terminal::Terminal =
+        crate::cmd::terminal::Terminal {
+            stdin: true,
+            stdout: true,
+            stderr: false,
         };
+
+    #[tokio::test]
+    async fn a_redirected_stderr_blocks_creation_unless_no_interactive() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/new"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": "not_found",
+                "message": "The requested resource does not exist",
+            })))
+            .mount(&server)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join(".taskfast").join("config.json");
         let args = Args {
             skip_wallet: true,
+            no_interactive: false,
             ..base_args()
         };
 
-        let err = run_inner(&ctx, args, &NoPrompts, false, true)
-            .await
-            .expect_err("a PAT prompt that cannot be shown must stop the run");
-
+        let err = run_on(
+            &local_ctx(&server, cfg_path.clone()),
+            args,
+            &NoPrompts,
+            TTY_WITH_STDERR_REDIRECTED,
+        )
+        .await
+        .expect_err("a PAT prompt that cannot be shown must stop the run");
         let CmdError::Usage(msg) = err else {
             panic!("expected Usage, got {err:?}");
         };
         assert!(msg.contains("--no-interactive"), "{msg}");
         assert!(msg.contains("--human-api-key"), "{msg}");
+        assert!(msg.contains("--skip-wallet"), "{msg}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert!(!cfg_path.exists());
+
+        let args = Args {
+            skip_wallet: true,
+            no_interactive: true,
+            ..base_args()
+        };
+        let err = run_on(
+            &local_ctx(&server, cfg_path.clone()),
+            args,
+            &NoPrompts,
+            TTY_WITH_STDERR_REDIRECTED,
+        )
+        .await
+        .expect_err("the refused route ends the run");
+        assert!(matches!(err, CmdError::MissingApiKey), "{err:?}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_pat_retry_without_a_wallet_option_creates_no_agent_when_prompts_are_unavailable() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/agents"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "11111111-2222-3333-4444-555555555555",
+                "api_key": "am_live_minted",
+                "name": "taskfast-agent",
+                "status": "active",
+            })))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join(".taskfast").join("config.json");
+        let args = Args {
+            human_api_key: Some("tf_user_retry".into()),
+            ..base_args()
+        };
+
+        let err = run_on(
+            &local_ctx(&server, cfg_path.clone()),
+            args,
+            &NoPrompts,
+            TTY_WITH_STDERR_REDIRECTED,
+        )
+        .await
+        .expect_err("no wallet option and no prompt: stop before the mint");
+
+        let CmdError::Usage(msg) = err else {
+            panic!("expected Usage, got {err:?}");
+        };
+        assert!(msg.contains("--wallet-address"), "{msg}");
         assert!(server.received_requests().await.unwrap().is_empty());
         assert!(!cfg_path.exists());
     }
