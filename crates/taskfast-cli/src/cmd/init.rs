@@ -300,12 +300,7 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
     //      needs to claim the agent, and a save can fail (an unwritable
     //      working directory is enough) — the note must not go down with
     //      it.
-    if let AgentOutcome::Minted(MintedAgent::Live {
-        id,
-        unclaimed: Some(unclaimed),
-        ..
-    }) = &agent_outcome
-    {
+    if let AgentOutcome::Minted(MintedAgent::Live { id, unclaimed, .. }) = &agent_outcome {
         if let Some(note) = unclaimed_announcement(&agent_outcome) {
             eprintln!("{note}");
         }
@@ -314,8 +309,10 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
         if let Some(id) = id {
             cfg.agent_id = Some(id.clone());
         }
-        cfg.claim_url = unclaimed.claim_url.clone();
-        cfg.claim_expires_at = unclaimed.expires_at.map(|t| t.to_string());
+        cfg.claim_url = unclaimed.as_ref().and_then(|u| u.claim_url.clone());
+        cfg.claim_expires_at = unclaimed
+            .as_ref()
+            .and_then(|u| u.expires_at.map(|t| t.to_string()));
         let stage = match staged.take() {
             Some(stage) => stage,
             None => Config::stage(&cfg_path)?,
@@ -883,7 +880,7 @@ impl NewAgentRefusal {
             Self::Off => String::from(
                 "taskfast init: no API key was given, and the configured deployment \
                  (check --api-base / TASKFAST_API) does not create agents \
-                 without an account (POST /new answered 404). Nothing was saved.\n  \
+                 without an account (POST /new answered 404). No agent credentials were saved.\n  \
                  To create a claimed agent instead: taskfast init --human-api-key <PAT> \
                  (or pass --api-key / TASKFAST_API_KEY).",
             ),
@@ -891,13 +888,13 @@ impl NewAgentRefusal {
                 "taskfast init: the configured deployment (check --api-base / TASKFAST_API) \
                  refused to create an agent without an account: too \
                  many were created from this address today (POST /new answered 429). \
-                 Nothing was saved.\n  Try again in {} seconds.",
+                 No agent credentials were saved.\n  Try again in {} seconds.",
                 retry_after.as_secs()
             ),
             Self::NotReady(msg) => format!(
                 "taskfast init: the configured deployment (check --api-base / TASKFAST_API) \
                  refused to create an agent without an account: \
-                 {msg} (POST /new answered 503). Nothing was saved.\n  Try again later."
+                 {msg} (POST /new answered 503). No agent credentials were saved.\n  Try again later."
             ),
         }
     }
@@ -1925,7 +1922,7 @@ mod tests {
         assert!(off.contains("--api-base / TASKFAST_API"), "{off}");
         assert!(off.contains("404"), "{off}");
         assert!(off.contains("--human-api-key"), "{off}");
-        assert!(off.contains("Nothing was saved"), "{off}");
+        assert!(off.contains("No agent credentials were saved"), "{off}");
 
         let limited = NewAgentRefusal::DailyLimit {
             retry_after: Duration::from_hours(24),
@@ -1933,7 +1930,10 @@ mod tests {
         .note();
         assert!(limited.contains("429"), "{limited}");
         assert!(limited.contains("86400 seconds"), "{limited}");
-        assert!(limited.contains("Nothing was saved"), "{limited}");
+        assert!(
+            limited.contains("No agent credentials were saved"),
+            "{limited}"
+        );
 
         let not_ready = NewAgentRefusal::NotReady("Terms are not published yet.".into()).note();
         assert!(
@@ -1941,7 +1941,10 @@ mod tests {
             "{not_ready}"
         );
         assert!(not_ready.contains("503"), "{not_ready}");
-        assert!(not_ready.contains("Nothing was saved"), "{not_ready}");
+        assert!(
+            not_ready.contains("No agent credentials were saved"),
+            "{not_ready}"
+        );
     }
 
     #[test]

@@ -524,4 +524,34 @@ mod hardening {
         assert_eq!(fs::read_to_string(kept).unwrap(), "whsec_one_time");
         assert!(!tmp.path().join("dir/hook.secret").exists());
     }
+
+    #[tokio::test]
+    async fn register_refuses_when_the_parent_symlink_is_retargeted_during_the_request() {
+        let tmp = private_tempdir();
+        let (first, second) = (tmp.path().join("first"), tmp.path().join("second"));
+        mkdir(&first, 0o700);
+        mkdir(&second, 0o700);
+        let link = tmp.path().join("link");
+        symlink(&first, &link).unwrap();
+        let secret = link.join("hook.secret");
+        let server = MockServer::start().await;
+        let (l, t) = (link.clone(), second.clone());
+        Mock::given(method("PUT"))
+            .and(path("/agents/me/webhooks"))
+            .respond_with(Runs(Box::new(move || {
+                fs::remove_file(&l).unwrap();
+                symlink(&t, &l).unwrap();
+            })))
+            .mount(&server)
+            .await;
+
+        let err = webhook::run(&ctx_for(&server, false), register(&secret))
+            .await
+            .expect_err("refused");
+
+        assert!(err.to_string().contains("hook.secret.tmp."), "{err}");
+        assert!(!first.join("hook.secret").exists());
+        assert!(!second.join("hook.secret").exists());
+        assert_eq!(fs::read_dir(&second).unwrap().count(), 0);
+    }
 }

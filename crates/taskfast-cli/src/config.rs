@@ -91,6 +91,16 @@ pub(crate) struct ConfigStage {
 }
 
 #[cfg(unix)]
+fn is_stream_alias(path: &Path) -> bool {
+    path == Path::new("/dev/stdin")
+        || (path.parent() == Some(Path::new("/dev/fd"))
+            && path
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+}
+
+#[cfg(unix)]
 fn read_config_text(path: &Path) -> std::io::Result<String> {
     use rustix::fs::{fcntl_getfl, fcntl_setfl, open, Mode, OFlags};
     use std::io::Read;
@@ -105,7 +115,7 @@ fn read_config_text(path: &Path) -> std::io::Result<String> {
         .st_mode
         & 0o170_000
         == 0o010_000
-        && !path.starts_with("/dev")
+        && !is_stream_alias(path)
     {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -317,7 +327,7 @@ impl Config {
         };
         match staged {
             Some(staged) if keep => staged.commit_or_keep(&body).map_err(io),
-            Some(staged) => staged.commit(&body).map_err(io),
+            Some(staged) => staged.commit_checked(&body).map_err(io),
             None => {
                 #[cfg(not(unix))]
                 {
@@ -531,6 +541,53 @@ mod tests {
             let _ = tx.send(Config::load(&path).is_err());
         });
         assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn load_does_not_block_on_an_ordinary_fifo_under_dev() {
+        let dir = Path::new("/dev/shm");
+        if !dir.is_dir() {
+            return;
+        }
+        let fifo = dir.join(format!("taskfast-fifo-{}", uuid::Uuid::new_v4().simple()));
+        if !std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return;
+        }
+        let writer = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo)
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Config::load(&path).is_err());
+        });
+        let refused = rx.recv_timeout(std::time::Duration::from_secs(2));
+        drop(writer);
+        let _ = fs::remove_file(&fifo);
+        assert!(refused.unwrap());
+    }
+
+    #[test]
+    fn stream_aliases_are_only_stdin_and_fd_numbers() {
+        for ok in ["/dev/stdin", "/dev/fd/0", "/dev/fd/63"] {
+            assert!(super::is_stream_alias(Path::new(ok)), "{ok}");
+        }
+        for no in [
+            "/dev/shm/x",
+            "/dev/fd/x",
+            "/dev/fd/",
+            "/dev/fd/3/y",
+            "/dev/stdout",
+        ] {
+            assert!(!super::is_stream_alias(Path::new(no)), "{no}");
+        }
     }
 
     #[test]

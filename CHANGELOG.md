@@ -91,7 +91,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   Keep the file private (`chmod 600`) or point `--config` / `--secret-file` into a
   directory only you can write.
 - **BREAKING:** `--config` is ephemeral only for exactly `/dev/null`. `--config
-  /dev/stdin` or `/dev/fd/N` now use `/dev` or `/dev/fd` (the config's parent) as the state directory, which `events
+  /dev/stdin` now uses `/dev` as the state directory (`/dev/fd/N` already used `/dev/fd`), which `events
   poll` refuses (pass `--cursor -`), and traces print the warning (use `--no-trace`).
 - To update a webhook URL without rewriting a read-only secret file, omit
   `--secret-file`.
@@ -229,9 +229,12 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
-- A FIFO at the config path no longer hangs every command: the config is opened
-  non-blocking, so a FIFO without a writer reads as empty and fails with a parse
-  error.
+- A FIFO at an ordinary config path no longer hangs every command: it is refused with an
+  I/O error before it is read. Only `/dev/stdin` and `/dev/fd/N` are read as streams.
+- A one-time value kept after a failed publish (a `config.json.tmp.*` or `<secret>.tmp.*`
+  file next to the destination) holds a credential: do not commit it. In a custom
+  `.gitignore` add `*.tmp.*` beside your config and secret rules; the default
+  `.taskfast/.gitignore` already ignores everything.
 - On Unix, `events poll` reserves the cursor file before it sends the request, so an
   unwritable state directory is refused with no request sent, and the cursor is
   saved, with the seen IDs, into the directory that was verified, which is also where the saved cursor and seen IDs are read from. The retained directory chain (every ancestor on its path and the state directory) is checked again through the held handles after the request, so a directory made group-writable meanwhile is not written. A state symlink switched meanwhile cannot split the files. A poll that is killed leaves an

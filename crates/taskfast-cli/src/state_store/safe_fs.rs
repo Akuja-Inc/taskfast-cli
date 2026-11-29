@@ -36,6 +36,7 @@ struct Chain {
 pub(super) struct Staged {
     dir: Arc<VerifiedDir>,
     shown: PathBuf,
+    requested: Option<PathBuf>,
     dest: OsString,
     tmp: OsString,
     file: Option<File>,
@@ -648,7 +649,14 @@ fn moved_to(dir: &OwnedFd) -> Option<PathBuf> {
     std::fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).ok()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn moved_to(dir: &OwnedFd) -> Option<PathBuf> {
+    rustix::fs::getpath(dir)
+        .ok()
+        .map(|p| PathBuf::from(OsString::from_vec(p.into_bytes())))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn moved_to(_dir: &OwnedFd) -> Option<PathBuf> {
     None
 }
@@ -808,8 +816,12 @@ fn leaf_of(path: &Path) -> io::Result<&OsStr> {
 
 pub(super) fn stage(path: &Path) -> io::Result<Staged> {
     let leaf = leaf_of(path)?;
-    let dir = open_dir_pinned(path.parent().unwrap_or(Path::new("")))?;
-    stage_in(Arc::new(dir), leaf)
+    let parent = path.parent().unwrap_or(Path::new(""));
+    let requested = std::env::current_dir()?.join(parent);
+    let dir = open_dir_pinned(parent)?;
+    let mut staged = stage_in(Arc::new(dir), leaf)?;
+    staged.requested = Some(requested);
+    Ok(staged)
 }
 
 pub(super) fn stage_in(dir: Arc<VerifiedDir>, leaf: &OsStr) -> io::Result<Staged> {
@@ -834,6 +846,7 @@ pub(super) fn stage_in(dir: Arc<VerifiedDir>, leaf: &OsStr) -> io::Result<Staged
     Ok(Staged {
         dir,
         shown: path.to_path_buf(),
+        requested: None,
         dest: leaf.to_os_string(),
         tmp,
         file: Some(File::from(fd)),
@@ -844,30 +857,34 @@ pub(super) fn stage_in(dir: Arc<VerifiedDir>, leaf: &OsStr) -> io::Result<Staged
 
 impl Staged {
     pub(super) fn commit(self, contents: &[u8]) -> io::Result<()> {
-        self.finish(contents, false)
+        self.finish(contents, false, false)
+    }
+
+    pub(super) fn commit_checked(self, contents: &[u8]) -> io::Result<()> {
+        self.finish(contents, false, true)
     }
 
     pub(super) fn commit_or_keep(self, contents: &[u8]) -> io::Result<()> {
-        self.finish(contents, true)
+        self.finish(contents, true, true)
     }
 
-    fn finish(mut self, contents: &[u8], keep: bool) -> io::Result<()> {
+    fn finish(mut self, contents: &[u8], keep: bool, named: bool) -> io::Result<()> {
         self.write_contents(contents)?;
-        match self.publish(keep) {
+        match self.publish(named) {
             Ok(()) => {
                 self.done = true;
                 Ok(())
             }
             Err(e) if keep => {
                 self.done = true;
-                let kept = moved_to(&self.dir.0).map_or_else(
+                let kept = self.recovery_dir().map_or_else(
                     || self.shown.with_file_name(&self.tmp),
                     |dir| dir.join(&self.tmp),
                 );
                 Err(io::Error::new(
                     e.kind(),
                     format!(
-                        "could not move {} into place: {e}; it holds the value, so move it there yourself",
+                        "could not move {} into place: {e}; it holds the value, so move it there yourself and do not commit it to Git",
                         kept.display()
                     ),
                 ))
@@ -906,8 +923,21 @@ impl Staged {
         Ok(())
     }
 
+    fn recovery_dir(&self) -> Option<PathBuf> {
+        let dir = moved_to(&self.dir.0)?;
+        let here = open_dir(&dir, false).ok()??;
+        let held = fstat(&self.dir.0).ok()?;
+        let at = fstat(&here.0).ok()?;
+        let named = statat(&here.0, &self.tmp, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+        (same_entry(&held, &at) && same_entry(&named, &self.ident)).then_some(dir)
+    }
+
     fn names_held_dir(&self) -> io::Result<()> {
-        let parent = self.shown.parent().unwrap_or(Path::new(""));
+        let parent = self
+            .requested
+            .as_deref()
+            .or_else(|| self.shown.parent())
+            .unwrap_or(Path::new(""));
         let held = fstat(&self.dir.0).map_err(|e| os_err(&self.shown, e))?;
         let named = open_dir(parent, false)?
             .map(|d| fstat(&d.0))

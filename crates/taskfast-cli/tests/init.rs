@@ -1530,4 +1530,89 @@ mod hardening {
             .expect("temp kept");
         assert!(fs::read_to_string(kept).unwrap().contains(MINTED_KEY));
     }
+
+    struct ProfileThen(Box<dyn Fn() + Send + Sync>);
+
+    impl wiremock::Respond for ProfileThen {
+        fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+            (self.0)();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id": "00000000-0000-0000-0000-000000000042",
+                "name": "alice",
+                "status": "active",
+                "capabilities": ["coding"],
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn existing_key_init_refuses_a_directory_renamed_during_the_request() {
+        let tmp = private_tempdir();
+        let cfg_path = config_path_in(tmp.path());
+        Config {
+            api_key: Some("am_live_have".into()),
+            ..Config::default()
+        }
+        .save(&cfg_path)
+        .unwrap();
+        let server = MockServer::start().await;
+        let (from, to) = (
+            tmp.path().join(".taskfast"),
+            tmp.path().join(".taskfast.old"),
+        );
+        Mock::given(method("GET"))
+            .and(path("/agents/me"))
+            .respond_with(ProfileThen(Box::new(move || {
+                fs::rename(&from, &to).unwrap();
+            })))
+            .mount(&server)
+            .await;
+        mount_readiness(&server, "complete", true).await;
+
+        let res = run(&ctx_for(&server, None, cfg_path, false), keyless_args()).await;
+
+        assert!(res.is_err());
+        assert!(!tmp.path().join(".taskfast/config.json").exists());
+    }
+
+    #[tokio::test]
+    async fn pat_minted_key_is_saved_before_the_profile_request_so_a_retry_resumes() {
+        let tmp = private_tempdir();
+        let cfg_path = config_path_in(tmp.path());
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/agents"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": MINTED_AGENT_ID,
+                "api_key": MINTED_KEY,
+                "name": "taskfast-agent",
+                "status": "active",
+                "capabilities": ["general"],
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/agents/me"))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        mount_profile_active(&server).await;
+        mount_readiness(&server, "complete", true).await;
+        let mut args = base_args();
+        args.human_api_key = Some("tf_user_test".into());
+
+        let first = run(&ctx_for(&server, None, cfg_path.clone(), false), args).await;
+        assert!(first.is_err());
+        let saved = Config::load(&cfg_path).unwrap();
+        assert_eq!(saved.api_key.as_deref(), Some(MINTED_KEY));
+        assert!(saved.claim_url.is_none());
+
+        let mut retry = base_args();
+        retry.human_api_key = Some("tf_user_test".into());
+        run(&ctx_for(&server, None, cfg_path, false), retry)
+            .await
+            .expect("retry resumes with the saved key");
+    }
 }

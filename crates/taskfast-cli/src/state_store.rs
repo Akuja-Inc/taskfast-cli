@@ -30,6 +30,10 @@ impl StagedWrite {
         self.disk.commit(contents)
     }
 
+    pub(crate) fn commit_checked(self, contents: &[u8]) -> io::Result<()> {
+        self.disk.commit_checked(contents)
+    }
+
     pub(crate) fn commit_or_keep(self, contents: &[u8]) -> io::Result<()> {
         self.disk.commit_or_keep(contents)
     }
@@ -38,6 +42,10 @@ impl StagedWrite {
 #[cfg(not(unix))]
 impl StagedWrite {
     pub(crate) fn commit(self, _contents: &[u8]) -> io::Result<()> {
+        match self {}
+    }
+
+    pub(crate) fn commit_checked(self, _contents: &[u8]) -> io::Result<()> {
         match self {}
     }
 
