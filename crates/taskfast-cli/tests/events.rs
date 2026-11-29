@@ -678,3 +678,116 @@ fn config_set_then_poll_under_umask_0002() {
     assert!(!out.contains("not usable"), "{out}");
     assert!(out.contains("network"), "{out}");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn first_poll_after_upgrade_with_legacy_gitignore_sends_the_saved_cursor() {
+    use std::os::unix::fs::PermissionsExt;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me/events"))
+        .and(query_param("cursor", "saved"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [],
+            "meta": { "next_cursor": "after", "has_more": false, "total_count": 0 },
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let tmp = private_tempdir();
+    let dir = tmp.path().join(".taskfast");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(dir.join(".gitignore"), "*\n").unwrap();
+    std::fs::set_permissions(
+        dir.join(".gitignore"),
+        std::fs::Permissions::from_mode(0o664),
+    )
+    .unwrap();
+    std::fs::write(dir.join("events.cursor"), "saved").unwrap();
+    std::fs::set_permissions(
+        dir.join("events.cursor"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    std::fs::write(dir.join("events.seen"), "e1\n").unwrap();
+    std::fs::set_permissions(
+        dir.join("events.seen"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let mut ctx = ctx_for(&server, Some("test-key"));
+    ctx.config_path = dir.join("config.json");
+
+    run(
+        &ctx,
+        Command::Poll(PollArgs {
+            cursor: None,
+            limit: 25,
+        }),
+    )
+    .await
+    .expect("upgrade must keep polling from the saved cursor");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("events.cursor")).unwrap(),
+        "after"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn poll_without_a_key_reports_it_and_creates_no_state() {
+    let server = MockServer::start().await;
+    let tmp = private_tempdir();
+    let mut ctx = ctx_for(&server, None);
+    ctx.config_path = tmp.path().join(".taskfast/config.json");
+
+    let err = run(
+        &ctx,
+        Command::Poll(PollArgs {
+            cursor: None,
+            limit: 25,
+        }),
+    )
+    .await
+    .expect_err("no key");
+    assert!(matches!(err, CmdError::MissingApiKey), "{err}");
+    assert!(!tmp.path().join(".taskfast").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn refused_trace_dir_warns_with_the_fix_unless_quiet() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = private_tempdir();
+    let state = tmp.path().join(".taskfast");
+    let traces = state.join("traces");
+    std::fs::create_dir_all(&traces).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&traces, std::fs::Permissions::from_mode(0o775)).unwrap();
+    std::fs::write(traces.join("old.jsonl"), "old\n").unwrap();
+    let run_cli = |extra: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
+            .current_dir(tmp.path())
+            .env_clear()
+            .args(extra)
+            .args(["--env", "local", "--allow-custom-endpoints"])
+            .args(["--api-base", "http://127.0.0.1:1", "--api-key", "k"])
+            .args(["--config", ".taskfast/config.json"])
+            .args(["events", "poll", "--cursor", "-"])
+            .output()
+            .unwrap()
+    };
+    let loud = run_cli(&[]);
+    let err = String::from_utf8_lossy(&loud.stderr);
+    assert!(err.contains("chmod -R go-w"), "{err}");
+    assert!(err.contains("traces"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(traces.join("old.jsonl")).unwrap(),
+        "old\n"
+    );
+    assert_eq!(std::fs::read_dir(&traces).unwrap().count(), 1);
+
+    let quiet = run_cli(&["--quiet"]);
+    assert!(!String::from_utf8_lossy(&quiet.stderr).contains("chmod"));
+}

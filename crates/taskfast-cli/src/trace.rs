@@ -102,8 +102,32 @@ pub fn emit(
     result: &CmdResult,
     corr: Option<&str>,
 ) {
-    if let Err(e) = try_emit(config_path, agent_id, op, result, corr) {
-        tracing::debug!(error = %e, "cli trace write failed (ignored)");
+    emit_reporting(config_path, agent_id, op, result, corr, true);
+}
+
+/// Like [`emit`], but when `quiet` is false a refused default trace location
+/// prints one warning on stderr telling the user how to restore tracing.
+pub fn emit_reporting(
+    config_path: &Path,
+    agent_id: Option<&str>,
+    op: &str,
+    result: &CmdResult,
+    corr: Option<&str>,
+    quiet: bool,
+) {
+    let Err(e) = try_emit(config_path, agent_id, op, result, corr) else {
+        return;
+    };
+    tracing::debug!(error = %e, "cli trace write failed (ignored)");
+    if quiet || e.kind() != std::io::ErrorKind::PermissionDenied {
+        return;
+    }
+    let store = crate::state_store::StateStore::from_config_path(config_path);
+    if let Some(root) = store.root_dir() {
+        eprintln!(
+            "warning: trace not written: {e}. Existing traces are kept. To restore tracing run: chmod -R go-w {}",
+            root.join("traces").display()
+        );
     }
 }
 

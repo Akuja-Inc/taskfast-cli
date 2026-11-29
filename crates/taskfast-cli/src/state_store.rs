@@ -1120,8 +1120,30 @@ mod tests {
             fs::set_permissions(&gitignore, fs::Permissions::from_mode(0o664)).unwrap();
             assert!(store
                 .read_regular_optional(StateAsset::EventsCursor)
-                .is_err());
+                .is_ok());
+            assert_eq!(mode_of(&gitignore), 0o664);
             assert_eq!(fs::read_to_string(dir.join("events.cursor")).unwrap(), "c");
+        }
+
+        #[test]
+        fn upgrade_reads_state_behind_a_legacy_gitignore() {
+            let tmp = private_tempdir();
+            let dir = tmp.path().join(".taskfast");
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::write(dir.join(".gitignore"), "*\n").unwrap();
+            fs::set_permissions(dir.join(".gitignore"), fs::Permissions::from_mode(0o664)).unwrap();
+            fs::write(dir.join("events.cursor"), "c").unwrap();
+            fs::set_permissions(dir.join("events.cursor"), fs::Permissions::from_mode(0o600))
+                .unwrap();
+            fs::write(dir.join("events.seen"), "a\n").unwrap();
+            fs::set_permissions(dir.join("events.seen"), fs::Permissions::from_mode(0o600))
+                .unwrap();
+            let store = StateStore::from_config_path(&dir.join("config.json"));
+            assert_eq!(store.read_cursor_strict().unwrap(), Some("c".to_string()));
+            assert_eq!(store.load_seen_lines().unwrap(), vec!["a"]);
+            store.verify_leaf(StateAsset::EventsCursor).unwrap();
+            assert_eq!(mode_of(&dir.join(".gitignore")), 0o664);
         }
 
         #[test]

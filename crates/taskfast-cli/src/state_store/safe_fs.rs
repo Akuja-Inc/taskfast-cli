@@ -103,7 +103,7 @@ fn same_entry(a: &Stat, b: &Stat) -> bool {
 fn verify_gitignore(dir: &OwnedFd, shown: &Path) -> io::Result<()> {
     let gitignore = shown.join(".gitignore");
     match statat(dir, ".gitignore", AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(st) => trusted_leaf(&st, &gitignore),
+        Ok(st) => owned_single_regular(&st, &gitignore),
         Err(Errno::NOENT) => Ok(()),
         Err(e) => Err(os_err(&gitignore, e)),
     }

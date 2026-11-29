@@ -96,7 +96,14 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   without a cursor can now return events the old version filtered out). A
   `.gitignore` in `.taskfast` must be a regular, single-link file owned by you; new
   ones (also from `init` and `config set`) are created 0600, and an existing one
-  writable by others is tightened to 0600 with its contents kept. Internally, event state is written
+  writable by others is tightened to 0600 with its contents kept. Reads accept an
+  existing owner-owned `.gitignore` of any mode, so the first poll after an upgrade
+  keeps its cursor and seen IDs. `events poll` builds the client before it touches
+  state, so a missing key reports `missing_api_key` and creates nothing. When the
+  default trace location is refused (for example a `traces` directory left
+  group-writable by an older version), the CLI prints one warning on stderr, unless
+  `--quiet`, with the fix: `chmod -R go-w <config dir>/traces`; existing traces are
+  kept. Internally, event state is written
   through a crate-private staged writer (handle-relative on Unix; non-Unix keeps the
   one-shot writes).
 

@@ -23,6 +23,16 @@ Response envelope carries `data.data[]` (events) and `data.meta.{next_cursor, ha
 
 Recommended polling interval: **10–30s during active work, 60s idle**. See [Agent-Bootstrap — Polling fallback](Agent-Bootstrap#polling-fallback).
 
+### State and traces safety
+
+Event state (`events.cursor`, `events.seen`) lives in the config directory and must belong to you: the directory and files must be owned by you and not writable by group or others, files must be regular and single-link, and `events poll` refuses to start otherwise (pass `--cursor -` to run without persistence).
+
+Default traces under `<config dir>/traces` follow the same rule. If an older version left `traces/` or a trace file group-writable, the CLI skips the trace and prints one warning on stderr (not with `--quiet`). Existing traces are kept; restore tracing with:
+
+```bash
+chmod -R go-w .taskfast/traces
+```
+
 ## `events stream`
 
 Writes JSON-lines on stdout — one event per line, no envelope wrapper:
