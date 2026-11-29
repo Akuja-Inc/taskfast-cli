@@ -25,9 +25,7 @@ pub struct SchemaArgs {
 }
 
 pub async fn run(ctx: &Ctx, args: SchemaArgs) -> CmdResult {
-    let spec = TaskFastClient::anonymous(ctx.base_url())?
-        .get_asyncapi_raw()
-        .await?;
+    let spec = TaskFastClient::get_asyncapi_raw(ctx.base_url()).await?;
 
     let data = match args.event {
         None => spec,

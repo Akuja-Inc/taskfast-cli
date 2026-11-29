@@ -341,12 +341,13 @@ impl TaskFastClient {
 
     /// `GET /asyncapi.json` — the public AsyncAPI event spec, as raw JSON.
     ///
-    /// Build the client with [`Self::anonymous`]: the route needs no key.
-    /// A non-2xx answer is [`Error::Server`] carrying only the status: the body
+    /// Builds its own [`Self::anonymous`] client for `base_url`, so no
+    /// `X-API-Key` is ever sent. A non-2xx answer is [`Error::Server`] carrying only the status: the body
     /// is never read, so a stalled error body cannot hold the call.
-    pub async fn get_asyncapi_raw(&self) -> Result<serde_json::Value> {
-        let url = format!("{}/asyncapi.json", self.inner.baseurl());
-        let resp = self.send(self.inner.client().get(url)).await?;
+    pub async fn get_asyncapi_raw(base_url: &str) -> Result<serde_json::Value> {
+        let client = Self::anonymous(base_url)?;
+        let url = format!("{}/asyncapi.json", client.inner.baseurl());
+        let resp = client.send(client.inner.client().get(url)).await?;
         let status = resp.status();
         if !status.is_success() {
             return Err(Error::Server(format!(

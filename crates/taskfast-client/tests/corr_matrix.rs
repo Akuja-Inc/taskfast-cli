@@ -81,7 +81,9 @@ async fn correlation_is_captured_cleared_and_never_fed_by_third_parties() {
         "hand-rolled 2xx"
     );
 
-    client.get_asyncapi_raw().await.unwrap();
+    TaskFastClient::get_asyncapi_raw(&server.uri())
+        .await
+        .unwrap();
     assert_eq!(take_last_corr().as_deref(), Some("spec-ok"), "asyncapi 2xx");
 
     assert!(client.fetch_network_config().await.is_err());

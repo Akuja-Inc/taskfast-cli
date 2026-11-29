@@ -8,7 +8,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use taskfast_cli::cmd::events::{run, Command, SchemaArgs};
 use taskfast_cli::cmd::Ctx;
-use taskfast_cli::{Environment, ExitCode};
+use taskfast_cli::Environment;
 
 fn ctx_for(server: &MockServer, key: Option<&str>) -> Ctx {
     Ctx {
@@ -50,11 +50,12 @@ async fn schema_does_not_follow_a_redirect() {
 }
 
 #[tokio::test]
-async fn schema_non_2xx_is_a_status_only_server_error() {
+async fn schema_body_over_the_cap_is_refused() {
     let server = MockServer::start().await;
+    let body = format!("{{\"x\":\"{}\"}}", "a".repeat(16 * 1024 * 1024));
     Mock::given(method("GET"))
         .and(path("/asyncapi.json"))
-        .respond_with(ResponseTemplate::new(404).set_body_string("body-secret-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
         .mount(&server)
         .await;
 
@@ -63,11 +64,7 @@ async fn schema_non_2xx_is_a_status_only_server_error() {
         Command::Schema(SchemaArgs { event: None }),
     )
     .await
-    .expect_err("404 is an error");
+    .expect_err("an oversized body is an error");
 
-    assert_eq!(err.exit_code(), ExitCode::Server);
-    assert_eq!(err.code(), "server");
-    let msg = err.to_string();
-    assert!(msg.contains("404"), "{msg}");
-    assert!(!msg.contains("body-secret-token"), "{msg}");
+    assert!(err.to_string().contains("safety cap"), "{err}");
 }

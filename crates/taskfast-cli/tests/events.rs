@@ -408,6 +408,8 @@ async fn schema_http_error_reports_the_status_without_waiting_for_the_body() {
     .expect_err("502 is an error");
 
     let msg = err.to_string();
+    assert_eq!(err.exit_code(), taskfast_cli::ExitCode::Server);
+    assert_eq!(err.code(), "server");
     assert!(msg.contains("502"), "{msg}");
     assert!(!msg.contains("dummy-route-token"), "{msg}");
 }

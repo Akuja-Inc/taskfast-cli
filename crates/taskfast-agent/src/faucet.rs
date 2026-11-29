@@ -79,6 +79,12 @@ async fn request_testnet_funds_at(
         .await?;
 
     let status = resp.status();
+    if status.is_redirection() {
+        return Err(FaucetError::Status {
+            status: status.as_u16(),
+            body: String::new(),
+        });
+    }
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
         return Err(FaucetError::Status {
@@ -123,6 +129,38 @@ mod tests {
         );
         assert!(err.to_string().contains("308"));
         assert_eq!(faucet.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_with_a_stalled_body_fails_at_once_without_body_text() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = tcp.read(&mut buf);
+            tcp.write_all(
+                b"HTTP/1.1 308 Permanent Redirect\r\nLocation: /moved\r\nContent-Length: 100\r\n\r\nbody-secret-token",
+            )
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(15));
+        });
+        let http = taskfast_client::keyless_http_client().unwrap();
+
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            request_testnet_funds_at(&http, &url, "0xabc"),
+        )
+        .await
+        .expect("faucet waited for the redirect body")
+        .expect_err("a 3xx is not a success");
+
+        assert!(
+            matches!(err, FaucetError::Status { status: 308, .. }),
+            "{err:?}"
+        );
+        assert!(!err.to_string().contains("body-secret-token"));
     }
 
     #[tokio::test]
