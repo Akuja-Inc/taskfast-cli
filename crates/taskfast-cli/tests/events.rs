@@ -307,7 +307,7 @@ async fn poll_skips_event_already_printed() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let mut ctx = ctx_for(&server, Some("test-key"));
     ctx.config_path = dir.path().join("config.json");
     let poll = || PollArgs {
@@ -348,7 +348,7 @@ async fn poll_with_explicit_cursor_prints_seen_events() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let mut ctx = ctx_for(&server, Some("test-key"));
     ctx.config_path = dir.path().join("config.json");
     let args = |cursor: Option<&str>| PollArgs {
@@ -368,4 +368,507 @@ async fn poll_with_explicit_cursor_prints_seen_events() {
     }
     let env = run(&ctx, Command::Poll(args(None))).await.unwrap();
     assert_eq!(count(&env), 0);
+}
+
+fn stalled_502() -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 8192];
+        let _ = tcp.read(&mut buf);
+        tcp.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 100\r\n\r\n/dummy-route-token")
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(15));
+    });
+    format!("http://127.0.0.1:{port}")
+}
+
+#[tokio::test]
+async fn schema_http_error_reports_the_status_without_waiting_for_the_body() {
+    let ctx = Ctx {
+        api_key: Some("test-key".into()),
+        environment: Environment::Local,
+        api_base: Some(stalled_502()),
+        config_path: std::path::PathBuf::from("/dev/null"),
+        quiet: true,
+        allow_custom_endpoints: true,
+        ..Default::default()
+    };
+
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        run(&ctx, Command::Schema(SchemaArgs { event: None })),
+    )
+    .await
+    .expect("schema waited for the error body")
+    .expect_err("502 is an error");
+
+    let msg = err.to_string();
+    assert!(msg.contains("502"), "{msg}");
+    assert!(!msg.contains("dummy-route-token"), "{msg}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn poll_on_symlinked_taskfast_fails_before_get() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [],
+            "meta": { "next_cursor": null, "has_more": false, "total_count": 0 },
+        })))
+        .mount(&server)
+        .await;
+
+    let tmp = private_tempdir();
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let link = tmp.path().join(".taskfast");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    let mut ctx = ctx_for(&server, Some("test-key"));
+    ctx.config_path = link.join("config.json");
+
+    let err = run(
+        &ctx,
+        Command::Poll(PollArgs {
+            cursor: None,
+            limit: 25,
+        }),
+    )
+    .await
+    .expect_err("a symlinked .taskfast must be refused");
+
+    let msg = err.to_string();
+    assert!(matches!(err, CmdError::Usage(_)), "{msg}");
+    assert!(msg.contains(link.to_str().unwrap()), "{msg}");
+    assert!(msg.contains("--cursor -"), "{msg}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 0);
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn poll_on_directory_gitignore_fails_before_get() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [],
+            "meta": { "next_cursor": null, "has_more": false, "total_count": 0 },
+        })))
+        .mount(&server)
+        .await;
+
+    let tmp = private_tempdir();
+    let dir = tmp.path().join(".taskfast");
+    std::fs::create_dir_all(dir.join(".gitignore")).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let mut ctx = ctx_for(&server, Some("test-key"));
+    ctx.config_path = dir.join("config.json");
+
+    let err = run(
+        &ctx,
+        Command::Poll(PollArgs {
+            cursor: None,
+            limit: 25,
+        }),
+    )
+    .await
+    .expect_err("a directory .gitignore must be refused");
+
+    let msg = err.to_string();
+    assert!(matches!(err, CmdError::Usage(_)), "{msg}");
+    assert!(msg.contains("--cursor -"), "{msg}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn poll_with_refused_cursor_fails_before_get_and_keeps_the_link() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [],
+            "meta": { "next_cursor": "next", "has_more": false, "total_count": 0 },
+        })))
+        .mount(&server)
+        .await;
+
+    let tmp = private_tempdir();
+    let target = tmp.path().join("saved");
+    std::fs::write(&target, "saved-cursor").unwrap();
+    let link = tmp.path().join("events.cursor");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let mut ctx = ctx_for(&server, Some("test-key"));
+    ctx.config_path = tmp.path().join("config.json");
+
+    let err = run(
+        &ctx,
+        Command::Poll(PollArgs {
+            cursor: None,
+            limit: 25,
+        }),
+    )
+    .await
+    .expect_err("a refused cursor is not an absent cursor");
+    let msg = err.to_string();
+    assert!(matches!(err, CmdError::Usage(_)), "{msg}");
+    assert!(msg.contains("--cursor -"), "{msg}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 0);
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "saved-cursor");
+
+    let bypass = run(
+        &ctx,
+        Command::Poll(PollArgs {
+            cursor: Some("-".into()),
+            limit: 25,
+        }),
+    )
+    .await;
+    assert!(bypass.is_ok());
+
+    let explicit = run(
+        &ctx,
+        Command::Poll(PollArgs {
+            cursor: Some("explicit".into()),
+            limit: 25,
+        }),
+    )
+    .await
+    .expect_err("explicit replay must not replace the link");
+    assert!(matches!(explicit, CmdError::Usage(_)));
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "saved-cursor");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn poll_in_group_writable_state_dir_fails_before_get() {
+    use std::os::unix::fs::PermissionsExt;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [],
+            "meta": { "next_cursor": "next", "has_more": false, "total_count": 0 },
+        })))
+        .mount(&server)
+        .await;
+    let tmp = private_tempdir();
+    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o775)).unwrap();
+    let mut ctx = ctx_for(&server, Some("test-key"));
+    ctx.config_path = tmp.path().join("config.json");
+
+    let err = run(
+        &ctx,
+        Command::Poll(PollArgs {
+            cursor: None,
+            limit: 25,
+        }),
+    )
+    .await
+    .expect_err("a group-writable state dir must be refused");
+    assert!(matches!(err, CmdError::Usage(_)), "{err}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 0);
+
+    let bypass = run(
+        &ctx,
+        Command::Poll(PollArgs {
+            cursor: Some("-".into()),
+            limit: 25,
+        }),
+    )
+    .await;
+    assert!(bypass.is_ok());
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_trace_refuses_symlinked_traces_dir() {
+    let tmp = private_tempdir();
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let state = tmp.path().join(".taskfast");
+    std::fs::create_dir(&state).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::os::unix::fs::symlink(&outside, state.join("traces")).unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
+        .current_dir(tmp.path())
+        .env_clear()
+        .args(["--env", "local", "--allow-custom-endpoints"])
+        .args(["--api-base", "http://127.0.0.1:1", "--api-key", "k"])
+        .args(["--config", ".taskfast/config.json"])
+        .args(["events", "poll", "--cursor", "-"])
+        .output()
+        .unwrap();
+
+    assert!(!out.status.success());
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_poll_on_symlinked_taskfast_writes_no_trace_under_the_target() {
+    let tmp = private_tempdir();
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, tmp.path().join(".taskfast")).unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
+        .current_dir(tmp.path())
+        .env_clear()
+        .args(["--env", "local", "--allow-custom-endpoints"])
+        .args(["--api-base", "http://127.0.0.1:1", "--api-key", "k"])
+        .args(["--config", ".taskfast/config.json"])
+        .args(["events", "poll"])
+        .output()
+        .unwrap();
+
+    assert!(!out.status.success());
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+}
+
+fn private_tempdir() -> tempfile::TempDir {
+    let mut b = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        b.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    b.tempdir().unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn explicit_cursor_reaches_the_get_without_reading_the_saved_cursor() {
+    use std::os::unix::fs::PermissionsExt;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me/events"))
+        .and(query_param("cursor", "given"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [],
+            "meta": { "next_cursor": "after", "has_more": false, "total_count": 0 },
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let tmp = private_tempdir();
+    let saved = tmp.path().join("events.cursor");
+    std::fs::write(&saved, "saved").unwrap();
+    std::fs::set_permissions(&saved, std::fs::Permissions::from_mode(0o200)).unwrap();
+    let mut ctx = ctx_for(&server, Some("test-key"));
+    ctx.config_path = tmp.path().join("config.json");
+
+    run(
+        &ctx,
+        Command::Poll(PollArgs {
+            cursor: Some("given".into()),
+            limit: 25,
+        }),
+    )
+    .await
+    .expect("explicit cursor must not depend on reading the saved one");
+    std::fs::set_permissions(&saved, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(std::fs::read_to_string(&saved).unwrap(), "after");
+}
+
+#[cfg(unix)]
+#[test]
+fn config_set_then_poll_under_umask_0002() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = private_tempdir();
+    let run_cli = |args: &[&str]| {
+        std::process::Command::new("sh")
+            .current_dir(tmp.path())
+            .env_clear()
+            .args([
+                "-c",
+                "umask 0002; exec \"$0\" \"$@\"",
+                env!("CARGO_BIN_EXE_taskfast"),
+            ])
+            .args(["--env", "local", "--allow-custom-endpoints"])
+            .args(["--api-base", "http://127.0.0.1:1", "--api-key", "k"])
+            .args(["--config", ".taskfast/config.json"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let set = run_cli(&["config", "set", "environment", "staging"]);
+    assert!(set.status.success(), "{set:?}");
+    let gitignore = tmp.path().join(".taskfast/.gitignore");
+    let mode = std::fs::metadata(&gitignore).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    let poll = run_cli(&["events", "poll"]);
+    let out = String::from_utf8_lossy(&poll.stdout);
+    assert!(!out.contains("not usable"), "{out}");
+    assert!(out.contains("network"), "{out}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn first_poll_after_upgrade_with_legacy_gitignore_sends_the_saved_cursor() {
+    use std::os::unix::fs::PermissionsExt;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me/events"))
+        .and(query_param("cursor", "saved"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [],
+            "meta": { "next_cursor": "after", "has_more": false, "total_count": 0 },
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let tmp = private_tempdir();
+    let dir = tmp.path().join(".taskfast");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(dir.join(".gitignore"), "*\n").unwrap();
+    std::fs::set_permissions(
+        dir.join(".gitignore"),
+        std::fs::Permissions::from_mode(0o664),
+    )
+    .unwrap();
+    std::fs::write(dir.join("events.cursor"), "saved").unwrap();
+    std::fs::set_permissions(
+        dir.join("events.cursor"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    std::fs::write(dir.join("events.seen"), "e1\n").unwrap();
+    std::fs::set_permissions(
+        dir.join("events.seen"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let mut ctx = ctx_for(&server, Some("test-key"));
+    ctx.config_path = dir.join("config.json");
+
+    run(
+        &ctx,
+        Command::Poll(PollArgs {
+            cursor: None,
+            limit: 25,
+        }),
+    )
+    .await
+    .expect("upgrade must keep polling from the saved cursor");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("events.cursor")).unwrap(),
+        "after"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn poll_without_a_key_reads_and_creates_no_event_state() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = private_tempdir();
+    let dir = tmp.path().join(".taskfast");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(dir.join("events.cursor"), "saved").unwrap();
+    std::fs::set_permissions(
+        dir.join("events.cursor"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    std::fs::write(dir.join("events.seen"), "e1\n").unwrap();
+    std::fs::set_permissions(
+        dir.join("events.seen"),
+        std::fs::Permissions::from_mode(0o666),
+    )
+    .unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
+        .current_dir(tmp.path())
+        .env_clear()
+        .arg("--no-trace")
+        .args(["--env", "local", "--allow-custom-endpoints"])
+        .args(["--api-base", "http://127.0.0.1:1"])
+        .args(["--config", ".taskfast/config.json"])
+        .args(["events", "poll"])
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stdout.contains("missing API key"), "{stdout}");
+    assert!(!stderr.contains("seen-id"), "{stderr}");
+    assert!(!stdout.contains("not usable"), "{stdout}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("events.cursor")).unwrap(),
+        "saved"
+    );
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn refused_trace_dir_warns_with_the_fix_unless_quiet() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = private_tempdir();
+    let state = tmp.path().join(".taskfast");
+    let traces = state.join("traces");
+    std::fs::create_dir_all(&traces).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&traces, std::fs::Permissions::from_mode(0o775)).unwrap();
+    std::fs::write(traces.join("old.jsonl"), "old\n").unwrap();
+    let run_cli = |extra: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
+            .current_dir(tmp.path())
+            .env_clear()
+            .args(extra)
+            .args(["--env", "local", "--allow-custom-endpoints"])
+            .args(["--api-base", "http://127.0.0.1:1", "--api-key", "k"])
+            .args(["--config", ".taskfast/config.json"])
+            .args(["events", "poll", "--cursor", "-"])
+            .output()
+            .unwrap()
+    };
+    let loud = run_cli(&[]);
+    let err = String::from_utf8_lossy(&loud.stderr);
+    assert!(!err.contains("chmod"), "{err}");
+    assert!(err.contains("owned by you"), "{err}");
+    assert!(err.contains(".taskfast/traces"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(traces.join("old.jsonl")).unwrap(),
+        "old\n"
+    );
+    assert_eq!(std::fs::read_dir(&traces).unwrap().count(), 1);
+
+    let quiet = run_cli(&["--quiet"]);
+    assert!(!String::from_utf8_lossy(&quiet.stderr).contains("trace not written"));
+
+    let ro = tmp.path().join("ro");
+    std::fs::create_dir(&ro).unwrap();
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let over = std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
+        .current_dir(tmp.path())
+        .env_clear()
+        .env("TASKFAST_TRACE_DIR", ro.join("sub"))
+        .args(["--env", "local", "--allow-custom-endpoints"])
+        .args(["--api-base", "http://127.0.0.1:1", "--api-key", "k"])
+        .args(["--config", ".taskfast/config.json"])
+        .args(["events", "poll", "--cursor", "-"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&over.stderr);
+    assert!(err.contains(ro.join("sub").to_str().unwrap()), "{err}");
+    assert!(!err.contains("chmod"), "{err}");
 }

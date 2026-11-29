@@ -37,5 +37,5 @@ uuid.workspace = true
 
 [dev-dependencies]
 wiremock = "0.6.5"
-tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "test-util"] }
 tempfile = "3.27.0"

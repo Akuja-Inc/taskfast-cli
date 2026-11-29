@@ -38,6 +38,38 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Changed
 
+- **BREAKING (exit code):** `events stream` exits through the shared exit-code
+  table; update supervisors that branch on `2` or `1`. Details in
+  `wiki/Commands-Events.md`.
+  - Auth stops: HTTP 401/403 on the upgrade, a rejected join, or a response
+    that selects only the offered bearer protocol instead of `taskfast.v1`
+    now exit `3` with the `auth_failed` sentinel (all were `2`).
+  - Malformed upgrades: a response with no `Sec-WebSocket-Protocol` header, an
+    unoffered one, non-ASCII bytes, or more than one such header (either
+    order) reconnects with backoff, or exits `6` with `--no-reconnect`. Before:
+    missing, unoffered and non-ASCII responses reconnected (and exited `1`
+    with `--no-reconnect`); two headers with the bearer first exited `2`; two
+    headers with `taskfast.v1` first connected and streamed.
+  - Ordinary drops: a dropped connection under `--no-reconnect` exits `6`
+    (was `1`); by default it still reconnects.
+  - An API key that cannot be sent as a subprotocol (empty, or with a space,
+    comma or non-ASCII byte) is a usage error (`2`) before any connection.
+- `events stream` exits `4` (rate limited) when the upgrade gets HTTP 429 under
+  `--no-reconnect`; by default it still reconnects with backoff.
+- `TempoRpcClient::without_error_bodies` (new): the CLI's RPC clients no longer
+  read a non-2xx body, so a proxy that stalls after sending a `502` cannot hang
+  the command. `ChainConnection` and `TempoSession` read methods built through
+  the normal constructors now return `RpcError::Http` with an empty `body`.
+  Direct `TempoRpcClient` callers keep the body unless they opt out.
+- `events stream` rejects an empty WebSocket host and a bracketed host that is
+  not an IPv6 literal before connecting (usage error, exit `2`).
+- `Prompter::pat` documents that an empty Accounts URL (a custom API base)
+  means "prompt without a link"; custom `Prompter`s must not parse it.
+- `events schema`, `cast`, the on-chain commands and the other CLI RPC calls
+  report a non-2xx response as its HTTP status only, never the raw body (a
+  proxy error page can echo a route token). `taskfast_agent::tempo_rpc::RpcError`
+  still carries the body for library callers.
+
 - Internal: `task`, `escrow`, `escalate`, `bond`, `post` and `settle` call the API
   through `TaskFastClient::call`. Output, errors and exit codes are unchanged.
 - Internal: the `agent`, `backer`, `bid`, `discover`, `dispute`, `message`, `payment`,
@@ -82,6 +114,40 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   fixture test makes any change to the normalized output visible as a diff.
 
 ### Fixed
+
+- `events poll` and `events stream` treat event state as belonging to the current
+  user. `events poll` fails with a usage error before the `GET` when the state
+  directory (and every `.taskfast` component below the first, checked before any is
+  changed) is not owned by you or is group- or world-writable, when `events.cursor`
+  is a symlink, FIFO, hard-linked, not owned by you or writable by others, or when a
+  directory or symlink is named `.gitignore`; with no `--cursor` it also fails on an
+  undecodable cursor, while `--cursor VALUE` only checks the saved file's metadata
+  (never reads or decodes it). `events stream` has no such preflight: it connects anyway,
+  and event-state writes that are refused only warn. In both commands an unsafe
+  `events.seen` is not fatal: they warn and continue without disk deduplication, so
+  duplicates can be printed, and writes to it are refused. A new custom state
+  directory is created 0700. A FIFO no longer blocks. `--cursor -` bypasses event
+  state only once the config has loaded, so if `.taskfast` is a file or FIFO, point
+  `--config` at a valid path instead. Default traces (every command) are opened
+  relative to the verified directory and refuse a symlinked or group-writable
+  `traces` directory and a trace file that is linked, not owned by you or writable by
+  others; accepted trace files become 0600. With `TASKFAST_NO_CURSOR_STATE=1`
+  neither `events poll` nor `events stream` loads `events.seen` from disk (a poll
+  without a cursor can now return events the old version filtered out). A
+  `.gitignore` in `.taskfast` must be a regular, single-link file owned by you; new
+  ones (also from `init` and `config set`) are created 0600, and an existing one
+  writable by others is tightened to 0600 with its contents kept. Reads accept an
+  existing owner-owned `.gitignore` of any mode, so the first poll after an upgrade
+  keeps its cursor and seen IDs. `events poll` builds the client before it reads or
+  creates event state, so a missing key reports `missing_api_key` first (the trace
+  may still be written). When the
+  default trace location is refused (for example a `traces` directory left
+  group-writable by an older version), the CLI prints one warning on stderr, unless
+  `--quiet`, with the real error and the path that failed (also for a
+  `TASKFAST_TRACE_DIR` path) and a reminder to check owner, mode and symlinks;
+  existing traces are kept. Internally, event state is written
+  through a crate-private staged writer (handle-relative on Unix; non-Unix keeps the
+  one-shot writes).
 
 - **`events stream` pre-connect error envelopes carry `security_warnings`.** A
   missing API key or an unsupported base URL now reports the same

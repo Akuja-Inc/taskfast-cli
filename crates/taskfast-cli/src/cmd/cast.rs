@@ -35,7 +35,7 @@ use serde_json::{json, Value};
 use super::{parse_duration, CmdError, CmdResult, Ctx};
 use crate::envelope::Envelope;
 use crate::tempo_session::validate_override_rpc_url;
-use crate::tempo_session::{load_wallet, ChainConnection, ChainTarget, WalletOpts};
+use crate::tempo_session::{load_wallet, rpc_failure, ChainConnection, ChainTarget, WalletOpts};
 
 #[derive(Debug, clap::Subcommand)]
 pub enum Command {
@@ -133,7 +133,7 @@ async fn call(ctx: &Ctx, args: CallArgs) -> CmdResult {
     let raw = conn
         .eth_call(to, &calldata)
         .await
-        .map_err(|e| CmdError::Server(format!("eth_call: {e}")))?;
+        .map_err(|e| CmdError::Server(format!("eth_call: {}", rpc_failure(&e))))?;
 
     // No declared return types → raw hex only (mirrors foundry cast, which
     // prints the undecoded response when the sig carries no output parens).
@@ -238,7 +238,7 @@ async fn rpc(ctx: &Ctx, args: RpcArgs) -> CmdResult {
     let result = conn
         .raw_call(&args.method, params)
         .await
-        .map_err(|e| CmdError::Server(format!("{}: {e}", args.method)))?;
+        .map_err(|e| CmdError::Server(format!("{}: {}", args.method, rpc_failure(&e))))?;
 
     Ok(Envelope::success(
         ctx.environment,

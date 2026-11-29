@@ -23,6 +23,16 @@ Response envelope carries `data.data[]` (events) and `data.meta.{next_cursor, ha
 
 Recommended polling interval: **10–30s during active work, 60s idle**. See [Agent-Bootstrap — Polling fallback](Agent-Bootstrap#polling-fallback).
 
+### State and traces safety
+
+Event state (`events.cursor`, `events.seen`) lives in the config directory and must belong to you. On Unix the CLI checks that the directory and files are owned by you and not writable by group or others, and that files are regular, single-link and not symlinks.
+
+- An unsafe state directory or `events.cursor` stops `events poll` before the request with a usage error (pass `--cursor -` to run without persistence).
+- An unsafe `events.seen` does not stop anything: poll and stream warn on stderr and continue without disk deduplication, so duplicate events can be returned.
+- These checks are Unix-only; other platforms keep the previous behavior.
+
+Default traces under `<config dir>/traces` follow the same rule. If an older version left `traces/` or a trace file group-writable, the CLI skips the trace and prints one warning on stderr (not with `--quiet`) with the real error and the path that failed, including a `TASKFAST_TRACE_DIR` path. Existing traces are kept. To restore tracing, check that path: it should be owned by you, not writable by group or others, and not a symlink.
+
 ## `events stream`
 
 Writes JSON-lines on stdout — one event per line, no envelope wrapper:
@@ -48,6 +58,18 @@ done
 ```
 
 Each confirmed ack prints `{"sentinel":"acked","event_id":"…"}`. The server ignores an ack for any event other than the one in flight. Acked events are not replayed when the stream reconnects. Without `--ack-stdin`, the server re-sends the unacked event after its ack timeout (default 300 s) and never delivers the events behind it.
+
+### Exit codes
+
+The exit code is the contract. The `auth_failed` sentinel is best effort and is not written when stdout is closed.
+
+| Code | Meaning |
+|---|---|
+| `0` | Clean shutdown (SIGINT/SIGTERM) or `--once` done |
+| `2` | Usage error: missing, empty or invalid API key; missing or malformed base URL, host or port |
+| `3` | Auth: handshake 401/403, join rejected, or an upgrade that selects only the offered bearer protocol instead of `taskfast.v1` (this was `2` before) |
+| `4` | Rate limited: HTTP 429 on the upgrade under `--no-reconnect` (without it the stream reconnects with backoff) |
+| `6` | Server/network: connection dropped under `--no-reconnect` (this includes a malformed upgrade: no, an unoffered, a non-ASCII or more than one `Sec-WebSocket-Protocol` header; without the flag the stream reconnects with backoff), or stdout closed |
 
 ## `events ack`
 
