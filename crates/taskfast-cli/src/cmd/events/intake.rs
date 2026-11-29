@@ -15,7 +15,7 @@ use taskfast_client::api::types::{AgentEvent, PaginatedMeta};
 
 use super::seen::SeenIds;
 use crate::cmd::{CmdError, Ctx};
-use crate::state_store::{StateAsset, StateStore};
+use crate::state_store::{StagedWrite, StateAsset, StateStore};
 
 /// Sentinel passed via `--cursor -` to bypass the file completely.
 pub const DISABLE_SENTINEL: &str = "-";
@@ -60,6 +60,12 @@ enum PendingCursor {
     Update(Option<String>),
 }
 
+fn unusable(e: &str) -> CmdError {
+    CmdError::Usage(format!(
+        "events state directory is not usable: {e}; pass `--cursor -` to run without persistence"
+    ))
+}
+
 /// Unified event intake orchestrator.
 #[allow(clippy::struct_excessive_bools)]
 pub struct EventIntake {
@@ -72,6 +78,7 @@ pub struct EventIntake {
     metrics: IntakeMetrics,
     pending_seen: Vec<String>,
     pending_cursor: PendingCursor,
+    staged_cursor: Option<StagedWrite>,
     quiet: bool,
     warned: bool,
 }
@@ -132,6 +139,7 @@ impl EventIntake {
             metrics: IntakeMetrics::default(),
             pending_seen: Vec::new(),
             pending_cursor: PendingCursor::None,
+            staged_cursor: None,
             quiet,
             warned: false,
         }
@@ -142,18 +150,26 @@ impl EventIntake {
         if !self.persistence_enabled {
             return Ok(());
         }
-        let refused = |e: String| {
-            CmdError::Usage(format!(
-                "events state directory is not usable: {e}; pass `--cursor -` to run without persistence"
-            ))
-        };
         self.store
             .verify_dir()
-            .map_err(|e| refused(e.to_string()))?;
+            .map_err(|e| unusable(&e.to_string()))?;
         match &self.state_error {
-            Some(e) => Err(refused(e.clone())),
+            Some(e) => Err(unusable(e)),
             None => Ok(()),
         }
+    }
+
+    /// Verify the state directory and reserve the cursor file before any request is sent.
+    pub fn reserve_state(&mut self) -> Result<(), CmdError> {
+        self.verify_state_dir()?;
+        if self.persistence_enabled {
+            let staged = self
+                .store
+                .stage_asset(StateAsset::EventsCursor)
+                .map_err(|e| unusable(&e.to_string()))?;
+            self.staged_cursor = Some(staged);
+        }
+        Ok(())
     }
 
     /// Effective cursor to use for request pagination.
@@ -282,7 +298,10 @@ impl EventIntake {
     pub fn commit(&mut self) -> io::Result<()> {
         if self.persistence_enabled {
             if let PendingCursor::Update(ref cursor_opt) = self.pending_cursor {
-                self.store.write_cursor(cursor_opt.as_deref())?;
+                match (cursor_opt, self.staged_cursor.take()) {
+                    (Some(cursor), Some(staged)) => staged.commit(cursor.as_bytes()).map(drop)?,
+                    (cursor, _) => self.store.write_cursor(cursor.as_deref())?,
+                }
             }
             self.pending_cursor = PendingCursor::None;
             if !self.pending_seen.is_empty() {
@@ -321,6 +340,16 @@ mod tests {
             "data": {},
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn explicit_cursor_does_not_read_saved_cursor() {
+        let tmp = crate::state_store::private_tempdir();
+        std::fs::write(tmp.path().join("events.cursor"), [0xff, 0xfe]).unwrap();
+        let store = StateStore::from_config_path(&tmp.path().join("config.json"));
+        let intake = EventIntake::new(store, Some("abc"), true);
+        assert_eq!(intake.effective_cursor(), Some("abc"));
+        assert!(intake.verify_state_dir().is_ok());
     }
 
     #[test]

@@ -872,3 +872,153 @@ fn refused_trace_dir_warns_with_the_fix_unless_quiet() {
     assert!(err.contains(ro.join("sub").to_str().unwrap()), "{err}");
     assert!(!err.contains("chmod"), "{err}");
 }
+
+#[cfg(unix)]
+struct ListsStateDir {
+    dir: std::path::PathBuf,
+    saw_reservation: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(unix)]
+impl wiremock::Respond for ListsStateDir {
+    fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+        let reserved = std::fs::read_dir(&self.dir).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("events.cursor.tmp.")
+        });
+        self.saw_reservation
+            .store(reserved, std::sync::atomic::Ordering::SeqCst);
+        ResponseTemplate::new(200).set_body_json(json!({
+            "data": [],
+            "meta": { "next_cursor": "next-1", "has_more": false, "total_count": 0 },
+        }))
+    }
+}
+
+#[cfg(unix)]
+fn state_names(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn poll_reserves_cursor_before_get() {
+    let server = MockServer::start().await;
+    let tmp = private_tempdir();
+    let saw = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    Mock::given(method("GET"))
+        .and(path("/agents/me/events"))
+        .respond_with(ListsStateDir {
+            dir: tmp.path().to_path_buf(),
+            saw_reservation: saw.clone(),
+        })
+        .mount(&server)
+        .await;
+    let mut ctx = ctx_for(&server, Some("test-key"));
+    ctx.config_path = tmp.path().join("config.json");
+
+    run(
+        &ctx,
+        Command::Poll(PollArgs {
+            cursor: None,
+            limit: 25,
+        }),
+    )
+    .await
+    .expect("poll succeeds");
+
+    assert!(saw.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("events.cursor")).unwrap(),
+        "next-1"
+    );
+    assert!(state_names(tmp.path()).iter().all(|n| !n.contains(".tmp.")));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn poll_without_next_cursor_leaves_no_temp() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [],
+            "meta": { "next_cursor": null, "has_more": false, "total_count": 0 },
+        })))
+        .mount(&server)
+        .await;
+    let tmp = private_tempdir();
+    std::fs::write(tmp.path().join("events.cursor"), "kept").unwrap();
+    std::fs::set_permissions(
+        tmp.path().join("events.cursor"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+    let mut ctx = ctx_for(&server, Some("test-key"));
+    ctx.config_path = tmp.path().join("config.json");
+
+    run(
+        &ctx,
+        Command::Poll(PollArgs {
+            cursor: None,
+            limit: 25,
+        }),
+    )
+    .await
+    .expect("poll succeeds");
+
+    assert_eq!(state_names(tmp.path()), vec!["events.cursor"]);
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("events.cursor")).unwrap(),
+        "kept"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn poll_on_unwritable_state_dir_sends_no_request() {
+    if rustix::process::geteuid().is_root() {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "skip: running as root, 0555 does not bind"
+        );
+        return;
+    }
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [],
+            "meta": { "next_cursor": "n", "has_more": false, "total_count": 0 },
+        })))
+        .mount(&server)
+        .await;
+    let tmp = private_tempdir();
+    let state = tmp.path().join("state");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o555)).unwrap();
+    let mut ctx = ctx_for(&server, Some("test-key"));
+    ctx.config_path = state.join("config.json");
+
+    let err = run(
+        &ctx,
+        Command::Poll(PollArgs {
+            cursor: None,
+            limit: 25,
+        }),
+    )
+    .await
+    .expect_err("an unwritable state dir must be refused");
+    std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+
+    assert!(matches!(err, CmdError::Usage(_)), "{err}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 0);
+}

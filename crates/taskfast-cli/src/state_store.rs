@@ -16,17 +16,26 @@ use crate::config::DEFAULT_CONFIG_PATH;
 mod safe_fs;
 
 /// A destination file reserved before the action that produces its contents.
-#[cfg(unix)]
+///
+/// Staging reserves a temp file in a verified directory, not the name; the
+/// destination is checked again when the write is committed.
 pub(crate) struct StagedWrite {
-    disk: Option<safe_fs::Staged>,
+    disk: Option<Reserved>,
 }
 
 #[cfg(unix)]
+type Reserved = safe_fs::Staged;
+#[cfg(not(unix))]
+type Reserved = PathBuf;
+
 impl StagedWrite {
     /// Write `contents` to the reserved destination. `Ok(false)` when ephemeral.
     pub(crate) fn commit(self, contents: &[u8]) -> io::Result<bool> {
         match self.disk {
+            #[cfg(unix)]
             Some(disk) => disk.commit(contents).map(|()| true),
+            #[cfg(not(unix))]
+            Some(path) => StateStore::atomic_write_file(&path, contents).map(|()| true),
             None => Ok(false),
         }
     }
@@ -190,7 +199,6 @@ impl StateStore {
     }
 
     /// Stage a write to the path of `asset`; ephemeral stores stage nothing.
-    #[cfg(unix)]
     pub(crate) fn stage_asset(&self, asset: StateAsset) -> io::Result<StagedWrite> {
         match self.path_for(asset) {
             Some(path) => Self::stage_path(&path),
@@ -199,23 +207,16 @@ impl StateStore {
     }
 
     /// Reserve `path` for a later atomic write, always on disk.
-    #[cfg(unix)]
     pub(crate) fn stage_path(path: &Path) -> io::Result<StagedWrite> {
-        Ok(StagedWrite {
-            disk: Some(safe_fs::stage(path)?),
-        })
+        #[cfg(unix)]
+        let disk = safe_fs::stage(path)?;
+        #[cfg(not(unix))]
+        let disk = path.to_path_buf();
+        Ok(StagedWrite { disk: Some(disk) })
     }
 
     fn write_asset(&self, asset: StateAsset, contents: &[u8]) -> io::Result<()> {
-        #[cfg(unix)]
-        {
-            self.stage_asset(asset)?.commit(contents).map(|_| ())
-        }
-        #[cfg(not(unix))]
-        match self.path_for(asset) {
-            Some(path) => Self::atomic_write_file(&path, contents),
-            None => Ok(()),
-        }
+        self.stage_asset(asset)?.commit(contents).map(|_| ())
     }
 
     pub(crate) fn verify_leaf(&self, asset: StateAsset) -> io::Result<()> {
@@ -530,6 +531,12 @@ mod tests {
 
         store.clear_pending_fee_retry(&task_id).unwrap();
         assert_eq!(store.get_pending_fee_retry(&task_id), None);
+    }
+
+    #[test]
+    fn staged_write_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<StagedWrite>();
     }
 
     #[cfg(unix)]
@@ -1414,12 +1421,6 @@ mod tests {
             store.write_cursor(Some("new")).unwrap();
             assert_eq!(fs::read_to_string(&cursor).unwrap(), "new");
             assert_eq!(mode_of(&cursor), 0o600);
-        }
-
-        #[test]
-        fn staged_write_is_send() {
-            fn assert_send<T: Send>() {}
-            assert_send::<StagedWrite>();
         }
     }
 }
