@@ -240,7 +240,7 @@ pub(crate) fn plan_publish(
     }
     if !published.is_empty() && !recover {
         bail!(
-            "already published at this version: {}; rerun with --recover to resume a partial release",
+            "already published at this version: {}. To resume an existing partial release, run `cargo xtask verify-publish --recover`; it cannot continue a failed bump, because those versions are already released",
             published.join(", ")
         );
     }
@@ -418,6 +418,7 @@ fn git(root: &Path, args: &[&str]) -> Result<String> {
     for var in local_env_vars() {
         command.env_remove(var);
     }
+    command.env("GIT_NO_REPLACE_OBJECTS", "1");
     let output = command
         .output()
         .with_context(|| format!("spawn git {}", args.join(" ")))?;
@@ -447,6 +448,33 @@ fn release_files(lock: bool) -> Vec<&'static str> {
     files.into_iter().collect()
 }
 
+fn ensure_single_destination(root: &Path) -> Result<()> {
+    let fetch = git(root, &["remote", "get-url", "origin"])?;
+    let push = git(root, &["remote", "get-url", "--push", "--all", "origin"])?;
+    let pushes: Vec<&str> = push.lines().collect();
+    if pushes.len() != 1 || pushes[0] != fetch {
+        bail!("origin must have one push URL equal to its fetch URL, found push URLs [{push}] and fetch URL {fetch}");
+    }
+    Ok(())
+}
+
+fn ensure_visible_release_paths(root: &Path) -> Result<()> {
+    let mut args = vec!["ls-files", "-v", "--"];
+    args.extend(release_files(true));
+    let hidden: Vec<String> = git(root, &args)?
+        .lines()
+        .filter(|line| line.starts_with(|c: char| c.is_ascii_lowercase() || c == 'S'))
+        .map(|line| line.get(2..).unwrap_or(line).to_owned())
+        .collect();
+    if !hidden.is_empty() {
+        bail!(
+            "release paths are marked assume-unchanged or skip-worktree, which hides edits from git status: {}",
+            hidden.join(", ")
+        );
+    }
+    Ok(())
+}
+
 fn ensure_clean(root: &Path) -> Result<()> {
     if !git(root, &["status", "--porcelain", "--untracked-files=all"])?.is_empty() {
         bail!("working tree is not clean");
@@ -459,6 +487,8 @@ fn check_release_preconditions(root: &Path) -> Result<String> {
     if head_ref != "refs/heads/main" {
         bail!("release must run on main, HEAD is {head_ref}");
     }
+    ensure_single_destination(root)?;
+    ensure_visible_release_paths(root)?;
     ensure_clean(root)?;
     git(
         root,
@@ -537,6 +567,14 @@ fn commit_release(root: &Path, files: &[&str], version: &str) -> Result<()> {
     let mut args = vec!["commit", "-m", &message, "--"];
     args.extend(files.iter().copied());
     git(root, &args).map(|_| ())
+}
+
+fn moved_head_hint(root: &Path, orig_head: &str) -> String {
+    let head = git(root, &["rev-parse", "HEAD"]).unwrap_or_default();
+    let branch = git(root, &["symbolic-ref", "-q", "HEAD"]).unwrap_or_default();
+    format!(
+        "the release command failed, but `{branch}` is now at {head}, not the starting commit {orig_head}, so a commit may have been made.\nNothing was reset, restored, tagged or pushed. Inspect before doing anything else: git log --oneline {orig_head}..HEAD and git status.",
+    )
 }
 
 fn undo_hint(
@@ -630,6 +668,8 @@ pub(crate) fn release(
                 format!(
                     "nothing was verified, tagged, pushed, reset or restored.\nInspect the release commit before doing anything else: git show --stat {sha}\nStarting commit: {orig_head}."
                 )
+            } else if release_commit.is_none() && ensure_main_at(root, &orig_head).is_err() {
+                moved_head_hint(root, &orig_head)
             } else {
                 undo_hint(
                     &orig_head,
@@ -786,7 +826,9 @@ mod tests {
         let err = verify_publish(&meta(), &index, false, None, false, &mut no_cargo).unwrap_err();
         let msg = format!("{err:#}");
         assert!(
-            msg.contains("taskfast-chains") && msg.contains("--recover"),
+            msg.contains("taskfast-chains")
+                && msg.contains("cargo xtask verify-publish --recover")
+                && msg.contains("cannot continue a failed bump"),
             "{msg}"
         );
     }
@@ -1580,6 +1622,104 @@ mod tests {
             git(&repo.origin, &["tag", "--list"]).unwrap(),
             format!("taskfast-cli-v{version}")
         );
+    }
+
+    #[test]
+    fn hidden_release_path_edits_block_the_release_and_stay_untouched() {
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            let repo = release_repo();
+            let work = &repo.work;
+            git(work, &["update-index", flag, "CHANGELOG.md"]).unwrap();
+            let draft = format!(
+                "{}private draft\n",
+                std::fs::read_to_string(work.join("CHANGELOG.md")).unwrap()
+            );
+            std::fs::write(work.join("CHANGELOG.md"), &draft).unwrap();
+            let head = git(work, &["rev-parse", "HEAD"]).unwrap();
+            let err = run(work, false, &mut || panic!("verify must not run")).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("CHANGELOG.md") && msg.contains("assume-unchanged"),
+                "{flag}: {msg}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(work.join("CHANGELOG.md")).unwrap(),
+                draft
+            );
+            assert_eq!(git(work, &["rev-parse", "HEAD"]).unwrap(), head);
+            assert_eq!(git(work, &["tag", "--list"]).unwrap(), "");
+        }
+    }
+
+    #[test]
+    fn a_replacement_ref_cannot_change_the_verified_tree() {
+        let repo = repo();
+        let work = &repo.work;
+        commit_file(work, "payload", "original");
+        let original = git(work, &["rev-parse", "HEAD"]).unwrap();
+        git(work, &["checkout", "-q", "-b", "evil", "HEAD~1"]).unwrap();
+        commit_file(work, "payload", "replaced");
+        let fake = git(work, &["rev-parse", "HEAD"]).unwrap();
+        git(work, &["checkout", "-q", "main"]).unwrap();
+        let output = Command::new("git")
+            .args(["replace", &original, &fake])
+            .current_dir(work)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let mut seen = String::new();
+        with_pinned_checkout(work, &original, |dir| {
+            seen = std::fs::read_to_string(dir.join("payload"))?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, "original");
+    }
+
+    #[test]
+    fn origin_must_push_to_the_one_url_it_fetches_from() {
+        let work_dirs: Vec<(&str, Vec<Vec<&str>>)> = vec![
+            (
+                "different push url",
+                vec![vec!["set-url", "--push", "origin", "/elsewhere.git"]],
+            ),
+            (
+                "two push urls",
+                vec![
+                    vec!["set-url", "--add", "--push", "origin", "/one.git"],
+                    vec!["set-url", "--add", "--push", "origin", "/two.git"],
+                ],
+            ),
+        ];
+        for (label, commands) in work_dirs {
+            let repo = release_repo();
+            for command in commands {
+                let mut args = vec!["remote"];
+                args.extend(command);
+                git(&repo.work, &args).unwrap();
+            }
+            let before = snapshot(&repo.work);
+            let err = run(&repo.work, false, &mut || panic!("verify must not run")).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("one push URL"),
+                "{label}: {err:#}"
+            );
+            assert_eq!(snapshot(&repo.work), before, "{label}");
+        }
+        let repo = release_repo();
+        ensure_single_destination(&repo.work).unwrap();
+    }
+
+    #[test]
+    fn a_moved_head_gets_inspection_steps_not_a_restore() {
+        let repo = repo();
+        let work = &repo.work;
+        let start = git(work, &["rev-parse", "HEAD"]).unwrap();
+        let hint = moved_head_hint(work, &start);
+        assert!(hint.contains("git log --oneline"), "{hint}");
+        for banned in ["git restore", "git reset", "No release commit"] {
+            assert!(!hint.contains(banned), "{banned}: {hint}");
+        }
     }
 
     #[test]
