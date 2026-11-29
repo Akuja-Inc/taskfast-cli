@@ -20,7 +20,7 @@
 //! Through [`crate::exit::ExitCode`]: `0` clean shutdown or `--once`
 //! done; `2` usage error (missing, empty or invalid API key; bad base URL; malformed
 //! WebSocket host or port);
-//! `3` auth (handshake 401/403, a selected subprotocol other than `taskfast.v1`,
+//! `3` auth (handshake 401/403, an upgrade that selects only the offered bearer subprotocol,
 //! or a join error; the `auth_failed` sentinel is best effort). An upgrade
 //! with no, an unoffered, a non-ASCII or a duplicated subprotocol header is a
 //! malformed upgrade and takes the reconnect path (`6` under `--no-reconnect`); `4` rate limited (HTTP 429 on
@@ -267,6 +267,15 @@ async fn run_once(
 
     // Server must select `taskfast.v1`. If it didn't, either the socket
     // rejected us or a middlebox rewrote the handshake — treat as auth.
+    if resp
+        .headers()
+        .get_all("sec-websocket-protocol")
+        .iter()
+        .count()
+        != 1
+    {
+        return ConnectOutcome::Disconnected;
+    }
     if !has_taskfast_subprotocol(&resp) {
         return ConnectOutcome::AuthFailed;
     }
@@ -1036,6 +1045,7 @@ mod tests {
         NoSubprotocol,
         UnofferedSubprotocol,
         DuplicateSubprotocol,
+        DuplicateBearerFirst,
         ListSubprotocol,
         JoinError,
     }
@@ -1071,6 +1081,17 @@ mod tests {
                 resp.headers_mut().append(
                     "sec-websocket-protocol",
                     HeaderValue::from_static("bearer.test-key"),
+                );
+                Ok(resp)
+            }
+            Rejection::DuplicateBearerFirst => {
+                resp.headers_mut().append(
+                    "sec-websocket-protocol",
+                    HeaderValue::from_static("bearer.test-key"),
+                );
+                resp.headers_mut().append(
+                    "sec-websocket-protocol",
+                    HeaderValue::from_static("taskfast.v1"),
                 );
                 Ok(resp)
             }
@@ -1187,6 +1208,7 @@ mod tests {
             Some(Rejection::NoSubprotocol),
             Some(Rejection::UnofferedSubprotocol),
             Some(Rejection::DuplicateSubprotocol),
+            Some(Rejection::DuplicateBearerFirst),
             Some(Rejection::ListSubprotocol),
             None,
         ] {

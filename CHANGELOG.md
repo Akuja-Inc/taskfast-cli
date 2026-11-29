@@ -44,15 +44,17 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   connection under `--no-reconnect` exits `6` instead of `1`. The
   `auth_failed` sentinel is unchanged. Update supervisors that branch on `2`
   or `1`. Documented in `wiki/Commands-Events.md`.
-  Behavior change: the upgrade response must carry exactly one
-  `Sec-WebSocket-Protocol` value, `taskfast.v1`. A response with that header
-  missing, unoffered or with non-ASCII bytes was retried before and still is
-  (exit `6` with `--no-reconnect`, not `1`). A response with two protocol
-  headers whose first is `taskfast.v1` used to connect and stream; it now takes
-  the same reconnect path. A response that selects another offered protocol
-  (the bearer one) stops with `3` and `auth_failed`, as before. An API key
-  that cannot be sent as a subprotocol (empty, or with a space, comma or
-  non-ASCII byte) is a usage error (`2`) before any connection.
+  Behavior change, upgrade response: (a) a response that selects only the
+  offered bearer protocol (not `taskfast.v1`) changes from exit `2` to exit
+  `3` with `auth_failed`. (b) A malformed response, meaning no protocol
+  header, an unoffered one, non-ASCII bytes, or more than one
+  `Sec-WebSocket-Protocol` header in either order, reconnects with backoff, or
+  exits `6` with `--no-reconnect` (it was `1`). It no longer stops the stream
+  with `3`. Missing, unoffered and non-ASCII responses already reconnected; a
+  response with two headers whose first is `taskfast.v1` used to connect and
+  stream and now reconnects. An API key that cannot be sent as a subprotocol
+  (empty, or with a space, comma or non-ASCII byte) is a usage error (`2`)
+  before any connection.
 - `events stream` exits `4` (rate limited) when the upgrade gets HTTP 429 under
   `--no-reconnect`; by default it still reconnects with backoff.
 - `TempoRpcClient::without_error_bodies` (new): the CLI's RPC clients no longer

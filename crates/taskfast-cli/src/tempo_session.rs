@@ -1892,6 +1892,21 @@ mod tests {
         let raw = hex::decode(seen[4].2.trim_start_matches("0x")).unwrap();
         assert_eq!(signed_tx_chain_id(&raw).unwrap(), Some(42431));
 
+        Mock::given(method("POST"))
+            .and(path("/rpc/testnet"))
+            .respond_with(ResponseTemplate::new(502).set_body_string("echo /dummy-route-token"))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let err = session
+            .eth_call(Address::repeat_byte(0x05), &Bytes::from_static(&[0x01]))
+            .await
+            .expect_err("502");
+        assert!(
+            matches!(&err, RpcError::Http { status: 502, body } if body.is_empty()),
+            "{err:?}"
+        );
+
         // An off-host node with --allow-custom-endpoints: verified, but the
         // key never leaves the deployment.
         let other = MockServer::start().await;
