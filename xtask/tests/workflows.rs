@@ -59,6 +59,17 @@ fn write_exec(path: &Path, body: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+fn local_git_env() -> Vec<String> {
+    let output = Command::new("git")
+        .args(["rev-parse", "--local-env-vars"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
+}
+
 fn bash(script: &str, dir: &Path, stubs: &Path, env: &[(&str, &str)]) -> std::process::Output {
     let path = format!("{}:{}", stubs.display(), std::env::var("PATH").unwrap());
     let mut command = Command::new("bash");
@@ -67,6 +78,9 @@ fn bash(script: &str, dir: &Path, stubs: &Path, env: &[(&str, &str)]) -> std::pr
         .arg(script)
         .current_dir(dir)
         .env("PATH", path);
+    for var in local_git_env() {
+        command.env_remove(var);
+    }
     for (key, value) in env {
         command.env(key, value);
     }
@@ -472,14 +486,12 @@ struct Remote {
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .output()
-        .unwrap();
+    let mut command = Command::new("git");
+    command.args(args).current_dir(dir);
+    for var in local_git_env() {
+        command.env_remove(var);
+    }
+    let output = command.output().unwrap();
     assert!(
         output.status.success(),
         "git {args:?}: {}",
