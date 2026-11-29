@@ -1052,3 +1052,49 @@ fn the_push_job_verifies_the_bundle_and_pushes_exactly_the_recorded_ids() {
         }
     }
 }
+
+#[test]
+fn the_ci_test_and_coverage_jobs_install_the_python_the_verifier_needs() {
+    let (_, doc) = load("ci.yml");
+    for name in ["test", "coverage"] {
+        let setup = steps(job(&doc, name))
+            .into_iter()
+            .find(|step| {
+                step.get("uses")
+                    .and_then(Value::as_str)
+                    .is_some_and(|uses| uses.starts_with("actions/setup-python@"))
+            })
+            .unwrap_or_else(|| panic!("{name} has no setup-python step"));
+        assert_eq!(
+            setup
+                .get("with")
+                .and_then(|with| with.get("python-version"))
+                .and_then(Value::as_str),
+            Some("3.12"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn the_bump_push_job_runs_on_a_runner_with_the_python_it_needs() {
+    let (_, doc) = load("bump.yml");
+    assert_eq!(
+        job(&doc, "push").get("runs-on").and_then(Value::as_str),
+        Some("ubuntu-24.04")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_verifier_python_has_tomllib() {
+    let output = Command::new("python3")
+        .args(["-I", "-c", "import tomllib"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "python3 3.11 or newer with tomllib is required on PATH (CI installs 3.12 with actions/setup-python): {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
