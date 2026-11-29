@@ -296,3 +296,83 @@ async fn a_failed_request_leaves_no_pending_file() {
     assert!(!dest.exists());
     assert_eq!(fs::read_dir(fx.tmp.path()).unwrap().count(), 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn init_prints_where_the_secret_is_kept_before_a_later_readiness_failure() {
+    let fx = Fixture::new().await;
+    let dest = fx.tmp.path().join("hook.secret");
+    fs::write(&dest, "before").unwrap();
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o600)).unwrap();
+    let edit = dest.clone();
+    fx.serve_with(Runs(Box::new(move || {
+        fs::write(&edit, "edited").unwrap();
+    })))
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "00000000-0000-0000-0000-000000000042",
+            "name": "alice",
+            "status": "active",
+            "capabilities": ["coding"],
+        })))
+        .mount(&fx.server)
+        .await;
+    let ready = json!({
+        "ready_to_work": true,
+        "checks": {
+            "api_key": {"status": "complete"},
+            "wallet": {"status": "complete"},
+            "funded": {"status": "complete"},
+            "webhook": {"status": "not_configured", "required": false},
+        },
+        "settlement_domain": {
+            "chain_id": 42431,
+            "verifying_contract": "0x0000000000000000000000000000000000000000",
+        },
+    });
+    Mock::given(method("GET"))
+        .and(path("/agents/me/readiness"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(ready))
+        .up_to_n_times(1)
+        .mount(&fx.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me/readiness"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&fx.server)
+        .await;
+
+    let (uri, config, secret) = (fx.server.uri(), fx.root.join("config.json"), dest.clone());
+    let out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
+            .env_clear()
+            .args(["--env", "local", "--allow-custom-endpoints"])
+            .args(["--api-base", &uri, "--api-key", "k", "--config"])
+            .arg(&config)
+            .args([
+                "init",
+                "--skip-wallet",
+                "--no-interactive",
+                "--no-default-events",
+            ])
+            .args(["--webhook-url", "https://example.com/hook"])
+            .arg("--webhook-secret-file")
+            .arg(&secret)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("is kept at"), "{stderr}");
+    assert!(stderr.contains(".taskfast-pending/secret-"), "{stderr}");
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "edited");
+    let kept = fx.pending();
+    assert_eq!(kept.len(), 1);
+    assert!(fs::read_to_string(&kept[0])
+        .unwrap()
+        .contains("whsec_one_time"));
+}

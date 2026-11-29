@@ -269,18 +269,26 @@ fn guard_destination(pending: &VerifiedDir, dest: &VerifiedDir, leaf: &OsStr) ->
 
 fn create_pending(dir: &Arc<VerifiedDir>, prefix: &str) -> io::Result<Pending> {
     for _ in 0..4 {
-        let name = OsString::from(format!("{prefix}{}.json", uuid::Uuid::new_v4().simple()));
+        let id = uuid::Uuid::new_v4().simple();
+        let name = OsString::from(format!("{prefix}{id}.json"));
+        let temp = OsString::from(format!(".reserving-{id}"));
         let path = dir.1.join(&name);
         let fd = openat(
             &dir.0,
-            &name,
+            &temp,
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             file_mode(),
         )
         .map_err(|e| os_err(&path, e))?;
         fchmod(&fd, file_mode()).map_err(|e| os_err(&path, e))?;
         flock(&fd, FlockOperation::NonBlockingLockExclusive).map_err(|e| os_err(&path, e))?;
+        #[cfg(test)]
+        run_reserve_hook();
         let ident = fstat(&fd).map_err(|e| os_err(&path, e))?;
+        claim_name(&dir.0, &temp, &name).map_err(|e| {
+            let _ = unlinkat(&dir.0, &temp, AtFlags::empty());
+            io::Error::new(e.kind(), format!("{}: {e}", path.display()))
+        })?;
         if statat(&dir.0, &name, AtFlags::SYMLINK_NOFOLLOW)
             .is_ok_and(|now| same_entry(&now, &ident))
         {
@@ -403,6 +411,10 @@ pub(in crate::state_store) fn reserve(
     })
 }
 
+fn claim_name(dir: &OwnedFd, from: &OsStr, to: &OsStr) -> io::Result<()> {
+    rename_new(dir, from, to).or_else(|_| renameat(dir, from, dir, to).map_err(io::Error::from))
+}
+
 fn rename_new(dir: &OwnedFd, from: &OsStr, to: &OsStr) -> io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     {
@@ -467,9 +479,14 @@ fn store(pending: &mut Pending, body: &[u8]) -> Result<(), Stored> {
         recheck_dir(&pending.dir).map_err(|e| {
             Stored::Lost(format!("the pending directory is no longer trusted ({e})"))
         })?;
+        ensure_ignore(&pending.dir).map_err(|e| {
+            Stored::Lost(format!(
+                "the pending directory's ignore file is not usable ({e})"
+            ))
+        })?;
         let named_now = statat(&pending.dir.0, &pending.name, AtFlags::SYMLINK_NOFOLLOW)
             .is_ok_and(|now| same_entry(&now, &pending.ident));
-        if !named_now {
+        if !named_now || !still_private_and_empty(&pending.file) {
             let dir = pending.dir.clone();
             *pending = create_pending(&dir, SECRET_PREFIX)
                 .map_err(|e| Stored::Lost(format!("no pending file could be reserved ({e})")))?;
@@ -492,6 +509,15 @@ fn store(pending: &mut Pending, body: &[u8]) -> Result<(), Stored> {
     Err(Stored::Lost(
         "the pending file kept disappearing while it was written".into(),
     ))
+}
+
+fn still_private_and_empty(file: &File) -> bool {
+    fstat(file).is_ok_and(|st| {
+        st.st_nlink == 1
+            && st.st_size == 0
+            && st.st_uid == rustix::process::geteuid().as_raw()
+            && Mode::from_raw_mode(st.st_mode) == file_mode()
+    })
 }
 
 fn lost(reason: &str) -> io::Error {
@@ -584,6 +610,20 @@ thread_local! {
 #[cfg(test)]
 fn run_scan_hook() {
     SCAN_HOOK.with(|h| {
+        if let Some(hook) = h.borrow().as_ref() {
+            hook();
+        }
+    });
+}
+
+#[cfg(test)]
+thread_local! {
+    static RESERVE_HOOK: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_reserve_hook() {
+    RESERVE_HOOK.with(|h| {
         if let Some(hook) = h.borrow().as_ref() {
             hook();
         }
@@ -690,16 +730,25 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_appears_after_the_check_is_not_replaced() {
+    fn a_file_created_between_the_check_and_the_move_is_not_replaced() {
         let tmp = private();
         let root = root_in(tmp.path(), "root");
         let dest = tmp.path().join("new.secret");
         let attempt = reserve(&root, Some(&dest)).unwrap();
-        fs::write(&dest, "someone else").unwrap();
-        fs::set_permissions(&dest, fs::Permissions::from_mode(0o600)).unwrap();
+        let shown = attempt.destination.as_ref().unwrap().staged.shown.clone();
+        let create = dest.clone();
+        on_checked(
+            shown,
+            Box::new(move || {
+                fs::write(&create, "someone else").unwrap();
+                fs::set_permissions(&create, fs::Permissions::from_mode(0o600)).unwrap();
+            }),
+        );
 
         let err = attempt.save("minted").unwrap_err().to_string();
+
         assert!(err.contains("is kept at"), "{err}");
+        assert!(err.contains("appeared there"), "{err}");
         assert_eq!(fs::read_to_string(&dest).unwrap(), "someone else");
         assert_eq!(secret_files(&root).len(), 1);
     }
@@ -938,6 +987,133 @@ mod tests {
         let kept = secret_files(&b);
         assert_eq!(kept.len(), 1);
         assert!(fs::read_to_string(&kept[0]).unwrap().contains("secret-b"));
+    }
+
+    struct Unlock(PathBuf);
+
+    impl Drop for Unlock {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    #[test]
+    fn a_parent_that_cannot_be_opened_for_sync_keeps_the_pending_copy() {
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        let parent = tmp.path().join("write-and-search-only");
+        fs::create_dir(&parent).unwrap();
+        let _unlock = Unlock(parent.clone());
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o300)).unwrap();
+        let dest = parent.join("child/hook.secret");
+
+        let err = reserve(&root, Some(&dest))
+            .unwrap()
+            .save("minted")
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("may not be durable"), "{err}");
+        assert_eq!(secret_files(&root).len(), 1);
+    }
+
+    #[test]
+    fn a_pending_ignore_file_removed_during_the_request_is_restored_before_the_secret_is_written() {
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        let attempt = reserve(&root, None).unwrap();
+        let ignore = root.join(PENDING_DIR).join(".gitignore");
+        fs::remove_file(&ignore).unwrap();
+
+        attempt.save("minted").unwrap();
+
+        assert_eq!(fs::read(&ignore).unwrap(), b"*\n");
+        assert_eq!(secret_files(&root).len(), 1);
+    }
+
+    #[test]
+    fn a_pending_ignore_file_that_no_longer_holds_a_star_stops_the_write() {
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        let attempt = reserve(&root, None).unwrap();
+        let ignore = root.join(PENDING_DIR).join(".gitignore");
+        fs::write(&ignore, "*.json\n").unwrap();
+
+        let err = attempt.save("minted").unwrap_err().to_string();
+
+        assert!(err.contains("was lost"), "{err}");
+        assert_eq!(secret_files(&root), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_pending_file_made_readable_during_the_request_is_replaced_by_a_private_one() {
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        let attempt = reserve(&root, None).unwrap();
+        let old = root.join(PENDING_DIR).join(&attempt.pending.name);
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let saved = attempt.save("minted").unwrap();
+
+        let at = PathBuf::from(saved.pending.unwrap());
+        assert_ne!(at.file_name(), old.file_name());
+        assert_eq!(
+            fs::metadata(&at).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(fs::read_to_string(&at).unwrap().contains("minted"));
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn a_pending_file_with_a_second_name_is_replaced_by_a_private_one() {
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        let attempt = reserve(&root, None).unwrap();
+        let old = root.join(PENDING_DIR).join(&attempt.pending.name);
+        let alias = tmp.path().join("alias");
+        fs::hard_link(&old, &alias).unwrap();
+
+        let saved = attempt.save("minted").unwrap();
+
+        assert!(fs::read_to_string(saved.pending.unwrap())
+            .unwrap()
+            .contains("minted"));
+        assert_eq!(fs::read_to_string(&alias).unwrap(), "");
+    }
+
+    #[test]
+    fn a_reservation_is_invisible_to_a_scan_until_it_is_locked_and_named() {
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        let dir = open_pending(&root).unwrap();
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let (probe_dir, probe_seen) = (dir.clone(), seen.clone());
+        RESERVE_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                let notes = scan(&probe_dir, OsStr::new("secret-another.json"));
+                let hidden = fs::read_dir(probe_dir.1.clone())
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .any(|e| e.file_name().as_bytes().starts_with(b".reserving-"));
+                *probe_seen.borrow_mut() = Some((notes, hidden));
+            }));
+        });
+
+        let pending = create_pending(&dir, SECRET_PREFIX).unwrap();
+
+        RESERVE_HOOK.with(|h| *h.borrow_mut() = None);
+        let (notes, hidden) = seen.borrow_mut().take().unwrap();
+        assert_eq!(notes, Vec::<String>::new());
+        assert!(hidden);
+        assert!(root.join(PENDING_DIR).join(&pending.name).exists());
+        assert!(pending
+            .name
+            .as_bytes()
+            .starts_with(SECRET_PREFIX.as_bytes()));
     }
 
     #[test]

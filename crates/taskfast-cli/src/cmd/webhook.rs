@@ -158,9 +158,10 @@ pub async fn provision_webhook(
 
     let (secret_persisted, secret_pending) = match cfg.secret.as_deref() {
         Some(secret) => {
-            let saved = attempt
-                .save(secret)
-                .map_err(|e| CmdError::Usage(e.to_string()))?;
+            let saved = attempt.save(secret).map_err(|e| {
+                say(&e.to_string());
+                CmdError::Usage(e.to_string())
+            })?;
             saved.warnings.iter().for_each(|w| say(w));
             if let Some(at) = &saved.pending {
                 say(&format!("the webhook secret is kept at {at}"));

@@ -764,10 +764,7 @@ pub(super) fn sync_chain(
     if let Some(chain) = &dir.2 {
         for (fd, shown) in &chain.held {
             before_ancestor()?;
-            match sync_dir_fd(fd, shown) {
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
-                other => other?,
-            }
+            sync_dir_fd(fd, shown)?;
         }
     }
     sync_dir_fd(&dir.0, &dir.1)
