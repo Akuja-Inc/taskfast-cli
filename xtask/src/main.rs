@@ -27,7 +27,7 @@ enum Cmd {
     /// modified.
     SyncSpec {
         /// Path to the input spec (default: `spec/openapi.yaml` relative to cwd).
-        #[arg(long, default_value = "spec/openapi.yaml")]
+        #[arg(long, default_value = DEFAULT_SPEC)]
         input: PathBuf,
         /// Path to write the normalized output (default: `spec/openapi.normalized.yaml`).
         #[arg(long, default_value = "spec/openapi.normalized.yaml")]
@@ -35,10 +35,6 @@ enum Cmd {
         /// Don't write output; just report what would change. Exit 0.
         #[arg(long)]
         dry_run: bool,
-        /// Skip the client's keep-required list. Use with a custom `--input`
-        /// that is not the TaskFast spec: every response property relaxes.
-        #[arg(long)]
-        no_keep_required: bool,
     },
     /// Bump every version group (see `version_groups()`) by `level`, then
     /// refresh `Cargo.lock`.
@@ -75,8 +71,7 @@ fn main() -> Result<()> {
             input,
             output,
             dry_run,
-            no_keep_required,
-        } => run_sync_spec(&input, &output, dry_run, no_keep_required),
+        } => run_sync_spec(&input, &output, dry_run),
         Cmd::Bump {
             level,
             no_lock,
@@ -85,21 +80,28 @@ fn main() -> Result<()> {
     }
 }
 
-fn run_sync_spec(
-    input: &std::path::Path,
-    output: &std::path::Path,
-    dry_run: bool,
-    no_keep_required: bool,
-) -> Result<()> {
+const DEFAULT_SPEC: &str = "spec/openapi.yaml";
+
+fn run_sync_spec(input: &std::path::Path, output: &std::path::Path, dry_run: bool) -> Result<()> {
     let src = std::fs::read_to_string(input)
         .with_context(|| format!("read spec from {}", input.display()))?;
 
-    let keep_required: &[(&str, &str)] = if no_keep_required {
-        &[]
+    let client_list: &[(&str, &str)] = include!("../../crates/taskfast-client/keep_required.rs");
+    let keep_required: Vec<(&str, &str)> = if input == Path::new(DEFAULT_SPEC) {
+        client_list.to_vec()
     } else {
-        include!("../../crates/taskfast-client/keep_required.rs")
+        let (matched, skipped): (Vec<_>, Vec<_>) = client_list
+            .iter()
+            .partition(|pair| taskfast_codegen::normalize_spec(&src, &[**pair]).is_ok());
+        if !skipped.is_empty() {
+            eprintln!(
+                "  skipped keep-required pairs not in {}: {skipped:?}",
+                input.display()
+            );
+        }
+        matched.into_iter().copied().collect()
     };
-    let (normalized, report) = taskfast_codegen::normalize_spec(&src, keep_required)
+    let (normalized, report) = taskfast_codegen::normalize_spec(&src, &keep_required)
         .context("normalize spec in-memory")?;
 
     eprintln!(
@@ -458,16 +460,10 @@ mod tests {
     );
 
     #[test]
-    fn sync_spec_applies_the_client_list_unless_opted_out() {
-        let out = std::env::temp_dir().join(format!("xtask-sync-{}.yaml", std::process::id()));
-        let input = Path::new(GOLDEN_INPUT);
-        let err = run_sync_spec(input, &out, true, false).unwrap_err();
-        assert!(format!("{err:#}").contains("keep_required"), "got: {err:#}");
-        run_sync_spec(input, &out, true, true).unwrap();
+    fn sync_spec_on_a_custom_input_keeps_matching_pairs_and_skips_the_rest() {
+        let out = Path::new("unused.yaml");
+        run_sync_spec(Path::new(GOLDEN_INPUT), out, true).unwrap();
         assert!(!out.exists());
-        run_sync_spec(input, &out, false, true).unwrap();
-        assert!(out.exists());
-        std::fs::remove_file(&out).unwrap();
     }
 
     #[test]

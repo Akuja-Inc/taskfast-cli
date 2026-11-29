@@ -86,7 +86,7 @@
 //! `allOf` member (`TaskDetail.allOf.1`), or `<operationId>.<status>` for an
 //! inline response schema.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{bail, Context, Result};
 use serde_yaml::Value;
@@ -223,8 +223,10 @@ fn strip_response_enums(doc: &mut Value) -> usize {
 fn relax_response_required(doc: &mut Value, keep_required: &[(&str, &str)]) -> Result<usize> {
     let paths = response_schema_paths(doc);
     let mut present = BTreeSet::new();
+    let mut key_paths: BTreeMap<String, usize> = BTreeMap::new();
     for path in &paths {
         let key = schema_key(doc, path);
+        *key_paths.entry(key.clone()).or_default() += 1;
         if let Some(required) = value_at_path(doc, path)
             .and_then(|schema| schema.get("required"))
             .and_then(Value::as_sequence)
@@ -233,6 +235,16 @@ fn relax_response_required(doc: &mut Value, keep_required: &[(&str, &str)]) -> R
                 present.insert((key.clone(), property.to_owned()));
             }
         }
+    }
+    let ambiguous: BTreeSet<&str> = keep_required
+        .iter()
+        .map(|(key, _)| *key)
+        .filter(|key| key_paths.get(*key).is_some_and(|count| *count > 1))
+        .collect();
+    if !ambiguous.is_empty() {
+        bail!(
+            "keep_required keys resolve to more than one response-reachable schema: {ambiguous:?}"
+        );
     }
     let stale: Vec<_> = keep_required
         .iter()
@@ -301,9 +313,10 @@ fn response_schema_paths(doc: &Value) -> BTreeSet<Vec<String>> {
     let mut schemas = BTreeSet::new();
     if let Some(paths) = doc.get("paths").and_then(Value::as_mapping) {
         for (path, item) in paths {
-            let Some(path) = path.as_str().filter(|path| path.starts_with('/')) else {
+            if !is_route(path) {
                 continue;
-            };
+            }
+            let Some(path) = path.as_str() else { continue };
             for verb in [
                 "get", "put", "post", "delete", "patch", "options", "head", "trace",
             ] {
@@ -516,7 +529,10 @@ fn strip_multipart_operations(doc: &mut Value) -> Vec<String> {
         return stripped;
     };
 
-    for (_path_key, path_item) in paths.iter_mut() {
+    for (path_key, path_item) in paths.iter_mut() {
+        if !is_route(path_key) {
+            continue;
+        }
         let Some(ops) = path_item.as_mapping_mut() else {
             continue;
         };
@@ -561,7 +577,10 @@ fn collapse_multi_media_request_bodies(doc: &mut Value) -> usize {
         return 0;
     };
 
-    for (_path_key, path_item) in paths.iter_mut() {
+    for (path_key, path_item) in paths.iter_mut() {
+        if !is_route(path_key) {
+            continue;
+        }
         let Some(ops) = path_item.as_mapping_mut() else {
             continue;
         };
@@ -618,7 +637,10 @@ fn strip_non_success_responses(doc: &mut Value) -> usize {
         return 0;
     };
 
-    for (_path_key, path_item) in paths.iter_mut() {
+    for (path_key, path_item) in paths.iter_mut() {
+        if !is_route(path_key) {
+            continue;
+        }
         let Some(ops) = path_item.as_mapping_mut() else {
             continue;
         };
@@ -653,6 +675,10 @@ fn strip_non_success_responses(doc: &mut Value) -> usize {
         }
     }
     removed
+}
+
+fn is_route(key: &Value) -> bool {
+    key.as_str().is_some_and(|key| key.starts_with('/'))
 }
 
 fn is_success_or_default(code: &str) -> bool {
@@ -1186,15 +1212,66 @@ components:
     }
 
     #[test]
-    fn operation_shaped_extension_does_not_make_a_schema_response_reachable() {
-        let spec = RELAX_SPEC.replacen(
-            "\npaths:\n",
-            "\npaths:\n  x-example:\n    get:\n      responses:\n        '200':\n          description: ext\n          content:\n            application/json:\n              schema: { $ref: '#/components/schemas/Request' }\n",
-            1,
-        );
+    fn operation_shaped_extension_is_neither_reachable_nor_rewritten() {
+        let ext = "  x-example:\n    get:\n      responses:\n        '200':\n          description: ext\n          content:\n            application/json:\n              schema: { $ref: '#/components/schemas/Request' }\n        '404': { description: ext }\n    post:\n      requestBody:\n        content:\n          multipart/form-data:\n            schema: { type: object }\n          application/json:\n            schema: { type: object }\n          text/plain:\n            schema: { type: string }\n      responses:\n        '201': { description: ext }\n";
+        let spec = RELAX_SPEC.replacen("\npaths:\n", &format!("\npaths:\n{ext}"), 1);
         assert_ne!(spec, RELAX_SPEC);
         let err = normalize_spec(&spec, &[("Request", "url")]).unwrap_err();
         assert!(format!("{err:#}").contains("\"url\""), "got: {err:#}");
+        let (out, report) = normalize_spec(&spec, &[("Reply", "id")]).unwrap();
+        let before: Value = serde_yaml::from_str(&spec).unwrap();
+        let after: Value = serde_yaml::from_str(&out).unwrap();
+        assert_eq!(before["paths"]["x-example"], after["paths"]["x-example"]);
+        assert!(report.stripped_operations.is_empty());
+        assert_eq!(report.error_responses_stripped, 0);
+        assert_eq!(report.request_media_collapsed, 0);
+    }
+
+    #[test]
+    fn keep_required_key_resolving_to_two_schemas_is_an_error() {
+        let spec = r#"
+openapi: 3.0.0
+info: { title: test, version: 0.0.0 }
+paths:
+  /things:
+    get:
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Reply' }
+  /details:
+    get:
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Reply.detail' }
+components:
+  schemas:
+    Error: { type: object }
+    Reply:
+      type: object
+      properties:
+        detail:
+          type: object
+          required: [id]
+          properties:
+            id: { type: string }
+    Reply.detail:
+      type: object
+      required: [id]
+      properties:
+        id: { type: string }
+"#;
+        let err = normalize_spec(spec, &[("Reply.detail", "id")]).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("\"Reply.detail\""),
+            "got: {err:#}"
+        );
+        assert!(normalize_spec(spec, &[]).is_ok());
     }
 
     #[test]
