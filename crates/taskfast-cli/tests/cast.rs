@@ -5,6 +5,9 @@
 //! path talks straight to the RPC endpoint, here the in-memory
 //! [`MockTempoRpc`] registered under a fresh URL.
 
+mod common;
+
+use common::stalled_502;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -340,21 +343,6 @@ async fn rpc_rejects_malformed_params_json() {
         CmdError::Usage(m) => assert!(m.contains("not valid JSON"), "msg: {m}"),
         other => panic!("expected Usage, got {other:?}"),
     }
-}
-
-fn stalled_502() -> String {
-    use std::io::{Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        let (mut tcp, _) = listener.accept().unwrap();
-        let mut buf = [0u8; 8192];
-        let _ = tcp.read(&mut buf);
-        tcp.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 100\r\n\r\n/dummy-route-token")
-            .unwrap();
-        std::thread::sleep(std::time::Duration::from_secs(15));
-    });
-    format!("http://127.0.0.1:{port}")
 }
 
 #[tokio::test]
