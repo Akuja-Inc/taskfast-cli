@@ -1920,7 +1920,7 @@ mod tests {
             &repo.work,
             BumpLevel::Patch,
             false,
-            Some(Path::new("/dev/full")),
+            Some(Path::new("/dev/null")),
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("regular file"), "{err:#}");

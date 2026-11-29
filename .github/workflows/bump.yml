@@ -108,77 +108,119 @@ jobs:
           while IFS= read -r change; do
             [[ "$change" =~ ^M[[:space:]](Cargo\.toml|Cargo\.lock|CHANGELOG\.md|crates/[^/]+/Cargo\.toml)$ ]] || fail "the release commit has a change that is not an edit of a release file: $change"
           done <<<"$changes"
-          bump_value() {
-            local value="$1"
-            [[ "$value" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || fail "unreadable version: $value"
-            case "$LEVEL" in
-              patch) echo "${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))" ;;
-              minor) echo "${BASH_REMATCH[1]}.$((BASH_REMATCH[2] + 1)).0" ;;
-              major) echo "$((BASH_REMATCH[1] + 1)).0.0" ;;
-              *) fail "unknown bump level: $LEVEL" ;;
-            esac
-          }
-          version_sites() {
-            git show "$1:Cargo.toml" | awk '
-              /^\[/ { section = $0 }
-              section == "[workspace.package]" && /^version = "/ { v = $0; gsub(/^version = "|"$/, "", v); print "workspace=" v }
-              section == "[workspace.dependencies]" && /^taskfast-[a-z-]+ = \{/ {
-                name = $1; v = $0; sub(/.*version = "/, "", v); sub(/".*/, "", v); print "dep:" name "=" v
-              }'
-            for manifest in $(git ls-tree -r --name-only "$1" | grep -E '^crates/[^/]+/Cargo\.toml$' || true); do
-              git show "$1:$manifest" | awk -v path="$manifest" '
-                /^\[/ { section = $0 }
-                section == "[package]" && /^version = "/ { v = $0; gsub(/^version = "|"$/, "", v); print "package:" path "=" v }'
-            done
-            git show "$1:Cargo.lock" | awk '
-              /^\[\[package\]\]/ { name = "" }
-              /^name = "/ { name = $0; gsub(/^name = "|"$/, "", name) }
-              (name ~ /^taskfast-/ || name == "xtask") && /^version = "/ { v = $0; gsub(/^version = "|"$/, "", v); print "lock:" name "=" v; name = "" }'
-          }
-          old_sites="$(version_sites "$base")"
-          new_sites="$(version_sites "$COMMIT")"
-          [ -n "$old_sites" ] || fail "no version sites found"
-          while IFS= read -r site; do
-            wanted="${site%%=*}=$(bump_value "${site#*=}")"
-            [[ $'\n'"$new_sites"$'\n' == *$'\n'"$wanted"$'\n'* ]] || fail "version site ${site%%=*} is not bumped to $(bump_value "${site#*=}")"
-          done <<<"$old_sites"
-          old_version="${old_sites%%$'\n'*}"
-          old_version="${old_version#workspace=}"
-          [[ "$old_sites" == workspace=* ]] || fail "the workspace version is missing"
-          new_version="$(bump_value "$old_version")"
-          [ "$TAG" = "taskfast-cli-v$new_version" ] || fail "the tag $TAG does not match the released version $new_version"
-          norm_manifest() {
-            awk '/^\[/ { section = $0 }
-              (section == "[package]" || section == "[workspace.package]") && /^version = "/ { print "version = \"X\""; next }
-              section == "[workspace.dependencies]" && /^taskfast-[a-z-]+ = \{/ { sub(/version = "[^"]*"/, "version = \"X\"") }
-              { print }'
-          }
-          norm_lock() {
-            awk '/^\[\[package\]\]/ { mask = 0 }
-              /^name = "(taskfast-[a-z-]+|xtask)"$/ { mask = 1 }
-              mask && /^version = "/ { print "version = \"X\""; next }
-              { print }'
-          }
-          while IFS= read -r change; do
-            path="${change#M}"
-            path="${path#[[:space:]]}"
-            case "$path" in
-              CHANGELOG.md)
-                deleted="$(git diff --numstat --no-renames "$base" "$COMMIT" -- CHANGELOG.md | awk '{ print $2 }')"
-                [ "$deleted" = "0" ] || fail "CHANGELOG.md loses lines"
-                ;;
-              Cargo.lock)
-                old="$(git show "$base:$path" | norm_lock)"
-                new="$(git show "$COMMIT:$path" | norm_lock)"
-                [ "$old" = "$new" ] || fail "Cargo.lock changes more than the workspace package versions"
-                ;;
-              *)
-                old="$(git show "$base:$path" | norm_manifest)"
-                new="$(git show "$COMMIT:$path" | norm_manifest)"
-                [ "$old" = "$new" ] || fail "$path changes more than its version keys"
-                ;;
-            esac
-          done <<<"$changes"
+          BASE="$base" python3 -I - <<'PY'
+          import os, re, subprocess, sys, tomllib
+
+          base, commit, level, tag = os.environ["BASE"], os.environ["COMMIT"], os.environ["LEVEL"], os.environ["TAG"]
+
+          def fail(message):
+              print(f"::error::{message}")
+              sys.exit(1)
+
+          def git(*args):
+              result = subprocess.run(["git", *args], capture_output=True, text=True)
+              if result.returncode != 0:
+                  fail(f"git {' '.join(args)} failed: {result.stderr.strip()}")
+              return result.stdout
+
+          def show(rev, path):
+              return git("show", f"{rev}:{path}")
+
+          def load(rev, path):
+              try:
+                  return tomllib.loads(show(rev, path))
+              except tomllib.TOMLDecodeError as error:
+                  fail(f"{path} at {rev} is not valid TOML: {error}")
+
+          def bump(version):
+              match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", version)
+              if not match:
+                  fail(f"unreadable version: {version}")
+              major, minor, patch = map(int, match.groups())
+              if level == "patch":
+                  return f"{major}.{minor}.{patch + 1}"
+              if level == "minor":
+                  return f"{major}.{minor + 1}.0"
+              if level == "major":
+                  return f"{major + 1}.0.0"
+              fail(f"unknown bump level: {level}")
+
+          def release_name(name):
+              return name.startswith("taskfast-") or name == "xtask"
+
+          def crate_manifests(rev):
+              paths = git("ls-tree", "-r", "--name-only", rev).splitlines()
+              return sorted(p for p in paths if re.fullmatch(r"crates/[^/]+/Cargo\.toml", p))
+
+          def sites(rev):
+              found = {}
+              root = load(rev, "Cargo.toml")
+              found["workspace"] = root["workspace"]["package"]["version"]
+              for name, dep in root["workspace"].get("dependencies", {}).items():
+                  if name.startswith("taskfast-") and isinstance(dep, dict) and "version" in dep:
+                      found[f"dep:{name}"] = dep["version"]
+              for path in crate_manifests(rev):
+                  package = load(rev, path).get("package", {})
+                  if isinstance(package.get("version"), str):
+                      found[f"package:{path}"] = package["version"]
+              for package in load(rev, "Cargo.lock").get("package", []):
+                  if release_name(package["name"]):
+                      found[f"lock:{package['name']}"] = package["version"]
+              return found
+
+          def neutral(rev, path):
+              data = load(rev, path)
+              if path == "Cargo.lock":
+                  for package in data.get("package", []):
+                      if release_name(package["name"]):
+                          package["version"] = "X"
+              elif path == "Cargo.toml":
+                  data["workspace"]["package"]["version"] = "X"
+                  for name, dep in data["workspace"].get("dependencies", {}).items():
+                      if name.startswith("taskfast-") and isinstance(dep, dict) and "version" in dep:
+                          dep["version"] = "X"
+              elif isinstance(data.get("package", {}).get("version"), str):
+                  data["package"]["version"] = "X"
+              return data
+
+          old_sites, new_sites = sites(base), sites(commit)
+          if "workspace" not in old_sites:
+              fail("the workspace version is missing")
+          if set(old_sites) != set(new_sites):
+              fail("the set of version sites changed")
+          for key, value in old_sites.items():
+              if new_sites[key] != bump(value):
+                  fail(f"version site {key} is {new_sites[key]}, expected {bump(value)} (a {level} bump of {value})")
+          version = bump(old_sites["workspace"])
+          if tag != f"taskfast-cli-v{version}":
+              fail(f"the tag {tag} does not match the released version {version}")
+
+          changed = git("diff", "--no-renames", "--name-only", base, commit).splitlines()
+          for path in changed:
+              if path == "CHANGELOG.md":
+                  continue
+              if neutral(base, path) != neutral(commit, path):
+                  fail(f"{path} changes more than its release versions")
+
+          if "CHANGELOG.md" not in changed:
+              fail("CHANGELOG.md was not rolled")
+          old_lines = show(base, "CHANGELOG.md").splitlines(keepends=True)
+          new_lines = show(commit, "CHANGELOG.md").splitlines(keepends=True)
+          index = next((i for i, line in enumerate(old_lines) if line.rstrip("\r\n") == "## Unreleased"), None)
+          if index is None:
+              fail("CHANGELOG.md has no Unreleased heading")
+          newline = "\r\n" if old_lines[index].endswith("\r\n") else "\n"
+          heading = re.compile(rf"## \[{re.escape(version)}\] - \d{{4}}-\d{{2}}-\d{{2}}{re.escape(newline)}")
+          ok = (
+              len(new_lines) == len(old_lines) + 2
+              and new_lines[: index + 1] == old_lines[: index + 1]
+              and new_lines[index + 1] == newline
+              and heading.fullmatch(new_lines[index + 2]) is not None
+              and new_lines[index + 3 :] == old_lines[index + 1 :]
+          )
+          if not ok:
+              fail(f"CHANGELOG.md must only gain a dated '## [{version}]' heading right after '## Unreleased'")
+          PY
 
       - name: Push the verified release
         env:

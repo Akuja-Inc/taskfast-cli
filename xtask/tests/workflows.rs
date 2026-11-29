@@ -56,6 +56,14 @@ fn run_of(step: &Value) -> String {
 }
 
 #[cfg(unix)]
+fn spaced_tempdir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("dir with space ")
+        .tempdir()
+        .unwrap()
+}
+
+#[cfg(unix)]
 fn write_exec(path: &Path, body: &str) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
@@ -135,13 +143,13 @@ fn the_verify_checkout_fetches_full_history_and_the_refs_it_checks() {
 fn verify_publish_runs_with_the_right_arguments_for_each_trigger() {
     let (_, doc) = publish();
     let script = run_of(step_named(job(&doc, "verify"), "Verify publish"));
-    let dir = tempfile::tempdir().unwrap();
+    let dir = spaced_tempdir();
     let stubs = dir.path().join("stubs");
     std::fs::create_dir_all(&stubs).unwrap();
     let args_file = dir.path().join("args");
     write_exec(
         &stubs.join("cargo"),
-        &format!("printf '%s\\n' \"$@\" > {}\n", args_file.display()),
+        "printf '%s\\n' \"$@\" > \"$ARGS_FILE\"\n",
     );
     let tag = "refs/tags/taskfast-cli-v1.2.3";
     let out = dir.path().join("out");
@@ -189,6 +197,7 @@ fn verify_publish_runs_with_the_right_arguments_for_each_trigger() {
             dir.path(),
             &stubs,
             &[
+                ("ARGS_FILE", args_file.to_str().unwrap()),
                 ("RECOVER", recover),
                 ("DRY_RUN", dry_run),
                 ("GITHUB_REF", tag),
@@ -266,7 +275,7 @@ struct Upload {
 
 #[cfg(unix)]
 fn upload_fixture() -> Upload {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = spaced_tempdir();
     let stubs = dir.path().join("stubs");
     std::fs::create_dir_all(stubs.join("index")).unwrap();
     write_exec(
@@ -389,19 +398,22 @@ fn the_upload_job_publishes_exactly_the_recomputed_crates() {
         Some("${{ steps.pending.outputs.pending }}")
     );
     let script = run_of(step);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = spaced_tempdir();
     let stubs = dir.path().join("stubs");
     std::fs::create_dir_all(&stubs).unwrap();
     let args_file = dir.path().join("args");
     write_exec(
         &stubs.join("cargo"),
-        &format!("printf '%s\\n' \"$@\" > {}\n", args_file.display()),
+        "printf '%s\\n' \"$@\" > \"$ARGS_FILE\"\n",
     );
     let output = bash(
         &script,
         dir.path(),
         &stubs,
-        &[("PENDING", "taskfast-a taskfast-b")],
+        &[
+            ("PENDING", "taskfast-a taskfast-b"),
+            ("ARGS_FILE", args_file.to_str().unwrap()),
+        ],
     );
     assert!(output.status.success());
     assert_eq!(
@@ -422,7 +434,12 @@ fn the_upload_job_publishes_exactly_the_recomputed_crates() {
         ]
     );
     let _ = std::fs::remove_file(&args_file);
-    let output = bash(&script, dir.path(), &stubs, &[("PENDING", "")]);
+    let output = bash(
+        &script,
+        dir.path(),
+        &stubs,
+        &[("PENDING", ""), ("ARGS_FILE", args_file.to_str().unwrap())],
+    );
     assert!(output.status.success());
     assert!(!args_file.exists());
 }
@@ -587,7 +604,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 const BASE_FILES: [(&str, &str); 7] = [
     (
         "Cargo.toml",
-        "[workspace]\nmembers = [\"crates/taskfast-chains\"]\n\n[workspace.package]\nversion = \"0.28.0\"\nedition = \"2021\"\n\n[workspace.dependencies]\nserde = \"1\"\ntaskfast-agent = { path = \"crates/taskfast-agent\", version = \"0.28.0\" }\ntaskfast-chains = { path = \"crates/taskfast-chains\", version = \"0.1.0\" }\n",
+        "[workspace]\nmembers = [\"crates/taskfast-chains\"]\n\n[workspace.package]\nversion = \"0.28.0\" # the release version\nedition = \"2021\"\n\n[workspace.dependencies]\nserde = \"1\"\ntaskfast-agent = { path = \"crates/taskfast-agent\", version = \"0.28.0\" }\ntaskfast-chains = { path = \"crates/taskfast-chains\", version = \"0.1.0\" }\n",
     ),
     (
         "crates/taskfast-chains/Cargo.toml",
@@ -608,7 +625,11 @@ type Edit<'a> = (&'a str, &'a str, &'a str);
 
 #[cfg(unix)]
 const REAL_BUMP: [Edit<'static>; 10] = [
-    ("Cargo.toml", "version = \"0.28.0\"", "version = \"0.28.1\""),
+    (
+        "Cargo.toml",
+        "version = \"0.28.0\" # the release version",
+        "version = \"0.28.1\"",
+    ),
     (
         "Cargo.toml",
         "agent\", version = \"0.28.0\" }",
@@ -654,7 +675,7 @@ const REAL_BUMP: [Edit<'static>; 10] = [
 
 #[cfg(unix)]
 fn origin_with_release(edits: &[Edit], tag: &str) -> (Remote, String, String) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = spaced_tempdir();
     let origin = dir.path().join("origin.git");
     let work = dir.path().join("work");
     std::fs::create_dir_all(&origin).unwrap();
@@ -762,7 +783,7 @@ fn the_push_job_verifies_the_bundle_and_pushes_exactly_the_recorded_ids() {
     let push = job(&doc, "push");
     let verify_script = run_of(step_named(push, "Import and verify the release"));
     let push_script = run_of(step_named(push, "Push the verified release"));
-    let stubs = tempfile::tempdir().unwrap();
+    let stubs = spaced_tempdir();
     let real_git = String::from_utf8(
         Command::new("sh")
             .args(["-c", "command -v git"])
@@ -770,13 +791,12 @@ fn the_push_job_verifies_the_bundle_and_pushes_exactly_the_recorded_ids() {
             .unwrap()
             .stdout,
     )
-    .unwrap();
+    .unwrap()
+    .trim()
+    .to_owned();
     write_exec(
         &stubs.path().join("git"),
-        &format!(
-            "printf '%s\\n' \"$@\" >> \"$GIT_ARGV_LOG\"\nexec {} \"$@\"\n",
-            real_git.trim()
-        ),
+        "printf '%s\\n' \"$@\" >> \"$GIT_ARGV_LOG\"\nexec \"$REAL_GIT\" \"$@\"\n",
     );
     let wrong = "0".repeat(40);
 
@@ -818,6 +838,56 @@ fn the_push_job_verifies_the_bundle_and_pushes_exactly_the_recorded_ids() {
                 .copied()
                 .collect(),
         ),
+        Case {
+            expect_push: true,
+            ..case("a bump that keeps a trailing comment on the version", {
+                let mut edits = REAL_BUMP.to_vec();
+                edits[0] = (
+                    "Cargo.toml",
+                    "version = \"0.28.0\" # the release version",
+                    "version = \"0.28.1\" # the release version",
+                );
+                edits
+            })
+        },
+        case(
+            "a version-only bundle without the changelog roll",
+            REAL_BUMP
+                .iter()
+                .filter(|e| e.0 != "CHANGELOG.md")
+                .copied()
+                .collect(),
+        ),
+        case("a changelog heading in the wrong place", {
+            let mut edits: Vec<_> = REAL_BUMP
+                .iter()
+                .filter(|e| e.0 != "CHANGELOG.md")
+                .copied()
+                .collect();
+            edits.push((
+                "CHANGELOG.md",
+                "# Changelog\n",
+                "# Changelog\n\n## [0.28.1] - 2026-01-01\n",
+            ));
+            edits
+        }),
+        case(
+            "a changelog roll with another edit",
+            bump_plus(("CHANGELOG.md", "- a change", "- a changed")),
+        ),
+        case("a changelog heading with the wrong version", {
+            let mut edits: Vec<_> = REAL_BUMP
+                .iter()
+                .filter(|e| e.0 != "CHANGELOG.md")
+                .copied()
+                .collect();
+            edits.push((
+                "CHANGELOG.md",
+                "## Unreleased\n",
+                "## Unreleased\n\n## [9.9.9] - 2026-01-01\n",
+            ));
+            edits
+        }),
         case("a source file", vec![("f", "1", "2")]),
         case("a workflow file", vec![(".github/x.yml", "1", "2")]),
         case("a bump plus a source file", bump_plus(("f", "1", "2"))),
@@ -930,6 +1000,7 @@ fn the_push_job_verifies_the_bundle_and_pushes_exactly_the_recorded_ids() {
             ("RUNNER_TEMP", runner.to_str().unwrap()),
             ("LEVEL", c.level),
             ("GIT_ARGV_LOG", argv_log.to_str().unwrap()),
+            ("REAL_GIT", real_git.as_str()),
         ];
         let verified = bash(&verify_script, &fixture.work, stubs.path(), &env);
         let mut err = String::from_utf8_lossy(&verified.stderr).into_owned();

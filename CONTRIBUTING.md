@@ -163,12 +163,15 @@ Two ways to run it:
   its own empty directory (which must hold only `release.bundle`), imports the
   bundle into a fresh repository under `RUNNER_TEMP` with system and global git
   config off, and checks that the commit is one commit on `origin/main`, that the
-  tag object points at it, and that it only edits release files: each `Cargo.toml`
-  differs only in the version keys `xtask` writes, `Cargo.lock` only in the
-  workspace packages' versions, and `CHANGELOG.md` only gains lines, and that the new workspace version is
-  exactly the requested bump of the old one with the matching `taskfast-cli-v<version>`
-  tag. Only then does
-  a separate final step, holding `RELEASE_MAIN_PUSH_TOKEN`, push exactly those two
+  tag object points at it, and that it only edits release files. A short
+  `python3 -I` verifier (never code from the bundle) parses every manifest and
+  `Cargo.lock` as TOML: every release version site (the workspace version, each
+  `taskfast-*` dependency pin, each crate's package version, each `taskfast-*` and
+  `xtask` lock entry) must be exactly the requested bump of its old value, the rest
+  of the parsed data must be identical, the tag must be `taskfast-cli-v<new
+  version>`, and `CHANGELOG.md` must only gain a dated `## [<new version>]` heading
+  right after `## Unreleased`. Only then does a separate final step, holding
+  `RELEASE_MAIN_PUSH_TOKEN`, push exactly those two
   IDs. The job is bound to the `release-main` environment, which holds that token
   and runs only from `main`.
 - **Local:** run the command yourself. Pushing needs the `main` ruleset bypass
@@ -233,7 +236,7 @@ with a clear message); until step 5 the crates.io upload fails closed. A local
 so do not run it before step 5 either.
 
 The workflow tests in `xtask/tests/workflows.rs` that run shell blocks are
-Unix-only and need `bash`, `jq` and `git` on `PATH`.
+Unix-only and need `bash`, `jq`, `git` and `python3` 3.11 or newer on `PATH`.
 
 ## Reporting bugs / requesting features
 
