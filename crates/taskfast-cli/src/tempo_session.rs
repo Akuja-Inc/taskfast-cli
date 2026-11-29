@@ -46,6 +46,8 @@ use crate::wallet_lock::{self, WalletGuard};
 use crate::{Environment, Network};
 
 /// Default receipt timeouts and polling interval across all on-chain commands.
+const BROADCAST_DEADLINE: Duration = Duration::from_mins(1);
+
 pub const DEFAULT_RECEIPT_TIMEOUT_MAINNET: Duration = Duration::from_mins(3);
 pub const DEFAULT_RECEIPT_TIMEOUT_TESTNET: Duration = Duration::from_mins(1);
 pub const RECEIPT_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -164,39 +166,37 @@ pub(crate) fn validate_override_rpc_url(
     Ok(url)
 }
 
-fn unconfirmed_broadcast(action: &str, tx_hash: TxHash) -> CmdError {
-    CmdError::Server(format!(
+fn unconfirmed_broadcast(quiet: bool, action: &str, tx_hash: TxHash, next: &str) -> CmdError {
+    let text = format!(
         "{action}: the signed transaction {tx_hash:#x} may have been sent but the broadcast was \
          not confirmed. Check that transaction before retrying: if it is pending, wait; if it \
-         succeeded, do not send it again"
-    ))
+         succeeded, do not send it again. {next}"
+    );
+    if quiet {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), "taskfast: {text}");
+    }
+    CmdError::Server(text)
 }
 
-struct BroadcastError {
-    error: RpcError,
-    signed_hash: Option<TxHash>,
+const FEE_NEXT: &str = "If it succeeded, use its hash as the submission fee voucher \
+     (`taskfast fee retry <task_id> --submission-fee-voucher <hash>`) instead of paying again";
+
+enum BroadcastError {
+    BeforeSend(RpcError),
+    Unconfirmed(TxHash),
 }
 
 /// Why [`TempoSession::send_transaction_and_wait_typed`] failed.
 #[derive(Debug)]
 pub(crate) enum WaitFailure {
-    /// The send outcome is ambiguous: the signed transaction may have reached
-    /// the chain even though no acknowledgement arrived.
-    BroadcastUnconfirmed { tx_hash: TxHash, error: CmdError },
+    /// The signed transaction may have reached the chain even though no
+    /// acknowledgement arrived.
+    BroadcastUnconfirmed { tx_hash: TxHash, action: String },
     /// The transaction was broadcast, but its receipt was not observed.
     ReceiptUnobserved { tx_hash: TxHash, error: CmdError },
-    /// Any other failure: before the send, a node refusal, or an on-chain
-    /// revert.
+    /// Any other failure: before the send, or an on-chain revert.
     Other(CmdError),
-}
-
-impl WaitFailure {
-    pub(crate) fn into_error(self) -> CmdError {
-        match self {
-            Self::BroadcastUnconfirmed { error, .. } => error,
-            Self::ReceiptUnobserved { error, .. } | Self::Other(error) => error,
-        }
-    }
 }
 
 /// One entry of `GET /config/network`, selected for a [`ChainTarget`].
@@ -633,6 +633,7 @@ impl ChainConnection {
         );
         TempoSession {
             receipt_timeout: resolve_duration(wallet.receipt_timeout, ctx.receipt_timeout, default),
+            quiet: ctx.quiet,
             chain: self,
             signer,
             keystore_path,
@@ -662,6 +663,7 @@ pub struct TempoSession {
     signer: PrivateKeySigner,
     keystore_path: Option<PathBuf>,
     receipt_timeout: Duration,
+    quiet: bool,
 }
 
 impl TempoSession {
@@ -688,6 +690,7 @@ impl TempoSession {
             signer,
             keystore_path,
             receipt_timeout,
+            quiet: false,
         }
     }
 
@@ -710,6 +713,7 @@ impl TempoSession {
             signer,
             keystore_path,
             receipt_timeout,
+            quiet: false,
         }
     }
 
@@ -771,7 +775,7 @@ impl TempoSession {
     /// Send a mutating transaction under the exclusive wallet lock without
     /// waiting for receipt, signed for the pinned chain id.
     pub async fn send_transaction(&self, to: Address, calldata: Bytes) -> Result<TxHash, CmdError> {
-        self.send_transaction_for(self.chain.chain_id, to, calldata)
+        self.send_transaction_for(self.chain.chain_id, to, calldata, "")
             .await
     }
 
@@ -782,13 +786,18 @@ impl TempoSession {
         chain_id: Option<u64>,
         to: Address,
         calldata: Bytes,
+        next: &str,
     ) -> Result<TxHash, CmdError> {
         let _guard = self.acquire_lock()?;
         self.broadcast(to, calldata, chain_id)
             .await
-            .map_err(|e| match e.signed_hash {
-                Some(tx_hash) => unconfirmed_broadcast("tempo rpc", tx_hash),
-                None => CmdError::Server(format!("tempo rpc: {}", rpc_failure(&e.error))),
+            .map_err(|e| match e {
+                BroadcastError::Unconfirmed(tx_hash) => {
+                    unconfirmed_broadcast(self.quiet, "tempo rpc", tx_hash, next)
+                }
+                BroadcastError::BeforeSend(error) => {
+                    CmdError::Server(format!("tempo rpc: {}", rpc_failure(&error)))
+                }
             })
     }
 
@@ -802,7 +811,23 @@ impl TempoSession {
     ) -> Result<TxHash, CmdError> {
         self.send_transaction_and_wait_typed(to, calldata, action, revert_suffix)
             .await
-            .map_err(WaitFailure::into_error)
+            .map_err(|failure| self.render(failure))
+    }
+
+    fn render(&self, failure: WaitFailure) -> CmdError {
+        match failure {
+            WaitFailure::BroadcastUnconfirmed { tx_hash, action } => {
+                unconfirmed_broadcast(self.quiet, &action, tx_hash, "")
+            }
+            WaitFailure::ReceiptUnobserved { error, .. } => {
+                if self.quiet {
+                    use std::io::Write as _;
+                    let _ = writeln!(std::io::stderr(), "taskfast: {error}");
+                }
+                error
+            }
+            WaitFailure::Other(error) => error,
+        }
     }
 
     /// [`Self::send_transaction_and_wait`], keeping the transaction hash typed
@@ -828,19 +853,18 @@ impl TempoSession {
                 format!("{action} tx"),
             )
         };
-        let tx_hash = self
-            .broadcast(to, calldata, self.chain.chain_id)
-            .await
-            .map_err(|e| match e.signed_hash {
-                Some(tx_hash) => WaitFailure::BroadcastUnconfirmed {
-                    tx_hash,
-                    error: unconfirmed_broadcast(&broadcast_msg, tx_hash),
-                },
-                None => WaitFailure::Other(CmdError::Server(format!(
-                    "{broadcast_msg}: {}",
-                    rpc_failure(&e.error)
-                ))),
-            })?;
+        let tx_hash =
+            self.broadcast(to, calldata, self.chain.chain_id)
+                .await
+                .map_err(|e| match e {
+                    BroadcastError::Unconfirmed(tx_hash) => WaitFailure::BroadcastUnconfirmed {
+                        tx_hash,
+                        action: broadcast_msg.clone(),
+                    },
+                    BroadcastError::BeforeSend(error) => WaitFailure::Other(CmdError::Server(
+                        format!("{broadcast_msg}: {}", rpc_failure(&error)),
+                    )),
+                })?;
         let ok =
             self.wait_for_receipt(tx_hash)
                 .await
@@ -937,7 +961,7 @@ impl TempoSession {
 
         // Signed for the chain id the allowlist was checked against, even on
         // the unpinned (`TempoSession::new`) path.
-        self.send_transaction_for(Some(chain_id), token_address, calldata)
+        self.send_transaction_for(Some(chain_id), token_address, calldata, FEE_NEXT)
             .await
     }
 
@@ -1080,32 +1104,19 @@ impl TempoRpcBackend {
                     }
                     None => sign_tx_hashed(client, signer, to, calldata).await,
                 }
-                .map_err(|error| BroadcastError {
-                    error,
-                    signed_hash: None,
-                })?;
-                match client.send_raw_transaction(&raw).await {
-                    Ok(acknowledged) if acknowledged == hash => Ok(hash),
-                    Ok(acknowledged) => Err(BroadcastError {
-                        error: RpcError::Decode(format!(
-                            "node acknowledged {acknowledged:#x} for the signed transaction"
-                        )),
-                        signed_hash: Some(hash),
-                    }),
-                    Err(error) => Err(BroadcastError {
-                        signed_hash: Some(hash),
-                        error,
-                    }),
+                .map_err(BroadcastError::BeforeSend)?;
+                match tokio::time::timeout(BROADCAST_DEADLINE, client.send_raw_transaction(&raw))
+                    .await
+                {
+                    Ok(Ok(acknowledged)) if acknowledged == hash => Ok(hash),
+                    _ => Err(BroadcastError::Unconfirmed(hash)),
                 }
             }
             #[cfg(any(test, feature = "test-support"))]
             Self::Mock(mock) => mock
                 .broadcast(signer, to, calldata, chain_id)
                 .await
-                .map_err(|error| BroadcastError {
-                    error,
-                    signed_hash: None,
-                }),
+                .map_err(BroadcastError::BeforeSend),
         }
     }
 
@@ -2374,6 +2385,7 @@ mod tests {
             signer: PrivateKeySigner::random(),
             keystore_path: None,
             receipt_timeout,
+            quiet: false,
         }
     }
 
@@ -2637,5 +2649,30 @@ mod tests {
             .expect_err("null ack");
 
         assert!(err.to_string().contains(&node.sent_tx_hashes()[0]), "{err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_broadcast_that_never_answers_ends_at_the_deadline_with_the_signed_hash() {
+        let node = spawn_node(|method, _| match method {
+            "eth_sendRawTransaction" => Reply::After(Duration::from_hours(24), "null"),
+            other => chain_script(other).unwrap(),
+        })
+        .await;
+        let ctx = upstream_ctx();
+        let session = upstream_session(&ctx, &node.url, Duration::from_mins(1));
+        let (to, data) = to_and_data();
+        let started = tokio::time::Instant::now();
+
+        let err = drive(session.send_transaction_and_wait(to, data, "submit-work", None))
+            .await
+            .expect_err("a silent node is unconfirmed");
+
+        let message = err.to_string();
+        assert!(message.contains(&node.sent_tx_hashes()[0]), "{message}");
+        assert!(
+            started.elapsed() < Duration::from_mins(2),
+            "{:?}",
+            started.elapsed()
+        );
     }
 }

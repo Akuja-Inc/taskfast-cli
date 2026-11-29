@@ -124,7 +124,11 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   acknowledgement, or any JSON-RPC error) now shows fixed check-before-retry
   guidance with only the locally signed hash, in `escrow`, `fee` and `task` flows
   as well as `bond post`; `sign_and_broadcast_*` return an error naming both
-  hashes when the node acknowledges a different one. A receipt status must be exactly `0x0` or `0x1`.
+  hashes when the node acknowledges a different one. A broadcast with no answer
+  after 60 s is treated the same way. Under `--quiet` the signed hash and its recovery
+  steps go to stderr, including for `fee retry` (which points to
+  `--submission-fee-voucher`). `bond post` also names the confirmed `TaskBond.post`
+  hash when the stake report fails. A receipt status must be exactly `0x0` or `0x1`.
 - **BREAKING (Rust):** removed `taskfast_cli::cmd::Ctx::rpc_http_client`. Use
   `TaskFastClient::http_client()` for the deployment's own `/rpc/{network}`
   proxy URL. For any other node, `taskfast_client::keyless_http_client()` times

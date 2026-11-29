@@ -29,6 +29,7 @@ enum Ack {
 #[derive(Clone, Copy)]
 enum Receipt {
     Pending,
+    Mined,
     RpcError,
     ForAnotherTransaction,
 }
@@ -77,6 +78,13 @@ impl wiremock::Respond for Node {
             }
             "eth_getTransactionReceipt" => match self.receipt {
                 Receipt::Pending => Value::Null,
+                Receipt::Mined => {
+                    let raw = self.raws.lock().unwrap().last().cloned().unwrap();
+                    let hash = alloy_primitives::keccak256(
+                        hex::decode(raw.trim_start_matches("0x")).unwrap(),
+                    );
+                    json!({"transactionHash": format!("{hash:#x}"), "status": "0x1"})
+                }
                 Receipt::RpcError => {
                     return ResponseTemplate::new(200).set_body_json(json!({
                         "jsonrpc": "2.0", "id": 1,
@@ -104,6 +112,10 @@ struct Setup {
 }
 
 async fn setup(ack: Ack, receipt: Receipt) -> Setup {
+    setup_with_report(ack, receipt, 200).await
+}
+
+async fn setup_with_report(ack: Ack, receipt: Receipt, report_status: u16) -> Setup {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path(format!("/tasks/{TASK_ID}/stake/quote")))
@@ -116,7 +128,7 @@ async fn setup(ack: Ack, receipt: Receipt) -> Setup {
         .await;
     Mock::given(method("POST"))
         .and(path(format!("/tasks/{TASK_ID}/stake/report")))
-        .respond_with(ResponseTemplate::new(200))
+        .respond_with(ResponseTemplate::new(report_status))
         .mount(&server)
         .await;
     Mock::given(method("GET"))
@@ -230,6 +242,15 @@ async fn under_quiet_a_receipt_that_never_arrives_prints_the_hash_to_stderr_only
         "the node ack is not the recovery hash: {stderr}"
     );
     assert!(stderr.contains("#report-only-bond-recovery"), "{stderr}");
+    assert!(stderr.contains("receipt was not observed"), "{stderr}");
+    let polled = setup
+        .node
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .any(|r| String::from_utf8_lossy(&r.body).contains("eth_getTransactionReceipt"));
+    assert!(polled, "the CLI never polled for a receipt");
     assert_eq!(setup.stake_reports().await, 0);
 }
 
@@ -341,4 +362,24 @@ async fn a_generic_jsonrpc_error_keeps_the_signed_hash_under_quiet() {
     assert!(stderr.contains(&setup.local_hash()), "{stderr}");
     assert!(stderr.contains("report that same hash"), "{stderr}");
     assert_eq!(setup.stake_reports().await, 0);
+}
+
+#[tokio::test]
+async fn a_failed_stake_report_after_a_mined_post_still_shows_the_hash() {
+    let setup = setup_with_report(Ack::Hash, Receipt::Mined, 500).await;
+
+    let out = setup.run_bond_post(false).await;
+
+    assert_eq!(out.status.code(), Some(6));
+    let message = envelope_message(&out);
+    assert!(message.contains(&setup.local_hash()), "{message}");
+    assert!(
+        message.contains("check the stake quote before reporting again"),
+        "{message}"
+    );
+    assert!(
+        message.contains("Do not run `bond post` again"),
+        "{message}"
+    );
+    assert_eq!(setup.stake_reports().await, 1);
 }

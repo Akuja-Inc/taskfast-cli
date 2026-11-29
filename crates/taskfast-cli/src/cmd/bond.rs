@@ -336,7 +336,8 @@ async fn post(ctx: &Ctx, args: PostArgs) -> CmdResult {
     };
     let report = client
         .call(|c| c.report_stake_post_tx(&task_id, &body))
-        .await?;
+        .await
+        .map_err(|e| report_failed(ctx, &post_tx_hex, CmdError::from(e)))?;
 
     // 12. Poll the quote until `bond_status=posted` (async verification). A
     //     timeout is not a failure — the tx is on-chain and confirmed.
@@ -369,6 +370,35 @@ fn unconfirmed_post_text(hash: &str, state: &str) -> String {
          `bond post` again while the outcome is unknown or the transaction succeeded. If it \
          is confirmed reverted, fix the cause or escalate"
     )
+}
+
+fn report_failed(ctx: &Ctx, tx_hash: &str, err: CmdError) -> CmdError {
+    let note = format!(
+        "TaskBond.post {tx_hash} succeeded on chain but reporting it failed. If the report \
+         response may have been lost, check the stake quote before reporting again; then report \
+         that same hash (steps: \
+         https://github.com/Akuja-Inc/taskfast-cli#report-only-bond-recovery). Do not run \
+         `bond post` again: it would send a new transaction with a new salt"
+    );
+    let (err, appended) = match err {
+        CmdError::Auth(m) => (CmdError::Auth(format!("{m}. {note}")), true),
+        CmdError::Server(m) => (CmdError::Server(format!("{m}. {note}")), true),
+        CmdError::Network(m) => (CmdError::Network(format!("{m}. {note}")), true),
+        CmdError::Decode(m) => (CmdError::Decode(format!("{m}. {note}")), true),
+        CmdError::Validation { code, message } => (
+            CmdError::Validation {
+                code,
+                message: format!("{message}. {note}"),
+            },
+            true,
+        ),
+        other => (other, false),
+    };
+    if ctx.quiet || !appended {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), "taskfast: {note}");
+    }
+    err
 }
 
 fn unconfirmed_post_error(ctx: &Ctx, failure: WaitFailure) -> CmdError {
