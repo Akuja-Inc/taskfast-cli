@@ -193,6 +193,15 @@ impl StateAsset {
     }
 }
 
+/// Why the fee-retry journal could not be read.
+#[derive(Debug, thiserror::Error)]
+pub enum FeeJournalError {
+    #[error("fee journal is unreadable: {0}")]
+    Unreadable(io::Error),
+    #[error("fee journal is malformed")]
+    Malformed,
+}
+
 /// Unified state store for `.taskfast/` local files.
 #[derive(Debug, Clone)]
 pub struct StateStore {
@@ -523,27 +532,60 @@ impl StateStore {
         self.root_dir().map(|dir| dir.join(name))
     }
 
-    /// Read any pending fee retry transaction hash for `task_id`.
+    /// Read any pending fee retry transaction hash for `task_id`. A missing,
+    /// unreadable or malformed journal reads as no entry; callers that must not
+    /// pay again use [`Self::read_fee_journal`].
     pub fn get_pending_fee_retry(&self, task_id: &uuid::Uuid) -> Option<String> {
-        let path = self.path_for(StateAsset::FeeRetries)?;
-        let raw = fs::read_to_string(path).ok()?;
-        let map: std::collections::HashMap<String, String> = serde_json::from_str(&raw).ok()?;
-        map.get(&task_id.to_string()).cloned()
+        self.read_fee_journal()
+            .ok()
+            .and_then(|map| map.get(&task_id.to_string()).cloned())
     }
 
-    /// Record a pending fee retry transaction hash for `task_id`.
+    /// The fee-retry journal. A missing file or an ephemeral store is an empty
+    /// journal; an unreadable or malformed file is an error, so a caller never
+    /// mistakes damage for permission to pay again.
+    pub fn read_fee_journal(
+        &self,
+    ) -> Result<std::collections::HashMap<String, String>, FeeJournalError> {
+        let Some(path) = self.path_for(StateAsset::FeeRetries) else {
+            return Ok(std::collections::HashMap::new());
+        };
+        match fs::read_to_string(&path) {
+            Ok(raw) => serde_json::from_str(&raw).map_err(|_| FeeJournalError::Malformed),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(std::collections::HashMap::new()),
+            Err(e) => Err(FeeJournalError::Unreadable(e)),
+        }
+    }
+
+    /// Take the exclusive fee-retry lock, held until the returned file drops.
+    /// `None` for an ephemeral store, which has no journal to protect.
+    pub fn lock_fee_journal(&self) -> io::Result<Option<fs::File>> {
+        let Some(path) = self.path_for(StateAsset::FeeRetries) else {
+            return Ok(None);
+        };
+        self.ensure_dir()?;
+        let lock = path.with_file_name("fee_retry.lock");
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock)?;
+        fs4::FileExt::lock(&file)?;
+        Ok(Some(file))
+    }
+
+    /// Record a pending fee retry transaction hash for `task_id`. Fails when the
+    /// journal cannot be read or written, and for an ephemeral store, which
+    /// keeps nothing.
     pub fn record_pending_fee_retry(&self, task_id: &uuid::Uuid, tx_hash: &str) -> io::Result<()> {
         let Some(path) = self.path_for(StateAsset::FeeRetries) else {
-            return Ok(());
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "ephemeral state store keeps no fee journal",
+            ));
         };
-        let mut map: std::collections::HashMap<String, String> = if path.exists() {
-            fs::read_to_string(&path)
-                .ok()
-                .and_then(|raw| serde_json::from_str(&raw).ok())
-                .unwrap_or_default()
-        } else {
-            std::collections::HashMap::new()
-        };
+        let mut map = self.read_fee_journal().map_err(io::Error::other)?;
         map.insert(task_id.to_string(), tx_hash.to_string());
         let body = serde_json::to_vec_pretty(&map)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;

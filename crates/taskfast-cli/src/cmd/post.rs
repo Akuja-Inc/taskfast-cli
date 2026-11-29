@@ -453,9 +453,10 @@ fn parse_iso_opt(s: Option<&str>, flag: &str) -> Result<Option<jiff::Timestamp>,
 fn voucher_submit_failed(draft_id: &str, tx_hash: &str, err: CmdError) -> CmdError {
     let text = format!(
         "The fee transfer {tx_hash} for draft {draft_id} was sent, but submitting the draft \
-         failed or its response was lost. Retry only the submission of the same draft \
-         (`POST /task_drafts/{draft_id}/submit`, signature set to {tx_hash}; it is idempotent on \
-         the draft). Do not run `taskfast post` again: it would create a new draft and pay \
+         failed or its response was lost. Retry the submission of the same draft only on a \
+         transient failure (429, 5xx, network): `POST /task_drafts/{draft_id}/submit`, signature \
+         set to {tx_hash}; it is idempotent on the draft. If the draft is gone (404 \
+         `draft_not_found`), escalate with the draft id and the hash. Do not run `taskfast post` again: it would create a new draft and pay \
          a second fee"
     );
     CmdError::partial(

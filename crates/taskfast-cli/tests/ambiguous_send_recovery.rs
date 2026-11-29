@@ -309,6 +309,11 @@ async fn post_whose_draft_submission_fails_after_a_paid_fee_keeps_the_voucher_an
     assert!(message.contains(DRAFT_ID), "{message}");
     assert!(message.contains(&fx.local_hash()), "{message}");
     assert!(message.contains("same draft"), "{message}");
+    assert!(message.contains("transient failure"), "{message}");
+    assert!(
+        message.contains("escalate with the draft id and the hash"),
+        "{message}"
+    );
     assert_eq!(
         error["partial"]["state"], "voucher_submit_failed",
         "{error}"

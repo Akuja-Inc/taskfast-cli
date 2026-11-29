@@ -137,7 +137,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   `--quiet` the same recovery text goes to stderr and stdout stays empty, including for
   `fee retry` (which points to `--submission-fee-voucher` and saves the hash as unconfirmed: a rerun stops
   before posting it or paying again, and `--dry-run` never posts a saved voucher; if the
-  hash cannot be saved the error says not to rerun). Quiet stderr prints only locally
+  hash cannot be saved, or the store is ephemeral, the error says not to rerun). One
+  `fee_retry.lock` file lock covers the journal read, the send and the save, so two
+  overlapping `fee retry` runs pay once; a missing journal is empty, but an unreadable or
+  malformed one stops before signing (`fee_journal_unreadable`/`fee_journal_malformed`). Quiet stderr prints only locally
   generated recovery text, never API or RPC error text and the exit-8 wrapper of
   `task submit`/`remedy`. `bond post` also names the confirmed `TaskBond.post` hash when
   the stake report fails. A receipt status must be exactly `0x0` or `0x1`.

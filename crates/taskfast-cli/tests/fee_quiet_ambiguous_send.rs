@@ -17,6 +17,7 @@ const MEMO_HASH: &str = "0x1234567890abcdef1234567890abcdef1234567890abcdef12345
 
 struct Node {
     raws: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    acknowledge: bool,
 }
 
 impl wiremock::Respond for Node {
@@ -32,7 +33,21 @@ impl wiremock::Respond for Node {
                     .lock()
                     .unwrap()
                     .push(body["params"][0].as_str().unwrap().to_string());
-                return ResponseTemplate::new(504);
+                let ack = format!(
+                    "{:#x}",
+                    alloy_primitives::keccak256(
+                        hex::decode(body["params"][0].as_str().unwrap().trim_start_matches("0x"))
+                            .unwrap()
+                    )
+                );
+                let delay = std::time::Duration::from_millis(800);
+                return if self.acknowledge {
+                    ResponseTemplate::new(200)
+                        .set_delay(delay)
+                        .set_body_json(json!({"jsonrpc": "2.0", "id": 1, "result": ack}))
+                } else {
+                    ResponseTemplate::new(504).set_delay(delay)
+                };
             }
             other => panic!("unexpected rpc method {other}"),
         };
@@ -50,6 +65,10 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
+    fixture_with(false, 200).await
+}
+
+async fn fixture_with(acknowledge: bool, retry_fee_status: u16) -> Fixture {
     let calldata = format!(
         "0x{}",
         hex::encode(
@@ -87,15 +106,21 @@ async fn fixture() -> Fixture {
         .await;
     Mock::given(method("POST"))
         .and(path(format!("/tasks/{TASK_ID}/retry-fee")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "task_id": TASK_ID, "status": "pending_evaluation", "message": "ok",
-        })))
+        .respond_with(
+            ResponseTemplate::new(retry_fee_status).set_body_json(json!({
+                "task_id": TASK_ID, "status": "pending_evaluation", "message": "ok",
+                "error": "boom",
+            })),
+        )
         .mount(&api)
         .await;
     let raws = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let node = MockServer::start().await;
     Mock::given(method("POST"))
-        .respond_with(Node { raws: raws.clone() })
+        .respond_with(Node {
+            raws: raws.clone(),
+            acknowledge,
+        })
         .mount(&node)
         .await;
     let signer = PrivateKeySigner::random();
@@ -189,6 +214,36 @@ fn retry_fee_posts(requests: &[wiremock::Request]) -> usize {
         .count()
 }
 
+fn set_private(dir: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn private_state_dir(fx: &Fixture) {
+    let dir = fx.tmp.path().join(".taskfast");
+    std::fs::create_dir_all(&dir).unwrap();
+    set_private(&dir);
+}
+
+async fn run_with_the_journal_dir_locked_mid_flight(fx: &Fixture) -> Output {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = fx.tmp.path().join(".taskfast");
+    let run = fx.run_fee_retry(false);
+    let lock_down = async {
+        for _ in 0..100 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            if dir.join("fee_retry.lock").exists() {
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    };
+    let (out, ()) = tokio::join!(run, lock_down);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    out
+}
+
 fn fee_retries_file(fx: &Fixture) -> std::path::PathBuf {
     fx.tmp.path().join(".taskfast").join("fee_retries.json")
 }
@@ -236,9 +291,8 @@ async fn a_dry_run_after_a_lost_acknowledgement_posts_nothing_and_keeps_the_save
 #[tokio::test]
 async fn when_the_hash_cannot_be_saved_the_error_says_not_to_rerun() {
     let fx = fixture().await;
-    std::fs::create_dir_all(fee_retries_file(&fx)).unwrap();
 
-    let out = fx.run_fee_retry(false).await;
+    let out = run_with_the_journal_dir_locked_mid_flight(&fx).await;
 
     assert_eq!(out.status.code(), Some(6));
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -250,5 +304,101 @@ async fn when_the_hash_cannot_be_saved_the_error_says_not_to_rerun() {
     assert!(
         !message.contains("rerunning `fee retry` reuses it"),
         "{message}"
+    );
+}
+
+#[tokio::test]
+async fn a_dry_run_over_an_acknowledged_saved_voucher_previews_without_posting() {
+    let fx = fixture().await;
+    let saved = format!("0x{}", "cd".repeat(32));
+    private_state_dir(&fx);
+    std::fs::write(fee_retries_file(&fx), json!({ TASK_ID: saved }).to_string()).unwrap();
+    let before = std::fs::read_to_string(fee_retries_file(&fx)).unwrap();
+
+    let dry = fx.run_fee(false, true, None).await;
+
+    assert_eq!(
+        dry.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&dry.stdout);
+    assert!(stdout.contains("would_submit_saved_voucher"), "{stdout}");
+    let requests = fx.api.received_requests().await.unwrap();
+    assert_eq!(retry_fee_posts(&requests), 0);
+    assert!(fx.raws.lock().unwrap().is_empty(), "no broadcast");
+    assert_eq!(
+        std::fs::read_to_string(fee_retries_file(&fx)).unwrap(),
+        before
+    );
+}
+
+#[tokio::test]
+async fn two_overlapping_fee_retries_broadcast_exactly_once() {
+    let fx = fixture().await;
+
+    let (a, b) = tokio::join!(fx.run_fee_retry(false), fx.run_fee_retry(false));
+
+    let raws = fx.raws.lock().unwrap().len();
+    assert_eq!(
+        raws,
+        1,
+        "one payment only: {} / {}",
+        String::from_utf8_lossy(&a.stdout),
+        String::from_utf8_lossy(&b.stdout)
+    );
+}
+
+#[tokio::test]
+async fn an_unreadable_or_malformed_journal_stops_before_signing() {
+    for corrupt in ["malformed", "unreadable"] {
+        let fx = fixture().await;
+        let journal = fee_retries_file(&fx);
+        std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        set_private(journal.parent().unwrap());
+        if corrupt == "malformed" {
+            std::fs::write(&journal, "{not json").unwrap();
+        } else {
+            std::fs::create_dir_all(&journal).unwrap();
+        }
+
+        let out = fx.run_fee_retry(false).await;
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_ne!(out.status.code(), Some(0), "{corrupt}: {stdout}");
+        assert!(
+            stdout.contains(&format!("fee_journal_{corrupt}")),
+            "{corrupt}: {stdout}"
+        );
+        assert!(
+            fx.raws.lock().unwrap().is_empty(),
+            "{corrupt}: nothing signed or sent"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_failed_voucher_post_after_a_failed_journal_write_says_not_to_rerun() {
+    let fx = fixture_with(true, 500).await;
+
+    let out = run_with_the_journal_dir_locked_mid_flight(&fx).await;
+
+    assert_eq!(out.status.code(), Some(6));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let envelope: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let error = &envelope["error"];
+    let message = error["message"].as_str().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(message.contains("do not rerun"), "{message}");
+    assert!(!stderr.contains("will reuse it"), "{stderr}");
+    assert_eq!(
+        error["partial"]["signed_tx_hash"],
+        fx.local_hash(),
+        "{stdout}"
+    );
+    assert_eq!(
+        error["partial"]["state"], "voucher_submit_failed",
+        "{stdout}"
     );
 }
