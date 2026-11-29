@@ -81,6 +81,8 @@ enum Cmd {
         level: BumpLevel,
         #[arg(long)]
         push: bool,
+        #[arg(long)]
+        github_output: Option<PathBuf>,
     },
 }
 
@@ -124,9 +126,13 @@ fn run(cli: Cli) -> Result<()> {
                 github_output.as_deref(),
             )
         }
-        Cmd::Release { level, push } => {
+        Cmd::Release {
+            level,
+            push,
+            github_output,
+        } => {
             let root = find_workspace_root().context("locate workspace root")?;
-            release::run_release(&root, level, push)
+            release::run_release(&root, level, push, github_output.as_deref())
         }
     }
 }

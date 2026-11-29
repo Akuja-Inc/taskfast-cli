@@ -605,13 +605,20 @@ fn undo_hint(
     format!("{wrote}{steps}")
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ReleaseOutcome {
+    pub(crate) version: String,
+    pub(crate) sha: String,
+    pub(crate) tag_object: String,
+}
+
 pub(crate) fn release(
     root: &Path,
     level: BumpLevel,
     lock: bool,
     push: bool,
     verify: &mut dyn FnMut(&str) -> Result<String>,
-) -> Result<String> {
+) -> Result<ReleaseOutcome> {
     let orig_head = check_release_preconditions(root)?;
     let files = release_files(lock);
     let mut release_commit: Option<String> = None;
@@ -690,19 +697,45 @@ pub(crate) fn release(
             push_args(&sha, &tag_object, &version).join(" ")
         );
     }
-    Ok(version)
+    Ok(ReleaseOutcome {
+        version,
+        sha,
+        tag_object,
+    })
 }
 
-pub(crate) fn run_release(root: &Path, level: BumpLevel, push: bool) -> Result<()> {
+pub(crate) fn run_release(
+    root: &Path,
+    level: BumpLevel,
+    push: bool,
+    github_output: Option<&Path>,
+) -> Result<()> {
     let index = SparseHttpIndex::new(CRATES_IO_INDEX)?;
     let target = default_target_dir(root);
-    release(root, level, true, push, &mut |sha| {
+    let outcome = release(root, level, true, push, &mut |sha| {
         verify_pinned(root, sha, &index, false, None, &mut |dir, args| {
             run_cargo_in(dir, &target, args)
         })
         .map(|plan| plan.cli_version)
-    })
-    .map(|_| ())
+    })?;
+    if let Some(path) = github_output {
+        write_release_output(path, &outcome)?;
+    }
+    Ok(())
+}
+
+fn write_release_output(path: &Path, outcome: &ReleaseOutcome) -> Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
+    writeln!(
+        file,
+        "version={}\ncommit={}\ntag=taskfast-cli-v{}\ntag_object={}",
+        outcome.version, outcome.sha, outcome.version, outcome.tag_object
+    )
+    .with_context(|| format!("write {}", path.display()))
 }
 
 #[cfg(test)]
@@ -1255,7 +1288,7 @@ mod tests {
     }
 
     fn run(work: &Path, push: bool, verify: &mut dyn FnMut() -> Result<()>) -> Result<String> {
-        release(work, BumpLevel::Patch, false, push, &mut |sha| {
+        let outcome = release(work, BumpLevel::Patch, false, push, &mut |sha| {
             verify()?;
             let manifest = git(work, &["show", &format!("{sha}:Cargo.toml")])?;
             let doc: toml_edit::DocumentMut = manifest.parse()?;
@@ -1263,7 +1296,8 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .to_owned())
-        })
+        })?;
+        Ok(outcome.version)
     }
 
     fn assert_untouched(repo: &Repo, before: &[String], head: &str) {
@@ -1715,6 +1749,45 @@ mod tests {
         for banned in ["git restore", "git reset", "No release commit"] {
             assert!(!hint.contains(banned), "{banned}: {hint}");
         }
+    }
+
+    #[test]
+    fn release_output_names_the_exact_commit_and_tag_object() {
+        let repo = release_repo();
+        let expected = next_version(&repo.work);
+        let outcome = release(&repo.work, BumpLevel::Patch, false, false, &mut |_| {
+            Ok(expected.clone())
+        })
+        .unwrap();
+        assert_eq!(
+            outcome.sha,
+            git(&repo.work, &["rev-parse", "HEAD"]).unwrap()
+        );
+        let tag = format!("refs/tags/taskfast-cli-v{}", outcome.version);
+        assert_eq!(
+            outcome.tag_object,
+            git(&repo.work, &["rev-parse", &tag]).unwrap()
+        );
+        assert_eq!(
+            git(
+                &repo.work,
+                &["rev-parse", &format!("{}^{{commit}}", outcome.tag_object)]
+            )
+            .unwrap(),
+            outcome.sha
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        write_release_output(&path, &outcome).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!(
+                "version={v}\ncommit={}\ntag=taskfast-cli-v{v}\ntag_object={}\n",
+                outcome.sha,
+                outcome.tag_object,
+                v = outcome.version
+            )
+        );
     }
 
     #[test]

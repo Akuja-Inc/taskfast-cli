@@ -15,6 +15,10 @@ on:
     tags:
       - 'taskfast-cli-v*'
 
+concurrency:
+  group: publish-crates-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   verify:
     name: verify
@@ -74,22 +78,48 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Publish the verified crates
+      - name: Recompute the pending crates
+        id: pending
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_PUBLISH_TOKEN }}
           PENDING: ${{ needs.verify.outputs.pending }}
         run: |
           set -euo pipefail
-          args=()
+          metadata="$(cargo metadata --no-deps --format-version 1 --locked)"
+          still=()
           for name in $PENDING; do
             if ! [[ "$name" =~ ^taskfast-[a-z0-9-]+$ ]]; then
               echo "::error::unexpected crate name: $name"
               exit 1
             fi
+            version="$(jq -er --arg n "$name" '.packages[] | select(.name == $n) | .version' <<<"$metadata")"
+            code="$(curl -sS -o index.json -w '%{http_code}' "https://index.crates.io/${name:0:2}/${name:2:2}/${name}")"
+            case "$code" in
+              404) still+=("$name") ;;
+              200)
+                if jq -es --arg v "$version" 'map(.vers) | index($v) == null' index.json >/dev/null; then
+                  still+=("$name")
+                fi
+                ;;
+              *)
+                echo "::error::crates.io index returned $code for $name"
+                exit 1
+                ;;
+            esac
+          done
+          echo "pending=${still[*]:-}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish the verified crates
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_PUBLISH_TOKEN }}
+          PENDING: ${{ steps.pending.outputs.pending }}
+        run: |
+          set -euo pipefail
+          args=()
+          for name in $PENDING; do
             args+=(-p "$name")
           done
           if [ "${#args[@]}" -eq 0 ]; then
-            echo "::error::no crates to publish"
-            exit 1
+            echo "::notice::every crate is already published"
+            exit 0
           fi
           cargo publish "${args[@]}" --locked --no-verify

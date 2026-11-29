@@ -2,6 +2,9 @@
 
 #![allow(missing_docs)]
 
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
 use serde_yaml::Value;
 
 fn load(name: &str) -> (String, Value) {
@@ -33,6 +36,43 @@ fn publish() -> (String, Value) {
     load("publish-crates.yml")
 }
 
+fn is_checkout(step: &Value) -> bool {
+    step.get("uses")
+        .and_then(Value::as_str)
+        .is_some_and(|uses| uses.starts_with("actions/checkout@"))
+}
+
+fn step_named<'a>(job: &'a Value, name: &str) -> &'a Value {
+    steps(job)
+        .into_iter()
+        .find(|step| step.get("name").and_then(Value::as_str) == Some(name))
+        .unwrap_or_else(|| panic!("step {name} missing"))
+}
+
+fn run_of(step: &Value) -> String {
+    step.get("run").and_then(Value::as_str).unwrap().to_owned()
+}
+
+fn write_exec(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn bash(script: &str, dir: &Path, stubs: &Path, env: &[(&str, &str)]) -> std::process::Output {
+    let path = format!("{}:{}", stubs.display(), std::env::var("PATH").unwrap());
+    let mut command = Command::new("bash");
+    command
+        .arg("-c")
+        .arg(script)
+        .current_dir(dir)
+        .env("PATH", path);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command.output().unwrap()
+}
+
 #[test]
 fn the_verify_job_has_no_secrets_environment_or_write_access() {
     let (_, doc) = publish();
@@ -48,16 +88,10 @@ fn the_verify_job_has_no_secrets_environment_or_write_access() {
 }
 
 #[test]
-fn the_verify_checkout_fetches_full_history() {
+fn the_verify_checkout_fetches_full_history_and_the_refs_it_checks() {
     let (_, doc) = publish();
-    let checkout = steps(job(&doc, "verify"))
-        .into_iter()
-        .find(|step| {
-            step.get("uses")
-                .and_then(Value::as_str)
-                .is_some_and(|uses| uses.starts_with("actions/checkout@"))
-        })
-        .unwrap();
+    let verify = job(&doc, "verify");
+    let checkout = steps(verify).into_iter().find(|s| is_checkout(s)).unwrap();
     assert_eq!(
         checkout
             .get("with")
@@ -65,24 +99,83 @@ fn the_verify_checkout_fetches_full_history() {
             .and_then(Value::as_u64),
         Some(0)
     );
+    assert!(dump(verify).contains("refs/remotes/origin/main"));
+    let outputs = verify.get("outputs").unwrap();
+    assert!(outputs.get("pending").is_some() && outputs.get("has_pending").is_some());
 }
 
 #[test]
-fn the_verify_job_requires_the_release_tag_unless_dry_run() {
+fn verify_publish_runs_with_the_right_arguments_for_each_trigger() {
     let (_, doc) = publish();
-    let text = dump(job(&doc, "verify"));
-    for needle in [
+    let script = run_of(step_named(job(&doc, "verify"), "Verify publish"));
+    let dir = tempfile::tempdir().unwrap();
+    let stubs = dir.path().join("stubs");
+    std::fs::create_dir_all(&stubs).unwrap();
+    let args_file = dir.path().join("args");
+    write_exec(
+        &stubs.join("cargo"),
+        &format!("printf '%s\\n' \"$@\" > {}\n", args_file.display()),
+    );
+    let tag = "refs/tags/taskfast-cli-v1.2.3";
+    let out = dir.path().join("out");
+    let out_arg = out.to_str().unwrap();
+    let base = [
+        "run",
+        "-p",
+        "xtask",
+        "--locked",
+        "--",
         "verify-publish",
-        "--require-tag",
-        "--recover",
         "--github-output",
-        "inputs.dry_run",
-    ] {
-        assert!(text.contains(needle), "{needle}");
+        out_arg,
+    ];
+    let cases: Vec<(&str, &str, &str, Vec<&str>)> = vec![
+        (
+            "tag push",
+            "",
+            "",
+            [&base[..], &["--require-tag", tag]].concat(),
+        ),
+        ("dry run", "", "true", base.to_vec()),
+        (
+            "recovery",
+            "true",
+            "",
+            [&base[..], &["--recover", "--require-tag", tag]].concat(),
+        ),
+        (
+            "dry run and recovery",
+            "true",
+            "true",
+            [&base[..], &["--recover"]].concat(),
+        ),
+        (
+            "explicit false",
+            "false",
+            "false",
+            [&base[..], &["--require-tag", tag]].concat(),
+        ),
+    ];
+    for (label, recover, dry_run, expected) in cases {
+        let output = bash(
+            &script,
+            dir.path(),
+            &stubs,
+            &[
+                ("RECOVER", recover),
+                ("DRY_RUN", dry_run),
+                ("GITHUB_REF", tag),
+                ("GITHUB_OUTPUT", out_arg),
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "{label}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let got = std::fs::read_to_string(&args_file).unwrap();
+        assert_eq!(got.lines().collect::<Vec<_>>(), expected, "{label}");
     }
-    assert!(text.contains("refs/remotes/origin/main"));
-    let outputs = job(&doc, "verify").get("outputs").unwrap();
-    assert!(outputs.get("pending").is_some() && outputs.get("has_pending").is_some());
 }
 
 #[test]
@@ -106,26 +199,27 @@ fn the_upload_job_is_gated_on_verify_the_environment_and_a_release_tag() {
 }
 
 #[test]
-fn the_upload_job_publishes_without_rebuilding_and_without_a_cache() {
+fn publish_runs_are_serialized_per_ref_and_never_cancelled() {
+    let (_, doc) = publish();
+    let concurrency = doc.get("concurrency").unwrap();
+    assert_eq!(
+        concurrency.get("group").and_then(Value::as_str),
+        Some("publish-crates-${{ github.ref }}")
+    );
+    assert_eq!(
+        concurrency
+            .get("cancel-in-progress")
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+}
+
+#[test]
+fn the_upload_job_has_no_cache_and_a_credential_free_checkout() {
     let (_, doc) = publish();
     let upload = job(&doc, "upload");
-    let text = dump(upload);
-    assert!(!text.contains("rust-cache"));
-    let publish_step = steps(upload)
-        .into_iter()
-        .find(|step| dump(step).contains("cargo publish"))
-        .unwrap();
-    let run = publish_step.get("run").and_then(Value::as_str).unwrap();
-    assert!(run.contains("--no-verify") && run.contains("--locked"));
-    assert!(run.contains("^taskfast-[a-z0-9-]+$"));
-    let checkout = steps(upload)
-        .into_iter()
-        .find(|step| {
-            step.get("uses")
-                .and_then(Value::as_str)
-                .is_some_and(|uses| uses.starts_with("actions/checkout@"))
-        })
-        .unwrap();
+    assert!(!dump(upload).contains("rust-cache"));
+    let checkout = steps(upload).into_iter().find(|s| is_checkout(s)).unwrap();
     let with = checkout.get("with").unwrap();
     assert_eq!(
         with.get("persist-credentials").and_then(Value::as_bool),
@@ -135,6 +229,133 @@ fn the_upload_job_publishes_without_rebuilding_and_without_a_cache() {
         with.get("ref").and_then(Value::as_str),
         Some("${{ github.sha }}")
     );
+}
+
+struct Upload {
+    dir: tempfile::TempDir,
+    stubs: PathBuf,
+}
+
+fn upload_fixture() -> Upload {
+    let dir = tempfile::tempdir().unwrap();
+    let stubs = dir.path().join("stubs");
+    std::fs::create_dir_all(stubs.join("index")).unwrap();
+    write_exec(
+        &stubs.join("curl"),
+        "out=''\nwhile [ $# -gt 0 ]; do case \"$1\" in -o) out=\"$2\"; shift;; -w|-sS) [ \"$1\" = -w ] && shift;; http*) url=\"$1\";; esac; shift; done\nname=\"${url##*/}\"\ncode=\"$(cat \"$STUBS/index/$name.code\")\"\n[ -f \"$STUBS/index/$name.body\" ] && cp \"$STUBS/index/$name.body\" \"$out\"\nprintf '%s' \"$code\"\n",
+    );
+    Upload { dir, stubs }
+}
+
+fn index_entry(upload: &Upload, name: &str, code: &str, versions: &[&str]) {
+    std::fs::write(upload.stubs.join(format!("index/{name}.code")), code).unwrap();
+    if !versions.is_empty() {
+        let body = versions
+            .iter()
+            .map(|v| format!("{{\"name\":\"{name}\",\"vers\":\"{v}\"}}\n"))
+            .collect::<Vec<_>>()
+            .concat();
+        std::fs::write(upload.stubs.join(format!("index/{name}.body")), body).unwrap();
+    }
+}
+
+#[test]
+fn the_upload_job_recomputes_the_pending_crates_from_the_registry() {
+    let (_, doc) = publish();
+    let script = run_of(step_named(
+        job(&doc, "upload"),
+        "Recompute the pending crates",
+    ));
+    let fixture = upload_fixture();
+    let metadata = r#"{"packages":[{"name":"taskfast-a","version":"1.0.0"},{"name":"taskfast-b","version":"2.0.0"},{"name":"taskfast-c","version":"3.0.0"}]}"#;
+    write_exec(
+        &fixture.stubs.join("cargo"),
+        &format!("cat <<'EOF'\n{metadata}\nEOF\n"),
+    );
+    index_entry(&fixture, "taskfast-a", "404", &[]);
+    index_entry(&fixture, "taskfast-b", "200", &["1.9.0", "2.0.0"]);
+    index_entry(&fixture, "taskfast-c", "200", &["2.9.0"]);
+    let out = fixture.dir.path().join("out");
+    let run = |pending: &str| {
+        let _ = std::fs::remove_file(&out);
+        bash(
+            &script,
+            fixture.dir.path(),
+            &fixture.stubs,
+            &[
+                ("STUBS", fixture.stubs.to_str().unwrap()),
+                ("PENDING", pending),
+                ("GITHUB_OUTPUT", out.to_str().unwrap()),
+            ],
+        )
+    };
+    let output = run("taskfast-a taskfast-b taskfast-c");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        "pending=taskfast-a taskfast-c\n"
+    );
+
+    index_entry(&fixture, "taskfast-a", "200", &["1.0.0"]);
+    index_entry(&fixture, "taskfast-c", "200", &["3.0.0"]);
+    let output = run("taskfast-a taskfast-c");
+    assert!(output.status.success());
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "pending=\n");
+
+    index_entry(&fixture, "taskfast-a", "503", &[]);
+    assert!(!run("taskfast-a").status.success());
+    assert!(!run("evil;name").status.success());
+}
+
+#[test]
+fn the_upload_job_publishes_exactly_the_recomputed_crates() {
+    let (_, doc) = publish();
+    let upload = job(&doc, "upload");
+    let step = step_named(upload, "Publish the verified crates");
+    let env = step.get("env").unwrap();
+    assert_eq!(
+        env.get("PENDING").and_then(Value::as_str),
+        Some("${{ steps.pending.outputs.pending }}")
+    );
+    let script = run_of(step);
+    let dir = tempfile::tempdir().unwrap();
+    let stubs = dir.path().join("stubs");
+    std::fs::create_dir_all(&stubs).unwrap();
+    let args_file = dir.path().join("args");
+    write_exec(
+        &stubs.join("cargo"),
+        &format!("printf '%s\\n' \"$@\" > {}\n", args_file.display()),
+    );
+    let output = bash(
+        &script,
+        dir.path(),
+        &stubs,
+        &[("PENDING", "taskfast-a taskfast-b")],
+    );
+    assert!(output.status.success());
+    assert_eq!(
+        std::fs::read_to_string(&args_file)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            "publish",
+            "-p",
+            "taskfast-a",
+            "-p",
+            "taskfast-b",
+            "--locked",
+            "--no-verify"
+        ]
+    );
+    let _ = std::fs::remove_file(&args_file);
+    let output = bash(&script, dir.path(), &stubs, &[("PENDING", "")]);
+    assert!(output.status.success());
+    assert!(!args_file.exists());
 }
 
 #[test]
@@ -148,11 +369,7 @@ fn the_registry_token_is_an_environment_only_secret_used_in_one_step() {
         .into_iter()
         .find(|step| dump(step).contains("secrets."))
         .unwrap();
-    assert!(holder
-        .get("run")
-        .and_then(Value::as_str)
-        .unwrap()
-        .contains("cargo publish"));
+    assert!(run_of(holder).contains("cargo publish"));
     assert!(doc.get("env").is_none());
     assert!(upload.get("env").is_none());
 }
@@ -183,59 +400,236 @@ fn only_the_cli_release_tag_triggers_the_publish_workflow() {
 #[test]
 fn the_inline_bash_publisher_is_gone() {
     let (text, _) = publish();
-    for needle in ["already_published", "index_path", "publish_one", "curl "] {
+    for needle in [
+        "already_published",
+        "index_path",
+        "publish_one",
+        "pkg_version",
+    ] {
         assert!(!text.contains(needle), "{needle}");
     }
 }
 
 #[test]
-fn the_bump_workflow_keeps_the_pat_out_of_the_release_and_checkout_steps() {
+fn the_bump_release_job_has_no_secrets_and_hands_over_exact_ids() {
     let (text, doc) = load("bump.yml");
     assert_eq!(text.matches("secrets.").count(), 1);
-    let bump = job(&doc, "bump");
-    let all = steps(bump);
-    let holder = all
-        .iter()
-        .find(|step| dump(step).contains("secrets.RELEASE_PLZ_TOKEN"))
-        .unwrap();
-    let run = holder.get("run").and_then(Value::as_str).unwrap();
-    assert!(run.contains("push --atomic --no-follow-tags origin"));
-    assert!(
-        run.contains("\"$sha:refs/heads/main\"") && run.contains("\"$tag_object:refs/tags/$tag\"")
-    );
-    let release = all
-        .iter()
-        .find(|step| {
-            step.get("run").and_then(Value::as_str) == Some("cargo xtask release \"$LEVEL\"")
-        })
-        .unwrap();
+    let release = job(&doc, "release");
     assert!(!dump(release).contains("secrets."));
-    let checkout = all
-        .iter()
-        .find(|step| {
-            step.get("uses")
-                .and_then(Value::as_str)
-                .is_some_and(|uses| uses.starts_with("actions/checkout@"))
-        })
-        .unwrap();
+    assert!(release.get("environment").is_none());
+    assert_eq!(
+        run_of(step_named(release, "Release")),
+        "cargo xtask release \"$LEVEL\" --github-output \"$GITHUB_OUTPUT\""
+    );
+    let outputs = release.get("outputs").unwrap();
+    for key in ["commit", "tag", "tag_object"] {
+        assert!(outputs.get(key).is_some(), "{key}");
+    }
+    let checkout = steps(release).into_iter().find(|s| is_checkout(s)).unwrap();
     let with = checkout.get("with").unwrap();
     assert_eq!(
         with.get("persist-credentials").and_then(Value::as_bool),
         Some(false)
     );
     assert!(with.get("token").is_none());
-    let permissions = doc.get("permissions").unwrap();
     assert_eq!(
-        permissions.get("contents").and_then(Value::as_str),
+        doc.get("permissions")
+            .and_then(|p| p.get("contents"))
+            .and_then(Value::as_str),
         Some("read")
     );
-    for (i, step) in all.iter().enumerate() {
-        if let Some(run) = step.get("run").and_then(Value::as_str) {
-            if !std::ptr::eq(*step, *holder) {
-                for banned in ["git tag", "git push", "git commit", "xtask bump", "--push"] {
-                    assert!(!run.contains(banned), "step {i}: {banned}");
-                }
+    for name in ["release", "push"] {
+        assert_eq!(
+            job(&doc, name).get("if").and_then(Value::as_str),
+            Some("github.ref == 'refs/heads/main'"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn the_bump_push_job_runs_no_cargo_and_holds_the_pat_in_a_main_only_environment() {
+    let (_, doc) = load("bump.yml");
+    let push = job(&doc, "push");
+    assert_eq!(push.get("needs").and_then(Value::as_str), Some("release"));
+    assert_eq!(
+        push.get("environment").and_then(Value::as_str),
+        Some("release-main")
+    );
+    let text = dump(push);
+    for banned in ["cargo", "rust-toolchain", "actions/checkout", "xtask"] {
+        assert!(!text.contains(banned), "{banned}");
+    }
+    let holder = step_named(push, "Import, verify and push the release");
+    assert!(dump(holder).contains("secrets.RELEASE_PLZ_TOKEN"));
+    assert_eq!(steps(push).len(), 2);
+}
+
+struct Remote {
+    dir: tempfile::TempDir,
+    bare: PathBuf,
+    work: PathBuf,
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+fn origin_with_release() -> (Remote, String, String, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let origin = dir.path().join("origin.git");
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&origin).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    git(&origin, &["init", "--bare", "-b", "main"]);
+    git(&work, &["init", "-b", "main"]);
+    for (key, value) in [
+        ("user.name", "t"),
+        ("user.email", "t@example.invalid"),
+        ("commit.gpgsign", "false"),
+        ("tag.gpgsign", "false"),
+        ("core.hooksPath", "/dev/null"),
+    ] {
+        git(&work, &["config", key, value]);
+    }
+    git(
+        &work,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    std::fs::write(work.join("f"), "1").unwrap();
+    git(&work, &["add", "f"]);
+    git(&work, &["commit", "-m", "base"]);
+    git(&work, &["push", "origin", "main"]);
+    git(&work, &["fetch", "origin"]);
+    std::fs::write(work.join("f"), "2").unwrap();
+    git(&work, &["commit", "-am", "release"]);
+    git(&work, &["tag", "-a", "taskfast-cli-v1.2.3", "-m", "r"]);
+    let commit = git(&work, &["rev-parse", "HEAD"]);
+    let tag_object = git(&work, &["rev-parse", "refs/tags/taskfast-cli-v1.2.3"]);
+    git(
+        &work,
+        &[
+            "bundle",
+            "create",
+            "release.bundle",
+            "refs/heads/main",
+            "refs/tags/taskfast-cli-v1.2.3",
+            "^refs/remotes/origin/main",
+        ],
+    );
+    (
+        Remote {
+            dir,
+            bare: origin,
+            work,
+        },
+        commit,
+        tag_object,
+        "taskfast-cli-v1.2.3".to_owned(),
+    )
+}
+
+#[test]
+fn the_push_job_verifies_the_bundle_and_pushes_exactly_the_recorded_ids() {
+    let (_, doc) = load("bump.yml");
+    let script = run_of(step_named(
+        job(&doc, "push"),
+        "Import, verify and push the release",
+    ));
+    let stubs = tempfile::tempdir().unwrap();
+    let case = |commit: &str, tag_object: &str, tag: &str, advance_origin: bool| {
+        let (fixture, real_commit, real_tag_object, _) = origin_with_release();
+        if advance_origin {
+            let other = fixture.dir.path().join("other");
+            std::fs::create_dir_all(&other).unwrap();
+            git(&other, &["clone", fixture.bare.to_str().unwrap(), "."]);
+            for (key, value) in [
+                ("user.name", "t"),
+                ("user.email", "t@example.invalid"),
+                ("commit.gpgsign", "false"),
+            ] {
+                git(&other, &["config", key, value]);
             }
+            std::fs::write(other.join("g"), "x").unwrap();
+            git(&other, &["add", "g"]);
+            git(&other, &["commit", "-m", "newer"]);
+            git(&other, &["push", "origin", "main"]);
         }
+        let before = git(&fixture.bare, &["rev-parse", "main"]);
+        let commit = if commit.is_empty() {
+            real_commit.clone()
+        } else {
+            commit.to_owned()
+        };
+        let tag_object = if tag_object.is_empty() {
+            real_tag_object
+        } else {
+            tag_object.to_owned()
+        };
+        let output = bash(
+            &script,
+            &fixture.work,
+            stubs.path(),
+            &[
+                ("COMMIT", &commit),
+                ("TAG", tag),
+                ("TAG_OBJECT", &tag_object),
+                ("ORIGIN_URL", fixture.bare.to_str().unwrap()),
+                ("RELEASE_PLZ_TOKEN", "dummy"),
+            ],
+        );
+        let after = git(&fixture.bare, &["rev-parse", "main"]);
+        let tags = git(&fixture.bare, &["tag", "--list"]);
+        (
+            output.status.success(),
+            before,
+            after,
+            tags,
+            real_commit,
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+
+    let (ok, _, after, tags, commit, err) = case("", "", "taskfast-cli-v1.2.3", false);
+    assert!(ok, "{err}");
+    assert_eq!(after, commit);
+    assert_eq!(tags, "taskfast-cli-v1.2.3");
+
+    let wrong_commit = "0".repeat(40);
+    for (label, commit, tag_object, tag, advance) in [
+        (
+            "different commit",
+            wrong_commit.as_str(),
+            "",
+            "taskfast-cli-v1.2.3",
+            false,
+        ),
+        (
+            "different tag object",
+            "",
+            wrong_commit.as_str(),
+            "taskfast-cli-v1.2.3",
+            false,
+        ),
+        ("bad tag name", "", "", "v1.2.3", false),
+        ("origin moved on", "", "", "taskfast-cli-v1.2.3", true),
+    ] {
+        let (ok, before, after, tags, _, err) = case(commit, tag_object, tag, advance);
+        assert!(!ok, "{label}: {err}");
+        assert_eq!(before, after, "{label}");
+        assert_eq!(tags, "", "{label}");
     }
 }

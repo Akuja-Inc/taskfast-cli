@@ -53,8 +53,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 - Releases run through `cargo xtask release`: `bump.yml` calls it, and `publish-crates.yml`
   is now a secret-free `verify` job plus an `upload` job limited to `taskfast-cli-v*`
   tags and the `crates-io` environment. The inline bash publisher and the bare `v*`
-  tag trigger are gone, `bump.yml` runs `cargo xtask release` without the PAT and pushes
-  with a separate git-only step, the crates.io token is the environment-only secret
+  tag trigger are gone, `bump.yml` runs `cargo xtask release` without any token and a
+  separate `push` job (no Cargo, `release-main` environment) pushes the exact verified
+  commit and tag object, `publish-crates.yml` is serialized per tag and `upload`
+  re-checks the registry before publishing, the crates.io token is the environment-only secret
   `CRATES_IO_PUBLISH_TOKEN`, and CONTRIBUTING.md is the one release guide.
 - `taskfast fee retry` calls the API through `TaskFastClient::call`, and
   `bond post --verify-timeout` bounds a quote request that stalls. The

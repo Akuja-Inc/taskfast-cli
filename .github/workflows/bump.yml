@@ -21,9 +21,13 @@ permissions:
   contents: read
 
 jobs:
-  bump:
+  release:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.release.outputs.commit }}
+      tag: ${{ steps.release.outputs.tag }}
+      tag_object: ${{ steps.release.outputs.tag_object }}
     steps:
       - uses: actions/checkout@v6.0.2
         with:
@@ -38,23 +42,60 @@ jobs:
           git config user.email 'taskfast-release-bot@users.noreply.github.com'
 
       - name: Release
+        id: release
         env:
           LEVEL: ${{ inputs.level }}
-        run: cargo xtask release "$LEVEL"
+        run: cargo xtask release "$LEVEL" --github-output "$GITHUB_OUTPUT"
 
-      - name: Push the verified release
+      - name: Bundle the release objects
         env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: git bundle create release.bundle refs/heads/main "refs/tags/$TAG" ^refs/remotes/origin/main
+
+      - uses: actions/upload-artifact@v4.6.2
+        with:
+          name: release-bundle
+          path: release.bundle
+          retention-days: 1
+
+  push:
+    needs: release
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: release-main
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4.3.0
+        with:
+          name: release-bundle
+
+      - name: Import, verify and push the release
+        env:
+          COMMIT: ${{ needs.release.outputs.commit }}
+          TAG: ${{ needs.release.outputs.tag }}
+          TAG_OBJECT: ${{ needs.release.outputs.tag_object }}
+          ORIGIN_URL: https://github.com/${{ github.repository }}.git
           RELEASE_PLZ_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
         run: |
           set -euo pipefail
-          sha="$(git rev-parse HEAD)"
-          tag="$(git tag --points-at HEAD)"
-          if ! [[ "$tag" =~ ^taskfast-cli-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::expected exactly one release tag at HEAD, found: $tag"
-            exit 1
-          fi
-          tag_object="$(git rev-parse "refs/tags/$tag")"
-          auth="$(printf 'x-access-token:%s' "$RELEASE_PLZ_TOKEN" | base64 -w0)"
+          export GIT_NO_REPLACE_OBJECTS=1
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || fail "bad commit id"
+          [[ "$TAG_OBJECT" =~ ^[0-9a-f]{40}$ ]] || fail "bad tag object id"
+          [[ "$TAG" =~ ^taskfast-cli-v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "bad tag name"
+          bundle="$PWD/release.bundle"
+          git init -q repo
+          cd repo
+          git remote add origin "$ORIGIN_URL"
+          git fetch -q --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+          git fetch -q --no-tags "$bundle" "refs/heads/main:refs/heads/release" "refs/tags/$TAG:refs/tags/$TAG"
+          [ "$(git rev-parse refs/heads/release)" = "$COMMIT" ] || fail "bundle commit differs from the verified commit"
+          [ "$(git rev-parse "refs/tags/$TAG")" = "$TAG_OBJECT" ] || fail "bundle tag differs from the verified tag object"
+          [ "$(git cat-file -t "$TAG_OBJECT")" = "tag" ] || fail "the tag is not annotated"
+          [ "$(git rev-parse "$TAG_OBJECT^{commit}")" = "$COMMIT" ] || fail "the tag does not point at the verified commit"
+          [ "$(git rev-list --parents -n 1 "$COMMIT")" = "$COMMIT $(git rev-parse refs/remotes/origin/main)" ] || fail "the release commit is not a single commit on top of origin/main"
+          auth="$(printf 'x-access-token:%s' "$RELEASE_PLZ_TOKEN" | base64 | tr -d '\n')"
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
             push --atomic --no-follow-tags origin \
-            "$sha:refs/heads/main" "$tag_object:refs/tags/$tag"
+            "$COMMIT:refs/heads/main" "$TAG_OBJECT:refs/tags/$TAG"

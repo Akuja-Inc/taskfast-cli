@@ -157,7 +157,12 @@ it wrote and safe undo steps.
 Two ways to run it:
 
 - **CI:** Actions → **Release bump** → **Run workflow** on `main`, pick the level.
-  It runs `cargo xtask release <level>` with no token, then pushes the verified commit and tag with `RELEASE_PLZ_TOKEN` in a separate step.
+  Job `release` runs `cargo xtask release <level>` with no token and hands the
+  verified commit SHA and annotated tag object ID to job `push` through a git
+  bundle. Job `push` runs no Cargo: it imports the bundle, checks that the commit
+  is one commit on `origin/main` and that the tag object points at it, then pushes
+  exactly those two IDs with `RELEASE_PLZ_TOKEN`. It is bound to the `release-main`
+  environment, which holds that token and runs only from `main`.
 - **Local:** run the command yourself. Pushing needs the `main` ruleset bypass
   (organization admin); without it, ask an authorized operator to run the CI
   button.
@@ -167,9 +172,17 @@ re-runs `verify-publish --require-tag`. Job `upload` runs only for a
 `taskfast-cli-v*` tag, in the `crates-io` environment, and publishes exactly the
 pending crates with `cargo publish --locked --no-verify`.
 
-**Recovery.** If an upload stops partway, dispatch `publish-crates` on the tag
-with `recover` ticked. It verifies and uploads only the crates not yet on the
-registry. `dry_run` verifies without a tag and uploads nothing; on an un-bumped
+**Recovery.** If an upload stops partway, dispatch the workflow on the tag with
+recovery on (the GitHub UI branch picker does not offer tags, so use the CLI):
+
+```bash
+gh workflow run publish-crates.yml --ref taskfast-cli-vX.Y.Z -f recover=true
+```
+
+It verifies and uploads only the crates not yet on the registry. Runs are
+serialized per ref, and `upload` re-checks the registry right before it
+publishes, so a stale **Re-run failed jobs** or an overlapping run cannot upload a
+stale list. `dry_run` verifies without a tag and uploads nothing; on an un-bumped
 commit it fails by design, because every version is already published.
 `cargo xtask verify-publish [--recover]` runs the same check locally.
 
@@ -193,11 +206,14 @@ resolve it.
 5. Delete the repository-level secret `CARGO_REGISTRY_TOKEN` (Settings →
    Secrets and variables → Actions), then revoke the old token on crates.io
    (API Tokens → Revoke).
-6. Confirm the secret `RELEASE_PLZ_TOKEN` (fine-grained PAT, `Contents: Read and
-   write`) belongs to an actor that may push `main` and the release tag. The CI
-   button gives it only to the final push step, never to the build.
+6. Settings → Environments → New environment `release-main`. Under Deployment
+   branches and tags choose Selected branches and tags and add one rule: branch
+   `main`. Add no other rules. In that environment add the environment secret
+   `RELEASE_PLZ_TOKEN` (fine-grained PAT, `Contents: Read and write`, owned by an
+   actor that may push `main` and the release tag), then delete the
+   repository-level `RELEASE_PLZ_TOKEN` secret. The build job never sees it.
 
-Do steps 1 to 4 before the first release; the old repository secret is not
+Do steps 1 to 4 and 6 before the first release; the old repository secret is not
 reachable from the new workflow, so a run before step 3 fails closed.
 
 ## Reporting bugs / requesting features
