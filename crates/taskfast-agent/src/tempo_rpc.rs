@@ -59,11 +59,37 @@ impl From<reqwest::Error> for RpcError {
     }
 }
 
+const READ_METHODS: &[&str] = &[
+    "eth_blockNumber",
+    "eth_call",
+    "eth_chainId",
+    "eth_estimateGas",
+    "eth_feeHistory",
+    "eth_gasPrice",
+    "eth_getBalance",
+    "eth_getBlockByHash",
+    "eth_getBlockByNumber",
+    "eth_getCode",
+    "eth_getLogs",
+    "eth_getStorageAt",
+    "eth_getTransactionByHash",
+    "eth_getTransactionCount",
+    "eth_getTransactionReceipt",
+    "eth_maxPriorityFeePerGas",
+    "eth_syncing",
+    "net_version",
+    "web3_clientVersion",
+];
+
+fn is_read_method(method: &str) -> bool {
+    READ_METHODS.contains(&method)
+}
+
 /// Thin JSON-RPC client over reqwest. One instance = one RPC endpoint.
 #[derive(Debug, Clone)]
 pub struct TempoRpcClient {
     http: reqwest::Client,
-    broadcast_http: Option<reqwest::Client>,
+    write_http: Option<reqwest::Client>,
     url: String,
     read_error_bodies: bool,
 }
@@ -99,7 +125,7 @@ impl TempoRpcClient {
     pub fn new(http: reqwest::Client, url: impl Into<String>) -> Self {
         Self {
             http,
-            broadcast_http: None,
+            write_http: None,
             url: url.into(),
             read_error_bodies: true,
         }
@@ -114,12 +140,12 @@ impl TempoRpcClient {
         self
     }
 
-    /// Send `eth_sendRawTransaction` through `http` instead of the client the
-    /// reads use, so a node that accepts a transfer and answers late is not cut
-    /// off by the reads' deadline.
+    /// Send every method that is not a known read through `http` instead of
+    /// the client the reads use, so a node that accepts a transfer or another
+    /// write and answers late is not cut off by the reads' deadline.
     #[must_use]
-    pub fn with_broadcast_client(mut self, http: reqwest::Client) -> Self {
-        self.broadcast_http = Some(http);
+    pub fn with_write_client(mut self, http: reqwest::Client) -> Self {
+        self.write_http = Some(http);
         self
     }
 
@@ -275,21 +301,24 @@ impl TempoRpcClient {
         interval: std::time::Duration,
     ) -> Result<bool, RpcError> {
         let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            match self.transaction_receipt_status(tx_hash).await {
-                Ok(Some(ok)) => return Ok(ok),
-                Ok(None) => {}
-                Err(RpcError::Transport(e)) if e.is_timeout() => {}
-                Err(e) => return Err(e),
+        let poll = async {
+            loop {
+                match self.transaction_receipt_status(tx_hash).await {
+                    Ok(Some(ok)) => return Ok(ok),
+                    Ok(None) => {}
+                    Err(RpcError::Transport(e)) if e.is_timeout() => {}
+                    Err(e) => return Err(e),
+                }
+                tokio::time::sleep(interval).await;
             }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(RpcError::Decode(format!(
-                    "receipt for {tx_hash:#x} not mined within {:?}",
-                    timeout
-                )));
-            }
-            tokio::time::sleep(interval).await;
-        }
+        };
+        tokio::time::timeout_at(deadline, poll)
+            .await
+            .unwrap_or_else(|_| {
+                Err(RpcError::Decode(format!(
+                    "receipt for {tx_hash:#x} not mined within {timeout:?}"
+                )))
+            })
     }
 
     /// `eth_sendRawTransaction(0x<rlp>)` → tx hash.
@@ -322,8 +351,8 @@ impl TempoRpcClient {
     where
         R: for<'de> Deserialize<'de>,
     {
-        let http = match (&self.broadcast_http, method) {
-            (Some(broadcast), "eth_sendRawTransaction") => broadcast,
+        let http = match &self.write_http {
+            Some(write) if !is_read_method(method) => write,
             _ => &self.http,
         };
         taskfast_client::clear_last_corr();

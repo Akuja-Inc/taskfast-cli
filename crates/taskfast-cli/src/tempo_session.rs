@@ -963,7 +963,7 @@ impl TempoRpcBackend {
                 .build()
                 .map_err(|e| CmdError::Server(format!("rpc client: {}", e.without_url())))?;
             TempoRpcClient::new(taskfast_client::keyless_http_client()?, url)
-                .with_broadcast_client(broadcast)
+                .with_write_client(broadcast)
         };
         Ok(Self::Client(rpc.without_error_bodies()))
     }
@@ -2337,5 +2337,50 @@ mod tests {
             .expect_err("never mined");
 
         assert!(err.to_string().contains(HASH.trim_matches('"')), "{err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_receipt_wait_ends_at_the_receipt_timeout_even_with_a_stalled_request() {
+        let node = spawn_node(|method, _| match method {
+            "eth_sendRawTransaction" => Reply::Result(HASH),
+            "eth_getTransactionReceipt" => Reply::After(Duration::from_secs(45), "null"),
+            other => chain_script(other).unwrap(),
+        })
+        .await;
+        let ctx = upstream_ctx();
+        let session = upstream_session(&ctx, &node.url, Duration::from_secs(35));
+        let (to, data) = to_and_data();
+        let started = tokio::time::Instant::now();
+
+        let err = drive(session.send_transaction_and_wait(to, data, "escrow sign", None))
+            .await
+            .expect_err("never mined within the budget");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(36),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(err.to_string().contains(HASH.trim_matches('"')), "{err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_method_keeps_no_total_timeout_while_a_read_has_one() {
+        let node = spawn_node(|method, _| match method {
+            "tempo_fundAddress" => Reply::After(Duration::from_secs(45), "true"),
+            _ => Reply::After(Duration::from_secs(45), "\"0x1\""),
+        })
+        .await;
+        let ctx = upstream_ctx();
+        let conn = ChainConnection::open_override(&ctx, &node.url).unwrap();
+
+        let write = drive(conn.raw_call("tempo_fundAddress", serde_json::json!(["0xabc"]))).await;
+        let read = drive(conn.raw_call("eth_chainId", serde_json::json!([]))).await;
+
+        assert_eq!(
+            write.expect("a late write acknowledgement"),
+            serde_json::json!(true)
+        );
+        assert!(read.is_err(), "a 45 s read hits the 30 s deadline");
     }
 }
