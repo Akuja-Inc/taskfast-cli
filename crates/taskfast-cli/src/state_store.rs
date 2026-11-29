@@ -190,7 +190,7 @@ impl StateStore {
     }
 
     /// Stage a write to the path of `asset`; ephemeral stores stage nothing.
-    #[cfg(unix)]
+    #[cfg(all(unix, test))]
     pub(crate) fn stage_asset(&self, asset: StateAsset) -> io::Result<StagedWrite> {
         match self.path_for(asset) {
             Some(path) => Self::stage_path(&path),
@@ -207,15 +207,28 @@ impl StateStore {
     }
 
     fn write_asset(&self, asset: StateAsset, contents: &[u8]) -> io::Result<()> {
+        self.rewrite_named(asset.filename(), contents)
+    }
+
+    fn rewrite_lines(&self, name: &str, ids: &VecDeque<String>) -> io::Result<()> {
+        let mut body = String::new();
+        for id in ids {
+            body.push_str(id);
+            body.push('\n');
+        }
+        self.rewrite_named(name, body.as_bytes())
+    }
+
+    fn rewrite_named(&self, name: &str, contents: &[u8]) -> io::Result<()> {
+        let Some(dir) = self.root_dir() else {
+            return Ok(());
+        };
         #[cfg(unix)]
-        {
-            self.stage_asset(asset)?.commit(contents).map(|_| ())
-        }
+        return Self::stage_path(&dir.join(name))?
+            .commit(contents)
+            .map(|_| ());
         #[cfg(not(unix))]
-        match self.path_for(asset) {
-            Some(path) => Self::atomic_write_file(&path, contents),
-            None => Ok(()),
-        }
+        Self::atomic_write_file(&dir.join(name), contents)
     }
 
     pub(crate) fn verify_leaf(&self, asset: StateAsset) -> io::Result<()> {
@@ -229,13 +242,17 @@ impl StateStore {
     }
 
     pub(crate) fn read_regular_optional(&self, asset: StateAsset) -> io::Result<Option<Vec<u8>>> {
+        self.read_named(asset.filename())
+    }
+
+    fn read_named(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
         let Some(dir) = self.root_dir() else {
             return Ok(None);
         };
         #[cfg(unix)]
-        return safe_fs::read_regular(dir, asset.filename());
+        return safe_fs::read_regular(dir, name);
         #[cfg(not(unix))]
-        match fs::read(dir.join(asset.filename())) {
+        match fs::read(dir.join(name)) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
@@ -243,18 +260,22 @@ impl StateStore {
     }
 
     pub(crate) fn append_private_line(&self, asset: StateAsset, line: &str) -> io::Result<()> {
+        self.append_named(asset.filename(), line)
+    }
+
+    fn append_named(&self, name: &str, line: &str) -> io::Result<()> {
         let Some(dir) = self.root_dir() else {
             return Ok(());
         };
         #[cfg(unix)]
-        return safe_fs::append_line(dir, asset.filename(), line);
+        return safe_fs::append_line(dir, name, line);
         #[cfg(not(unix))]
         {
             let open = || {
                 fs::OpenOptions::new()
                     .create(true)
                     .append(true)
-                    .open(dir.join(asset.filename()))
+                    .open(dir.join(name))
             };
             let mut f = match open() {
                 Ok(f) => f,
@@ -338,12 +359,40 @@ impl StateStore {
 
     /// Rewrite `events.seen` with the given IDs, separated by newlines.
     pub fn rewrite_seen_lines(&self, ids: &VecDeque<String>) -> io::Result<()> {
-        let mut body = String::new();
-        for id in ids {
-            body.push_str(id);
-            body.push('\n');
+        self.rewrite_lines(StateAsset::EventsSeen.filename(), ids)
+    }
+
+    pub(crate) fn load_ack_lines(&self, name: &str) -> io::Result<Vec<String>> {
+        let Some(raw) = self.read_named(name)? else {
+            return Ok(Vec::new());
+        };
+        let raw =
+            String::from_utf8(raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok(raw
+            .lines()
+            .filter(|l| uuid::Uuid::parse_str(l).is_ok())
+            .map(str::to_string)
+            .collect())
+    }
+
+    pub(crate) fn append_ack_line(&self, name: &str, id: &str) -> io::Result<()> {
+        if uuid::Uuid::parse_str(id).is_err() {
+            return Ok(());
         }
-        self.write_asset(StateAsset::EventsSeen, body.as_bytes())
+        self.append_named(name, id)
+    }
+
+    pub(crate) fn rewrite_ack_lines(&self, name: &str, ids: &VecDeque<String>) -> io::Result<()> {
+        let valid: VecDeque<String> = ids
+            .iter()
+            .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+            .cloned()
+            .collect();
+        self.rewrite_lines(name, &valid)
+    }
+
+    pub(crate) fn ack_path(&self, name: &str) -> Option<PathBuf> {
+        self.root_dir().map(|dir| dir.join(name))
     }
 
     /// Read any pending fee retry transaction hash for `task_id`.

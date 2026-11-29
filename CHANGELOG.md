@@ -50,6 +50,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Changed
 
+- `events stream` no longer reads `events.cursor` at startup, so an unreadable cursor file cannot affect it.
 - **BREAKING (exit code):** `events stream` exits through the shared exit-code
   table; update supervisors that branch on `2` or `1`. Details in
   `wiki/Commands-Events.md`.
@@ -127,6 +128,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
+- `events stream --ack-stdin` no longer loses an event that was printed but not yet acked. A restart before the ack prints it again (it was auto-acked and hidden). A re-send while it still waits for your ack (after a dropped socket) is neither printed nor acked, so the server no longer moves on while you still handle it. Under `--ack-stdin` an event counts as handled only after its id is acked on stdin, recorded in a new private `events.acked.<fingerprint>` file scoped to the endpoint and API key (a hash; the key is never stored); `events.seen` is never read as an ack, so the first run after upgrade prints a replay of ids that only the old cache holds. The stream holds one pending id; if stdin closes while an event still awaits its ack (also while reconnecting), it exits `6` with a message and records nothing; an event id that cannot be written back on stdin (empty, padded with whitespace or containing a newline) also stops the stream with `6` before printing it, so the next run prints that event. Without `--ack-stdin` events are remembered when printed, as before.
 - `events poll` and `events stream` treat event state as belonging to the current
   user. `events poll` fails with a usage error before the `GET` when the state
   directory (and every `.taskfast` component below the first, checked before any is
