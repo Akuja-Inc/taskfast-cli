@@ -38,7 +38,7 @@ pub struct PollArgs {
 
 pub async fn run(ctx: &Ctx, args: PollArgs) -> CmdResult {
     let client = ctx.client()?;
-    let mut intake = EventIntake::from_ctx(ctx, args.cursor.as_deref());
+    let mut intake = EventIntake::for_poll(ctx, args.cursor.as_deref());
     intake.reserve_state()?;
     let effective_cursor = intake.effective_cursor().map(str::to_string);
 

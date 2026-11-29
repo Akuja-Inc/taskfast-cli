@@ -1283,3 +1283,76 @@ fn refused_seen_file_warning_survives_a_broken_stderr() {
     let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(envelope["ok"], false);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn poll_hardens_an_existing_taskfast_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = private_tempdir();
+    let state = tmp.path().join(".taskfast");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [],
+            "meta": { "next_cursor": "n", "has_more": false, "total_count": 0 },
+        })))
+        .mount(&server)
+        .await;
+    let mut ctx = ctx_for(&server, Some("test-key"));
+    ctx.config_path = state.join("config.json");
+
+    run(
+        &ctx,
+        Command::Poll(PollArgs {
+            cursor: None,
+            limit: 25,
+        }),
+    )
+    .await
+    .expect("poll succeeds");
+
+    assert_eq!(
+        std::fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::read_to_string(state.join(".gitignore")).unwrap(),
+        "*\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn relative_and_absolute_config_paths_agree_on_the_taskfast_boundary() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = private_tempdir();
+    let state = tmp.path().join(".taskfast");
+    let outside = tmp.path().join("outside");
+    for dir in [&state, &outside] {
+        std::fs::create_dir(dir).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::os::unix::fs::symlink(&outside, state.join("link")).unwrap();
+    let run_with = |config: &std::path::Path| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
+            .current_dir(&state)
+            .env_clear()
+            .args(["--env", "local", "--allow-custom-endpoints", "--no-trace"])
+            .args(["--api-base", "http://127.0.0.1:1", "--api-key", "k"])
+            .arg("--config")
+            .arg(config)
+            .args(["events", "poll"])
+            .output()
+            .unwrap()
+    };
+
+    let relative = run_with(std::path::Path::new("link/config.json"));
+    let absolute = run_with(&state.join("link/config.json"));
+
+    assert_eq!(relative.status.code(), absolute.status.code());
+    assert_eq!(relative.status.code(), Some(2));
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+}

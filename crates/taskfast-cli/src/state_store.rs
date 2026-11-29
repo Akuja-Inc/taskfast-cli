@@ -337,18 +337,6 @@ impl StateStore {
         Ok(None)
     }
 
-    pub(crate) fn pin_existing(&self) -> io::Result<Option<PinnedDir>> {
-        #[cfg(unix)]
-        return match self.root_dir() {
-            Some(dir) => Ok(safe_fs::open_dir(dir, false)?.map(|dir| PinnedDir {
-                dir: std::sync::Arc::new(dir),
-            })),
-            None => Ok(None),
-        };
-        #[cfg(not(unix))]
-        Ok(None)
-    }
-
     /// Stage a write to the path of `asset`; ephemeral stores stage nothing.
     #[cfg(any(test, not(unix)))]
     pub(crate) fn stage_asset(&self, asset: StateAsset) -> io::Result<StagedWrite> {

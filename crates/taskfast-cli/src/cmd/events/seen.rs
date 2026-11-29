@@ -88,10 +88,6 @@ impl SeenIds {
         s
     }
 
-    pub(super) fn pin(&mut self, dir: PinnedDir) {
-        self.pinned = Some(dir);
-    }
-
     /// Check if `id` has already been seen.
     pub fn contains(&self, id: &str) -> bool {
         self.set.contains(id)
@@ -251,5 +247,26 @@ mod tests {
         assert!(s.contains(&format!("odd{}", 2 * CAP)));
         assert_eq!(s.file_lines, 0);
         assert!(!dir.path().join("events.acked.t").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsafe_directory_warns_once_and_writes_nothing() {
+        let dir = crate::state_store::private_tempdir();
+        let store = store_in(dir.path());
+        let mut s = SeenIds::new(store, false);
+        std::fs::set_permissions(
+            dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o770),
+        )
+        .unwrap();
+        s.commit_ids(&["e1".to_string()]);
+        std::fs::set_permissions(
+            dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        assert!(s.warned);
+        assert!(!dir.path().join("events.seen").exists());
     }
 }

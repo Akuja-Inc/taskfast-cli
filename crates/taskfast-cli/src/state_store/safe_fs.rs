@@ -286,10 +286,14 @@ fn not_a_dir(dir: &Path, seg: &OsStr, e: Errno) -> io::Error {
 }
 
 pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDir>> {
+    let absolute;
+    let dir = if dir.is_relative() {
+        absolute = std::env::current_dir()?.join(dir);
+        absolute.as_path()
+    } else {
+        dir
+    };
     let mut items: Vec<Item> = Vec::new();
-    if dir.is_relative() {
-        pieces(&std::env::current_dir()?, false, &mut items);
-    }
     let mut in_state = false;
     for comp in dir.components() {
         match comp {
@@ -880,7 +884,7 @@ mod tests {
         Err(no_atomic_publish())
     }
 
-    fn racing_writer(dir: &OwnedFd, _tmp: &str) -> io::Result<Published> {
+    fn racing_writer(dir: &OwnedFd, tmp: &str) -> io::Result<Published> {
         let fd = openat(
             dir,
             ".gitignore",
@@ -888,7 +892,7 @@ mod tests {
             file_mode(),
         )?;
         File::from(fd).write_all(b"mine\n")?;
-        Err(no_atomic_publish())
+        rename_no_replace(dir, tmp)
     }
 
     fn state_dir() -> (tempfile::TempDir, OwnedFd) {
@@ -920,7 +924,7 @@ mod tests {
     #[test]
     fn gitignore_created_while_publishing_keeps_its_rules() {
         let (tmp, fd) = state_dir();
-        assert!(provision_gitignore_with(&fd, tmp.path(), racing_writer).is_err());
+        provision_gitignore_with(&fd, tmp.path(), racing_writer).unwrap();
         assert_eq!(
             std::fs::read_to_string(tmp.path().join(".gitignore")).unwrap(),
             "mine\n"
