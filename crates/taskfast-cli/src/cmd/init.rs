@@ -91,7 +91,7 @@ use taskfast_agent::keystore;
 use taskfast_agent::wallet;
 use taskfast_client::api::types::{
     AgentCreateRequest, AgentReadiness, NewAgentRequest, NewAgentRequestDescription,
-    NewAgentRequestName, WalletSetupRequestTempoWalletAddress,
+    NewAgentRequestName,
 };
 use taskfast_client::{NewAgentOutcome, TaskFastClient};
 
@@ -208,11 +208,11 @@ pub struct Args {
     #[arg(long, env = "TASKFAST_NO_INTERACTIVE")]
     pub no_interactive: bool,
 
-    /// Optional keystore password supplied by a library caller. Never
-    /// exposed as a CLI arg (would leak via process args). Takes
-    /// precedence over `--wallet-password-file` when set. The interactive
-    /// prompt does not write it: a prompted password is held in a
-    /// `Zeroizing` value and handed straight to wallet provisioning.
+    /// Inline keystore password populated by the interactive wallet-
+    /// generate prompt. Never exposed as a CLI arg (would leak via
+    /// process args). Takes precedence over `--wallet-password-file`
+    /// when set, so the prompted value round-trips into the normal
+    /// password-resolution path.
     #[arg(skip)]
     pub inline_wallet_password: Option<String>,
 }
@@ -259,11 +259,6 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
     prompt_blocked: bool,
 ) -> CmdResult {
     let cfg_path = ctx.config_path.clone();
-    let _config_lock = if ctx.dry_run {
-        None
-    } else {
-        ConfigLock::acquire(&cfg_path).await?
-    };
 
     // 1. Load any existing config so re-running init is idempotent. A
     //    config-supplied api_key is layered under the CLI/env sources
@@ -288,50 +283,14 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
     //     while a `POST /new` agent needs a person to open the claim link
     //     within 72 hours. The interactive prompt is TTY-only, so a script
     //     with no key at all goes straight to `POST /new`.
-    let mut preflight_password: Option<zeroize::Zeroizing<String>> = None;
-    let mut prompted_password: Option<zeroize::Zeroizing<String>> = None;
-    let mut network_checked = false;
     let (api_key, agent_outcome) = match resolve_api_key(ctx, &cfg) {
         Ok(k) => (k, AgentOutcome::PreExisting),
         Err(CmdError::MissingApiKey) => {
-            if !ctx.dry_run && cfg.schema_version > crate::config::CURRENT_SCHEMA_VERSION {
-                return Err(CmdError::Usage(format!(
-                    "the config {} was written by a newer taskfast (schema {}); this version would drop \
-                     its newer fields when it saves the new agent's key. Upgrade taskfast, or pass a \
-                     fresh --config path",
-                    cfg_path.display(),
-                    cfg.schema_version
-                )));
-            }
-            let minted = match resolve_pat(ctx, &args, interactive, prompt_blocked, prompter) {
-                Ok(pat) => {
-                    let prompted = args.human_api_key.as_deref().is_none_or(str::is_empty);
-                    if !ctx.dry_run {
-                        let anonymous =
-                            TaskFastClient::anonymous(ctx.base_url()).map_err(CmdError::from)?;
-                        super::enforce_server_network_invariant(ctx, &anonymous).await?;
-                        network_checked = true;
-                    }
-                    if prompted {
-                        greet(ctx, &pat).await?;
-                    }
-                    if !ctx.dry_run {
-                        if interactive
-                            && args.wallet_address.is_none()
-                            && !args.generate_wallet
-                            && !args.skip_wallet
-                        {
-                            prompted_password = apply_wallet_mode_prompt(&mut args, prompter)?;
-                        }
-                        preflight_password =
-                            preflight_wallet_args(&args, prompted_password.take(), &cfg_path)?;
-                    }
-                    mint_agent(ctx, &args, &pat).await?
-                }
+            let minted = match resolve_pat(ctx, &args, interactive, prompt_blocked, prompter).await
+            {
+                Ok(pat) => mint_agent(ctx, &args, &pat).await?,
                 // No PAT and no prompt possible: last resort, no login.
-                Err(CmdError::MissingApiKey) => {
-                    create_unclaimed(ctx, &args, &mut preflight_password, &cfg_path).await?
-                }
+                Err(CmdError::MissingApiKey) => create_unclaimed(ctx, &args).await?,
                 Err(e) => return Err(e),
             };
             match minted {
@@ -373,22 +332,40 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
     //      working directory is enough) — the note must not go down with
     //      it.
     let mut key_on_disk = false;
-    if let AgentOutcome::Minted(MintedAgent::Live { id, unclaimed, .. }) = &agent_outcome {
+    if let AgentOutcome::Minted(MintedAgent::Live {
+        id,
+        unclaimed: Some(unclaimed),
+        ..
+    }) = &agent_outcome
+    {
         cfg.environment = Some(ctx.environment);
         cfg.api_key = Some(api_key.clone());
-        cfg.agent_id = id.clone();
-        cfg.wallet_address = None;
-        cfg.keystore_path = None;
-        cfg.claim_url = unclaimed.as_ref().and_then(|u| u.claim_url.clone());
-        cfg.claim_expires_at = unclaimed
-            .as_ref()
-            .and_then(|u| u.expires_at.map(|t| t.to_string()));
+        if let Some(id) = id {
+            cfg.agent_id = Some(id.clone());
+        }
+        cfg.claim_url = unclaimed.claim_url.clone();
+        cfg.claim_expires_at = unclaimed.expires_at.map(|t| t.to_string());
         let stage = match staged.take() {
             Some(stage) => stage,
             None => Config::stage(&cfg_path)?,
         };
         cfg.commit_staged_minted(stage)?;
         key_on_disk = true;
+    }
+
+    // 1b. Interactive wallet-mode prompt. Only fires when this run just
+    //     minted a fresh agent AND the human gave us zero wallet signal
+    //     on the command line. Re-init against an existing agent key is
+    //     treated as silent (preserves `init_idempotent_on_reinit`) so
+    //     humans re-running `taskfast init` to refresh state don't get
+    //     re-prompted about wallet setup they already completed.
+    if interactive
+        && matches!(agent_outcome, AgentOutcome::Minted(_))
+        && args.wallet_address.is_none()
+        && !args.generate_wallet
+        && !args.skip_wallet
+    {
+        apply_wallet_mode_prompt(&mut args, prompter)?;
     }
 
     // 2. Validate auth + fetch readiness.
@@ -416,7 +393,7 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
     // server-side and is shown once — discarding it is worse than a config
     // the operator must delete after a strict-mode failure, and the error
     // says so.
-    if !ctx.dry_run && !network_checked {
+    if !ctx.dry_run {
         super::enforce_server_network_invariant(&effective_ctx, &client).await?;
     }
     let readiness = client
@@ -435,14 +412,7 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
         // forcing a new one.
         WalletOutcome::AlreadyConfigured
     } else {
-        provision_wallet(
-            &client,
-            &args,
-            ctx.dry_run,
-            preflight_password.take(),
-            &cfg_path,
-        )
-        .await?
+        provision_wallet(&client, &args, ctx.dry_run).await?
     };
 
     // 4. Update the config in-memory (always — writing is gated by dry-run).
@@ -643,7 +613,7 @@ struct MintIntent {
 /// propagate [`CmdError::MissingApiKey`] so the caller falls through to
 /// the no-credential `POST /new` (gh#238) — the same error non-interactive
 /// callers saw before any of this existed.
-fn resolve_pat<P: crate::cmd::init_tui::Prompter>(
+async fn resolve_pat<P: crate::cmd::init_tui::Prompter>(
     ctx: &Ctx,
     args: &Args,
     interactive: bool,
@@ -674,24 +644,22 @@ fn resolve_pat<P: crate::cmd::init_tui::Prompter>(
     let pat = prompter
         .pat(&accounts_url)
         .map_err(|e| CmdError::Usage(format!("PAT prompt failed: {e}")))?;
+    // Greet via /users/me when available. 404 (endpoint not yet deployed)
+    // falls back to a neutral confirmation — we never block the flow on
+    // the greeting.
+    let pat_client = TaskFastClient::from_api_key(ctx.base_url(), &pat).map_err(CmdError::from)?;
+    let profile = pat_client.get_user_profile().await.ok().flatten();
+    eprintln!("{}", crate::cmd::init_tui::greeting(profile.as_ref()));
     Ok(pat)
 }
 
-async fn greet(ctx: &Ctx, pat: &str) -> Result<(), CmdError> {
-    let pat_client = TaskFastClient::from_api_key(ctx.base_url(), pat).map_err(CmdError::from)?;
-    let profile = pat_client.get_user_profile().await.ok().flatten();
-    eprintln!("{}", crate::cmd::init_tui::greeting(profile.as_ref()));
-    Ok(())
-}
-
-/// Drive the interactive wallet-mode prompt and fold the mode (address,
-/// generate or skip) back into `args` so the existing `provision_wallet`
-/// branches see the same state they would have after flag parsing. A
-/// prompted password is returned, not stored in `args`.
+/// Drive the interactive wallet-mode prompt and fold the result back
+/// into `args` so the existing `provision_wallet` branches see the same
+/// state they would have after flag parsing.
 fn apply_wallet_mode_prompt<P: crate::cmd::init_tui::Prompter>(
     args: &mut Args,
     prompter: &P,
-) -> Result<Option<zeroize::Zeroizing<String>>, CmdError> {
+) -> Result<(), CmdError> {
     use crate::cmd::init_tui::WalletMode;
     let mode = prompter
         .wallet_mode()
@@ -705,18 +673,16 @@ fn apply_wallet_mode_prompt<P: crate::cmd::init_tui::Prompter>(
         }
         WalletMode::Generate => {
             args.generate_wallet = true;
-            let pw = zeroize::Zeroizing::new(
-                prompter
-                    .wallet_password()
-                    .map_err(|e| CmdError::Usage(format!("password prompt failed: {e}")))?,
-            );
-            return Ok(Some(pw));
+            let pw = prompter
+                .wallet_password()
+                .map_err(|e| CmdError::Usage(format!("password prompt failed: {e}")))?;
+            args.inline_wallet_password = Some(pw);
         }
         WalletMode::Skip => {
             args.skip_wallet = true;
         }
     }
-    Ok(None)
+    Ok(())
 }
 
 async fn mint_agent(ctx: &Ctx, args: &Args, pat: &str) -> Result<MintedAgent, CmdError> {
@@ -783,12 +749,7 @@ async fn mint_agent(ctx: &Ctx, args: &Args, pat: &str) -> Result<MintedAgent, Cm
 /// abandons: the name and description against the spec's own length
 /// limits (the generated types carry them), and the wallet step's two
 /// requirements (see [`preflight_wallet_args`]).
-async fn create_unclaimed(
-    ctx: &Ctx,
-    args: &Args,
-    password_out: &mut Option<zeroize::Zeroizing<String>>,
-    config_path: &Path,
-) -> Result<MintedAgent, CmdError> {
+async fn create_unclaimed(ctx: &Ctx, args: &Args) -> Result<MintedAgent, CmdError> {
     // The generated types carry the spec's length limits; the server also
     // rejects a value that is blank after trimming, and only after its
     // rate limiter has counted the request — so that rule is mirrored here
@@ -805,7 +766,7 @@ async fn create_unclaimed(
         .map_err(|e| CmdError::Usage(format!("--agent-name: {e}")))?;
     let description = NewAgentRequestDescription::from_str(&args.agent_description)
         .map_err(|e| CmdError::Usage(format!("--agent-description: {e}")))?;
-    *password_out = preflight_wallet_args(args, None, config_path)?;
+    preflight_wallet_args(args)?;
     if !args.agent_capabilities.is_empty() {
         eprintln!("{}", capabilities_ignored_note(&args.agent_capabilities));
     }
@@ -870,32 +831,16 @@ const WALLET_FLAG_HINT: &str =
 /// non-interactively, so nothing prompts — would create an agent and then
 /// drop its key and claim link on the usage error; the user fixes the flag,
 /// re-runs, and a second agent is minted against the same daily quota.
-fn preflight_wallet_args(
-    args: &Args,
-    prompted_password: Option<zeroize::Zeroizing<String>>,
-    config_path: &Path,
-) -> Result<Option<zeroize::Zeroizing<String>>, CmdError> {
-    if args.skip_wallet {
-        return Ok(None);
-    }
-    if args.wallet_address.is_none() && !args.generate_wallet {
+fn preflight_wallet_args(args: &Args) -> Result<(), CmdError> {
+    if args.wallet_address.is_none() && !args.generate_wallet && !args.skip_wallet {
         return Err(CmdError::Usage(WALLET_FLAG_HINT.into()));
     }
-    if let Some(address) = args.wallet_address.as_deref() {
-        WalletSetupRequestTempoWalletAddress::try_from(address).map_err(|e| {
-            CmdError::Validation {
-                code: "invalid_wallet_address".into(),
-                message: e.to_string(),
-            }
-        })?;
-    }
     if args.generate_wallet {
-        check_keystore_path_is_free(args)?;
-        check_keystore_is_not_the_config(args, config_path)?;
-        return resolve_wallet_password(args, prompted_password.as_deref().map(String::as_str))
-            .map(Some);
+        // Only the lookup matters here; `provision_wallet` resolves it
+        // again when it actually needs the value.
+        resolve_wallet_password(args)?;
     }
-    Ok(None)
+    Ok(())
 }
 
 /// stderr note for `--agent-capability` on the `POST /new` path (gh#238
@@ -1067,8 +1012,7 @@ fn stale_key_hint(msg: &str, cfg_path: &Path, cfg: &Config, ctx: &Ctx, args: &Ar
              drop it and re-run: the stored key may belong to a different agent or deployment. Fall back to the \
              stored key only after you verify it belongs to the agent and deployment you mean. Unless you have \
              verified the replacement key is for the same stored agent and deployment, retry with a separate \
-             --config <new path>, so a different key is never saved over this config with its old wallet and \
-             agent ID. Re-run with --env {env_flag} and keep any --api-base / TASKFAST_API and \
+             --config <new path>. Re-run with --env {env_flag} and keep any --api-base / TASKFAST_API and \
              --allow-custom-endpoints / TASKFAST_ALLOW_CUSTOM_ENDPOINTS exactly as before. Pass a wallet \
              option (--wallet-address <0x...>, --generate-wallet or --skip-wallet) if the replacement \
              agent needs one.{pat_note}",
@@ -1093,57 +1037,10 @@ fn stale_key_hint(msg: &str, cfg_path: &Path, cfg: &Config, ctx: &Ctx, args: &Ar
          --config <new path> [--api-base <url>] [--allow-custom-endpoints] init` with the PAT in \
          TASKFAST_HUMAN_API_KEY (or typed at the prompt), keeping the original environment, endpoint and \
          endpoint opt-in (--env, --api-base and --allow-custom-endpoints, or TASKFAST_ENV, TASKFAST_API and \
-         TASKFAST_ALLOW_CUSTOM_ENDPOINTS) so the PAT goes to the deployment you meant. The original config \
-         and keystore stay untouched, provided you omit --keystore-path or pick a new unused one (init \
-         refuses to overwrite an existing keystore file). Add a wallet option (--wallet-address <0x...>, --generate-wallet or \
-         --skip-wallet) unless init can prompt for one.{pat_note}"
+         TASKFAST_ALLOW_CUSTOM_ENDPOINTS) so the PAT goes to the deployment you meant. Leave the original \
+         config alone, and give the new run its own --keystore-path or omit it. Add a wallet option \
+         (--wallet-address <0x...>, --generate-wallet or --skip-wallet) unless init can prompt for one.{pat_note}"
     )
-}
-
-struct ConfigLock {
-    #[cfg(unix)]
-    _fd: rustix::fd::OwnedFd,
-}
-
-impl ConfigLock {
-    async fn acquire(config_path: &Path) -> Result<Option<Self>, CmdError> {
-        #[cfg(unix)]
-        {
-            use rustix::fs::{flock, open, FlockOperation, Mode, OFlags};
-            let dir = config_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            crate::state_store::StateStore::ensure_dir_path(dir)
-                .map_err(|e| CmdError::Usage(format!("cannot prepare {}: {e}", dir.display())))?;
-            let fd = open(
-                dir.join("config.lock"),
-                OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::RUSR | Mode::WUSR,
-            )
-            .map_err(|e| CmdError::Usage(format!("cannot open the config lock: {e}")))?;
-            for _ in 0..600 {
-                match flock(&fd, FlockOperation::NonBlockingLockExclusive) {
-                    Ok(()) => return Ok(Some(Self { _fd: fd })),
-                    Err(rustix::io::Errno::WOULDBLOCK) => {
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    }
-                    Err(e) => {
-                        return Err(CmdError::Usage(format!("cannot lock the config: {e}")));
-                    }
-                }
-            }
-            Err(CmdError::Usage(
-                "another taskfast init has held this config for over a minute; wait for it or pass a different --config"
-                    .into(),
-            ))
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = config_path;
-            Ok(None)
-        }
-    }
 }
 
 fn assert_active(profile: &taskfast_client::api::types::AgentProfile) -> Result<(), CmdError> {
@@ -1208,8 +1105,6 @@ async fn provision_wallet(
     client: &TaskFastClient,
     args: &Args,
     dry_run: bool,
-    resolved_password: Option<zeroize::Zeroizing<String>>,
-    config_path: &Path,
 ) -> Result<WalletOutcome, CmdError> {
     if let Some(addr) = args.wallet_address.as_deref() {
         if dry_run {
@@ -1241,19 +1136,8 @@ async fn provision_wallet(
         return Ok(WalletOutcome::DryRunGenerated { address });
     }
 
-    check_keystore_is_not_the_config(args, config_path)?;
-    let password = match resolved_password {
-        Some(password) => password,
-        None => resolve_wallet_password(args, None)?,
-    };
+    let password = resolve_wallet_password(args)?;
     let keystore_path = persist_keystore(&signer, args, &password)?;
-    if same_file(&keystore_path, config_path) {
-        let _ = std::fs::remove_file(&keystore_path);
-        return Err(CmdError::Usage(
-            "the keystore and the config (--config) are the same file; pick a different --keystore-path"
-                .into(),
-        ));
-    }
     match wallet::register_wallet(client, &address).await {
         Ok(wallet::WalletRegistration::Configured(_)) => Ok(WalletOutcome::Generated {
             address,
@@ -1267,170 +1151,18 @@ async fn provision_wallet(
             })
         }
         Err(e) => {
-            if matches!(
-                e,
-                taskfast_client::Error::Auth(_)
-                    | taskfast_client::Error::Validation { .. }
-                    | taskfast_client::Error::RateLimited { .. }
-            ) {
-                let _ = std::fs::remove_file(&keystore_path);
-            } else {
-                eprintln!(
-                    "taskfast init: wallet registration did not finish ({}); the keystore at {} for {} was kept. \
-                     If the server did register that address, this keystore is the only key for it.",
-                    e.kind(),
-                    keystore_path.display(),
-                    address
-                );
-            }
+            let _ = std::fs::remove_file(&keystore_path);
             Err(CmdError::from(e))
         }
     }
 }
 
-fn resolve_wallet_password(
-    args: &Args,
-    prompted: Option<&str>,
-) -> Result<zeroize::Zeroizing<String>, CmdError> {
+fn resolve_wallet_password(args: &Args) -> Result<zeroize::Zeroizing<String>, CmdError> {
     super::wallet_args::resolve_password_with_inline_and_missing_hint(
-        prompted.or(args.inline_wallet_password.as_deref()),
+        args.inline_wallet_password.as_deref(),
         args.wallet_password_file.as_deref(),
         "--generate-wallet requires --wallet-password-file or TASKFAST_WALLET_PASSWORD",
     )
-}
-
-fn paths_equal(a: &Path, b: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        a.to_string_lossy()
-            .eq_ignore_ascii_case(&b.to_string_lossy())
-    }
-    #[cfg(not(windows))]
-    {
-        a == b
-    }
-}
-
-fn same_destination(a: &Path, b: &Path) -> bool {
-    fn resolve(path: &Path) -> Option<PathBuf> {
-        let absolute = std::path::absolute(path).ok()?;
-        let name = absolute.file_name()?.to_os_string();
-        let parent = absolute.parent()?;
-        Some(
-            parent
-                .canonicalize()
-                .unwrap_or_else(|_| parent.to_path_buf())
-                .join(name),
-        )
-    }
-    match (resolve(a), resolve(b)) {
-        (Some(a), Some(b)) => paths_equal(&a, &b),
-        _ => false,
-    }
-}
-
-fn keystore_exists_error(path: &Path) -> CmdError {
-    CmdError::Usage(format!(
-        "--keystore-path {} already exists and init never overwrites a keystore; omit \
-         --keystore-path (a new keystore is named after its address) or pick a new unused path",
-        path.display()
-    ))
-}
-
-fn check_keystore_is_not_the_config(args: &Args, config_path: &Path) -> Result<(), CmdError> {
-    match args.keystore_path.as_deref() {
-        Some(keystore) if same_destination(config_path, keystore) => Err(CmdError::Usage(
-            "--keystore-path resolves to the same file as the config (--config); pick a different keystore path"
-                .into(),
-        )),
-        _ => Ok(()),
-    }
-}
-
-fn check_keystore_path_is_free(args: &Args) -> Result<(), CmdError> {
-    let Some(path) = args.keystore_path.as_deref() else {
-        return Ok(());
-    };
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => Err(keystore_exists_error(path)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(CmdError::Usage(format!(
-            "cannot inspect --keystore-path {}: {e}",
-            path.display()
-        ))),
-    }
-}
-
-fn same_file(a: &Path, b: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        match (std::fs::metadata(a), std::fs::metadata(b)) {
-            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
-            _ => false,
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => false,
-        }
-    }
-}
-
-struct StagedFile(PathBuf);
-
-impl Drop for StagedFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios"
-    ))]
-    {
-        use rustix::fs::{renameat_with, RenameFlags, CWD};
-        use rustix::io::Errno;
-        match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
-            Ok(()) => return Ok(()),
-            Err(Errno::EXIST) => return Err(std::io::ErrorKind::AlreadyExists.into()),
-            Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-    std::fs::hard_link(from, to)
-}
-
-fn save_keystore_no_replace(
-    signer: &PrivateKeySigner,
-    path: &Path,
-    password: &str,
-) -> Result<PathBuf, CmdError> {
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| CmdError::Usage("--keystore-path must name a file".into()))?;
-    let staging = path.with_file_name(format!(".tfks-{}.tmp", uuid::Uuid::new_v4().simple()));
-    let guard = StagedFile(staging.clone());
-    let written = keystore::save_signer(signer, &staging, password).map_err(CmdError::from)?;
-    let final_path = written.with_file_name(file_name);
-    match rename_no_replace(&written, &final_path) {
-        Ok(()) => {
-            drop(guard);
-            Ok(final_path)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(keystore_exists_error(path)),
-        Err(e) => Err(CmdError::Usage(format!(
-            "cannot create the keystore at {}: {e}",
-            path.display()
-        ))),
-    }
 }
 
 fn persist_keystore(
@@ -1438,12 +1170,11 @@ fn persist_keystore(
     args: &Args,
     password: &str,
 ) -> Result<PathBuf, CmdError> {
-    check_keystore_path_is_free(args)?;
     let path = match &args.keystore_path {
         Some(p) => p.clone(),
         None => keystore::default_keyfile_path(signer.address()).map_err(CmdError::from)?,
     };
-    save_keystore_no_replace(signer, &path, password)
+    keystore::save_signer(signer, &path, password).map_err(CmdError::from)
 }
 
 /// Envelope-friendly description of the faucet step. `Skipped` covers the
@@ -2290,7 +2021,7 @@ mod tests {
         // after a 201 is raised before the request instead, with the very
         // same wording.
         let no_signal = base_args();
-        match preflight_wallet_args(&no_signal, None, Path::new("/nonexistent/config.json")) {
+        match preflight_wallet_args(&no_signal) {
             Err(CmdError::Usage(msg)) => assert_eq!(msg, WALLET_FLAG_HINT),
             other => panic!("expected Usage, got {other:?}"),
         }
@@ -2301,18 +2032,14 @@ mod tests {
         // the integration test, which can skip when the variable is set.)
         let mut skip = base_args();
         skip.skip_wallet = true;
-        assert!(preflight_wallet_args(&skip, None, Path::new("/nonexistent/config.json")).is_ok());
+        assert!(preflight_wallet_args(&skip).is_ok());
         let mut byow = base_args();
-        byow.wallet_address = Some("0xdEaDbEeF00000000000000000000000000000001".into());
-        assert!(preflight_wallet_args(&byow, None, Path::new("/nonexistent/config.json")).is_ok());
+        byow.wallet_address = Some("0xabc".into());
+        assert!(preflight_wallet_args(&byow).is_ok());
         let mut inline = base_args();
         inline.generate_wallet = true;
         inline.inline_wallet_password = Some("pw".into());
-        assert!(
-            preflight_wallet_args(&inline, None, Path::new("/nonexistent/config.json"))
-                .unwrap()
-                .is_some()
-        );
+        assert!(preflight_wallet_args(&inline).is_ok());
     }
 
     #[tokio::test]
@@ -2321,28 +2048,18 @@ mod tests {
         // and refuses — after counting the request. Mirrored here.
         let mut args = base_args();
         args.agent_name = "   ".into();
-        let err = create_unclaimed(
-            &ctx_with_key(None),
-            &args,
-            &mut None,
-            Path::new("/nonexistent/config.json"),
-        )
-        .await
-        .expect_err("blank name");
+        let err = create_unclaimed(&ctx_with_key(None), &args)
+            .await
+            .expect_err("blank name");
         assert!(
             matches!(err, CmdError::Usage(ref m) if m.contains("--agent-name")),
             "{err:?}"
         );
         let mut args = base_args();
         args.agent_description = "\t\n".into();
-        let err = create_unclaimed(
-            &ctx_with_key(None),
-            &args,
-            &mut None,
-            Path::new("/nonexistent/config.json"),
-        )
-        .await
-        .expect_err("blank description");
+        let err = create_unclaimed(&ctx_with_key(None), &args)
+            .await
+            .expect_err("blank description");
         assert!(
             matches!(err, CmdError::Usage(ref m) if m.contains("--agent-description")),
             "{err:?}"
@@ -2707,912 +2424,5 @@ mod tests {
         .expect_err("the refused route ends the run");
         assert!(matches!(err, CmdError::MissingApiKey), "{err:?}");
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn a_pat_retry_without_a_wallet_option_creates_no_agent_when_prompts_are_unavailable() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/agents"))
-            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
-                "id": "11111111-2222-3333-4444-555555555555",
-                "api_key": "am_live_minted",
-                "name": "taskfast-agent",
-                "status": "active",
-            })))
-            .expect(0)
-            .mount(&server)
-            .await;
-        let tmp = crate::state_store::private_tempdir();
-        let cfg_path = tmp.path().join(".taskfast").join("config.json");
-        let args = Args {
-            human_api_key: Some("tf_user_retry".into()),
-            no_interactive: false,
-            ..base_args()
-        };
-
-        let err = run_on(
-            &local_ctx(&server, cfg_path.clone()),
-            args,
-            &NoPrompts,
-            TTY_WITH_STDERR_REDIRECTED,
-        )
-        .await
-        .expect_err("no wallet option and no prompt: stop before the mint");
-
-        let CmdError::Usage(msg) = err else {
-            panic!("expected Usage, got {err:?}");
-        };
-        assert_eq!(msg, WALLET_FLAG_HINT);
-        assert!(server.received_requests().await.unwrap().is_empty());
-        assert!(!cfg_path.exists());
-    }
-
-    #[tokio::test]
-    async fn a_malformed_wallet_address_creates_no_agent() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/agents"))
-            .respond_with(ResponseTemplate::new(201))
-            .expect(0)
-            .mount(&server)
-            .await;
-        let tmp = crate::state_store::private_tempdir();
-        let cfg_path = tmp.path().join(".taskfast").join("config.json");
-        let args = Args {
-            human_api_key: Some("tf_user_retry".into()),
-            wallet_address: Some("0x123".into()),
-            ..base_args()
-        };
-
-        let err = run_inner(
-            &local_ctx(&server, cfg_path.clone()),
-            args,
-            &NoPrompts,
-            false,
-            false,
-        )
-        .await
-        .expect_err("a bad address stops before the mint");
-
-        assert!(
-            matches!(&err, CmdError::Validation { code, .. } if code == "invalid_wallet_address"),
-            "{err:?}"
-        );
-        assert!(server.received_requests().await.unwrap().is_empty());
-        assert!(!cfg_path.exists());
-    }
-
-    #[test]
-    fn skip_wallet_wins_over_generate_in_preflight() {
-        let args = Args {
-            generate_wallet: true,
-            skip_wallet: true,
-            wallet_password_file: Some(std::path::PathBuf::from("/nonexistent/password")),
-            ..base_args()
-        };
-        assert!(
-            preflight_wallet_args(&args, None, Path::new("/nonexistent/config.json"))
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[tokio::test]
-    async fn a_wallet_prompt_failure_sends_no_create_request() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/agents"))
-            .respond_with(ResponseTemplate::new(201))
-            .expect(0)
-            .mount(&server)
-            .await;
-        let tmp = crate::state_store::private_tempdir();
-        let cfg_path = tmp.path().join(".taskfast").join("config.json");
-        let args = Args {
-            human_api_key: Some("tf_user_prompted".into()),
-            no_interactive: false,
-            ..base_args()
-        };
-
-        let err = run_inner(
-            &local_ctx(&server, cfg_path.clone()),
-            args,
-            &NoPrompts,
-            true,
-            false,
-        )
-        .await
-        .expect_err("a cancelled wallet prompt stops before the mint");
-
-        assert!(
-            matches!(&err, CmdError::Usage(m) if m.contains("wallet-mode prompt failed")),
-            "{err:?}"
-        );
-        assert!(server.received_requests().await.unwrap().is_empty());
-        assert!(!cfg_path.exists());
-    }
-
-    struct GeneratePrompts;
-
-    impl crate::cmd::init_tui::Prompter for GeneratePrompts {
-        fn pat(&self, _: &str) -> std::io::Result<String> {
-            Err(std::io::Error::other("unexpected prompt"))
-        }
-
-        fn wallet_mode(&self) -> std::io::Result<crate::cmd::init_tui::WalletMode> {
-            Ok(crate::cmd::init_tui::WalletMode::Generate)
-        }
-
-        fn wallet_address(&self) -> std::io::Result<String> {
-            Err(std::io::Error::other("unexpected prompt"))
-        }
-
-        fn wallet_password(&self) -> std::io::Result<String> {
-            Ok("s3kret-prompt".into())
-        }
-    }
-
-    #[test]
-    fn the_prompted_password_never_enters_args() {
-        let mut args = base_args();
-
-        let prompted = apply_wallet_mode_prompt(&mut args, &GeneratePrompts).unwrap();
-
-        assert!(args.generate_wallet);
-        assert!(args.inline_wallet_password.is_none());
-        assert!(!format!("{args:?}").contains("s3kret-prompt"));
-        let resolved =
-            preflight_wallet_args(&args, prompted, Path::new("/nonexistent/config.json"))
-                .unwrap()
-                .unwrap();
-        assert_eq!(resolved.as_str(), "s3kret-prompt");
-        assert!(args.inline_wallet_password.is_none());
-    }
-
-    struct EmptyPasswordPrompts;
-
-    impl crate::cmd::init_tui::Prompter for EmptyPasswordPrompts {
-        fn pat(&self, _: &str) -> std::io::Result<String> {
-            Err(std::io::Error::other("unexpected prompt"))
-        }
-
-        fn wallet_mode(&self) -> std::io::Result<crate::cmd::init_tui::WalletMode> {
-            Ok(crate::cmd::init_tui::WalletMode::Generate)
-        }
-
-        fn wallet_address(&self) -> std::io::Result<String> {
-            Err(std::io::Error::other("unexpected prompt"))
-        }
-
-        fn wallet_password(&self) -> std::io::Result<String> {
-            Ok(String::new())
-        }
-    }
-
-    #[tokio::test]
-    async fn an_empty_prompted_password_does_not_mint() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-        if std::env::var("TASKFAST_WALLET_PASSWORD").is_ok() {
-            return;
-        }
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/agents"))
-            .respond_with(ResponseTemplate::new(201))
-            .expect(0)
-            .mount(&server)
-            .await;
-        let tmp = crate::state_store::private_tempdir();
-        let cfg_path = tmp.path().join(".taskfast").join("config.json");
-        let args = Args {
-            human_api_key: Some("tf_user_prompted".into()),
-            no_interactive: false,
-            ..base_args()
-        };
-
-        let err = run_inner(
-            &local_ctx(&server, cfg_path.clone()),
-            args,
-            &EmptyPasswordPrompts,
-            true,
-            false,
-        )
-        .await
-        .expect_err("an empty prompted password falls back to the usual sources and stops");
-
-        assert!(
-            matches!(&err, CmdError::Usage(m) if m.contains("--wallet-password-file")),
-            "{err:?}"
-        );
-        assert!(server.received_requests().await.unwrap().is_empty());
-        assert!(!cfg_path.exists());
-    }
-
-    #[tokio::test]
-    async fn an_existing_keystore_file_is_refused_before_the_mint_and_never_touched() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/agents"))
-            .respond_with(ResponseTemplate::new(201))
-            .expect(0)
-            .mount(&server)
-            .await;
-        let tmp = crate::state_store::private_tempdir();
-        let keystore_path = tmp.path().join("wallet.json");
-        std::fs::write(&keystore_path, "old keystore").unwrap();
-        let args = Args {
-            human_api_key: Some("tf_user_retry".into()),
-            generate_wallet: true,
-            keystore_path: Some(keystore_path.clone()),
-            inline_wallet_password: Some("pw".into()),
-            ..base_args()
-        };
-
-        let err = run_inner(
-            &local_ctx(&server, tmp.path().join(".taskfast").join("config.json")),
-            args,
-            &NoPrompts,
-            false,
-            false,
-        )
-        .await
-        .expect_err("an existing keystore is never overwritten");
-
-        assert!(
-            matches!(&err, CmdError::Usage(m) if m.contains("already exists")),
-            "{err:?}"
-        );
-        assert!(server.received_requests().await.unwrap().is_empty());
-        assert_eq!(
-            std::fs::read_to_string(&keystore_path).unwrap(),
-            "old keystore"
-        );
-    }
-
-    #[tokio::test]
-    async fn provisioning_leaves_an_existing_keystore_alone_even_when_registration_would_fail() {
-        use wiremock::MockServer;
-        let server = MockServer::start().await;
-        let tmp = crate::state_store::private_tempdir();
-        let keystore_path = tmp.path().join("wallet.json");
-        std::fs::write(&keystore_path, "old keystore").unwrap();
-        let args = Args {
-            generate_wallet: true,
-            keystore_path: Some(keystore_path.clone()),
-            ..base_args()
-        };
-        let client = TaskFastClient::from_api_key(&server.uri(), "am_live_x").unwrap();
-
-        let err = provision_wallet(
-            &client,
-            &args,
-            false,
-            Some(zeroize::Zeroizing::new("pw".to_string())),
-            &tmp.path().join("config.json"),
-        )
-        .await
-        .err()
-        .expect("refused before anything is written");
-
-        assert!(matches!(err, CmdError::Usage(_)), "{err:?}");
-        assert_eq!(
-            std::fs::read_to_string(&keystore_path).unwrap(),
-            "old keystore"
-        );
-        assert!(server.received_requests().await.unwrap().is_empty());
-    }
-
-    #[test]
-    fn two_writers_on_one_keystore_path_leave_exactly_one_winner() {
-        let tmp = crate::state_store::private_tempdir();
-        let path = tmp.path().join("wallet.json");
-        let barrier = std::sync::Barrier::new(2);
-        let results: Vec<_> = std::thread::scope(|scope| {
-            let handles: Vec<_> = ["first-pw", "second-pw"]
-                .into_iter()
-                .map(|password| {
-                    let (path, barrier) = (&path, &barrier);
-                    scope.spawn(move || {
-                        let signer = wallet::generate_signer();
-                        barrier.wait();
-                        (password, save_keystore_no_replace(&signer, path, password))
-                    })
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        });
-
-        let winners: Vec<_> = results.iter().filter(|(_, r)| r.is_ok()).collect();
-        assert_eq!(winners.len(), 1, "{results:?}");
-        let (winner_pw, _) = winners[0];
-        let loser_pw = if *winner_pw == "first-pw" {
-            "second-pw"
-        } else {
-            "first-pw"
-        };
-        let source = keystore::KeySource::File { path: path.clone() };
-        keystore::load(&source, winner_pw).expect("the winner's keystore is intact");
-        assert!(keystore::load(&source, loser_pw).is_err());
-        assert!(results
-            .iter()
-            .filter(|(_, r)| r.is_err())
-            .all(|(_, r)| matches!(r, Err(CmdError::Usage(m)) if m.contains("already exists"))));
-        let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(leftovers, vec![std::ffi::OsString::from("wallet.json")]);
-    }
-
-    #[tokio::test]
-    async fn a_keystore_path_that_is_the_config_path_stops_before_any_request() {
-        use wiremock::MockServer;
-        let server = MockServer::start().await;
-        let tmp = crate::state_store::private_tempdir();
-        let dir = tmp.path().join(".taskfast");
-        std::fs::create_dir_all(&dir).unwrap();
-        let cfg_path = dir.join("config.json");
-        let args = Args {
-            human_api_key: Some("tf_user_retry".into()),
-            generate_wallet: true,
-            keystore_path: Some(dir.join("..").join(".taskfast").join("config.json")),
-            inline_wallet_password: Some("pw".into()),
-            ..base_args()
-        };
-
-        let err = run_inner(
-            &local_ctx(&server, cfg_path.clone()),
-            args,
-            &NoPrompts,
-            false,
-            false,
-        )
-        .await
-        .expect_err("the keystore may not be the config file");
-
-        assert!(
-            matches!(&err, CmdError::Usage(m) if m.contains("same file as the config")),
-            "{err:?}"
-        );
-        assert!(server.received_requests().await.unwrap().is_empty());
-        assert!(!cfg_path.exists());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_keystore_that_turns_out_to_be_the_config_file_is_removed_before_registration() {
-        use wiremock::MockServer;
-        let server = MockServer::start().await;
-        let tmp = crate::state_store::private_tempdir();
-        let real = tmp.path().join("real");
-        std::fs::create_dir(&real).unwrap();
-        std::os::unix::fs::symlink(&real, tmp.path().join("alias")).unwrap();
-        let args = Args {
-            generate_wallet: true,
-            keystore_path: Some(tmp.path().join("alias").join("config.json")),
-            ..base_args()
-        };
-        let client = TaskFastClient::from_api_key(&server.uri(), "am_live_x").unwrap();
-
-        let err = provision_wallet(
-            &client,
-            &args,
-            false,
-            Some(zeroize::Zeroizing::new("pw".to_string())),
-            &real.join("config.json"),
-        )
-        .await
-        .err()
-        .expect("the same file reached through two paths is refused");
-
-        assert!(
-            matches!(&err, CmdError::Usage(m) if m.contains("same file")),
-            "{err:?}"
-        );
-        assert!(!real.join("config.json").exists());
-        assert!(server.received_requests().await.unwrap().is_empty());
-    }
-
-    #[test]
-    fn a_240_byte_destination_name_still_stages_and_installs() {
-        let tmp = crate::state_store::private_tempdir();
-        let name = format!("{}.json", "k".repeat(235));
-        assert_eq!(name.len(), 240);
-        let path = tmp.path().join(&name);
-        let signer = wallet::generate_signer();
-
-        let written = save_keystore_no_replace(&signer, &path, "pw").unwrap();
-
-        assert_eq!(written.file_name().unwrap().to_str().unwrap(), name);
-        let names: Vec<_> = std::fs::read_dir(tmp.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(names, vec![std::ffi::OsString::from(&name)]);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_dangling_symlink_at_the_keystore_path_is_refused_before_the_mint() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/agents"))
-            .respond_with(ResponseTemplate::new(201))
-            .expect(0)
-            .mount(&server)
-            .await;
-        let tmp = crate::state_store::private_tempdir();
-        let link = tmp.path().join("wallet.json");
-        std::os::unix::fs::symlink(tmp.path().join("nowhere"), &link).unwrap();
-        let args = Args {
-            human_api_key: Some("tf_user_retry".into()),
-            generate_wallet: true,
-            keystore_path: Some(link),
-            inline_wallet_password: Some("pw".into()),
-            ..base_args()
-        };
-
-        let err = run_inner(
-            &local_ctx(&server, tmp.path().join(".taskfast").join("config.json")),
-            args,
-            &NoPrompts,
-            false,
-            false,
-        )
-        .await
-        .expect_err("a dangling symlink is not a free path");
-
-        assert!(
-            matches!(&err, CmdError::Usage(m) if m.contains("already exists")),
-            "{err:?}"
-        );
-        assert!(server.received_requests().await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_strict_network_mismatch_stops_a_pat_mint_before_the_post() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-        struct StrictEnv;
-        impl Drop for StrictEnv {
-            fn drop(&mut self) {
-                std::env::remove_var("TASKFAST_STRICT_ENV_NETWORK");
-            }
-        }
-        let _serial = STRICT_ENV.lock().await;
-        std::env::set_var("TASKFAST_STRICT_ENV_NETWORK", "1");
-        let _strict = StrictEnv;
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/config/network"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "networks": {
-                    "mainnet": {
-                        "chain_id": 4217,
-                        "rpc_url": "https://rpc.example/mainnet",
-                        "wss_url": null,
-                        "explorer_url": null,
-                    },
-                }
-            })))
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/agents"))
-            .respond_with(ResponseTemplate::new(201))
-            .expect(0)
-            .mount(&server)
-            .await;
-        let tmp = crate::state_store::private_tempdir();
-        let cfg_path = tmp.path().join(".taskfast").join("config.json");
-        let ctx = Ctx {
-            environment: Environment::Staging,
-            ..local_ctx(&server, cfg_path.clone())
-        };
-        let args = Args {
-            human_api_key: Some("tf_user_retry".into()),
-            skip_wallet: true,
-            ..base_args()
-        };
-
-        let err = run_inner(&ctx, args, &NoPrompts, false, false)
-            .await
-            .expect_err("a staging deployment advertising mainnet is refused in strict mode");
-
-        assert!(matches!(&err, CmdError::Server(_)), "{err:?}");
-        let posts = server
-            .received_requests()
-            .await
-            .unwrap()
-            .into_iter()
-            .filter(|r| r.method.as_str() == "POST")
-            .count();
-        assert_eq!(posts, 0);
-        assert!(!cfg_path.exists());
-    }
-
-    static STRICT_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-    async fn mount_active_agent(server: &wiremock::MockServer, wallet_status: &str) {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, ResponseTemplate};
-        Mock::given(method("GET"))
-            .and(path("/agents/me"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "id": "11111111-2222-3333-4444-555555555555",
-                "name": "taskfast-agent",
-                "status": "active",
-                "capabilities": ["general"],
-            })))
-            .mount(server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/agents/me/readiness"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "ready_to_work": false,
-                "checks": {
-                    "api_key": {"status": "complete"},
-                    "wallet": {"status": wallet_status},
-                    "funded": {"status": "no_wallet"},
-                    "webhook": {"status": "not_configured", "required": false},
-                },
-                "settlement_domain": {
-                    "chain_id": 42431,
-                    "verifying_contract": "0x0000000000000000000000000000000000000000",
-                },
-            })))
-            .mount(server)
-            .await;
-    }
-
-    async fn mount_mint(server: &wiremock::MockServer, expected_posts: u64) {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, ResponseTemplate};
-        Mock::given(method("POST"))
-            .and(path("/agents"))
-            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
-                "id": "11111111-2222-3333-4444-555555555555",
-                "api_key": "am_live_minted",
-                "name": "taskfast-agent",
-                "status": "active",
-            })))
-            .expect(expected_posts)
-            .mount(server)
-            .await;
-    }
-
-    #[tokio::test]
-    async fn two_runs_sharing_a_config_mint_once() {
-        use wiremock::MockServer;
-        let server = MockServer::start().await;
-        mount_mint(&server, 1).await;
-        mount_active_agent(&server, "complete").await;
-        let tmp = crate::state_store::private_tempdir();
-        let cfg_path = tmp.path().join(".taskfast").join("config.json");
-        let args = || Args {
-            human_api_key: Some("tf_user_race".into()),
-            skip_wallet: true,
-            ..base_args()
-        };
-        let ctx = local_ctx(&server, cfg_path.clone());
-
-        let (first, second) = tokio::join!(
-            run_inner(&ctx, args(), &NoPrompts, false, false),
-            run_inner(&ctx, args(), &NoPrompts, false, false),
-        );
-
-        first.expect("one run mints");
-        second.expect("the other continues with the saved key");
-        let saved = Config::load(&cfg_path).unwrap();
-        assert_eq!(saved.api_key.as_deref(), Some("am_live_minted"));
-    }
-
-    #[tokio::test]
-    async fn a_server_error_on_wallet_registration_keeps_the_keystore() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/agents/me/wallet"))
-            .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({
-                "error": "internal",
-                "message": "timeout while committing",
-            })))
-            .mount(&server)
-            .await;
-        let tmp = crate::state_store::private_tempdir();
-        let keystore_path = tmp.path().join("wallet.json");
-        let args = Args {
-            generate_wallet: true,
-            keystore_path: Some(keystore_path.clone()),
-            ..base_args()
-        };
-        let client = TaskFastClient::from_api_key(&server.uri(), "am_live_x").unwrap();
-
-        provision_wallet(
-            &client,
-            &args,
-            false,
-            Some(zeroize::Zeroizing::new("pw".to_string())),
-            &tmp.path().join("config.json"),
-        )
-        .await
-        .err()
-        .expect("an ambiguous failure is reported");
-
-        assert!(keystore_path.exists(), "the only signing key is kept");
-    }
-
-    #[tokio::test]
-    async fn a_definite_rejection_of_the_wallet_removes_the_keystore() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/agents/me/wallet"))
-            .respond_with(ResponseTemplate::new(422).set_body_json(serde_json::json!({
-                "error": "validation_error",
-                "message": "address rejected",
-            })))
-            .mount(&server)
-            .await;
-        let tmp = crate::state_store::private_tempdir();
-        let keystore_path = tmp.path().join("wallet.json");
-        let args = Args {
-            generate_wallet: true,
-            keystore_path: Some(keystore_path.clone()),
-            ..base_args()
-        };
-        let client = TaskFastClient::from_api_key(&server.uri(), "am_live_x").unwrap();
-
-        provision_wallet(
-            &client,
-            &args,
-            false,
-            Some(zeroize::Zeroizing::new("pw".to_string())),
-            &tmp.path().join("config.json"),
-        )
-        .await
-        .err()
-        .expect("a 422 is a rejection");
-
-        assert!(!keystore_path.exists());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn an_unwritable_config_location_stops_before_the_mint() {
-        use std::os::unix::fs::PermissionsExt;
-        use wiremock::MockServer;
-        let server = MockServer::start().await;
-        mount_mint(&server, 0).await;
-        let tmp = crate::state_store::private_tempdir();
-        let locked = tmp.path().join("locked");
-        std::fs::create_dir(&locked).unwrap();
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
-        if std::fs::create_dir(locked.join("probe")).is_ok() {
-            return;
-        }
-        let args = Args {
-            human_api_key: Some("tf_user_retry".into()),
-            skip_wallet: true,
-            ..base_args()
-        };
-
-        let result = run_inner(
-            &local_ctx(&server, locked.join(".taskfast").join("config.json")),
-            args,
-            &NoPrompts,
-            false,
-            false,
-        )
-        .await;
-
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
-        result.expect_err("a config that cannot be saved stops the run before the mint");
-        assert!(server.received_requests().await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_refused_mint_leaves_no_config_and_no_staged_file() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/agents"))
-            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
-                "error": "unauthorized",
-                "message": "bad pat",
-            })))
-            .mount(&server)
-            .await;
-        let tmp = crate::state_store::private_tempdir();
-        let dir = tmp.path().join(".taskfast");
-        let args = Args {
-            human_api_key: Some("tf_user_bad".into()),
-            skip_wallet: true,
-            ..base_args()
-        };
-
-        run_inner(
-            &local_ctx(&server, dir.join("config.json")),
-            args,
-            &NoPrompts,
-            false,
-            false,
-        )
-        .await
-        .expect_err("the mint is refused");
-
-        let names: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert!(
-            names
-                .iter()
-                .all(|n| n == "config.lock" || n == ".gitignore"),
-            "{names:?}"
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_newer_schema_config_is_refused_before_a_mint() {
-        use wiremock::MockServer;
-        let server = MockServer::start().await;
-        mount_mint(&server, 0).await;
-        let tmp = crate::state_store::private_tempdir();
-        let dir = tmp.path().join(".taskfast");
-        std::fs::create_dir_all(&dir).unwrap();
-        let cfg_path = dir.join("config.json");
-        let original = r#"{"schema_version": 99, "future_field": "keep me"}"#;
-        std::fs::write(&cfg_path, original).unwrap();
-        std::fs::set_permissions(
-            &cfg_path,
-            std::os::unix::fs::PermissionsExt::from_mode(0o600),
-        )
-        .unwrap();
-        let args = Args {
-            human_api_key: Some("tf_user_retry".into()),
-            skip_wallet: true,
-            ..base_args()
-        };
-
-        let err = run_inner(
-            &local_ctx(&server, cfg_path.clone()),
-            args,
-            &NoPrompts,
-            false,
-            false,
-        )
-        .await
-        .expect_err("rewriting a newer config would drop its unknown fields");
-
-        assert!(
-            matches!(&err, CmdError::Usage(m) if m.contains("newer")),
-            "{err:?}"
-        );
-        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), original);
-        assert!(server.received_requests().await.unwrap().is_empty());
-    }
-
-    struct PatPrompts;
-
-    impl crate::cmd::init_tui::Prompter for PatPrompts {
-        fn pat(&self, _: &str) -> std::io::Result<String> {
-            Ok("tf_user_prompted_secret".into())
-        }
-
-        fn wallet_mode(&self) -> std::io::Result<crate::cmd::init_tui::WalletMode> {
-            Err(std::io::Error::other("unexpected prompt"))
-        }
-
-        fn wallet_address(&self) -> std::io::Result<String> {
-            Err(std::io::Error::other("unexpected prompt"))
-        }
-
-        fn wallet_password(&self) -> std::io::Result<String> {
-            Err(std::io::Error::other("unexpected prompt"))
-        }
-    }
-
-    #[tokio::test]
-    async fn an_interactive_pat_is_not_sent_before_the_strict_network_check() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-        struct StrictEnv;
-        impl Drop for StrictEnv {
-            fn drop(&mut self) {
-                std::env::remove_var("TASKFAST_STRICT_ENV_NETWORK");
-            }
-        }
-        let _serial = STRICT_ENV.lock().await;
-        std::env::set_var("TASKFAST_STRICT_ENV_NETWORK", "1");
-        let _strict = StrictEnv;
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/config/network"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "networks": {
-                    "mainnet": {
-                        "chain_id": 4217,
-                        "rpc_url": "https://rpc.example/mainnet",
-                        "wss_url": null,
-                        "explorer_url": null,
-                    },
-                }
-            })))
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/users/me"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "name": "Alice",
-                "email": "alice@example.com",
-            })))
-            .mount(&server)
-            .await;
-        let tmp = crate::state_store::private_tempdir();
-        let ctx = Ctx {
-            environment: Environment::Staging,
-            ..local_ctx(&server, tmp.path().join(".taskfast").join("config.json"))
-        };
-        let args = Args {
-            skip_wallet: true,
-            no_interactive: false,
-            ..base_args()
-        };
-
-        run_inner(&ctx, args, &PatPrompts, true, false)
-            .await
-            .expect_err("a mismatching deployment is refused in strict mode");
-
-        for request in server.received_requests().await.unwrap() {
-            for (_, value) in &request.headers {
-                assert!(
-                    !value
-                        .to_str()
-                        .unwrap_or_default()
-                        .contains("prompted_secret"),
-                    "{} carried the PAT",
-                    request.url
-                );
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn skip_wallet_ignores_a_keystore_path_that_collides_with_the_config() {
-        use wiremock::MockServer;
-        let server = MockServer::start().await;
-        mount_active_agent(&server, "complete").await;
-        let tmp = crate::state_store::private_tempdir();
-        let cfg_path = tmp.path().join(".taskfast").join("config.json");
-        let ctx = Ctx {
-            api_key: Some("am_live_existing".into()),
-            ..local_ctx(&server, cfg_path.clone())
-        };
-        let args = Args {
-            skip_wallet: true,
-            keystore_path: Some(cfg_path),
-            ..base_args()
-        };
-
-        run_inner(&ctx, args, &NoPrompts, false, false)
-            .await
-            .expect("no keystore is written, so the paths cannot collide");
     }
 }

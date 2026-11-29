@@ -632,7 +632,6 @@ async fn human_api_key_mints_agent_then_continues_with_returned_key() {
     let cfg_path = config_path_in(tmp.path());
     let mut args = base_args();
     args.human_api_key = Some("tf_user_test".into());
-    args.skip_wallet = true;
 
     // Ctx carries no agent key — forces the mint branch.
     let envelope = run(&ctx_for(&server, None, cfg_path.clone(), false), args)
@@ -1086,7 +1085,6 @@ async fn minting_with_a_pat_clears_a_stale_claim_link() {
     .unwrap();
     let mut args = base_args();
     args.human_api_key = Some("tf_user_test".into());
-    args.skip_wallet = true;
 
     run(&ctx_for(&server, None, cfg_path.clone(), false), args)
         .await
@@ -1542,7 +1540,6 @@ mod hardening {
         mount_readiness(&server, "complete", true).await;
         let mut args = base_args();
         args.human_api_key = Some("tf_user_test".into());
-        args.skip_wallet = true;
 
         let err = run(&ctx_for(&server, None, cfg_path.clone(), false), args)
             .await
@@ -1670,11 +1667,8 @@ async fn stale_key_hint_points_a_replacement_at_a_fresh_config_and_keeps_the_end
         panic!("expected Auth, got {err:?}");
     };
     assert!(msg.contains("--config <new path>"), "{msg}");
-    assert!(msg.contains("stay untouched"), "{msg}");
-    assert!(
-        msg.contains("omit --keystore-path or pick a new unused one"),
-        "{msg}"
-    );
+    assert!(msg.contains("Leave the original"), "{msg}");
+    assert!(msg.contains("--keystore-path or omit it"), "{msg}");
     assert!(msg.contains("unset TASKFAST_API_KEY"), "{msg}");
     assert!(!msg.contains("config set api_key"), "{msg}");
     assert!(!msg.contains("fix: delete"), "{msg}");
@@ -1770,94 +1764,6 @@ async fn an_env_key_equal_to_the_rejected_stored_key_is_still_blamed() {
     );
 }
 
-struct DeletesThenCreates {
-    password_file: PathBuf,
-}
-
-impl wiremock::Respond for DeletesThenCreates {
-    fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
-        fs::remove_file(&self.password_file).unwrap();
-        ResponseTemplate::new(201).set_body_json(json!({
-            "id": MINTED_AGENT_ID,
-            "api_key": MINTED_KEY,
-            "name": "taskfast-agent",
-            "status": "active",
-        }))
-    }
-}
-
-#[tokio::test]
-async fn a_pat_mint_reads_the_wallet_password_once_even_if_the_file_vanishes() {
-    let server = MockServer::start().await;
-    let tmp = private_tempdir();
-    let password_file = tmp.path().join("one-shot-password");
-    fs::write(&password_file, "read-once\n").unwrap();
-    #[cfg(unix)]
-    fs::set_permissions(
-        &password_file,
-        std::os::unix::fs::PermissionsExt::from_mode(0o600),
-    )
-    .unwrap();
-    Mock::given(method("POST"))
-        .and(path("/agents"))
-        .respond_with(DeletesThenCreates {
-            password_file: password_file.clone(),
-        })
-        .mount(&server)
-        .await;
-    mount_profile_active(&server).await;
-    mount_readiness(&server, "not_configured", false).await;
-    Mock::given(method("POST"))
-        .and(path("/agents/me/wallet"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "tempo_wallet_address": BYOW_ADDRESS,
-            "payout_method": "tempo_wallet",
-            "payment_method": "tempo",
-        })))
-        .mount(&server)
-        .await;
-    let keystore_path = tmp.path().join("wallet.json");
-
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
-        .args(["--env", "local", "--allow-custom-endpoints", "--no-trace"])
-        .args(["--api-base", &server.uri()])
-        .arg("--config")
-        .arg(config_path_in(tmp.path()))
-        .args([
-            "init",
-            "--no-interactive",
-            "--human-api-key",
-            "tf_user_test",
-        ])
-        .arg("--generate-wallet")
-        .arg("--wallet-password-file")
-        .arg(&password_file)
-        .arg("--keystore-path")
-        .arg(&keystore_path)
-        .env_remove("TASKFAST_WALLET_PASSWORD")
-        .env_remove("TASKFAST_API_KEY")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .unwrap();
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success(),
-        "{stdout}\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(v["data"]["wallet"]["status"], "generated");
-    assert!(!password_file.exists());
-    let source = taskfast_agent::keystore::KeySource::File {
-        path: keystore_path,
-    };
-    taskfast_agent::keystore::load(&source, "read-once")
-        .expect("the file's one read is the password that encrypts the keystore");
-    assert!(taskfast_agent::keystore::load(&source, "wrong").is_err());
-}
-
 #[tokio::test]
 async fn a_rejected_dev_override_is_not_told_to_fall_back_to_a_production_key() {
     let server = MockServer::start().await;
@@ -1896,63 +1802,4 @@ async fn a_rejected_dev_override_is_not_told_to_fall_back_to_a_production_key() 
     assert!(msg.contains("different agent or deployment"), "{msg}");
     assert!(msg.contains("Do not simply drop it"), "{msg}");
     assert!(!msg.contains("remove that override"), "{msg}");
-}
-
-#[tokio::test]
-async fn a_pat_minted_key_survives_a_later_failure_and_no_remint_happens() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/agents"))
-        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
-            "id": MINTED_AGENT_ID,
-            "api_key": MINTED_KEY,
-            "name": "taskfast-agent",
-            "status": "active",
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/agents/me"))
-        .respond_with(ResponseTemplate::new(500).set_body_json(json!({
-            "error": "internal",
-            "message": "boom",
-        })))
-        .mount(&server)
-        .await;
-    let tmp = private_tempdir();
-    let cfg_path = config_path_in(tmp.path());
-    Config {
-        agent_id: Some("99999999-9999-9999-9999-999999999999".into()),
-        wallet_address: Some(BYOW_ADDRESS.into()),
-        keystore_path: Some(PathBuf::from("/old/agent/keystore.json")),
-        ..Config::default()
-    }
-    .save(&cfg_path)
-    .unwrap();
-    let mut args = base_args();
-    args.human_api_key = Some("tf_user_test".into());
-    args.skip_wallet = true;
-
-    let first = run(&ctx_for(&server, None, cfg_path.clone(), false), args).await;
-    assert!(first.is_err(), "the 500 on the profile ends the run");
-
-    let loaded = Config::load(&cfg_path).unwrap();
-    assert_eq!(loaded.api_key.as_deref(), Some(MINTED_KEY));
-    assert_eq!(loaded.agent_id.as_deref(), Some(MINTED_AGENT_ID));
-    assert_eq!(loaded.claim_url, None);
-    assert_eq!(
-        loaded.wallet_address, None,
-        "the old agent's wallet is gone"
-    );
-    assert_eq!(
-        loaded.keystore_path, None,
-        "the old agent's keystore path is gone"
-    );
-
-    let mut again = base_args();
-    again.human_api_key = Some("tf_user_test".into());
-    again.skip_wallet = true;
-    let second = run(&ctx_for(&server, None, cfg_path.clone(), false), again).await;
-    assert!(second.is_err());
 }

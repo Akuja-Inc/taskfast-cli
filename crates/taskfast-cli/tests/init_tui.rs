@@ -388,6 +388,9 @@ async fn non_interactive_no_key_falls_through_to_post_new() {
 
 #[tokio::test]
 async fn interactive_generate_wallet_uses_prompted_password() {
+    // Generate path must pick up the prompted password via
+    // `inline_wallet_password` (the only route that doesn't require a
+    // file or env var). Keystore write + wallet register both land.
     let server = MockServer::start().await;
     mount_users_me(&server, "Gen", "gen@example.com").await;
     mount_post_agents(&server).await;
