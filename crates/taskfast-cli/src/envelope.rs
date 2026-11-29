@@ -17,6 +17,12 @@
 //! Orchestrators branch on `ok` + `error.code`; `retry_after_seconds` is
 //! populated only when the server supplied a sleep hint (HTTP 429) so callers
 //! don't have to regex-scrape the human message to schedule their next try.
+//!
+//! When `error.partial` is present a transaction was already signed, and its
+//! recovery steps take precedence over the error code and any retry delay. A
+//! rate-limit error wrapped this way can still carry `retry_after_seconds`; after
+//! a mined bond and a rate-limited report that delay is for reporting again, not
+//! for rerunning `bond post`.
 
 use serde::Serialize;
 
@@ -110,6 +116,21 @@ impl Envelope {
     pub fn with_correlation_id(mut self, id: Option<String>) -> Self {
         self.correlation_id = id;
         self
+    }
+
+    /// [`Self::emit`] for an error envelope, adding `error.partial` when the
+    /// failure carries recovery facts. The JSON field is added here so the
+    /// public [`ErrorPayload`] Rust shape is unchanged.
+    pub fn emit_error(&self, err: &CmdError) {
+        if err.recovery().is_none() {
+            return self.emit();
+        }
+        let mut value = serde_json::to_value(self).unwrap_or(serde_json::Value::Null);
+        if let (Some(recovery), Some(error)) = (err.recovery(), value.get_mut("error")) {
+            error["partial"] = serde_json::to_value(recovery).unwrap_or(serde_json::Value::Null);
+        }
+        let _ = serde_json::to_writer(std::io::stdout().lock(), &value);
+        println!();
     }
 
     pub fn emit(&self) {

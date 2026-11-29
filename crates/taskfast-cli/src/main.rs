@@ -337,7 +337,10 @@ async fn main() -> std::process::ExitCode {
                 Envelope::error(ctx.environment, ctx.dry_run, &e)
                     .with_warnings(ctx.security_warnings())
                     .with_correlation_id(corr)
-                    .emit();
+                    .emit_error(&e);
+            } else if let Some(recovery) = e.recovery() {
+                use std::io::Write as _;
+                let _ = writeln!(std::io::stderr(), "taskfast: {}", recovery.notice());
             }
             e.exit_code().into()
         }

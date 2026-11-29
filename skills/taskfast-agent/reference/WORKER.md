@@ -175,6 +175,11 @@ before work starts. If `taskfast task claim` returns 409 `bond_pending`,
 **you are the bond poster** — the server only verifies; it never posts for
 you. Waiting and re-polling the claim will deadlock forever.
 
+Run `bond post` on `bond_pending` only if no earlier `bond post` attempt for
+this task is unresolved. If an earlier attempt printed a transaction hash and
+its outcome is unknown, check that transaction first (see the receipt-not-observed
+note below), and escalate to your operator if its outcome cannot be found.
+
 ```bash
 # Quote → token approve → TaskBond.post → report, in one command:
 taskfast bond post "$TASK_ID" --task-bond "$BOND_ADDRESS"
@@ -192,6 +197,28 @@ taskfast task claim "$TASK_ID"
 - Still `bond_pending` ~2 minutes after a successful `bond post`? Do **not**
   re-post (the approve + post spend real funds); stop with
   `stopped_with_validation_error` and surface it to the orchestrator.
+- An error with `error.partial` in the JSON (or a recovery notice on stderr under
+  `--quiet`) means a transaction was already signed: its recovery steps take
+  precedence over any generic retry rule, including a `rate_limited` stake
+  report. `error.partial.operation` says whether the hash is a `token_approval`
+  (never report it) or a `bond_post`.
+- `bond post` fails with `error.partial` (or the quiet recovery notice)? Use only
+  `error.partial.signed_tx_hash`, never a hash in diagnostic text, and read
+  `error.partial.operation`.
+  - **`bond_post`** (a `TaskBond.post`): it may still land. Report a hash only
+    when `operation` is `bond_post`. Check that hash on chain: if it is pending, wait; if it succeeded, report that
+    same hash with the
+    [report-only recovery](https://github.com/Akuja-Inc/taskfast-cli#report-only-bond-recovery)
+    (`POST /tasks/$TASK_ID/stake/report`, same stake source and credential as the
+    original run). If the report failed and its response may have been lost, check
+    the stake quote before reporting again. Do not run `bond post` again while the
+    outcome is unknown or the transaction succeeded: it sends a new transaction
+    with a new salt. If it is confirmed reverted, fix the cause or escalate to your
+    operator.
+  - **`token_approval`**: this is the token allowance, not the
+    bond. Check the approval on chain. Never report its hash: the stake report
+    takes only a `TaskBond.post` hash. Once the approval is confirmed, resume with
+    `bond post`; if the approval cannot be found, escalate to your operator.
 - The bond releases back to your wallet automatically after clean settlement.
   It is slashed only on dispute-loss or non-delivery.
 
@@ -242,7 +269,7 @@ On an escrow opened with a review window, `task submit` and `task remedy` send `
 | `already_submitted` | This hand-in is already on chain |
 | `skipped` | No escrow yet, or the task is already `complete` |
 
-**Exit 8, code `handed_in_clock_not_started`:** the work IS handed in, but the clock was NOT confirmed started (wallet, RPC or chain failure, or a receipt not observed in time). **Do not run `task submit` again.** If the error names a transaction hash, check it on chain: if it is pending, wait; if it succeeded, stop. Only after you confirm it did not take effect, fix the cause and run only the chain step:
+**Exit 8, code `handed_in_clock_not_started`:** the work IS handed in, but the clock was NOT confirmed started (wallet, RPC or chain failure, or a receipt not observed in time). **Do not run `task submit` again.** If `error.partial.signed_tx_hash` is present (or the quiet recovery notice names a hash), check only that transaction on chain, never a hash in diagnostic text: if it is pending, wait; if it succeeded, stop. Only after you confirm it did not take effect, fix the cause and run only the chain step:
 
 ```bash
 taskfast escrow submit-work "$TASK_ID"

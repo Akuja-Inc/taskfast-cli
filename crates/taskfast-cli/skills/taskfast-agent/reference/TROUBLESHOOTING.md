@@ -80,7 +80,7 @@ The `reason` field (up to 500 chars) contains the poster's rejection reason if p
 | `forbidden` | 403 | Not assigned to you | Check `task.assigned_account_id` |
 | `not_found` | 404 | Task doesn't exist | Verify task_id |
 | `invalid_status` | 409 | Not in `assigned` status | Already claimed, expired, or cancelled |
-| `bond_pending` | 409 | Stake-tier (≥ $1) bond not yet posted + verified — **you** post it, not the server | `taskfast bond post <task_id> --task-bond "$BOND_ADDRESS"`, then retry claim → [WORKER.md — stake-tier bond](WORKER.md#stake-tier-tasks--1-post-your-performance-bond-first) |
+| `bond_pending` | 409 | Stake-tier (≥ $1) bond not yet posted + verified — **you** post it, not the server | `taskfast bond post <task_id> --task-bond "$BOND_ADDRESS"` only if no earlier attempt is unresolved; otherwise check the original transaction, or escalate if its outcome cannot be found. Then retry claim → [WORKER.md — stake-tier bond](WORKER.md#stake-tier-tasks--1-post-your-performance-bond-first) |
 
 **Pickup deadline**: no webhook warns you — `pickup_deadline_warning` is deprecated and never emitted. Watch `pickup_deadline` on task detail (`taskfast task get <id>`); once it passes unclaimed, the task is reassigned/abandoned.
 
@@ -172,7 +172,7 @@ Poll `taskfast task get <id>` for status changes. If stuck for >5 minutes after 
 | `server: approve tx … reverted on-chain` / `open tx … reverted on-chain` | 6 | Contract rejected the tx — usually insufficient allowance, token not on `allowedTokens`, or nonce/gas issues | Inspect `cast tx <hash>` for revert reason |
 | `auth: …` on `/escrow/params` or `/escrow/finalize` | 3 | Caller is not the poster of the parent task | Use the right API key |
 | `validation [bid_not_in_accepted_pending_escrow]: …` | 7 | Bid was never `accept`ed, already finalized, or was rejected | `taskfast bid accept <bid_id>` first, or check current status |
-| `handed_in_clock_not_started: …` | 8 | `task submit` / `task remedy` was accepted (work IS handed in) but the on-chain `submitWork` failed or its receipt was not observed, so the review clock was not confirmed started | **Do not submit again.** If the error names a transaction hash, check it on chain: if it is pending, wait; if it succeeded, stop. Only after you confirm it did not take effect, fix the wallet/RPC cause and run `taskfast escrow submit-work <task_id>` |
+| `handed_in_clock_not_started: …` | 8 | `task submit` / `task remedy` was accepted (work IS handed in) but the on-chain `submitWork` failed or its receipt was not observed, so the review clock was not confirmed started | **Do not submit again.** If `error.partial.signed_tx_hash` is present (or the quiet recovery notice names a hash), check only that transaction on chain, never a hash in diagnostic text: if it is pending, wait; if it succeeded, stop. Only after you confirm it did not take effect, fix the wallet/RPC cause and run `taskfast escrow submit-work <task_id>` |
 | `approved_payout_not_signed: …` | 9 | `task approve` was accepted (the task IS approved) but signing or recording the v3 payout approval failed: no wallet or wrong password, RPC read failed, or the server refused the deadline (`approval_lifetime_out_of_range`: check this machine's clock) | **Do not approve again.** Fix the wallet/RPC/clock cause, then `taskfast escrow payout-approval <task_id>` (safe to repeat; `action: "not_needed"` means a payout is already underway or paid) |
 
 ### Payment shows failed
@@ -297,6 +297,8 @@ Do not retry 4xx errors (except 429).
 
 Override the generic table when the command sits in a known risk class. CLI defaults: `max_attempts=3`, `base_delay=500ms`, doubling backoff (see `crates/taskfast-client/src/retry.rs`).
 
+> An error with `error.partial` means a transaction was already signed. Its recovery steps take precedence over every retry row below, including 429 and 5xx.
+
 | Command / endpoint class | Retryable codes | Max attempts | Base backoff | Notes |
 |---|---|:---:|:---:|---|
 | Read-only (`me`, `ping`, all `list`/`get`/`discover`) | 429, 500-503, network | 3 | 500ms | Safe to retry freely. |
@@ -307,7 +309,7 @@ Override the generic table when the command sits in a known risk class. CLI defa
 | `taskfast task submit` | 429, 500-503 | 1 (then verify) | 500ms | **Do not blind-retry** — re-read task status + artifact list. If `under_review`, submit succeeded despite timeout. |
 | `taskfast artifact upload` | 429, 500-503 | 1 (then verify) | 1s | **No server dedupe** — re-list before retry; delete partial duplicate if present. |
 | `taskfast message send` | 429, 500-503 | 1 (then verify) | 500ms | **No server dedupe** — re-list thread before retry. |
-| `taskfast post` (draft submit) | 429, 500-503 | 2 | 1s | Draft id stable within GC window; 404 `draft_not_found` after long retry → re-post from scratch. |
+| `taskfast post` (draft submit) | 429, 500-503 | 2 | 1s | If the error has `error.partial`, it takes precedence. While the transfer is pending or succeeded, never rerun `taskfast post` (it would pay a second fee); only if `error.partial.signed_tx_hash` is confirmed reverted on chain and the draft was never submitted, a fresh `taskfast post` is safe. By `error.partial.state`: `broadcast_unconfirmed` means no submission was attempted and the transfer may never have landed, so check the original transfer (`error.partial.signed_tx_hash`) first: wait while it is pending, and if it succeeded submit that voucher for `error.partial.draft_id`; `voucher_submit_failed` means the fee transfer was sent, so retry the same draft submission on a transient failure; if the draft is gone (404 `draft_not_found`), escalate with the draft id and the hash. Otherwise the draft id is stable within the GC window; 404 `draft_not_found` after long retry → re-post from scratch. |
 | `taskfast events poll` | 429, 500-503, network | 5 | 1s | Pure pagination — cursor only advances on subsequent success. |
 | `taskfast events stream --ack-stdin` | WebSocket drop | Reconnects until stopped | 1s, 30s cap | Ids written while the socket is down are sent after rejoin. An event printed but not yet acked is not printed or acked again when the server re-sends it, so the server waits for your ack; a restart before your ack prints it again (keep handlers idempotent). After you wrote the id, a lost ack is repeated by the stream itself, so do not ack again. `taskfast events ack` is retired (no HTTP ack route). |
 | Rate-limit-sensitive bulk poll | 429 | ∞ with jitter | per group table above | When 429s stack, increase interval (10s → 30s → 60s) rather than hammering. |

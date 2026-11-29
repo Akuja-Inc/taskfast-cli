@@ -150,6 +150,45 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   now say the review clock was not confirmed started: wait if the original
   transaction is pending, stop if it succeeded, and retry only the chain step
   after confirming it did not take effect.
+  A `bond post` whose post receipt is not observed names the transaction and says
+  to wait if it is pending and report that same hash if it succeeded (README:
+  "Report-only bond recovery"), and not to post again unless it is confirmed
+  reverted. The error holds only the validated hash and fixed recovery steps, never the RPC
+  error text; with `--quiet` the same text goes to stderr and stdout stays empty. The README's raw bond flow now sends `stake_source` as `operator_self`
+  with a JSON content type, and its report-only recovery takes the hash verbatim
+  and the original stake source as placeholders.
+  The signing helpers (`sign_and_broadcast_tx`, `sign_and_broadcast_tx_for_chain`,
+  `sign_and_broadcast_erc20_transfer`) now return the signed transaction's
+  canonical hash rather than the hash the node acknowledged, and a malformed
+  acknowledgement is still an error; `sign_tx_hashed` and
+  `sign_tx_for_chain_hashed` are new. A receipt must name the transaction and
+  carry status `0x0` or `0x1`, or the wait fails as unconfirmed. A broadcast
+  that fails after signing for any reason (a lost, malformed or mismatched
+  acknowledgement, or any JSON-RPC error) now shows fixed check-before-retry
+  guidance with only the locally signed hash, in `escrow`, `fee` and `task` flows
+  as well as `bond post`; `sign_and_broadcast_*` return an error naming both
+  hashes when the node acknowledges a different one. The JSON error envelope carries `error.partial` (`operation`, `state`,
+  `signed_tx_hash`, and `draft_id` for `post`) whenever a signed transaction's outcome is
+  unconfirmed. `operation` separates a `token_approval` (never report its hash) from a
+  `bond_post`; `state` is `broadcast_unconfirmed`, `receipt_unobserved`,
+  `confirmed_report_failed` or `voucher_submit_failed`. Partial recovery takes
+  precedence over generic retry rules, including a 429 on the stake report. Receipt
+  failures print fixed text, never node text. `taskfast post` points to the draft, not
+  `fee retry`, and keeps the voucher and draft if `/submit` fails afterwards. The 60 s
+  deadline after signing applies to each HTTP attempt of a locally signed CLI send, so a
+  429 retry gets a fresh one, and a refused send, including a `bond post` one, shows its numeric HTTP status next to the signed hash; `cast rpc
+  eth_sendRawTransaction` against an upstream node keeps no total timeout. Under
+  `--quiet` the same recovery text goes to stderr and stdout stays empty, including for
+  `fee retry` (which points to `--submission-fee-voucher`). Quiet stderr prints only locally
+  generated recovery text, never API or RPC error text and the exit-8 wrapper of
+  `task submit`/`remedy`. `bond post` also names the confirmed `TaskBond.post` hash when
+  the stake report fails. A receipt status must be exactly `0x0` or `0x1`.
+- **BREAKING (Rust):** `taskfast_cli::cmd::CmdError` gained a `Partial` variant (the
+  underlying error plus recovery facts), so exhaustive matches need an arm; its code,
+  exit code and retry delay are the underlying error's. Callers matching
+  `HandedInClockNotStarted` directly no longer catch every exit-8 result: use
+  `exit_code()` and `code()`, and read recovery facts with `recovery()`. `ErrorPayload` is
+  unchanged: `error.partial` is added when the envelope is written.
 - **BREAKING (Rust):** removed `taskfast_cli::cmd::Ctx::rpc_http_client`. Use
   `TaskFastClient::http_client()` for the deployment's own `/rpc/{network}`
   proxy URL. For any other node, `taskfast_client::keyless_http_client()` times

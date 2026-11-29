@@ -117,7 +117,7 @@ For everything else, `taskfast <cmd> --help`.
 | 5 | Wallet, chain or signing |
 | 6 | Server (5xx after retries) or network |
 | 7 | Validation (422 and other 4xx) |
-| 8 | Work handed in, on-chain review clock not started |
+| 8 | Work handed in, on-chain review clock unconfirmed: if `error.partial.signed_tx_hash` (or the quiet recovery notice) gives a hash, check only that transaction before retrying, never a hash in diagnostic text; after a known pre-broadcast failure, fix the cause and retry only the chain step |
 | 9 | Task approved, payout approval not recorded |
 | 70 | Unimplemented |
 
