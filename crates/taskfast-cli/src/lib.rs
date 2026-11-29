@@ -59,14 +59,6 @@ impl Environment {
     /// fails the `all_covers_every_variant` test.
     pub const ALL: &'static [Environment] = &[Self::Prod, Self::Staging, Self::Local];
 
-    pub(crate) fn flag_value(self) -> &'static str {
-        match self {
-            Self::Prod => "prod",
-            Self::Staging => "staging",
-            Self::Local => "local",
-        }
-    }
-
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Prod => "production",
@@ -168,18 +160,6 @@ fn strip_api_label(host: &str) -> Option<String> {
 mod tests {
     use super::{accounts_url, is_well_known_api_base, well_known_api_bases, Environment, Network};
     use std::collections::HashSet;
-
-    #[test]
-    fn flag_value_round_trips_through_clap_for_every_environment() {
-        use clap::ValueEnum;
-        for env in Environment::ALL {
-            assert_eq!(
-                Environment::from_str(env.flag_value(), false),
-                Ok(*env),
-                "{env:?}"
-            );
-        }
-    }
 
     #[test]
     fn all_covers_every_variant() {

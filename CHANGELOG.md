@@ -147,7 +147,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 ### Fixed
 
 - The stale-key hint printed by `taskfast init` now names `--env prod` (it printed `--env production`, which clap rejects); `staging` and `local` are unchanged.
-- `taskfast init` and `taskfast skills` prompt only when stdin, stdout and stderr are all terminals. Before, stdout and stdin were enough, so a redirected stderr turned the PAT prompt into a "stderr is not a terminal" usage error.
+- `taskfast init` and `taskfast skills` prompt only when stdin, stdout and stderr are all terminals. Before, stdout and stdin were enough, so a redirected stderr turned the PAT prompt into a "stderr is not a terminal" usage error. Now `taskfast init` with only stderr redirected and no key stops with a usage error that names `--human-api-key` and `--no-interactive`, instead of silently creating an unclaimed agent through `POST /new`.
 - `taskfast-codegen` now picks a response's schema the way Progenitor 0.17
   does: the first `application/json` or `application/json;…` entry, with no
   fallback to a non-JSON entry. The bundled spec normalizes to the same bytes.

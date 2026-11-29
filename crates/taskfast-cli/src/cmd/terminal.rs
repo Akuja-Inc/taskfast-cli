@@ -5,6 +5,18 @@ pub(crate) fn interactive_with(stdin: bool, stdout: bool, stderr: bool) -> bool 
     stdin && stdout && stderr
 }
 
+pub(crate) fn prompt_blocked_with(stdin: bool, stdout: bool, stderr: bool) -> bool {
+    stdin && stdout && !stderr
+}
+
+pub(crate) fn prompt_blocked() -> bool {
+    prompt_blocked_with(
+        io::stdin().is_terminal(),
+        io::stdout().is_terminal(),
+        io::stderr().is_terminal(),
+    )
+}
+
 pub(crate) fn is_interactive() -> bool {
     interactive_with(
         io::stdin().is_terminal(),
@@ -21,7 +33,23 @@ pub(crate) fn dialoguer_err(e: dialoguer::Error) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use super::interactive_with;
+    use super::{interactive_with, prompt_blocked_with};
+
+    #[test]
+    fn only_a_redirected_stderr_blocks_a_prompt_that_would_otherwise_show() {
+        for bits in 0u8..8 {
+            let (stdin, stdout, stderr) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+            assert_eq!(
+                prompt_blocked_with(stdin, stdout, stderr),
+                stdin && stdout && !stderr,
+                "stdin={stdin} stdout={stdout} stderr={stderr}"
+            );
+            assert!(
+                !(interactive_with(stdin, stdout, stderr)
+                    && prompt_blocked_with(stdin, stdout, stderr))
+            );
+        }
+    }
 
     #[test]
     fn interactive_needs_every_prompt_surface() {

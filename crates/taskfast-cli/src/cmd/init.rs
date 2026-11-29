@@ -218,11 +218,13 @@ pub struct Args {
 
 pub async fn run(ctx: &Ctx, args: Args) -> CmdResult {
     let interactive = !args.no_interactive && crate::cmd::init_tui::is_interactive();
-    run_with_prompter(
+    let prompt_blocked = !args.no_interactive && super::terminal::prompt_blocked();
+    run_inner(
         ctx,
         args,
         &crate::cmd::init_tui::DialoguerPrompter,
         interactive,
+        prompt_blocked,
     )
     .await
 }
@@ -233,9 +235,19 @@ pub async fn run(ctx: &Ctx, args: Args) -> CmdResult {
 /// callers should use [`run`].
 pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
     ctx: &Ctx,
+    args: Args,
+    prompter: &P,
+    interactive: bool,
+) -> CmdResult {
+    run_inner(ctx, args, prompter, interactive, false).await
+}
+
+async fn run_inner<P: crate::cmd::init_tui::Prompter>(
+    ctx: &Ctx,
     mut args: Args,
     prompter: &P,
     interactive: bool,
+    prompt_blocked: bool,
 ) -> CmdResult {
     let cfg_path = ctx.config_path.clone();
 
@@ -260,7 +272,8 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
     let (api_key, agent_outcome) = match resolve_api_key(ctx, &cfg) {
         Ok(k) => (k, AgentOutcome::PreExisting),
         Err(CmdError::MissingApiKey) => {
-            let minted = match resolve_pat(ctx, &args, interactive, prompter).await {
+            let minted = match resolve_pat(ctx, &args, interactive, prompt_blocked, prompter).await
+            {
                 Ok(pat) => mint_agent(ctx, &args, &pat).await?,
                 // No PAT and no prompt possible: last resort, no login.
                 Err(CmdError::MissingApiKey) => create_unclaimed(ctx, &args).await?,
@@ -577,12 +590,20 @@ async fn resolve_pat<P: crate::cmd::init_tui::Prompter>(
     ctx: &Ctx,
     args: &Args,
     interactive: bool,
+    prompt_blocked: bool,
     prompter: &P,
 ) -> Result<String, CmdError> {
     if let Some(p) = args.human_api_key.as_deref().filter(|s| !s.is_empty()) {
         return Ok(p.to_string());
     }
     if !interactive {
+        if prompt_blocked {
+            return Err(CmdError::Usage(
+                "init would ask for a PAT, but stderr is not a terminal so the prompt cannot be shown; \
+                 pass --human-api-key <PAT>, or pass --no-interactive to create an unclaimed agent through POST /new"
+                    .into(),
+            ));
+        }
         return Err(CmdError::MissingApiKey);
     }
     let accounts_url = if crate::is_well_known_api_base(ctx.base_url()) {
@@ -954,12 +975,16 @@ fn stale_key_hint(msg: &str, cfg_path: &Path, cfg: &Config, ctx: &Ctx, args: &Ar
     } else {
         ""
     };
+    let env_flag = clap::ValueEnum::to_possible_value(&ctx.environment).map_or_else(
+        || ctx.environment.as_str().to_string(),
+        |v| v.get_name().to_string(),
+    );
     format!(
         "{msg}\n  hint: agent api_key rejected — likely stale (agent deleted or key rotated).\n  \
          source: {source}\n  fix: delete {path} (and unset TASKFAST_API_KEY if set), then re-run \
          `taskfast --env {env} init --human-api-key <tf_user_...>` to mint a fresh agent.{pat_note}",
         path = cfg_path.display(),
-        env = ctx.environment.flag_value(),
+        env = env_flag,
     )
 }
 
@@ -2234,5 +2259,57 @@ mod tests {
             }
             _ => panic!("a stalled body must be a failed funding"),
         }
+    }
+
+    struct NoPrompts;
+
+    impl crate::cmd::init_tui::Prompter for NoPrompts {
+        fn pat(&self, _: &str) -> std::io::Result<String> {
+            Err(std::io::Error::other("unexpected prompt"))
+        }
+
+        fn wallet_mode(&self) -> std::io::Result<crate::cmd::init_tui::WalletMode> {
+            Err(std::io::Error::other("unexpected prompt"))
+        }
+
+        fn wallet_address(&self) -> std::io::Result<String> {
+            Err(std::io::Error::other("unexpected prompt"))
+        }
+
+        fn wallet_password(&self) -> std::io::Result<String> {
+            Err(std::io::Error::other("unexpected prompt"))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_blocked_pat_prompt_stops_before_any_request_or_write() {
+        use wiremock::MockServer;
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join(".taskfast").join("config.json");
+        let ctx = Ctx {
+            api_key: None,
+            environment: Environment::Local,
+            api_base: Some(server.uri()),
+            config_path: cfg_path.clone(),
+            quiet: true,
+            ..Default::default()
+        };
+        let args = Args {
+            skip_wallet: true,
+            ..base_args()
+        };
+
+        let err = run_inner(&ctx, args, &NoPrompts, false, true)
+            .await
+            .expect_err("a PAT prompt that cannot be shown must stop the run");
+
+        let CmdError::Usage(msg) = err else {
+            panic!("expected Usage, got {err:?}");
+        };
+        assert!(msg.contains("--no-interactive"), "{msg}");
+        assert!(msg.contains("--human-api-key"), "{msg}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert!(!cfg_path.exists());
     }
 }
