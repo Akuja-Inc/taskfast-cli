@@ -710,6 +710,24 @@ pub(crate) fn run_release(
     push: bool,
     github_output: Option<&Path>,
 ) -> Result<()> {
+    let index = SparseHttpIndex::new(CRATES_IO_INDEX)?;
+    let target = default_target_dir(root);
+    run_release_with(root, level, true, push, github_output, &mut |sha| {
+        verify_pinned(root, sha, &index, false, None, &mut |dir, args| {
+            run_cargo_in(dir, &target, args)
+        })
+        .map(|plan| plan.cli_version)
+    })
+}
+
+pub(crate) fn run_release_with(
+    root: &Path,
+    level: BumpLevel,
+    lock: bool,
+    push: bool,
+    github_output: Option<&Path>,
+    verify: &mut dyn FnMut(&str) -> Result<String>,
+) -> Result<()> {
     let mut output_file = match github_output {
         Some(path) => {
             reject_output_inside_worktree(root, path)?;
@@ -727,6 +745,7 @@ pub(crate) fn run_release(
             }
             let file = std::fs::OpenOptions::new()
                 .create(true)
+                .read(true)
                 .append(true)
                 .open(path)
                 .with_context(|| format!("open {} before releasing", path.display()))?;
@@ -735,14 +754,7 @@ pub(crate) fn run_release(
         }
         None => None,
     };
-    let index = SparseHttpIndex::new(CRATES_IO_INDEX)?;
-    let target = default_target_dir(root);
-    let outcome = release(root, level, true, push, &mut |sha| {
-        verify_pinned(root, sha, &index, false, None, &mut |dir, args| {
-            run_cargo_in(dir, &target, args)
-        })
-        .map(|plan| plan.cli_version)
-    })?;
+    let outcome = release(root, level, lock, push, verify)?;
     if let (Some(file), Some(path)) = (output_file.as_mut(), github_output) {
         write_release_output(file, path, &outcome)?;
     }
@@ -781,7 +793,26 @@ fn reject_output_inside_worktree(root: &Path, path: &Path) -> Result<()> {
     let (Ok(parent), Ok(top)) = (parent.canonicalize(), root.canonicalize()) else {
         return Ok(());
     };
-    if parent.join(name).starts_with(&top) {
+    let target = parent.join(name);
+    for flag in ["--absolute-git-dir", "--path-format=absolute"] {
+        let args: Vec<&str> = if flag == "--absolute-git-dir" {
+            vec!["rev-parse", flag]
+        } else {
+            vec!["rev-parse", flag, "--git-common-dir"]
+        };
+        if let Ok(dir) = git(root, &args) {
+            if let Ok(dir) = Path::new(&dir).canonicalize() {
+                if target.starts_with(&dir) {
+                    bail!(
+                        "--github-output {} is inside a git directory ({}); use a path outside it",
+                        path.display(),
+                        dir.display()
+                    );
+                }
+            }
+        }
+    }
+    if target.starts_with(&top) {
         bail!(
             "--github-output {} is inside the working tree; use a path outside it, such as $GITHUB_OUTPUT",
             path.display()
@@ -795,6 +826,17 @@ fn write_release_output(
     path: &Path,
     outcome: &ReleaseOutcome,
 ) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let length = file.metadata().map_or(0, |meta| meta.len());
+    if length > 0 {
+        let mut last = [0u8; 1];
+        let read = file
+            .seek(SeekFrom::End(-1))
+            .and_then(|_| file.read_exact(&mut last));
+        if read.is_ok() && last[0] != b'\n' {
+            writeln!(file).with_context(|| format!("write {}", path.display()))?;
+        }
+    }
     writeln!(
         file,
         "version={}\ncommit={}\ntag=taskfast-cli-v{}\ntag_object={}",
@@ -1948,6 +1990,85 @@ mod tests {
         assert!(
             msg.contains("abc123") && msg.contains("taskfast-cli-v1.2.3"),
             "{msg}"
+        );
+    }
+
+    #[test]
+    fn an_output_path_inside_a_linked_worktrees_git_directories_is_refused() {
+        let repo = release_repo();
+        git(&repo.work, &["checkout", "-q", "-b", "other"]).unwrap();
+        let linked = repo.work.with_file_name("linked");
+        git(
+            &repo.work,
+            &["worktree", "add", linked.to_str().unwrap(), "main"],
+        )
+        .unwrap();
+        let before = snapshot(&linked);
+        let head = git(&linked, &["rev-parse", "HEAD"]).unwrap();
+        let shared_config = repo.work.join(".git/config");
+        let own_dir = git(&linked, &["rev-parse", "--absolute-git-dir"]).unwrap();
+        for path in [shared_config, PathBuf::from(own_dir).join("out")] {
+            let err = run_release_with(
+                &linked,
+                BumpLevel::Patch,
+                false,
+                false,
+                Some(&path),
+                &mut |_| panic!("verify must not run"),
+            )
+            .unwrap_err();
+            assert!(format!("{err:#}").contains("git directory"), "{err:#}");
+        }
+        assert_eq!(snapshot(&linked), before);
+        assert_eq!(git(&linked, &["rev-parse", "HEAD"]).unwrap(), head);
+    }
+
+    #[test]
+    fn appended_output_starts_on_its_own_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        std::fs::write(&path, "previous=ok").unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let outcome = ReleaseOutcome {
+            version: "1.2.3".to_owned(),
+            sha: "abc".to_owned(),
+            tag_object: "def".to_owned(),
+        };
+        write_release_output(&mut file, &path, &outcome).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "previous=ok\nversion=1.2.3\ncommit=abc\ntag=taskfast-cli-v1.2.3\ntag_object=def\n"
+        );
+    }
+
+    #[test]
+    fn the_release_runner_writes_the_outputs_of_the_release_it_made() {
+        let repo = release_repo();
+        let expected = next_version(&repo.work);
+        let out = tempfile::tempdir().unwrap();
+        let path = out.path().join("out");
+        run_release_with(
+            &repo.work,
+            BumpLevel::Patch,
+            false,
+            false,
+            Some(&path),
+            &mut |_| Ok(expected.clone()),
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let sha = git(&repo.work, &["rev-parse", "HEAD"]).unwrap();
+        let tag = format!("refs/tags/taskfast-cli-v{expected}");
+        let tag_object = git(&repo.work, &["rev-parse", &tag]).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "version={expected}\ncommit={sha}\ntag=taskfast-cli-v{expected}\ntag_object={tag_object}\n"
+            )
         );
     }
 

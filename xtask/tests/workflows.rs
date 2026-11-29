@@ -587,7 +587,11 @@ struct Remote {
 #[cfg(unix)]
 fn git(dir: &Path, args: &[&str]) -> String {
     let mut command = Command::new("git");
-    command.args(args).current_dir(dir);
+    command
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
     for var in local_git_env() {
         command.env_remove(var);
     }
@@ -674,7 +678,11 @@ const REAL_BUMP: [Edit<'static>; 10] = [
 ];
 
 #[cfg(unix)]
-fn origin_with_release(edits: &[Edit], tag: &str) -> (Remote, String, String) {
+fn origin_with_release(
+    edits: &[Edit],
+    tag: &str,
+    overrides: &[(&str, &str)],
+) -> (Remote, String, String) {
     let dir = spaced_tempdir();
     let origin = dir.path().join("origin.git");
     let work = dir.path().join("work");
@@ -695,7 +703,14 @@ fn origin_with_release(edits: &[Edit], tag: &str) -> (Remote, String, String) {
         &work,
         &["remote", "add", "origin", origin.to_str().unwrap()],
     );
-    for (path, body) in BASE_FILES {
+    std::fs::write(work.join("README"), "initial").unwrap();
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-m", "initial"]);
+    for (path, default_body) in BASE_FILES {
+        let body = overrides
+            .iter()
+            .find(|(name, _)| *name == path)
+            .map_or(default_body, |(_, text)| *text);
         std::fs::create_dir_all(work.join(path).parent().unwrap()).unwrap();
         std::fs::write(work.join(path), body).unwrap();
     }
@@ -747,6 +762,7 @@ fn origin_with_release(edits: &[Edit], tag: &str) -> (Remote, String, String) {
 }
 
 #[cfg(unix)]
+#[allow(clippy::struct_excessive_bools)]
 struct Case<'a> {
     label: &'a str,
     edits: Vec<Edit<'a>>,
@@ -756,6 +772,8 @@ struct Case<'a> {
     token: &'a str,
     advance_origin: bool,
     extra_artifact_file: bool,
+    rewind_before_push: bool,
+    base: Vec<(&'a str, &'a str)>,
     level: &'a str,
     expect_push: bool,
 }
@@ -771,6 +789,8 @@ fn case<'a>(label: &'a str, edits: Vec<Edit<'a>>) -> Case<'a> {
         token: "dummy",
         advance_origin: false,
         extra_artifact_file: false,
+        rewind_before_push: false,
+        base: Vec::new(),
         level: "patch",
         expect_push: false,
     }
@@ -896,6 +916,47 @@ fn the_push_job_verifies_the_bundle_and_pushes_exactly_the_recorded_ids() {
                 "publish = 0",
             )),
         ),
+        case(
+            "main rewound between verification and push",
+            REAL_BUMP.to_vec(),
+        ),
+        Case {
+            expect_push: true,
+            base: vec![(
+                "CHANGELOG.md",
+                "# Changelog\n\n## Unreleased  \n\n- a change\n",
+            )],
+            ..case("a changelog heading with trailing whitespace", {
+                let mut edits: Vec<_> = REAL_BUMP
+                    .iter()
+                    .filter(|e| e.0 != "CHANGELOG.md")
+                    .copied()
+                    .collect();
+                edits.push((
+                    "CHANGELOG.md",
+                    "## Unreleased  \n",
+                    "## Unreleased  \n\n## [0.28.1] - 2026-01-01\n",
+                ));
+                edits
+            })
+        },
+        Case {
+            expect_push: true,
+            base: vec![("CHANGELOG.md", "# Changelog\n\n## Unreleased")],
+            ..case("an unterminated final changelog heading", {
+                let mut edits: Vec<_> = REAL_BUMP
+                    .iter()
+                    .filter(|e| e.0 != "CHANGELOG.md")
+                    .copied()
+                    .collect();
+                edits.push((
+                    "CHANGELOG.md",
+                    "## Unreleased",
+                    "## Unreleased\n\n## [0.28.1] - 2026-01-01\n",
+                ));
+                edits
+            })
+        },
         case("a source file", vec![("f", "1", "2")]),
         case("a workflow file", vec![(".github/x.yml", "1", "2")]),
         case("a bump plus a source file", bump_plus(("f", "1", "2"))),
@@ -959,6 +1020,7 @@ fn the_push_job_verifies_the_bundle_and_pushes_exactly_the_recorded_ids() {
             "bad tag name" => c.tag = "v1.2.3",
             "origin moved on" => c.advance_origin = true,
             "an extra file in the artifact" => c.extra_artifact_file = true,
+            "main rewound between verification and push" => c.rewind_before_push = true,
             "empty token" => c.token = "",
             "a tag that is not the bumped version" => c.tag = "taskfast-cli-v0.28.2",
             "a bump level that differs from the request" => c.level = "minor",
@@ -967,7 +1029,7 @@ fn the_push_job_verifies_the_bundle_and_pushes_exactly_the_recorded_ids() {
         }
     }
     for c in cases {
-        let (fixture, real_commit, real_tag_object) = origin_with_release(&c.edits, c.tag);
+        let (fixture, real_commit, real_tag_object) = origin_with_release(&c.edits, c.tag, &c.base);
         if c.advance_origin {
             let other = fixture.dir.path().join("other");
             std::fs::create_dir_all(&other).unwrap();
@@ -989,7 +1051,7 @@ fn the_push_job_verifies_the_bundle_and_pushes_exactly_the_recorded_ids() {
         if c.extra_artifact_file {
             std::fs::write(runner.join("artifact/extra"), "x").unwrap();
         }
-        let before = git(&fixture.bare, &["rev-parse", "main"]);
+        let mut before = git(&fixture.bare, &["rev-parse", "main"]);
         let commit = if c.commit.is_empty() {
             real_commit.as_str()
         } else {
@@ -1016,6 +1078,11 @@ fn the_push_job_verifies_the_bundle_and_pushes_exactly_the_recorded_ids() {
         let mut push_stdout = String::new();
         if verified.status.success() {
             let mut env = env.to_vec();
+            if c.rewind_before_push {
+                let initial = git(&fixture.bare, &["rev-parse", "main~1"]);
+                git(&fixture.bare, &["update-ref", "refs/heads/main", &initial]);
+                before = initial;
+            }
             env.push(("RELEASE_MAIN_PUSH_TOKEN", c.token));
             let output = bash(&push_script, &fixture.work, stubs.path(), &env);
             push_stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -1028,6 +1095,21 @@ fn the_push_job_verifies_the_bundle_and_pushes_exactly_the_recorded_ids() {
             assert!(pushed, "{}: {err}", c.label);
             assert_eq!(after, real_commit, "{}", c.label);
             assert_eq!(tags, "taskfast-cli-v0.28.1", "{}", c.label);
+            assert_eq!(
+                git(
+                    &fixture.bare,
+                    &["rev-parse", "refs/tags/taskfast-cli-v0.28.1"]
+                ),
+                real_tag_object,
+                "{}",
+                c.label
+            );
+            assert_eq!(
+                git(&fixture.bare, &["cat-file", "-t", "taskfast-cli-v0.28.1"]),
+                "tag",
+                "{}",
+                c.label
+            );
             let argv = std::fs::read_to_string(&argv_log).unwrap();
             let encoded = String::from_utf8(
                 Command::new("sh")
@@ -1096,5 +1178,68 @@ fn the_verifier_python_has_tomllib() {
         output.status.success(),
         "python3 3.11 or newer with tomllib is required on PATH (CI installs 3.12 with actions/setup-python): {}",
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn the_job_outputs_and_environment_bindings_connect_the_release_handoffs() {
+    let (_, publish_doc) = publish();
+    let verify = job(&publish_doc, "verify");
+    let outputs = verify.get("outputs").unwrap();
+    assert_eq!(
+        outputs.get("pending").and_then(Value::as_str),
+        Some("${{ steps.verify.outputs.pending }}")
+    );
+    assert_eq!(
+        outputs.get("has_pending").and_then(Value::as_str),
+        Some("${{ steps.verify.outputs.has_pending }}")
+    );
+    assert!(steps(verify)
+        .into_iter()
+        .any(|s| s.get("id").and_then(Value::as_str) == Some("verify")));
+    let upload = job(&publish_doc, "upload");
+    let recompute = step_named(upload, "Recompute the pending crates");
+    assert_eq!(
+        recompute
+            .get("env")
+            .and_then(|e| e.get("PENDING"))
+            .and_then(Value::as_str),
+        Some("${{ needs.verify.outputs.pending }}")
+    );
+    assert_eq!(recompute.get("id").and_then(Value::as_str), Some("pending"));
+
+    let (_, bump_doc) = load("bump.yml");
+    let release = job(&bump_doc, "release");
+    for key in ["commit", "tag", "tag_object"] {
+        assert_eq!(
+            release
+                .get("outputs")
+                .and_then(|o| o.get(key))
+                .and_then(Value::as_str),
+            Some(format!("${{{{ steps.release.outputs.{key} }}}}").as_str()),
+            "{key}"
+        );
+    }
+    assert_eq!(
+        step_named(release, "Release")
+            .get("id")
+            .and_then(Value::as_str),
+        Some("release")
+    );
+    let push_env = job(&bump_doc, "push").get("env").unwrap();
+    for (name, key) in [
+        ("COMMIT", "commit"),
+        ("TAG", "tag"),
+        ("TAG_OBJECT", "tag_object"),
+    ] {
+        assert_eq!(
+            push_env.get(name).and_then(Value::as_str),
+            Some(format!("${{{{ needs.release.outputs.{key} }}}}").as_str()),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        push_env.get("LEVEL").and_then(Value::as_str),
+        Some("${{ inputs.level }}")
     );
 }

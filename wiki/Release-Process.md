@@ -6,5 +6,6 @@ Run `cargo xtask release <patch|minor|major> --push` (or the **Release bump** wo
 
 ## After the release
 
-- Verify `gh release view taskfast-cli-vX.Y.Z` shows the expected artifacts (shell installer, archives for each target, Homebrew formula push).
+- Verify `gh release view taskfast-cli-vX.Y.Z` shows the expected artifacts (shell installer and an archive for each target).
+- Verify the Homebrew formula push separately: it goes to the `Akuja-Inc/homebrew-taskfast` repository, not this one.
 - Verify the crates on crates.io show the new version.

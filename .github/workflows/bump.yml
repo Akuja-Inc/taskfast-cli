@@ -207,21 +207,25 @@ jobs:
 
           if "CHANGELOG.md" not in changed:
               fail("CHANGELOG.md was not rolled")
-          old_lines = show(base, "CHANGELOG.md").splitlines(keepends=True)
-          new_lines = show(commit, "CHANGELOG.md").splitlines(keepends=True)
-          index = next((i for i, line in enumerate(old_lines) if line.rstrip("\r\n") == "## Unreleased"), None)
+          def split_lines(text):
+              return re.findall(r"[^\n]*\n|[^\n]+", text)
+
+          old_text = show(base, "CHANGELOG.md")
+          new_text = show(commit, "CHANGELOG.md")
+          old_lines = split_lines(old_text)
+          index = next((i for i, line in enumerate(old_lines) if line.rstrip() == "## Unreleased"), None)
           if index is None:
               fail("CHANGELOG.md has no Unreleased heading")
-          newline = "\r\n" if old_lines[index].endswith("\r\n") else "\n"
-          heading = re.compile(rf"## \[{re.escape(version)}\] - \d{{4}}-\d{{2}}-\d{{2}}{re.escape(newline)}")
-          ok = (
-              len(new_lines) == len(old_lines) + 2
-              and new_lines[: index + 1] == old_lines[: index + 1]
-              and new_lines[index + 1] == newline
-              and heading.fullmatch(new_lines[index + 2]) is not None
-              and new_lines[index + 3 :] == old_lines[index + 1 :]
-          )
-          if not ok:
+          newline = "\r\n" if "\r\n" in old_text else "\n"
+          head = "".join(old_lines[: index + 1])
+          if not head.endswith("\n"):
+              head += newline
+          head += newline
+          rest = "".join(old_lines[index + 1 :])
+          if not new_text.startswith(head):
+              fail(f"CHANGELOG.md must only gain a dated '## [{version}]' heading right after '## Unreleased'")
+          heading = re.match(rf"## \[{re.escape(version)}\] - \d{{4}}-\d{{2}}-\d{{2}}{re.escape(newline)}", new_text[len(head) :])
+          if heading is None or new_text[len(head) + heading.end() :] != rest:
               fail(f"CHANGELOG.md must only gain a dated '## [{version}]' heading right after '## Unreleased'")
           PY
 
@@ -239,6 +243,7 @@ jobs:
           auth="$(printf 'x-access-token:%s' "$RELEASE_MAIN_PUSH_TOKEN" | base64 | tr -d '\n')"
           echo "::add-mask::$auth"
           export GIT_AUTH_HEADER="AUTHORIZATION: basic $auth"
+          base="$(git rev-parse refs/remotes/origin/main)"
           git --config-env=http.https://github.com/.extraheader=GIT_AUTH_HEADER \
-            push --atomic --no-follow-tags origin \
+            push --atomic --no-follow-tags "--force-with-lease=refs/heads/main:$base" origin \
             "$COMMIT:refs/heads/main" "$TAG_OBJECT:refs/tags/$TAG"

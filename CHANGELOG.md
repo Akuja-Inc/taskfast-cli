@@ -75,17 +75,18 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Changed
 
-- Releases run through `cargo xtask release`: `bump.yml` calls it, and `publish-crates.yml`
-  is now a secret-free `verify` job plus an `upload` job limited to `taskfast-cli-v*`
-  tags and the `crates-io` environment. The inline bash publisher and the bare `v*`
-  tag trigger are gone, `bump.yml` runs `cargo xtask release` without any token and a
-  separate `push` job (no Cargo, `release-main` environment, secret
-  `RELEASE_MAIN_PUSH_TOKEN`) pushes the exact verified commit and tag object after
-  checking it only edits release files and, inside them, only version keys,
-  workspace package versions in `Cargo.lock` and added changelog lines; `upload`
-  and `verify` both use the event commit and publish to crates.io explicitly, the push also requires the requested bump level and an exact `taskfast-cli-v<version>` tag, and passes its credential through `--config-env` after masking it, and parses the manifests and lockfile as TOML to require every release version site and lockfile entry to be bumped, the rest of the data unchanged, and a dated changelog heading right after `## Unreleased`; the `push` job runs on `ubuntu-24.04` (Python 3.12) and the CI test and coverage jobs install Python 3.12 for the workflow tests; `release --github-output` refuses symlinks and reuses the handle it checked, actions are pinned to commit SHAs, `publish-crates.yml` is serialized per tag and `upload`
-  re-checks the registry before publishing, the crates.io token is the environment-only secret
-  `CRATES_IO_PUBLISH_TOKEN`, and CONTRIBUTING.md is the one release guide.
+- Releases run through `cargo xtask release`. `bump.yml` runs it in a token-free `release` job and a
+  separate `push` job (no Cargo, `release-main` environment, secret `RELEASE_MAIN_PUSH_TOKEN`, runner
+  `ubuntu-24.04`) pushes the exact verified commit and tag object with `--atomic`, a lease on `main` and
+  the credential passed through `--config-env`. Before pushing it parses the manifests and lockfile as
+  TOML and requires every release version site to be the requested bump, the rest of the data to be
+  identical, the tag to match, and a dated heading right after `## Unreleased`. `publish-crates.yml` is
+  serialized per tag: `verify` only dry-runs, `upload` re-checks the registry and then publishes with
+  `cargo publish --locked --registry crates-io --no-verify`, using the environment-only secret
+  `CRATES_IO_PUBLISH_TOKEN`. `release --github-output` refuses symlinks, non-regular and hard-linked files
+  and paths inside the working tree or either git directory, and starts a new line when appending.
+  Actions are pinned to commit SHAs, the CI test and coverage jobs install Python 3.12 for the workflow
+  tests, and CONTRIBUTING.md is the one release guide.
 - **BREAKING (refusals):** `events poll` (exit 2 before the `GET`) and the default
   traces (a warning, the trace is dropped) now refuse state under a directory that
   another user can write or own, where they used to work. Examples: a directory
