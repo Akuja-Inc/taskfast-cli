@@ -320,7 +320,7 @@ fn inspect(dir: &VerifiedDir, name: &OsStr) -> Option<String> {
         .is_some_and(|v| v["kind"] == "secret" && v["secret"].is_string());
     if is_secret {
         Some(format!(
-            "a webhook secret from an earlier run is kept at {}; copy it to your secret file, or run `taskfast webhook delete` and register again",
+            "a webhook secret from an earlier run is kept at {}; its `secret` field is the value for your secret file, or run `taskfast webhook delete` and register again",
             named(dir, name)
         ))
     } else {
@@ -376,6 +376,11 @@ fn rename_new(dir: &OwnedFd, from: &OsStr, to: &OsStr) -> io::Result<()> {
             Err(Errno::EXIST) => Err(io::Error::other(
                 "a file appeared there while the command ran",
             )),
+            Err(e) if [Errno::INVAL, Errno::NOSYS, Errno::OPNOTSUPP, Errno::NOTSUP].contains(&e) => {
+                Err(io::Error::other(
+                    "this directory cannot do a no-replace rename, so a new secret file cannot be created here safely",
+                ))
+            }
             Err(e) => Err(e.into()),
         }
     }
@@ -444,13 +449,14 @@ impl SecretAttempt {
             .write_all(&body)
             .map_err(|e| lost(&format!("the pending file could not be written ({e})")))?;
         self.pending.holds = true;
+        let use_it = destination_shown.as_ref().map_or_else(
+            || "the value is its `secret` field".to_string(),
+            |d| format!("put its `secret` field into {}", d.display()),
+        );
         let kept = |pending: &Pending, reason: String| {
             let at = named(&pending.dir, &pending.name);
-            let to = destination_shown
-                .as_ref()
-                .map_or(String::new(), |d| format!(" to {}", d.display()));
             io::Error::other(format!(
-                "the webhook secret is kept at {at}: {reason}; copy it{to} by hand, or run `taskfast webhook delete` and register again"
+                "the webhook secret is kept at {at}: {reason}; {use_it}, or run `taskfast webhook delete` and register again"
             ))
         };
         sync_file(&self.pending.file)
@@ -477,7 +483,7 @@ impl SecretAttempt {
         sync_destination(&dir).map_err(|e| {
             kept(
                 &self.pending,
-                format!("the final copy may not be durable ({e})"),
+                format!("it was moved into place but may not be durable ({e})"),
             )
         })?;
         let mut warnings = Vec::new();
