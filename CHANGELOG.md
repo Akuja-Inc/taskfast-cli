@@ -68,7 +68,6 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   reported by SHA for inspection. `verify-publish --require-tag` needs an annotated tag at
   `HEAD`, and the dry run targets crates.io. `bump.yml` stages every crate
   manifest. The workflows are otherwise unchanged.
-
 - `events stream` no longer reads `events.cursor` at startup, so an unreadable cursor file cannot affect it.
 - **BREAKING (exit code):** `events stream` exits through the shared exit-code
   table; update supervisors that branch on `2` or `1`. Details in
