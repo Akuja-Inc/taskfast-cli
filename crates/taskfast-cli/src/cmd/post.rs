@@ -217,9 +217,9 @@ pub async fn run(ctx: &Ctx, args: Args) -> CmdResult {
     let session = conn.into_session(ctx, &wallet, "submission fee").await?;
     let draft_id = prep.draft_id.to_string();
     let recovery = format!(
-        "This transfer pays the fee for draft {draft_id}; no task exists yet. If it succeeded, submit that draft with this transaction hash as the voucher \
+        "This transfer pays the fee for draft {draft_id}; no task exists yet. Wait while it is pending. If it succeeded, submit that draft with this transaction hash as the voucher \
          (`POST /task_drafts/{draft_id}/submit`, signature set to the hash; if the draft is gone, escalate with the draft id and the hash) instead of running \
-         `taskfast post` again"
+         `taskfast post` again. If it reverted on chain and the draft was never submitted, a fresh `taskfast post` is safe"
     );
     let tx_hash = session
         .send_fee_transfer_with_recovery(ctx, &prep.token_address, Bytes::from(calldata), &recovery)

@@ -110,6 +110,7 @@ fn is_read_method(method: &str) -> bool {
 pub struct TempoRpcClient {
     http: reqwest::Client,
     read_timeout: Option<std::time::Duration>,
+    send_timeout: Option<std::time::Duration>,
     url: String,
     read_error_bodies: bool,
 }
@@ -146,6 +147,7 @@ impl TempoRpcClient {
         Self {
             http,
             read_timeout: None,
+            send_timeout: None,
             url: url.into(),
             read_error_bodies: true,
         }
@@ -157,6 +159,15 @@ impl TempoRpcClient {
     #[must_use]
     pub fn without_error_bodies(mut self) -> Self {
         self.read_error_bodies = false;
+        self
+    }
+
+    /// Set the total timeout of each HTTP attempt of [`Self::send_raw_transaction`]
+    /// (not of a raw `eth_sendRawTransaction` through [`Self::raw_call`]) to `timeout`. A 429 retry starts a fresh attempt with a fresh timeout, so
+    /// rate-limit recovery is bounded by the retry count, not by this value.
+    #[must_use]
+    pub fn with_send_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.send_timeout = Some(timeout);
         self
     }
 
@@ -359,7 +370,11 @@ impl TempoRpcClient {
     pub async fn send_raw_transaction(&self, raw_tx: &[u8]) -> Result<TxHash, RpcError> {
         let hex_str = format!("0x{}", hex::encode(raw_tx));
         let raw: String = self
-            .call("eth_sendRawTransaction", json!([hex_str]))
+            .call_timed(
+                "eth_sendRawTransaction",
+                json!([hex_str]),
+                self.send_timeout,
+            )
             .await?;
         let bytes = decode_0x(&raw)?;
         if bytes.len() != 32 {
@@ -385,6 +400,18 @@ impl TempoRpcClient {
     where
         R: for<'de> Deserialize<'de>,
     {
+        self.call_timed(method, params, None).await
+    }
+
+    async fn call_timed<R>(
+        &self,
+        method: &str,
+        params: Value,
+        attempt_timeout: Option<std::time::Duration>,
+    ) -> Result<R, RpcError>
+    where
+        R: for<'de> Deserialize<'de>,
+    {
         taskfast_client::clear_last_corr();
         let req = RpcRequest {
             jsonrpc: "2.0",
@@ -400,6 +427,9 @@ impl TempoRpcClient {
         let parsed: RpcResponse = loop {
             let mut request = self.http.post(&self.url).json(&req);
             if let Some(timeout) = self.read_timeout.filter(|_| is_read_method(method)) {
+                request = request.timeout(timeout);
+            }
+            if let Some(timeout) = attempt_timeout {
                 request = request.timeout(timeout);
             }
             let resp = request.send().await?;

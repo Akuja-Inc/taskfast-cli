@@ -1039,12 +1039,11 @@ impl TempoSession {
             .await
     }
 
-    async fn wait_for_receipt(&self, tx_hash: TxHash) -> Result<bool, String> {
+    async fn wait_for_receipt(&self, tx_hash: TxHash) -> Result<bool, RpcError> {
         self.chain
             .backend
             .wait_for_receipt(tx_hash, self.receipt_timeout)
             .await
-            .map_err(|e| rpc_failure(&e))
     }
 }
 
@@ -1102,7 +1101,9 @@ impl TempoRpcBackend {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|e| CmdError::Server(format!("rpc client: {}", e.without_url())))?;
-            TempoRpcClient::new(http, url).with_read_timeout(Duration::from_secs(30))
+            TempoRpcClient::new(http, url)
+                .with_read_timeout(Duration::from_secs(30))
+                .with_send_timeout(BROADCAST_DEADLINE)
         };
         Ok(Self::Client(rpc.without_error_bodies()))
     }
@@ -1158,10 +1159,8 @@ impl TempoRpcBackend {
                     None => sign_tx_hashed(client, signer, to, calldata).await,
                 }
                 .map_err(BroadcastError::BeforeSend)?;
-                match tokio::time::timeout(BROADCAST_DEADLINE, client.send_raw_transaction(&raw))
-                    .await
-                {
-                    Ok(Ok(acknowledged)) if acknowledged == hash => Ok(hash),
+                match client.send_raw_transaction(&raw).await {
+                    Ok(acknowledged) if acknowledged == hash => Ok(hash),
                     _ => Err(BroadcastError::Unconfirmed(hash)),
                 }
             }
@@ -2291,6 +2290,7 @@ mod tests {
         Receipt(Option<&'static str>),
         Ack(Option<Duration>),
         Status(u16),
+        RateLimited(u64),
     }
 
     struct Node {
@@ -2388,6 +2388,9 @@ mod tests {
                             }
                             ok_json(&format!("\"{}\"", this_send.expect("an ack answers a send")))
                         }
+                        Reply::RateLimited(seconds) => format!(
+                            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {seconds}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                        ),
                         Reply::Status(code) => format!(
                             "HTTP/1.1 {code} Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
                         ),
@@ -2781,5 +2784,25 @@ mod tests {
         let recovery = err.recovery().expect("recovery facts");
         assert_eq!(recovery.operation, "token_approval");
         assert_eq!(recovery.state, "broadcast_unconfirmed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_rate_limited_sends_with_a_30_second_retry_after_still_succeed() {
+        let node = spawn_node(|method, nth| match method {
+            "eth_sendRawTransaction" if nth <= 2 => Reply::RateLimited(30),
+            "eth_sendRawTransaction" => Reply::Ack(None),
+            other => chain_script(other).unwrap(),
+        })
+        .await;
+        let ctx = upstream_ctx();
+        let session = upstream_session(&ctx, &node.url, Duration::from_mins(1));
+        let (to, data) = to_and_data();
+
+        let hash = drive(session.send_transaction(to, data))
+            .await
+            .expect("429 recovery is bounded by the retry count, not the send deadline");
+
+        assert_eq!(format!("{hash:#x}"), node.sent_tx_hashes()[2]);
+        assert_eq!(node.sent_tx_hashes().len(), 3);
     }
 }

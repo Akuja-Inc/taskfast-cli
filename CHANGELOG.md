@@ -175,7 +175,8 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   precedence over generic retry rules, including a 429 on the stake report. Receipt
   failures print fixed text, never node text. `taskfast post` points to the draft, not
   `fee retry`, and keeps the voucher and draft if `/submit` fails afterwards. The 60 s
-  deadline after signing applies to locally signed CLI sends only; `cast rpc
+  deadline after signing applies to each HTTP attempt of a locally signed CLI send, so a
+  429 retry gets a fresh one; `cast rpc
   eth_sendRawTransaction` against an upstream node keeps no total timeout. Under
   `--quiet` the same recovery text goes to stderr and stdout stays empty, including for
   `fee retry` (which points to `--submission-fee-voucher`). Quiet stderr prints only locally
