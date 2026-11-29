@@ -124,7 +124,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   acknowledgement, or any JSON-RPC error) now shows fixed check-before-retry
   guidance with only the locally signed hash, in `escrow`, `fee` and `task` flows
   as well as `bond post`; `sign_and_broadcast_*` return an error naming both
-  hashes when the node acknowledges a different one. A broadcast with no answer
+  hashes when the node acknowledges a different one. The JSON error envelope carries `error.partial` (`state`, `signed_tx_hash`, and `draft_id` for
+  `post`) whenever a signed transaction's outcome is unconfirmed, and receipt
+  failures print fixed text, never node text. `taskfast post` points to the draft, not
+  `fee retry`. A broadcast with no answer
   after 60 s is treated the same way. Under `--quiet` the signed hash and its recovery
   steps go to stderr, including for `fee retry` (which points to
   `--submission-fee-voucher`). `bond post` also names the confirmed `TaskBond.post`

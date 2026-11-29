@@ -215,9 +215,16 @@ pub async fn run(ctx: &Ctx, args: Args) -> CmdResult {
     // validation. The node's chain id is pinned next: a `Node` target has no
     // server-issued chain to compare it against, and the fee guards key on it.
     let session = conn.into_session(ctx, &wallet, "submission fee").await?;
+    let draft_id = prep.draft_id.to_string();
+    let recovery = format!(
+        "This transfer pays the fee for draft {draft_id}; no task exists yet. If it succeeded, submit that draft with this transaction hash as the voucher \
+         (`POST /task_drafts/{draft_id}/submit`, signature set to the hash) instead of running \
+         `taskfast post` again"
+    );
     let tx_hash = session
-        .send_fee_transfer(ctx, &prep.token_address, Bytes::from(calldata))
-        .await?;
+        .send_fee_transfer_with_recovery(ctx, &prep.token_address, Bytes::from(calldata), &recovery)
+        .await
+        .inspect_err(|_| crate::partial::set_draft_id(&draft_id))?;
     let tx_hash_hex = format!("{tx_hash:#x}");
 
     // Phase 2 — submit voucher. The field is named `signature` for historical

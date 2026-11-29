@@ -378,8 +378,10 @@ fn report_failed(ctx: &Ctx, tx_hash: &str, err: CmdError) -> CmdError {
          response may have been lost, check the stake quote before reporting again; then report \
          that same hash (steps: \
          https://github.com/Akuja-Inc/taskfast-cli#report-only-bond-recovery). Do not run \
-         `bond post` again: it would send a new transaction with a new salt"
+         `bond post` again: it would send a new transaction with a new salt. Any retry delay \
+         in this error applies to reporting, not to `bond post`"
     );
+    crate::partial::record("confirmed_report_failed", tx_hash.to_string());
     let (err, appended) = match err {
         CmdError::Auth(m) => (CmdError::Auth(format!("{m}. {note}")), true),
         CmdError::Server(m) => (CmdError::Server(format!("{m}. {note}")), true),
@@ -401,18 +403,33 @@ fn report_failed(ctx: &Ctx, tx_hash: &str, err: CmdError) -> CmdError {
     err
 }
 
+enum Kind {
+    Receipt,
+    Broadcast,
+}
+
 fn unconfirmed_post_error(ctx: &Ctx, failure: WaitFailure) -> CmdError {
-    let (tx_hash, state) = match failure {
-        WaitFailure::ReceiptUnobserved { tx_hash, .. } => {
-            (tx_hash, "was sent but its receipt was not observed")
-        }
+    let (tx_hash, state, failure_kind) = match failure {
+        WaitFailure::ReceiptUnobserved { tx_hash, .. } => (
+            tx_hash,
+            "was sent but its receipt was not observed",
+            Kind::Receipt,
+        ),
         WaitFailure::BroadcastUnconfirmed { tx_hash, .. } => (
             tx_hash,
             "may have been sent: its broadcast was not acknowledged",
+            Kind::Broadcast,
         ),
         WaitFailure::Other(error) => return error,
     };
     let text = unconfirmed_post_text(&format!("{tx_hash:#x}"), state);
+    crate::partial::record(
+        match failure_kind {
+            Kind::Receipt => "receipt_unobserved",
+            Kind::Broadcast => "broadcast_unconfirmed",
+        },
+        format!("{tx_hash:#x}"),
+    );
     if ctx.quiet {
         use std::io::Write as _;
         let _ = writeln!(std::io::stderr(), "taskfast: {text}");
@@ -590,9 +607,7 @@ mod tests {
         let hash = TxHash::repeat_byte(0xab);
         let failure = WaitFailure::ReceiptUnobserved {
             tx_hash: hash,
-            error: CmdError::Server(
-                "TaskBond.post receipt for 0xdead: \u{1b}[2Jthe transaction is confirmed".into(),
-            ),
+            receipt_msg: "TaskBond.post receipt".into(),
         };
 
         let err = unconfirmed_post_error(&Ctx::default(), failure);

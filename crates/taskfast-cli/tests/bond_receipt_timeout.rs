@@ -383,3 +383,27 @@ async fn a_failed_stake_report_after_a_mined_post_still_shows_the_hash() {
     );
     assert_eq!(setup.stake_reports().await, 1);
 }
+
+#[tokio::test]
+async fn a_rate_limited_stake_report_marks_a_partial_failure_in_the_json_error() {
+    let setup = setup_with_report(Ack::Hash, Receipt::Mined, 429).await;
+
+    let out = setup.run_bond_post(false).await;
+
+    assert_eq!(out.status.code(), Some(4));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let envelope: Value = serde_json::from_str(&stdout).expect("a JSON envelope");
+    let error = &envelope["error"];
+    assert_eq!(error["code"], "rate_limited", "{stdout}");
+    assert!(error["retry_after_seconds"].is_u64(), "{stdout}");
+    assert_eq!(
+        error["partial"]["state"], "confirmed_report_failed",
+        "{stdout}"
+    );
+    assert_eq!(
+        error["partial"]["signed_tx_hash"],
+        setup.local_hash(),
+        "{stdout}"
+    );
+    assert_eq!(setup.stake_reports().await, 1);
+}

@@ -319,9 +319,7 @@ impl TempoRpcClient {
         match status {
             "0x1" => Ok(Some(true)),
             "0x0" => Ok(Some(false)),
-            other => Err(RpcError::Decode(format!(
-                "receipt status must be 0x0 or 0x1, got {other}"
-            ))),
+            _ => Err(RpcError::Decode("receipt status must be 0x0 or 0x1".into())),
         }
     }
 

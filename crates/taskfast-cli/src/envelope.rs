@@ -65,6 +65,10 @@ pub struct ErrorPayload {
     /// rate-limited errors that carried a `Retry-After` header.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after_seconds: Option<u64>,
+    /// Present when the command already signed a transaction whose outcome is
+    /// unconfirmed: its state and signed hash, so a retry can check it first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial: Option<crate::partial::PartialFailure>,
 }
 
 impl Envelope {
@@ -90,6 +94,7 @@ impl Envelope {
                 code: err.code(),
                 message: err.to_string(),
                 retry_after_seconds: err.retry_after().map(|d| d.as_secs()),
+                partial: None,
             }),
             correlation_id: None,
             security_warnings: Vec::new(),
@@ -101,6 +106,15 @@ impl Envelope {
     /// the request pipeline.
     pub fn with_warnings(mut self, warnings: Vec<SecurityWarning>) -> Self {
         self.security_warnings.extend(warnings);
+        self
+    }
+
+    /// Mark this error envelope as a partial failure (a signed transaction
+    /// whose outcome is unconfirmed).
+    pub fn with_partial(mut self, partial: Option<crate::partial::PartialFailure>) -> Self {
+        if let Some(error) = self.error.as_mut() {
+            error.partial = partial;
+        }
         self
     }
 

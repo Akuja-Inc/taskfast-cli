@@ -172,6 +172,21 @@ fn unconfirmed_broadcast(quiet: bool, action: &str, tx_hash: TxHash, next: &str)
          not confirmed. Check that transaction before retrying: if it is pending, wait; if it \
          succeeded, do not send it again. {next}"
     );
+    crate::partial::record("broadcast_unconfirmed", format!("{tx_hash:#x}"));
+    if quiet {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), "taskfast: {text}");
+    }
+    CmdError::Server(text)
+}
+
+fn unobserved_receipt(quiet: bool, receipt_msg: &str, tx_hash: TxHash) -> CmdError {
+    let text = format!(
+        "{receipt_msg} for {tx_hash:#x}: the transaction was sent but its receipt was not \
+         observed. Check that transaction before retrying: if it is pending, wait; if it \
+         succeeded, do not send it again"
+    );
+    crate::partial::record("receipt_unobserved", format!("{tx_hash:#x}"));
     if quiet {
         use std::io::Write as _;
         let _ = writeln!(std::io::stderr(), "taskfast: {text}");
@@ -194,7 +209,10 @@ pub(crate) enum WaitFailure {
     /// acknowledgement arrived.
     BroadcastUnconfirmed { tx_hash: TxHash, action: String },
     /// The transaction was broadcast, but its receipt was not observed.
-    ReceiptUnobserved { tx_hash: TxHash, error: CmdError },
+    ReceiptUnobserved {
+        tx_hash: TxHash,
+        receipt_msg: String,
+    },
     /// Any other failure: before the send, or an on-chain revert.
     Other(CmdError),
 }
@@ -819,13 +837,10 @@ impl TempoSession {
             WaitFailure::BroadcastUnconfirmed { tx_hash, action } => {
                 unconfirmed_broadcast(self.quiet, &action, tx_hash, "")
             }
-            WaitFailure::ReceiptUnobserved { error, .. } => {
-                if self.quiet {
-                    use std::io::Write as _;
-                    let _ = writeln!(std::io::stderr(), "taskfast: {error}");
-                }
-                error
-            }
+            WaitFailure::ReceiptUnobserved {
+                tx_hash,
+                receipt_msg,
+            } => unobserved_receipt(self.quiet, &receipt_msg, tx_hash),
             WaitFailure::Other(error) => error,
         }
     }
@@ -868,9 +883,9 @@ impl TempoSession {
         let ok =
             self.wait_for_receipt(tx_hash)
                 .await
-                .map_err(|e| WaitFailure::ReceiptUnobserved {
+                .map_err(|_| WaitFailure::ReceiptUnobserved {
                     tx_hash,
-                    error: CmdError::Server(format!("{receipt_msg} for {tx_hash:#x}: {e}")),
+                    receipt_msg: receipt_msg.clone(),
                 })?;
         if !ok {
             let suffix = revert_suffix.unwrap_or("");
@@ -922,6 +937,19 @@ impl TempoSession {
         token_address_str: &str,
         calldata: Bytes,
     ) -> Result<TxHash, CmdError> {
+        self.send_fee_transfer_with_recovery(ctx, token_address_str, calldata, FEE_NEXT)
+            .await
+    }
+
+    /// [`Self::send_fee_transfer`] with the caller's own recovery sentence for
+    /// an unconfirmed broadcast, for commands where `fee retry` does not apply.
+    pub async fn send_fee_transfer_with_recovery(
+        &self,
+        ctx: &Ctx,
+        token_address_str: &str,
+        calldata: Bytes,
+        recovery: &str,
+    ) -> Result<TxHash, CmdError> {
         let token_address: Address = token_address_str.parse().map_err(|e| {
             CmdError::Server(format!(
                 "server returned invalid token_address `{token_address_str}`: {e}"
@@ -961,7 +989,7 @@ impl TempoSession {
 
         // Signed for the chain id the allowlist was checked against, even on
         // the unpinned (`TempoSession::new`) path.
-        self.send_transaction_for(Some(chain_id), token_address, calldata, FEE_NEXT)
+        self.send_transaction_for(Some(chain_id), token_address, calldata, recovery)
             .await
     }
 
@@ -2507,7 +2535,8 @@ mod tests {
         assert!(message.contains(&node.sent_tx_hashes()[0]), "{message}");
         assert!(!message.contains(HASH.trim_matches('"')), "{message}");
         assert!(
-            message.contains("receipt missing status field"),
+            message.contains("its receipt was not observed")
+                && !message.contains("missing status field"),
             "{message}"
         );
     }
@@ -2538,11 +2567,11 @@ mod tests {
         assert!(message.contains(&node.sent_tx_hashes()[0]), "{message}");
         assert!(!message.contains(HASH.trim_matches('"')), "{message}");
         assert!(
-            message.contains("not observed before the 35s deadline"),
+            message.contains("its receipt was not observed"),
             "{message}"
         );
         assert!(
-            message.contains("check the transaction before retrying"),
+            message.contains("Check that transaction before retrying"),
             "{message}"
         );
     }
