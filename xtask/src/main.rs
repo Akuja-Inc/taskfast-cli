@@ -21,10 +21,10 @@ struct Cli {
 enum Cmd {
     /// Normalize the OpenAPI spec and write the result next to the input.
     ///
-    /// Reads `spec/openapi.yaml`, folds structurally-identical error schemas
-    /// (see `taskfast_codegen::ERROR_ALIASES`) into `#/components/schemas/Error`, and
-    /// writes the result to `spec/openapi.normalized.yaml`. The on-disk
-    /// authoritative spec is not modified.
+    /// Reads `spec/openapi.yaml`, normalizes it with the client's
+    /// `keep_required.rs` list, and writes the result to
+    /// `spec/openapi.normalized.yaml`. The on-disk authoritative spec is not
+    /// modified.
     SyncSpec {
         /// Path to the input spec (default: `spec/openapi.yaml` relative to cwd).
         #[arg(long, default_value = "spec/openapi.yaml")]
@@ -32,9 +32,13 @@ enum Cmd {
         /// Path to write the normalized output (default: `spec/openapi.normalized.yaml`).
         #[arg(long, default_value = "spec/openapi.normalized.yaml")]
         output: PathBuf,
-        /// Don't write output; just report what would change. Exit 0.
+        /// Validate and report as usual but skip writing the output.
         #[arg(long)]
         dry_run: bool,
+        /// Fail when a custom `--input` lacks a client keep-required pair. The
+        /// bundled spec is always strict.
+        #[arg(long)]
+        strict: bool,
     },
     /// Bump every version group (see `version_groups()`) by `level`, then
     /// refresh `Cargo.lock`.
@@ -65,13 +69,17 @@ enum BumpLevel {
 }
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    run(Cli::parse())
+}
+
+fn run(cli: Cli) -> Result<()> {
     match cli.cmd {
         Cmd::SyncSpec {
             input,
             output,
             dry_run,
-        } => run_sync_spec(&input, &output, dry_run),
+            strict,
+        } => run_sync_spec(&input, &output, dry_run, strict),
         Cmd::Bump {
             level,
             no_lock,
@@ -80,17 +88,68 @@ fn main() -> Result<()> {
     }
 }
 
-fn run_sync_spec(input: &std::path::Path, output: &std::path::Path, dry_run: bool) -> Result<()> {
+fn normalize_for_sync(
+    src: &str,
+    client_list: &[(&str, &str)],
+    best_effort: bool,
+) -> Result<(String, taskfast_codegen::Report)> {
+    if best_effort {
+        taskfast_codegen::normalize_spec_best_effort(src, client_list)
+    } else {
+        taskfast_codegen::normalize_spec(src, client_list)
+    }
+}
+
+const BUNDLED_SPECS: &[&str] = &[
+    "spec/openapi.yaml",
+    "crates/taskfast-client/spec/openapi.yaml",
+];
+
+fn is_bundled_spec(input: &Path) -> bool {
+    let Ok(input) = input.canonicalize() else {
+        return false;
+    };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    BUNDLED_SPECS.iter().any(|spec| {
+        root.join(spec)
+            .canonicalize()
+            .is_ok_and(|spec| spec == input)
+    })
+}
+
+fn run_sync_spec(
+    input: &std::path::Path,
+    output: &std::path::Path,
+    dry_run: bool,
+    strict: bool,
+) -> Result<()> {
+    let client_list: &[(&str, &str)] = include!("../../crates/taskfast-client/keep_required.rs");
+    run_sync_spec_with(input, output, dry_run, strict, client_list)
+}
+
+fn run_sync_spec_with(
+    input: &std::path::Path,
+    output: &std::path::Path,
+    dry_run: bool,
+    strict: bool,
+    client_list: &[(&str, &str)],
+) -> Result<()> {
     let src = std::fs::read_to_string(input)
         .with_context(|| format!("read spec from {}", input.display()))?;
 
     let (normalized, report) =
-        taskfast_codegen::normalize_spec_with_report(&src).context("normalize spec in-memory")?;
+        normalize_for_sync(&src, client_list, !(strict || is_bundled_spec(input)))
+            .context("normalize spec in-memory")?;
+    if !report.skipped_keep_required.is_empty() {
+        eprintln!(
+            "sync-spec: skipped keep-required pairs not declared by {}: {:?}",
+            input.display(),
+            report.skipped_keep_required
+        );
+    }
 
     eprintln!(
-        "sync-spec: folded {} alias(es), rewrote {} $ref(s), stripped {} multipart op(s), collapsed {} multi-media request body(ies), dropped {} non-2xx response(s), stripped {} null-type variant(s), opened {} response string enum(s), relaxed {} response required field(s)",
-        report.folded_aliases.len(),
-        report.refs_rewritten,
+        "sync-spec: stripped {} multipart op(s), collapsed {} multi-media request body(ies), dropped {} non-2xx response(s), stripped {} null-type variant(s), opened {} response string enum(s), relaxed {} response required field(s)",
         report.stripped_operations.len(),
         report.request_media_collapsed,
         report.error_responses_stripped,
@@ -98,9 +157,6 @@ fn run_sync_spec(input: &std::path::Path, output: &std::path::Path, dry_run: boo
         report.response_enums_stripped,
         report.response_required_relaxed,
     );
-    if !report.folded_aliases.is_empty() {
-        eprintln!("  folded:    {}", report.folded_aliases.join(", "));
-    }
     if !report.stripped_operations.is_empty() {
         eprintln!("  stripped:  {}", report.stripped_operations.join(", "));
     }
@@ -441,6 +497,134 @@ fn find_workspace_root() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SPEC: &str = "openapi: 3.0.0
+info: { title: t, version: 0.0.0 }
+paths:
+  /a:
+    get:
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Artifact' }
+components:
+  schemas:
+    Error: { type: object }
+    Artifact:
+      type: object
+      required: [id, name]
+      properties:
+        id: { type: string }
+        name: { type: string }
+";
+
+    const LIST: &[(&str, &str)] = &[("Artifact", "id"), ("Absent", "x")];
+
+    #[test]
+    fn best_effort_keeps_the_declared_pair_and_lists_the_rest() {
+        let (out, report) = normalize_for_sync(SPEC, LIST, true).unwrap();
+        assert_eq!(
+            report.skipped_keep_required,
+            [("Absent".to_owned(), "x".to_owned())]
+        );
+        assert!(out.contains("required:\n      - id\n"), "got:\n{out}");
+        assert!(!out.contains("- name"), "got:\n{out}");
+    }
+
+    const GOLDEN_INPUT: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../crates/taskfast-codegen/tests/golden/input.yaml"
+    );
+
+    fn sync(args: &[&str]) -> Result<()> {
+        let mut argv = vec!["xtask", "sync-spec", "--dry-run", "--input"];
+        argv.extend_from_slice(args);
+        run(Cli::try_parse_from(argv).unwrap())
+    }
+
+    #[test]
+    fn plain_sync_on_a_custom_input_succeeds() {
+        sync(&[GOLDEN_INPUT]).unwrap();
+    }
+
+    #[test]
+    fn strict_flag_makes_a_custom_input_fail() {
+        let err = sync(&[GOLDEN_INPUT, "--strict"]).unwrap_err();
+        assert!(format!("{err:#}").contains("keep_required"), "got: {err:#}");
+    }
+
+    #[test]
+    fn bundled_spec_dispatches_strict_by_absolute_path_and_by_crate_copy() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let stale: &[(&str, &str)] = &[("NoSuchSchema", "x")];
+        let out = Path::new("unused.yaml");
+        for spec in BUNDLED_SPECS {
+            let path = root.join(spec);
+            assert!(is_bundled_spec(&path), "{spec}");
+            run_sync_spec(&path, out, true, false).unwrap();
+            let err = run_sync_spec_with(&path, out, true, false, stale).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("NoSuchSchema"),
+                "{spec}: {err:#}"
+            );
+        }
+        run_sync_spec_with(Path::new(GOLDEN_INPUT), out, true, false, stale).unwrap();
+        assert!(!is_bundled_spec(Path::new(GOLDEN_INPUT)));
+    }
+
+    const COLLIDING: &str = "openapi: 3.0.0
+info: { title: t, version: 0.0.0 }
+paths:
+  /a:
+    get:
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Reply' }
+  /b:
+    get:
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Reply.detail' }
+components:
+  schemas:
+    Error: { type: object }
+    Reply:
+      type: object
+      properties:
+        detail:
+          type: object
+          required: [id]
+          properties:
+            id: { type: string }
+    Reply.detail:
+      type: object
+      required: [id]
+      properties:
+        id: { type: string }
+";
+
+    #[test]
+    fn an_ambiguous_keep_key_fails_in_best_effort_mode() {
+        let list: &[(&str, &str)] = &[("Reply.detail", "id")];
+        for best_effort in [true, false] {
+            let err = normalize_for_sync(COLLIDING, list, best_effort).unwrap_err();
+            assert!(format!("{err:#}").contains("more than one"), "got: {err:#}");
+        }
+    }
+
+    #[test]
+    fn default_sync_rejects_a_pair_the_input_does_not_declare() {
+        let err = normalize_for_sync(SPEC, LIST, false).unwrap_err();
+        assert!(format!("{err:#}").contains("Absent"), "got: {err:#}");
+    }
 
     #[test]
     fn bump_patch_basic() {

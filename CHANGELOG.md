@@ -105,6 +105,14 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   per-command JSON-RPC wiremocks; the mock signs for real and reports the
   chain id each tx was signed for.
 
+- `taskfast-codegen` starts a new 0.4 line. `normalize_spec` now takes the
+  keep-required list from its caller, returns the `Report` with the output,
+  and fails on a keep-required pair that matches no response-reachable
+  required property. `taskfast-client` owns that list (`keep_required.rs`)
+  next to the spec it normalizes, and the live-spec tests moved there, so
+  `cargo test -p taskfast-codegen` reads nothing outside its crate. A golden
+  fixture test makes any change to the normalized output visible as a diff.
+
 ### Fixed
 
 - `events poll` and `events stream` treat event state as belonging to the current
@@ -221,6 +229,11 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   `TaskFastClient::post_json_rpc`, and the unused `platform::Args` and
   `wallet::Args` types in `taskfast-cli`. The CLI commands and single-page event
   reads remain available.
+
+- `taskfast-codegen` drops `normalize_spec_with_report`, `ERROR_ALIASES`,
+  `KEEP_REQUIRED`, the error-alias passes and `Report::{folded_aliases,
+  refs_rewritten}`. No spec has needed alias folding since the server `Error`
+  schema gained optional envelope fields.
 
 ## [0.27.0] - 2026-11-28
 
