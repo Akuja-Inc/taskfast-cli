@@ -127,9 +127,8 @@ pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDi
     if anchor.as_os_str().is_empty() {
         anchor.push(".");
     }
-    let anchor_only = below.is_empty();
     if create {
-        if anchor_only {
+        if below.is_empty() {
             DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
@@ -138,7 +137,7 @@ pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDi
             fs::create_dir_all(&anchor)?;
         }
     }
-    let mut fd = match openat(
+    let anchor_fd = match openat(
         rustix::fs::CWD,
         &anchor,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
@@ -149,17 +148,19 @@ pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDi
         Err(e) => return Err(os_err(dir, e)),
     };
     let mut shown = anchor.clone();
+    let mut chain: Vec<(OwnedFd, PathBuf, bool)> = Vec::new();
     for seg in below {
         shown.push(seg);
-        let next = match openat(&fd, seg, dir_flags(), Mode::empty()) {
+        let fd = chain.last().map_or(&anchor_fd, |(handle, _, _)| handle);
+        let next = match openat(fd, seg, dir_flags(), Mode::empty()) {
             Ok(next) => next,
             Err(Errno::NOENT) if !create => return Ok(None),
             Err(Errno::NOENT) => {
-                match mkdirat(&fd, seg, Mode::RWXU) {
+                match mkdirat(fd, seg, Mode::RWXU) {
                     Ok(()) | Err(Errno::EXIST) => {}
                     Err(e) => return Err(os_err(dir, e)),
                 }
-                openat(&fd, seg, dir_flags(), Mode::empty()).map_err(|e| os_err(dir, e))?
+                openat(fd, seg, dir_flags(), Mode::empty()).map_err(|e| os_err(dir, e))?
             }
             Err(e @ (Errno::LOOP | Errno::NOTDIR)) => {
                 return Err(refuse(
@@ -174,20 +175,26 @@ pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDi
             Err(e) => return Err(os_err(dir, e)),
         };
         trusted_state_dir(&next, &shown)?;
-        if seg == TASKFAST_DIR {
-            if create {
-                fchmod(&next, Mode::RWXU).map_err(|e| os_err(dir, e))?;
-                provision_gitignore(&next, &shown)?;
-            } else {
-                verify_gitignore(&next, &shown)?;
-            }
+        chain.push((next, shown.clone(), seg == TASKFAST_DIR));
+    }
+    for (handle, at, is_state) in &chain {
+        if !is_state {
+            continue;
         }
-        fd = next;
+        if create {
+            fchmod(handle, Mode::RWXU).map_err(|e| os_err(at, e))?;
+            provision_gitignore(handle, at)?;
+        } else {
+            verify_gitignore(handle, at)?;
+        }
     }
-    if anchor_only {
-        trusted_state_dir(&fd, &shown)?;
+    match chain.pop() {
+        Some((handle, _, _)) => Ok(Some(VerifiedDir(handle))),
+        None => {
+            trusted_state_dir(&anchor_fd, &shown)?;
+            Ok(Some(VerifiedDir(anchor_fd)))
+        }
     }
-    Ok(Some(VerifiedDir(fd)))
 }
 
 fn provision_gitignore(dir: &OwnedFd, shown: &Path) -> io::Result<()> {

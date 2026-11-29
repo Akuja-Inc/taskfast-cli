@@ -139,7 +139,7 @@ fn try_emit(
     };
     let mut line = line;
     line.push('\n');
-    let dir = resolve_dir(config_path, Some(&env_dir));
+    let dir = PathBuf::from(&env_dir);
     std::fs::create_dir_all(&dir)?;
     let file = dir.join(file_name);
     // O_APPEND makes a single write(2) atomic across processes (the line is
@@ -204,17 +204,6 @@ fn tx_hash_from(data: Option<&serde_json::Value>) -> Option<String> {
         .find(|(k, _)| k.ends_with("tx_hash"))
         .and_then(|(_, v)| v.as_str())
         .map(str::to_string)
-}
-
-fn resolve_dir(config_path: &Path, env_override: Option<&str>) -> PathBuf {
-    if let Some(dir) = env_override.filter(|d| !d.is_empty()) {
-        return PathBuf::from(dir);
-    }
-    config_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .join("traces")
 }
 
 fn resolve_agent(env_agent: Option<&str>, agent_id: Option<&str>) -> String {
@@ -339,12 +328,6 @@ mod tests {
 
     #[test]
     fn dir_and_agent_resolution() {
-        let cfg = Path::new(".taskfast/config.json");
-        assert_eq!(resolve_dir(cfg, None), PathBuf::from(".taskfast/traces"));
-        assert_eq!(
-            resolve_dir(cfg, Some("/custom/dir")),
-            PathBuf::from("/custom/dir")
-        );
         assert_eq!(resolve_agent(Some("env-agent"), Some("cfg")), "env-agent");
         assert_eq!(resolve_agent(None, Some("cfg-agent")), "cfg-agent");
         assert_eq!(resolve_agent(None, None), "unknown");

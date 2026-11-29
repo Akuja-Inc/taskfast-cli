@@ -2,6 +2,8 @@
 //! Integration test for the CLI JSONL trace writer (gh#85): `emit` appends one
 //! redaction-safe line per call to a per-agent file beside the config.
 
+use std::path::Path;
+
 use serde_json::json;
 
 use taskfast_cli::cmd::CmdResult;
@@ -67,6 +69,9 @@ fn emit_appends_redaction_safe_jsonl_lines() {
     assert!(!body.contains("leak-me"), "leaked a secret value");
     assert!(!body.contains("api_key"), "leaked api_key");
     assert!(body.ends_with('\n'), "lines are newline-terminated");
+
+    trace::emit(Path::new("/dev/null"), Some("poster-1"), "post", &ok, None);
+    assert!(!Path::new("/dev/traces").exists());
 }
 
 fn private_tempdir() -> tempfile::TempDir {

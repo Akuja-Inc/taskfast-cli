@@ -83,20 +83,23 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 ### Fixed
 
 - `events poll` and `events stream` treat event state as belonging to the current
-  user. Fatal, before the `GET`: a state directory (and every `.taskfast` component
-  below the first, checked before it is changed) that is not owned by you or is
-  group- or world-writable; an `events.cursor` that is a symlink, FIFO, hard-linked,
-  not owned by you, writable by others or undecodable (also with `--cursor VALUE`); a
-  directory or symlink named `.gitignore`. A new custom state directory is created
-  0700. An unsafe `events.seen` is not fatal: poll and stream warn and continue
-  without disk deduplication, so duplicates can be printed, and writes to it are
-  refused. A FIFO no longer blocks. `--cursor -` bypasses event state only once the
-  config has loaded, so if `.taskfast` is a file or FIFO, point `--config` at a valid
-  path instead. Default traces are opened relative to the verified directory and
-  refuse a symlinked or group-writable `traces` directory and a trace file that is
-  linked, not owned by you or writable by others; accepted trace files become 0600.
-  With `TASKFAST_NO_CURSOR_STATE=1` the stream no longer loads `events.seen` from
-  disk.
+  user. `events poll` fails with a usage error before the `GET` when the state
+  directory (and every `.taskfast` component below the first, checked before any is
+  changed) is not owned by you or is group- or world-writable, when `events.cursor`
+  is a symlink, FIFO, hard-linked, not owned by you or writable by others, or when a
+  directory or symlink is named `.gitignore`; with no `--cursor` it also fails on an
+  undecodable cursor, while `--cursor VALUE` only checks that the saved file is safe
+  and does not decode it. `events stream` has no such preflight: it connects anyway,
+  and event-state writes that are refused only warn. In both commands an unsafe
+  `events.seen` is not fatal: they warn and continue without disk deduplication, so
+  duplicates can be printed, and writes to it are refused. A new custom state
+  directory is created 0700. A FIFO no longer blocks. `--cursor -` bypasses event
+  state only once the config has loaded, so if `.taskfast` is a file or FIFO, point
+  `--config` at a valid path instead. Default traces (every command) are opened
+  relative to the verified directory and refuse a symlinked or group-writable
+  `traces` directory and a trace file that is linked, not owned by you or writable by
+  others; accepted trace files become 0600. With `TASKFAST_NO_CURSOR_STATE=1` the
+  stream no longer loads `events.seen` from disk.
 
 - **`events stream` pre-connect error envelopes carry `security_warnings`.** A
   missing API key or an unsupported base URL now reports the same

@@ -1061,13 +1061,14 @@ mod tests {
             let taskfast = tmp.path().join(".taskfast");
             let team = taskfast.join("team");
             fs::create_dir_all(team.join("state")).unwrap();
-            fs::set_permissions(&taskfast, fs::Permissions::from_mode(0o775)).unwrap();
+            fs::set_permissions(&taskfast, fs::Permissions::from_mode(0o755)).unwrap();
             fs::set_permissions(&team, fs::Permissions::from_mode(0o775)).unwrap();
             fs::set_permissions(team.join("state"), fs::Permissions::from_mode(0o700)).unwrap();
             let store = StateStore::from_config_path(&team.join("state/config.json"));
             assert!(store.write_cursor(Some("c")).is_err());
             assert!(store.verify_dir().is_err());
-            assert_eq!(mode_of(&taskfast), 0o775);
+            assert_eq!(mode_of(&taskfast), 0o755);
+            assert_eq!(mode_of(&team), 0o775);
             assert_eq!(names(&taskfast), vec!["team"]);
             assert_eq!(names(&team.join("state")).len(), 0);
         }
