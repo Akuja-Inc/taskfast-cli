@@ -267,14 +267,6 @@ impl Config {
     }
 
     pub(crate) fn stage(path: &Path) -> Result<ConfigStage, ConfigError> {
-        Self::stage_with(path, false)
-    }
-
-    pub(crate) fn stage_credential(path: &Path) -> Result<ConfigStage, ConfigError> {
-        Self::stage_with(path, true)
-    }
-
-    fn stage_with(path: &Path, credential: bool) -> Result<ConfigStage, ConfigError> {
         let io = |source| ConfigError::Io {
             path: path.to_path_buf(),
             source,
@@ -286,14 +278,10 @@ impl Config {
             });
         }
         #[cfg(unix)]
-        let staged = Some(if credential {
-            crate::state_store::StateStore::stage_credential(path).map_err(io)?
-        } else {
-            crate::state_store::StateStore::stage_path(path).map_err(io)?
-        });
+        let staged = Some(crate::state_store::StateStore::stage_path(path).map_err(io)?);
         #[cfg(not(unix))]
         let staged = {
-            let _ = (io, credential);
+            let _ = io;
             None
         };
         Ok(ConfigStage {
@@ -306,11 +294,11 @@ impl Config {
         self.commit_with(stage, false)
     }
 
-    pub(crate) fn commit_staged_or_keep(&self, stage: ConfigStage) -> Result<bool, ConfigError> {
+    pub(crate) fn commit_staged_minted(&self, stage: ConfigStage) -> Result<bool, ConfigError> {
         self.commit_with(stage, true)
     }
 
-    fn commit_with(&self, stage: ConfigStage, keep: bool) -> Result<bool, ConfigError> {
+    fn commit_with(&self, stage: ConfigStage, minted: bool) -> Result<bool, ConfigError> {
         let ConfigStage { path, staged } = stage;
         if crate::state_store::StateStore::from_config_path(&path).is_ephemeral() {
             return Ok(false);
@@ -323,12 +311,21 @@ impl Config {
             path: path.clone(),
             source,
         })?;
-        let io = |source| ConfigError::Io {
+        let io = |source: std::io::Error| ConfigError::Io {
             path: path.clone(),
-            source,
+            source: if minted {
+                std::io::Error::new(
+                    source.kind(),
+                    format!(
+                        "the new agent's key was lost and could not be saved to {}: {source}",
+                        path.display()
+                    ),
+                )
+            } else {
+                source
+            },
         };
         match staged {
-            Some(staged) if keep => staged.commit_or_keep(&body).map(|()| true).map_err(io),
             Some(staged) => staged.commit(&body).map(|()| true).map_err(io),
             None => {
                 #[cfg(not(unix))]

@@ -409,7 +409,7 @@ mod hardening {
     }
 
     #[tokio::test]
-    async fn register_secret_kept_when_commit_fails() {
+    async fn register_secret_is_reported_lost_and_the_temp_is_deleted_when_commit_fails() {
         let tmp = private_tempdir();
         let secret = tmp.path().join("hook.secret");
         let server = MockServer::start().await;
@@ -424,23 +424,14 @@ mod hardening {
             .expect_err("commit fails");
 
         let msg = err.to_string();
-        assert!(msg.contains("hook.secret.tmp."), "{msg}");
-        assert!(msg.contains("do not commit it to Git"), "{msg}");
-        let recovery = tmp.path().join(".taskfast-recovery");
-        assert_eq!(
-            fs::read_to_string(recovery.join(".gitignore")).unwrap(),
-            "*\n"
-        );
-        let kept = fs::read_dir(&recovery)
+        assert!(msg.contains("was lost and could not be saved"), "{msg}");
+        assert!(msg.contains(&secret.display().to_string()), "{msg}");
+        assert!(!msg.contains("whsec_one_time"), "{msg}");
+        let names: Vec<_> = fs::read_dir(tmp.path())
             .unwrap()
-            .map(|e| e.unwrap().path())
-            .find(|p| p.to_string_lossy().contains("hook.secret.tmp."))
-            .expect("temp kept");
-        assert_eq!(fs::read_to_string(&kept).unwrap(), "whsec_one_time");
-        assert_eq!(
-            fs::metadata(&kept).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["hook.secret"]);
     }
 
     #[tokio::test]
@@ -461,13 +452,7 @@ mod hardening {
             .expect("registers");
 
         assert_eq!(fs::read_to_string(&secret).unwrap(), "old");
-        assert_eq!(
-            fs::read_dir(tmp.path().join(".taskfast-recovery"))
-                .unwrap()
-                .filter(|e| e.as_ref().unwrap().file_name() != ".gitignore")
-                .count(),
-            0
-        );
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
     }
 
     struct Runs(Box<dyn Fn() + Send + Sync>);
@@ -502,6 +487,9 @@ mod hardening {
 
         fs::set_permissions(&mid, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(!secret.exists());
-        assert!(err.to_string().contains("hook.secret.tmp."), "{err}");
+        assert!(
+            err.to_string().contains("was lost and could not be saved"),
+            "{err}"
+        );
     }
 }

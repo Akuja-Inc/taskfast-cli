@@ -21,10 +21,9 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   in the way, a trailing slash, a parent that others can write). The key from a
   `POST /new` and the one-time webhook secret are written into the reserved file, in
   the directory that was verified, whose directory chain is checked again before the
-  move. If the final move fails after the server returned a one-time secret or a new
-  key, the 0600 temp file is kept in a private `.taskfast-recovery/` directory next to
-  the destination (with its own `*` `.gitignore`, so `git add -A` skips it), and its path
-  is named in the error; do not commit it. `config set` and every other config save go
+  move. If the final move fails, the temp file is deleted and the error says the key or
+  secret was lost and could not be saved, naming the destination (a lost webhook
+  secret cannot be fetched again: register the webhook again). `config set` and every other config save go
   through the same checks, and `.taskfast` is hardened at every level of the path.
 - Local state (the events cursor and seen IDs, and the default traces) is checked
   along its whole path from `/`, not only from `.taskfast`. A directory on the path
@@ -98,8 +97,6 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   and traces in memory only, like `/dev/null`. Nested paths such as `/dev/shm/config.json`
   are unchanged. A config save to these ephemeral paths writes nothing, and `config set`,
   `config migrate` and `init` report `written: false`.
-- `init` prints a warning with the kept recovery path as soon as webhook registration fails to
-  save the secret, before the final readiness request.
 - To update a webhook URL without rewriting a read-only secret file, omit
   `--secret-file`.
 - Releases run through `cargo xtask release`. `bump.yml` runs it in a token-free `release` job and a

@@ -73,6 +73,7 @@
 //! but its signer is dropped at the end of the function. Readiness and
 //! profile reads pass through.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -249,7 +250,7 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
     let mut staged = if ctx.dry_run {
         None
     } else {
-        Some(Config::stage_credential(&cfg_path)?)
+        Some(Config::stage(&cfg_path)?)
     };
 
     // 1a. Resolve the agent API key. If none is available, mint one:
@@ -288,7 +289,7 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
     };
 
     if let Some(note) = unclaimed_announcement(&agent_outcome) {
-        eprintln!("{note}");
+        let _ = writeln!(std::io::stderr(), "{note}");
     }
     let effective_ctx = Ctx {
         api_key: Some(api_key.clone()),
@@ -324,9 +325,9 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
         cfg.claim_expires_at = unclaimed.expires_at.map(|t| t.to_string());
         let stage = match staged.take() {
             Some(stage) => stage,
-            None => Config::stage_credential(&cfg_path)?,
+            None => Config::stage(&cfg_path)?,
         };
-        cfg.commit_staged_or_keep(stage)?;
+        cfg.commit_staged_minted(stage)?;
     }
 
     // 1b. Interactive wallet-mode prompt. Only fires when this run just
@@ -444,10 +445,10 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
     } else {
         let stage = match staged.take() {
             Some(stage) => stage,
-            None => Config::stage_credential(&cfg_path)?,
+            None => Config::stage(&cfg_path)?,
         };
         if matches!(agent_outcome, AgentOutcome::Minted(_)) {
-            cfg.commit_staged_or_keep(stage)?
+            cfg.commit_staged_minted(stage)?
         } else {
             cfg.commit_staged(stage)?
         }
@@ -478,9 +479,6 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
     //     so orchestrators can tell the step ran and found nothing to do
     //     (vs. the CLI not supporting webhooks at all).
     let webhook_outcome = maybe_configure_webhook(&client, &args, ctx.dry_run).await;
-    if let WebhookOutcome::Failed { error } = &webhook_outcome {
-        eprintln!("warning: webhook registration did not finish: {error}");
-    }
 
     // 5. Final readiness check — surfaces any remaining gates (webhook,
     //    funding) the caller still has to clear.

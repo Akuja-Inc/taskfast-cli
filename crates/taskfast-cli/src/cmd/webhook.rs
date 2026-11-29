@@ -152,8 +152,12 @@ pub async fn provision_webhook(
         (Some(secret), Some(staged)) => {
             let path = secret_file.map_or_else(String::new, |p| p.display().to_string());
             staged
-                .commit_or_keep(secret.as_bytes())
-                .map_err(|e| CmdError::Usage(format!("write secret {path}: {e}")))?;
+                .commit(secret.as_bytes())
+                .map_err(|e| {
+                    CmdError::Usage(format!(
+                        "the webhook secret was lost and could not be saved to {path}: {e}; register the webhook again to get a new one"
+                    ))
+                })?;
             true
         }
         _ => false,

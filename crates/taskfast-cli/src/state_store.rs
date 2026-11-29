@@ -29,19 +29,11 @@ impl StagedWrite {
     pub(crate) fn commit(self, contents: &[u8]) -> io::Result<()> {
         self.disk.commit(contents)
     }
-
-    pub(crate) fn commit_or_keep(self, contents: &[u8]) -> io::Result<()> {
-        self.disk.commit_or_keep(contents)
-    }
 }
 
 #[cfg(not(unix))]
 impl StagedWrite {
     pub(crate) fn commit(self, _contents: &[u8]) -> io::Result<()> {
-        match self {}
-    }
-
-    pub(crate) fn commit_or_keep(self, _contents: &[u8]) -> io::Result<()> {
         match self {}
     }
 }
@@ -54,7 +46,7 @@ pub(crate) struct SecretWrite(PathBuf);
 
 #[cfg(not(unix))]
 impl SecretWrite {
-    pub(crate) fn commit_or_keep(self, contents: &[u8]) -> io::Result<()> {
+    pub(crate) fn commit(self, contents: &[u8]) -> io::Result<()> {
         StateStore::atomic_write_file(&self.0, contents)
     }
 }
@@ -366,16 +358,9 @@ impl StateStore {
             .transpose()
     }
 
-    #[cfg(unix)]
-    pub(crate) fn stage_credential(path: &Path) -> io::Result<StagedWrite> {
-        Ok(StagedWrite {
-            disk: safe_fs::stage_kept(path)?,
-        })
-    }
-
     pub(crate) fn stage_secret(path: &Path) -> io::Result<SecretWrite> {
         #[cfg(unix)]
-        return Self::stage_credential(path);
+        return Self::stage_path(path);
         #[cfg(not(unix))]
         Ok(SecretWrite(path.to_path_buf()))
     }
