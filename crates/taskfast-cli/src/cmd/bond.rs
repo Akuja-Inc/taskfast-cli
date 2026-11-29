@@ -362,15 +362,11 @@ async fn post(ctx: &Ctx, args: PostArgs) -> CmdResult {
     ))
 }
 
-fn unconfirmed_post_text(hash: &str, state: &str) -> String {
-    format!(
-        "TaskBond.post receipt for {hash}: the post transaction {state}. Check that \
-         transaction: if it is pending, wait; if it succeeded, report that same hash (steps: \
-         https://github.com/Akuja-Inc/taskfast-cli#report-only-bond-recovery). Do not run \
-         `bond post` again while the outcome is unknown or the transaction succeeded. If it \
-         is confirmed reverted, fix the cause or escalate"
-    )
-}
+const POST_RECOVERY: &str = "Check that transaction: if it is pending, wait; if it succeeded, \
+     report that same hash (steps: \
+     https://github.com/Akuja-Inc/taskfast-cli#report-only-bond-recovery). Do not run \
+     `bond post` again while the outcome is unknown or the transaction succeeded. If it is \
+     confirmed reverted, fix the cause or escalate";
 
 fn bond_recovery(state: &'static str, tx_hash: &str, text: String) -> crate::partial::Recovery {
     crate::partial::Recovery {
@@ -391,17 +387,6 @@ fn report_failed(tx_hash: &str, err: CmdError) -> CmdError {
          `bond post` again: it would send a new transaction with a new salt. Any retry delay \
          in this error applies to reporting, not to `bond post`"
     );
-    let err = match err {
-        CmdError::Auth(m) => CmdError::Auth(format!("{m}. {note}")),
-        CmdError::Server(m) => CmdError::Server(format!("{m}. {note}")),
-        CmdError::Network(m) => CmdError::Network(format!("{m}. {note}")),
-        CmdError::Decode(m) => CmdError::Decode(format!("{m}. {note}")),
-        CmdError::Validation { code, message } => CmdError::Validation {
-            code,
-            message: format!("{message}. {note}"),
-        },
-        other => other,
-    };
     CmdError::partial(err, bond_recovery("confirmed_report_failed", tx_hash, note))
 }
 
@@ -420,10 +405,11 @@ fn unconfirmed_post_error(failure: WaitFailure) -> CmdError {
         WaitFailure::Other(error) => return error,
     };
     let hash = format!("{tx_hash:#x}");
-    let text = unconfirmed_post_text(&hash, state);
     CmdError::partial(
-        CmdError::Server(text.clone()),
-        bond_recovery(kind, &hash, text),
+        CmdError::Server(format!(
+            "TaskBond.post receipt for {hash}: the post transaction {state}"
+        )),
+        bond_recovery(kind, &hash, POST_RECOVERY.to_string()),
     )
 }
 

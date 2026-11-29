@@ -167,43 +167,43 @@ pub(crate) fn validate_override_rpc_url(
 }
 
 fn unconfirmed_broadcast(label: &str, operation: &str, tx_hash: TxHash, next: &str) -> CmdError {
-    let text = format!(
-        "{label}: the signed transaction {tx_hash:#x} may have been sent but the broadcast \
-         was not confirmed. Check that transaction before retrying: if it is pending, wait; if \
-         it succeeded, do not send it again. {next}"
-    );
     CmdError::partial(
-        CmdError::Server(text.clone()),
+        CmdError::Server(format!("{label}: the broadcast was not confirmed")),
         crate::partial::Recovery {
             operation: operation.to_string(),
             state: "broadcast_unconfirmed",
             signed_tx_hash: format!("{tx_hash:#x}"),
             draft_id: None,
-            text,
+            text: format!(
+                "The signed transaction {tx_hash:#x} may have been sent. Check that transaction \
+                 before retrying: if it is pending, wait; if it succeeded, do not send it \
+                 again. {next}"
+            ),
         },
     )
 }
 
 fn unobserved_receipt(receipt_msg: &str, operation: &str, tx_hash: TxHash) -> CmdError {
-    let text = format!(
-        "{receipt_msg} for {tx_hash:#x}: the transaction was sent but its receipt was not \
-         observed. Check that transaction before retrying: if it is pending, wait; if it \
-         succeeded, do not send it again"
-    );
     CmdError::partial(
-        CmdError::Server(text.clone()),
+        CmdError::Server(format!(
+            "{receipt_msg} for {tx_hash:#x}: the transaction was sent but its receipt was not \
+             observed"
+        )),
         crate::partial::Recovery {
             operation: operation.to_string(),
             state: "receipt_unobserved",
             signed_tx_hash: format!("{tx_hash:#x}"),
             draft_id: None,
-            text,
+            text: "Check that transaction before retrying: if it is pending, wait; if it \
+                   succeeded, do not send it again"
+                .to_string(),
         },
     )
 }
 
 const FEE_NEXT: &str = "If it succeeded, use its hash as the submission fee voucher \
-     (`taskfast fee retry <task_id> --submission-fee-voucher <hash>`) instead of paying again";
+     (`taskfast fee retry <task_id> --submission-fee-voucher <hash>`) instead of paying again. \
+     The hash is saved: rerunning `fee retry` reuses it and does not pay again";
 
 enum BroadcastError {
     BeforeSend(RpcError),
@@ -2467,8 +2467,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_late_broadcast_acknowledgement_succeeds_on_the_typed_and_raw_routes() {
-        let node = spawn_node(|method, _| match method {
-            "eth_sendRawTransaction" => Reply::Ack(Some(Duration::from_secs(45))),
+        let node = spawn_node(|method, nth| match method {
+            "eth_sendRawTransaction" if nth == 1 => Reply::Ack(Some(Duration::from_secs(45))),
+            "eth_sendRawTransaction" => Reply::Ack(Some(Duration::from_secs(90))),
             other => chain_script(other).unwrap(),
         })
         .await;

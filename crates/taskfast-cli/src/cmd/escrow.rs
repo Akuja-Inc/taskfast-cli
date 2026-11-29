@@ -920,8 +920,9 @@ pub(super) async fn submit_work_after_handin(
 fn clock_unconfirmed(task_id: &Uuid, e: CmdError) -> CmdError {
     let text = format!(
         "your work IS handed in (the server accepted it), but the on-chain review \
-         clock was NOT confirmed started: {e}. Do not submit again. If this names a \
-         transaction hash, check it on chain: if it is pending, wait; if it \
+         clock was NOT confirmed started: {e}. Do not submit again. If `error.partial.signed_tx_hash` \
+         (or the recovery notice under --quiet) names a transaction hash, check only that \
+         transaction on chain, never a hash in diagnostic text: if it is pending, wait; if it \
          succeeded, stop. Retry only the chain step, \
          `taskfast escrow submit-work {task_id}`, after you confirm the original \
          did not take effect"
@@ -930,7 +931,7 @@ fn clock_unconfirmed(task_id: &Uuid, e: CmdError) -> CmdError {
     match e.recovery() {
         Some(recovery) => {
             let mut recovery = recovery.clone();
-            recovery.text = text;
+            recovery.text = String::new();
             CmdError::partial(wrapped, recovery)
         }
         None => wrapped,
@@ -1341,17 +1342,11 @@ mod clock_tests {
         let recovery = err.recovery().expect("recovery facts survive the wrapper");
         assert_eq!(recovery.signed_tx_hash, hash);
         assert_eq!(recovery.operation, "submit_work");
+        let message = err.to_string();
+        assert!(message.contains("Do not submit again"), "{message}");
         assert!(
-            recovery.text.contains("Do not submit again"),
-            "{}",
-            recovery.text
-        );
-        assert!(
-            recovery
-                .text
-                .contains(&format!("taskfast escrow submit-work {task_id}")),
-            "{}",
-            recovery.text
+            message.contains(&format!("taskfast escrow submit-work {task_id}")),
+            "{message}"
         );
     }
 }

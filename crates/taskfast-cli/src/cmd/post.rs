@@ -218,7 +218,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> CmdResult {
     let draft_id = prep.draft_id.to_string();
     let recovery = format!(
         "This transfer pays the fee for draft {draft_id}; no task exists yet. If it succeeded, submit that draft with this transaction hash as the voucher \
-         (`POST /task_drafts/{draft_id}/submit`, signature set to the hash) instead of running \
+         (`POST /task_drafts/{draft_id}/submit`, signature set to the hash; if the draft is gone, escalate with the draft id and the hash) instead of running \
          `taskfast post` again"
     );
     let tx_hash = session
@@ -458,17 +458,6 @@ fn voucher_submit_failed(draft_id: &str, tx_hash: &str, err: CmdError) -> CmdErr
          the draft). Do not run `taskfast post` again: it would create a new draft and pay \
          a second fee"
     );
-    let err = match err {
-        CmdError::Server(m) => CmdError::Server(format!("{m}. {text}")),
-        CmdError::Network(m) => CmdError::Network(format!("{m}. {text}")),
-        CmdError::Auth(m) => CmdError::Auth(format!("{m}. {text}")),
-        CmdError::Decode(m) => CmdError::Decode(format!("{m}. {text}")),
-        CmdError::Validation { code, message } => CmdError::Validation {
-            code,
-            message: format!("{message}. {text}"),
-        },
-        other => other,
-    };
     CmdError::partial(
         err,
         crate::partial::Recovery {

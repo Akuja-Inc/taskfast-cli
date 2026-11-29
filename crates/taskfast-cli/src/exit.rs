@@ -31,10 +31,12 @@ pub enum ExitCode {
     Server = 6,
     Validation = 7,
     /// `task submit`/`remedy` succeeded on the server; the on-chain review clock is
-    /// unconfirmed (`submitWork` failed, or its receipt was not observed). If the
-    /// error names a transaction hash, check that transaction: wait if it is
-    /// pending, stop if it succeeded. After a known pre-broadcast failure, or once
-    /// it did not take effect, fix the cause and retry only `escrow submit-work`.
+    /// unconfirmed (`submitWork` failed, or its receipt was not observed). If
+    /// `error.partial.signed_tx_hash` is present, or the fixed recovery notice under
+    /// `--quiet` names a hash, check only that transaction: wait if it is pending,
+    /// stop if it succeeded. Use no other hash, in particular not hashes in diagnostic text.
+    /// After a known pre-broadcast failure, or once it did not take effect, fix the
+    /// cause and retry only `escrow submit-work`.
     HandedInClockNotStarted = 8,
     /// `task approve` succeeded on the server; the payout approval failed. Retry `escrow payout-approval`.
     ApprovedPayoutNotSigned = 9,
@@ -57,6 +59,8 @@ impl ExitCode {
 mod check_then_retry_tests {
     const EXIT_RS: &str = include_str!("exit.rs");
     const WORKER: &str = include_str!("../skills/taskfast-agent/reference/WORKER.md");
+    const TROUBLESHOOTING: &str =
+        include_str!("../skills/taskfast-agent/reference/TROUBLESHOOTING.md");
 
     fn rustdoc() -> String {
         EXIT_RS
@@ -72,7 +76,7 @@ mod check_then_retry_tests {
     fn exit_8_docs_say_unconfirmed_and_check_before_retrying() {
         let docs = rustdoc();
         assert!(docs.contains("on-chain review clock unconfirmed"));
-        assert!(docs.contains("If the error names a transaction hash, check that transaction"));
+        assert!(docs.contains("If `error.partial.signed_tx_hash` is present"));
         assert!(docs.contains("wait if it is pending, stop if it succeeded"));
         assert!(docs.contains("After a known pre-broadcast failure"));
         assert!(docs.contains("retry only `escrow submit-work`"));
@@ -90,5 +94,29 @@ mod check_then_retry_tests {
         assert!(
             guide.contains("only if no earlier `bond post` attempt for this task is unresolved")
         );
+    }
+
+    #[test]
+    fn exit_8_docs_name_only_the_partial_hash_never_diagnostic_prose() {
+        let docs = rustdoc();
+        assert!(docs.contains("error.partial.signed_tx_hash"), "{docs}");
+        assert!(docs.contains("not hashes in diagnostic text"), "{docs}");
+    }
+
+    #[test]
+    fn the_draft_recovery_row_splits_by_partial_state() {
+        let row = TROUBLESHOOTING
+            .lines()
+            .find(|l| l.contains("`taskfast post` (draft submit)"))
+            .expect("draft submit row");
+        for needle in [
+            "broadcast_unconfirmed",
+            "check the original transfer",
+            "voucher_submit_failed",
+            "same draft",
+            "escalate with the draft id and the hash",
+        ] {
+            assert!(row.contains(needle), "{needle}: {row}");
+        }
     }
 }

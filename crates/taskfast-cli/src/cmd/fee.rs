@@ -304,7 +304,20 @@ async fn retry(ctx: &Ctx, args: RetryArgs) -> CmdResult {
                 token_address_str,
                 alloy_primitives::Bytes::from(calldata),
             )
-            .await?;
+            .await
+            .inspect_err(|e| {
+                if let Some(recovery) = e.recovery() {
+                    if let Err(save) =
+                        state_store.record_pending_fee_retry(&task_id, &recovery.signed_tx_hash)
+                    {
+                        eprintln!(
+                            "taskfast: warning: failed to persist the unresolved fee transfer \
+                             {} to the state store: {save}",
+                            recovery.signed_tx_hash
+                        );
+                    }
+                }
+            })?;
         let tx_hash_hex = format!("{tx_hash:#x}");
 
         if let Err(e) = state_store.record_pending_fee_retry(&task_id, &tx_hash_hex) {

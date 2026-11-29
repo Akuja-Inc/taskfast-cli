@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! `fee retry --quiet` when the fee transfer's broadcast acknowledgement is lost.
 
+use std::process::Output;
+
 use alloy_primitives::U256;
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::SolCall;
@@ -39,9 +41,15 @@ impl wiremock::Respond for Node {
     }
 }
 
-#[tokio::test]
-async fn under_quiet_a_lost_fee_transfer_acknowledgement_prints_the_hash_and_the_voucher_recovery()
-{
+struct Fixture {
+    api: MockServer,
+    node: MockServer,
+    raws: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    tmp: tempfile::TempDir,
+    address: String,
+}
+
+async fn fixture() -> Fixture {
     let calldata = format!(
         "0x{}",
         hex::encode(
@@ -77,6 +85,13 @@ async fn under_quiet_a_lost_fee_transfer_acknowledgement_prints_the_hash_and_the
         })))
         .mount(&api)
         .await;
+    Mock::given(method("POST"))
+        .and(path(format!("/tasks/{TASK_ID}/retry-fee")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "task_id": TASK_ID, "status": "pending_evaluation", "message": "ok",
+        })))
+        .mount(&api)
+        .await;
     let raws = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let node = MockServer::start().await;
     Mock::given(method("POST"))
@@ -85,48 +100,99 @@ async fn under_quiet_a_lost_fee_transfer_acknowledgement_prints_the_hash_and_the
         .await;
     let signer = PrivateKeySigner::random();
     let tmp = tempfile::tempdir().unwrap();
-    let keystore = tmp.path().join("wallet.json");
-    taskfast_agent::keystore::save_signer(&signer, &keystore, "pw").unwrap();
-    let password = tmp.path().join("pw");
-    std::fs::write(&password, b"pw").unwrap();
-    let (api_base, node_url, address, home) = (
-        api.uri(),
-        node.uri(),
-        format!("{:#x}", signer.address()),
-        tmp.path().to_path_buf(),
-    );
+    taskfast_agent::keystore::save_signer(&signer, &tmp.path().join("wallet.json"), "pw").unwrap();
+    std::fs::write(tmp.path().join("pw"), b"pw").unwrap();
+    Fixture {
+        api,
+        node,
+        raws,
+        address: format!("{:#x}", signer.address()),
+        tmp,
+    }
+}
 
-    let out = tokio::task::spawn_blocking(move || {
-        std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
-            .current_dir(&home)
-            .env_clear()
-            .args([
-                "--quiet",
-                "--no-trace",
-                "--env",
-                "local",
-                "--allow-custom-endpoints",
-            ])
-            .args(["--api-base", &api_base, "--api-key", "k"])
-            .args(["fee", "retry", TASK_ID, "--wallet-address", &address])
-            .args(["--keystore", &keystore.display().to_string()])
-            .args(["--wallet-password-file", &password.display().to_string()])
-            .args(["--rpc-url", &node_url])
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+impl Fixture {
+    async fn run_fee_retry(&self, quiet: bool) -> Output {
+        let (api_base, node_url, address, home) = (
+            self.api.uri(),
+            self.node.uri(),
+            self.address.clone(),
+            self.tmp.path().to_path_buf(),
+        );
+        tokio::task::spawn_blocking(move || {
+            let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"));
+            command
+                .current_dir(&home)
+                .env_clear()
+                .args(["--no-trace", "--env", "local", "--allow-custom-endpoints"])
+                .args(["--api-base", &api_base, "--api-key", "k"]);
+            if quiet {
+                command.arg("--quiet");
+            }
+            command
+                .args(["fee", "retry", TASK_ID, "--wallet-address", &address])
+                .args([
+                    "--keystore",
+                    &home.join("wallet.json").display().to_string(),
+                ])
+                .args([
+                    "--wallet-password-file",
+                    &home.join("pw").display().to_string(),
+                ])
+                .args(["--rpc-url", &node_url])
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap()
+    }
+
+    fn local_hash(&self) -> String {
+        let raws = self.raws.lock().unwrap();
+        assert_eq!(raws.len(), 1, "{raws:?}");
+        format!(
+            "{:#x}",
+            alloy_primitives::keccak256(hex::decode(raws[0].trim_start_matches("0x")).unwrap())
+        )
+    }
+}
+
+#[tokio::test]
+async fn under_quiet_a_lost_fee_transfer_acknowledgement_prints_the_hash_and_the_voucher_recovery()
+{
+    let fx = fixture().await;
+
+    let out = fx.run_fee_retry(true).await;
 
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(6), "{stderr}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "");
-    let raws = raws.lock().unwrap();
-    assert_eq!(raws.len(), 1, "{raws:?}");
-    let local = format!(
-        "{:#x}",
-        alloy_primitives::keccak256(hex::decode(raws[0].trim_start_matches("0x")).unwrap())
-    );
-    assert!(stderr.contains(&local), "{stderr}");
+    assert!(stderr.contains(&fx.local_hash()), "{stderr}");
     assert!(stderr.contains("--submission-fee-voucher"), "{stderr}");
+}
+
+#[tokio::test]
+async fn a_rerun_after_a_lost_fee_acknowledgement_reuses_the_hash_and_never_pays_again() {
+    let fx = fixture().await;
+
+    let first = fx.run_fee_retry(false).await;
+    let second = fx.run_fee_retry(false).await;
+
+    assert_eq!(first.status.code(), Some(6));
+    let local = fx.local_hash();
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        stderr.contains(&local),
+        "the saved hash is reused: {stderr}"
+    );
+    assert_eq!(fx.raws.lock().unwrap().len(), 1, "only one broadcast");
+    let posts = fx
+        .api
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.method.as_str() == "POST" && r.url.path().ends_with("/retry-fee"))
+        .count();
+    assert_eq!(posts, 1, "the second run submitted the saved voucher");
 }

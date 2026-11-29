@@ -17,7 +17,7 @@ pub struct Recovery {
     pub signed_tx_hash: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub draft_id: Option<String>,
-    /// The fixed text for stderr under `--quiet`.
+    /// The fixed recovery instruction, appended to the underlying error's text.
     #[serde(skip)]
     pub text: String,
 }
@@ -31,14 +31,12 @@ pub struct PartialError {
 }
 
 impl PartialError {
-    /// The underlying error's text, plus the recovery instruction when that
-    /// text does not already contain it (a rate-limit error carries no prose).
+    /// The underlying error's text followed by the recovery instruction.
     pub fn message(&self) -> String {
-        let source = self.source.to_string();
-        if source.contains(&self.recovery.text) {
-            source
+        if self.recovery.text.is_empty() {
+            self.source.to_string()
         } else {
-            format!("{source}. {}", self.recovery.text)
+            format!("{}. {}", self.source, self.recovery.text)
         }
     }
 }
