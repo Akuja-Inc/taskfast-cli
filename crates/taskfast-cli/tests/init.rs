@@ -1388,6 +1388,10 @@ async fn stale_key_hint_points_a_replacement_at_a_fresh_config_and_keeps_the_end
     };
     assert!(msg.contains("--config <new path>"), "{msg}");
     assert!(msg.contains("stay untouched"), "{msg}");
+    assert!(
+        msg.contains("omit --keystore-path or pick a new unused one"),
+        "{msg}"
+    );
     assert!(msg.contains("unset TASKFAST_API_KEY"), "{msg}");
     assert!(!msg.contains("config set api_key"), "{msg}");
     assert!(!msg.contains("fix: delete"), "{msg}");
@@ -1434,6 +1438,7 @@ async fn a_rejected_override_is_blamed_before_the_stored_key() {
         "{msg}"
     );
     assert!(msg.contains("verify it belongs"), "{msg}");
+    assert!(msg.contains("separate --config <new path>"), "{msg}");
     assert!(!msg.contains("re-run the same command"), "{msg}");
     assert!(!msg.contains("config set api_key --unset"), "{msg}");
     assert!(!msg.contains(&server.uri()), "{msg}");
@@ -1497,7 +1502,6 @@ impl wiremock::Respond for DeletesThenCreates {
 
 #[tokio::test]
 async fn a_pat_mint_reads_the_wallet_password_once_even_if_the_file_vanishes() {
-    std::env::remove_var("TASKFAST_WALLET_PASSWORD");
     let server = MockServer::start().await;
     let tmp = TempDir::new().unwrap();
     let password_file = tmp.path().join("one-shot-password");
@@ -1527,23 +1531,38 @@ async fn a_pat_mint_reads_the_wallet_password_once_even_if_the_file_vanishes() {
         .mount(&server)
         .await;
     let keystore_path = tmp.path().join("wallet.json");
-    let mut args = base_args();
-    args.human_api_key = Some("tf_user_test".into());
-    args.generate_wallet = true;
-    args.wallet_password_file = Some(password_file.clone());
-    args.keystore_path = Some(keystore_path.clone());
 
-    let envelope = run(
-        &ctx_for(&server, None, config_path_in(tmp.path()), false),
-        args,
-    )
-    .await
-    .expect("the password resolved before the mint is the one provisioning uses");
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
+        .args(["--env", "local", "--allow-custom-endpoints", "--no-trace"])
+        .args(["--api-base", &server.uri()])
+        .arg("--config")
+        .arg(config_path_in(tmp.path()))
+        .args([
+            "init",
+            "--no-interactive",
+            "--human-api-key",
+            "tf_user_test",
+        ])
+        .arg("--generate-wallet")
+        .arg("--wallet-password-file")
+        .arg(&password_file)
+        .arg("--keystore-path")
+        .arg(&keystore_path)
+        .env_remove("TASKFAST_WALLET_PASSWORD")
+        .env_remove("TASKFAST_API_KEY")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .unwrap();
 
-    assert_eq!(
-        envelope_value(&envelope)["data"]["wallet"]["status"],
-        "generated"
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
     );
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["data"]["wallet"]["status"], "generated");
     assert!(!password_file.exists());
     let source = taskfast_agent::keystore::KeySource::File {
         path: keystore_path,
