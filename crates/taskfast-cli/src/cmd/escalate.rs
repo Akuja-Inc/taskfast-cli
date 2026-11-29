@@ -52,7 +52,7 @@ use uuid::Uuid;
 
 use super::{parse_duration, CmdError, CmdResult, Ctx};
 use crate::envelope::{Envelope, SecurityWarning};
-use crate::tempo_session::{ChainConnection, ChainTarget, WalletOpts};
+use crate::tempo_session::{rpc_failure, ChainConnection, ChainTarget, WalletOpts};
 
 use taskfast_agent::chain::{
     decode_escrow_state, decode_u256, dispute_calldata, dispute_timeout_calldata,
@@ -440,7 +440,7 @@ async fn timeout_resolve(ctx: &Ctx, args: TimeoutResolveArgs) -> CmdResult {
         async move {
             rpc.eth_call(contract, &data.into())
                 .await
-                .map_err(|e| chain_read_err(what, e))
+                .map_err(|e| chain_read_err(what, rpc_failure(&e)))
         }
     };
     let state = decode_escrow_state(&read("getEscrow", get_escrow_calldata(escrow_id)).await?)
@@ -468,7 +468,7 @@ async fn timeout_resolve(ctx: &Ctx, args: TimeoutResolveArgs) -> CmdResult {
     let block = session
         .raw_call("eth_getBlockByNumber", json!(["latest", false]))
         .await
-        .map_err(|e| chain_read_err("eth_getBlockByNumber", e))?;
+        .map_err(|e| chain_read_err("eth_getBlockByNumber", rpc_failure(&e)))?;
     let now = block["timestamp"]
         .as_str()
         .and_then(|t| alloy_primitives::U256::from_str(t).ok())

@@ -42,18 +42,16 @@ pub async fn run(ctx: &Ctx, args: SchemaArgs) -> CmdResult {
         .map_err(|e| CmdError::from(ClientError::from(e)))?;
 
     let status = resp.status();
+    if !status.is_success() {
+        return Err(CmdError::Server(format!(
+            "GET /asyncapi.json → HTTP {}",
+            status.as_u16()
+        )));
+    }
     let body = resp
         .text()
         .await
         .map_err(|e| CmdError::Network(e.without_url().to_string()))?;
-
-    if !status.is_success() {
-        return Err(CmdError::Server(format!(
-            "GET /asyncapi.json → HTTP {}: {}",
-            status.as_u16(),
-            body
-        )));
-    }
 
     let spec: serde_json::Value = serde_json::from_str(&body)
         .map_err(|e| CmdError::Decode(format!("asyncapi response not JSON: {e}")))?;

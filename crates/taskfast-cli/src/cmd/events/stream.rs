@@ -10,9 +10,23 @@
 //! * `{"sentinel":"reconnecting"}` — transport dropped; backoff started.
 //! * `{"sentinel":"resumed"}`      — reconnect succeeded; backlog drains.
 //! * `{"sentinel":"closing"}`      — SIGINT/SIGTERM received; exiting 0.
-//! * `{"sentinel":"auth_failed"}`  — server rejected the API key; exits 2.
+//! * `{"sentinel":"auth_failed"}`  — server rejected the API key; exits 3.
+//!   Best effort: if stdout is closed it is not written, so rely on the exit code.
 //! * `{"sentinel":"acked","event_id":"…"}` — server confirmed an ack sent
 //!   via `--ack-stdin`.
+//!
+//! # Exit codes
+//!
+//! Through [`crate::exit::ExitCode`]: `0` clean shutdown or `--once`
+//! done; `2` usage error (missing, empty or invalid API key; bad base URL; malformed
+//! WebSocket host or port);
+//! `3` auth (handshake 401/403, an upgrade that selects only the offered bearer subprotocol,
+//! or a join error; the `auth_failed` sentinel is best effort). An upgrade
+//! with no, an unoffered, a non-ASCII or a duplicated subprotocol header is a
+//! malformed upgrade and takes the reconnect path (`6` under `--no-reconnect`); `4` rate limited (HTTP 429 on
+//! the upgrade under `--no-reconnect`; otherwise it reconnects with backoff);
+//! `6` server/network (the connection dropped under `--no-reconnect`, or stdout
+//! closed).
 //!
 //! # Auth
 //!
@@ -176,7 +190,7 @@ async fn run_with(
         {
             ConnectOutcome::AuthFailed => {
                 let _ = emit_sentinel(out, "auth_failed");
-                return ExitCode::from(2);
+                return crate::exit::ExitCode::Auth.into();
             }
             ConnectOutcome::Shutdown => {
                 let _ = emit_sentinel(out, "closing");
@@ -188,6 +202,11 @@ async fn run_with(
             ConnectOutcome::OutputClosed => {
                 return crate::exit::ExitCode::Server.into();
             }
+            ConnectOutcome::RateLimited => {
+                if args.no_reconnect {
+                    return crate::exit::ExitCode::RateLimited.into();
+                }
+            }
             ConnectOutcome::Disconnected => {
                 // Fall through to reconnect loop below.
             }
@@ -196,7 +215,7 @@ async fn run_with(
         if args.no_reconnect {
             // Surface the drop as a non-zero exit so supervisors (systemd,
             // k8s) see it as a failure and respawn under their own policy.
-            return ExitCode::from(1);
+            return crate::exit::ExitCode::Server.into();
         }
 
         if emit_sentinel(out, "reconnecting").is_err() {
@@ -215,6 +234,7 @@ async fn run_with(
 
 enum ConnectOutcome {
     AuthFailed,
+    RateLimited,
     Shutdown,
     OnceDone,
     OutputClosed,
@@ -238,14 +258,23 @@ async fn run_once(
             if is_auth_error(&e) {
                 return ConnectOutcome::AuthFailed;
             }
+            if is_rate_limited(&e) {
+                return ConnectOutcome::RateLimited;
+            }
             return ConnectOutcome::Disconnected;
         }
     };
 
-    // Server must select `taskfast.v1`. If it didn't, either the socket
-    // rejected us or a middlebox rewrote the handshake — treat as auth.
-    if !has_taskfast_subprotocol(&resp) {
-        return ConnectOutcome::AuthFailed;
+    match resp
+        .headers()
+        .get_all("sec-websocket-protocol")
+        .iter()
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        [v] if v.as_bytes() == b"taskfast.v1" => {}
+        [v] if v.as_bytes().starts_with(b"bearer.") => return ConnectOutcome::AuthFailed,
+        _ => return ConnectOutcome::Disconnected,
     }
 
     let (mut sink, mut source) = ws.split();
@@ -468,17 +497,45 @@ fn build_request(ws_url: &str, api_key: &str) -> Result<WsRequest, CmdError> {
         ))
     };
     let uri: Uri = ws_url.parse().map_err(|_| invalid())?;
-    let valid_port = uri
-        .authority()
-        .is_some_and(|a| authority_port_is_valid(a.as_str()));
+    let valid_port = uri.authority().is_some_and(|a| {
+        authority_host_is_valid(a.as_str()) && authority_port_is_valid(a.as_str())
+    });
     if !valid_port {
         return Err(invalid());
+    }
+    if api_key.is_empty() || !api_key.bytes().all(is_subprotocol_token_byte) {
+        return Err(CmdError::Usage(
+            "api key cannot be sent as a WebSocket subprotocol".into(),
+        ));
     }
     ClientRequestBuilder::new(uri)
         .with_sub_protocol("taskfast.v1")
         .with_sub_protocol(format!("bearer.{api_key}"))
         .into_client_request()
         .map_err(|e| CmdError::Usage(format!("ws request build failed: {e}")))
+}
+
+fn is_subprotocol_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+fn authority_host_is_valid(authority: &str) -> bool {
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    match host_port.strip_prefix('[') {
+        Some(rest) => rest.split_once(']').is_some_and(|(host, _)| {
+            let (addr, zone) = match host.split_once('%') {
+                Some((addr, zone)) => (addr, Some(zone)),
+                None => (host, None),
+            };
+            addr.parse::<std::net::Ipv6Addr>().is_ok() && zone.is_none_or(|z| !z.is_empty())
+        }),
+        None => {
+            let host = host_port
+                .rsplit_once(':')
+                .map_or(host_port, |(host, _)| host);
+            !host.is_empty() && !host.contains(['[', ']'])
+        }
+    }
 }
 
 fn authority_port_is_valid(authority: &str) -> bool {
@@ -508,21 +565,16 @@ fn fresh_handshake_request(request: &WsRequest) -> WsRequest {
     fresh
 }
 
-fn has_taskfast_subprotocol(
-    resp: &tokio_tungstenite::tungstenite::handshake::client::Response,
-) -> bool {
-    resp.headers()
-        .get("sec-websocket-protocol")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.split(',').any(|tok| tok.trim() == "taskfast.v1"))
-}
-
 fn is_auth_error(e: &tokio_tungstenite::tungstenite::Error) -> bool {
     use tokio_tungstenite::tungstenite::Error as TE;
     match e {
         TE::Http(resp) => matches!(resp.status().as_u16(), 401 | 403),
         _ => false,
     }
+}
+
+fn is_rate_limited(e: &tokio_tungstenite::tungstenite::Error) -> bool {
+    matches!(e, tokio_tungstenite::tungstenite::Error::Http(resp) if resp.status().as_u16() == 429)
 }
 
 fn ws_url_from_base(base: &str) -> Result<String, CmdError> {
@@ -965,6 +1017,378 @@ mod tests {
             .unwrap();
         assert_eq!(received.len(), 1, "{received:?}");
         assert!(matches!(&received[0], Message::Text(t) if t.contains("phx_join")));
+    }
+
+    #[derive(Clone, Copy)]
+    #[repr(u8)]
+    enum Rejection {
+        Http401,
+        WrongSubprotocol,
+        NoSubprotocol,
+        UnofferedSubprotocol,
+        DuplicateSubprotocol,
+        DuplicateBearerFirst,
+        ListSubprotocol,
+        JoinError,
+    }
+
+    #[allow(clippy::result_large_err)]
+    async fn reject(listener: TcpListener, how: Rejection) {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let handshake = move |_: &Request, mut resp: Response| match how {
+            Rejection::Http401 => Err(tokio_tungstenite::tungstenite::http::Response::builder()
+                .status(401)
+                .body(None)
+                .unwrap()),
+            Rejection::WrongSubprotocol => {
+                resp.headers_mut().insert(
+                    "sec-websocket-protocol",
+                    HeaderValue::from_static("bearer.test-key"),
+                );
+                Ok(resp)
+            }
+            Rejection::NoSubprotocol => Ok(resp),
+            Rejection::UnofferedSubprotocol => {
+                resp.headers_mut().insert(
+                    "sec-websocket-protocol",
+                    HeaderValue::from_static("other.v9"),
+                );
+                Ok(resp)
+            }
+            Rejection::DuplicateSubprotocol => {
+                resp.headers_mut().append(
+                    "sec-websocket-protocol",
+                    HeaderValue::from_static("taskfast.v1"),
+                );
+                resp.headers_mut().append(
+                    "sec-websocket-protocol",
+                    HeaderValue::from_static("bearer.test-key"),
+                );
+                Ok(resp)
+            }
+            Rejection::DuplicateBearerFirst => {
+                resp.headers_mut().append(
+                    "sec-websocket-protocol",
+                    HeaderValue::from_static("bearer.test-key"),
+                );
+                resp.headers_mut().append(
+                    "sec-websocket-protocol",
+                    HeaderValue::from_static("taskfast.v1"),
+                );
+                Ok(resp)
+            }
+            Rejection::ListSubprotocol => {
+                resp.headers_mut().insert(
+                    "sec-websocket-protocol",
+                    HeaderValue::from_static("taskfast.v1, bearer.test-key"),
+                );
+                Ok(resp)
+            }
+            Rejection::JoinError => {
+                resp.headers_mut().insert(
+                    "sec-websocket-protocol",
+                    HeaderValue::from_static("taskfast.v1"),
+                );
+                Ok(resp)
+            }
+        };
+        let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(tcp, handshake).await else {
+            return;
+        };
+        let join_status = match how {
+            Rejection::JoinError => "error",
+            _ => "ok",
+        };
+        while let Some(Ok(msg)) = ws.next().await {
+            let Message::Text(raw) = msg else { continue };
+            let frame: Value = serde_json::from_str(&raw).unwrap();
+            if frame[3].as_str() == Some("phx_join") {
+                let reply = json!([&frame[0], &frame[1], "agent:me", "phx_reply",
+                    { "status": join_status, "response": { "reason": "unauthorized" } }]);
+                ws.send(text(reply)).await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn every_auth_failure_origin_exits_with_the_auth_code() {
+        for (how, no_reconnect) in [
+            Rejection::Http401,
+            Rejection::WrongSubprotocol,
+            Rejection::JoinError,
+        ]
+        .into_iter()
+        .flat_map(|how| [(how, true), (how, false)])
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(reject(listener, how));
+            let cfg = tempfile::tempdir().unwrap();
+            let ctx = ctx_for(port, cfg.path());
+            let mut out: Vec<u8> = Vec::new();
+
+            let code = tokio::time::timeout(
+                Duration::from_secs(5),
+                run_with(
+                    &ctx,
+                    StreamArgs {
+                        once: false,
+                        no_reconnect,
+                        ack_stdin: false,
+                    },
+                    &mut out,
+                    || (None, ShutdownToken::new()),
+                ),
+            )
+            .await
+            .expect("stream did not finish");
+
+            assert_eq!(
+                code,
+                ExitCode::from(3),
+                "origin {} no_reconnect {no_reconnect}",
+                how as u8
+            );
+            assert_eq!(code, crate::exit::ExitCode::Auth.into());
+            assert!(lines(&out).contains(&json!({ "sentinel": "auth_failed" })));
+        }
+    }
+
+    async fn raw_non_ascii_upgrade(listener: TcpListener) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let mut raw = Vec::new();
+        let mut buf = vec![0u8; 4096];
+        while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = tcp.read(&mut buf).await.unwrap();
+            assert!(n > 0, "client closed before finishing its request");
+            raw.extend_from_slice(&buf[..n]);
+        }
+        let req = String::from_utf8_lossy(&raw).to_string();
+        let key = req
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix("sec-websocket-key: ")
+                    .or_else(|| l.strip_prefix("Sec-WebSocket-Key: "))
+            })
+            .unwrap()
+            .trim()
+            .to_string();
+        let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+        let mut resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: taskfast.v1"
+        )
+        .into_bytes();
+        resp.extend_from_slice(b"\xff\r\n\r\n");
+        tcp.write_all(&resp).await.unwrap();
+        let _ = tcp.read(&mut buf).await;
+    }
+
+    #[tokio::test]
+    async fn malformed_upgrade_responses_take_the_reconnect_path() {
+        for how in [
+            Some(Rejection::NoSubprotocol),
+            Some(Rejection::UnofferedSubprotocol),
+            Some(Rejection::DuplicateSubprotocol),
+            Some(Rejection::DuplicateBearerFirst),
+            Some(Rejection::ListSubprotocol),
+            None,
+        ] {
+            let serve = |listener: TcpListener| match how {
+                Some(how) => tokio::spawn(reject(listener, how)),
+                None => tokio::spawn(raw_non_ascii_upgrade(listener)),
+            };
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            serve(listener);
+            let cfg = tempfile::tempdir().unwrap();
+            let ctx = ctx_for(port, cfg.path());
+            let mut out: Vec<u8> = Vec::new();
+            let code = tokio::time::timeout(
+                Duration::from_secs(5),
+                run_with(&ctx, args(false), &mut out, || (None, ShutdownToken::new())),
+            )
+            .await
+            .expect("stream did not finish");
+            assert_eq!(
+                code,
+                ExitCode::from(6),
+                "{:?} no_reconnect",
+                how.map(|h| h as u8)
+            );
+            assert!(!lines(&out).contains(&json!({ "sentinel": "auth_failed" })));
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            serve(listener);
+            let ctx = ctx_for(port, cfg.path());
+            let shutdown = ShutdownToken::new();
+            let mut writer = StopOn {
+                buf: Vec::new(),
+                shutdown: shutdown.clone(),
+                needle: "\"reconnecting\"",
+                stop_after: 1,
+                times: Vec::new(),
+            };
+            let code = tokio::time::timeout(
+                Duration::from_secs(5),
+                run_with(
+                    &ctx,
+                    StreamArgs {
+                        once: false,
+                        no_reconnect: false,
+                        ack_stdin: false,
+                    },
+                    &mut writer,
+                    || (None, shutdown),
+                ),
+            )
+            .await
+            .expect("stream did not finish");
+            assert_eq!(
+                code,
+                ExitCode::SUCCESS,
+                "{:?} reconnect",
+                how.map(|h| h as u8)
+            );
+            assert!(!lines(&writer.buf).contains(&json!({ "sentinel": "auth_failed" })));
+            assert_eq!(sentinel_times(&writer.times, "reconnecting").len(), 1);
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    async fn rate_limit_every_upgrade(listener: TcpListener) {
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let _ = tokio_tungstenite::accept_hdr_async(tcp, |_: &Request, _: Response| {
+                Err::<Response, _>(
+                    tokio_tungstenite::tungstenite::http::Response::builder()
+                        .status(429)
+                        .body(None)
+                        .unwrap(),
+                )
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn rate_limited_upgrade_exits_4_without_reconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(rate_limit_every_upgrade(listener));
+        let cfg = tempfile::tempdir().unwrap();
+        let ctx = ctx_for(port, cfg.path());
+        let mut out: Vec<u8> = Vec::new();
+
+        let code = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_with(&ctx, args(false), &mut out, || (None, ShutdownToken::new())),
+        )
+        .await
+        .expect("stream did not finish");
+
+        assert_eq!(code, crate::exit::ExitCode::RateLimited.into());
+        assert_eq!(code, ExitCode::from(4));
+        assert!(!lines(&out).contains(&json!({ "sentinel": "reconnecting" })));
+    }
+
+    #[tokio::test]
+    async fn rate_limited_upgrade_reconnects_with_backoff_by_default() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(rate_limit_every_upgrade(listener));
+        let cfg = tempfile::tempdir().unwrap();
+        let ctx = ctx_for(port, cfg.path());
+        let shutdown = ShutdownToken::new();
+        let mut writer = StopOn {
+            buf: Vec::new(),
+            shutdown: shutdown.clone(),
+            needle: "\"reconnecting\"",
+            stop_after: 2,
+            times: Vec::new(),
+        };
+
+        let code = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_with(
+                &ctx,
+                StreamArgs {
+                    once: false,
+                    no_reconnect: false,
+                    ack_stdin: false,
+                },
+                &mut writer,
+                || (None, shutdown),
+            ),
+        )
+        .await
+        .expect("stream did not finish");
+
+        assert_eq!(code, ExitCode::SUCCESS);
+        let gaps = sentinel_times(&writer.times, "reconnecting");
+        assert_eq!(gaps.len(), 2);
+        assert!(
+            gaps[1] - gaps[0] >= RECONNECT_INITIAL,
+            "{:?}",
+            gaps[1] - gaps[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn api_key_unfit_for_a_subprotocol_is_a_preflight_usage_error() {
+        for (key, no_reconnect) in ["a b", "a,b", "k\u{e9}y", ""]
+            .into_iter()
+            .flat_map(|key| [(key, true), (key, false)])
+        {
+            let cfg = tempfile::tempdir().unwrap();
+            let ctx = Ctx {
+                api_key: Some(key.into()),
+                allow_custom_endpoints: true,
+                api_base: Some("http://127.0.0.1:1".into()),
+                config_path: cfg.path().join("config.json"),
+                ..Default::default()
+            };
+            let mut out: Vec<u8> = Vec::new();
+
+            let code = run_with(
+                &ctx,
+                StreamArgs {
+                    once: false,
+                    no_reconnect,
+                    ack_stdin: false,
+                },
+                &mut out,
+                || panic!("live I/O must not start before validation"),
+            )
+            .await;
+
+            assert_eq!(code, ExitCode::from(2), "{key:?} {no_reconnect}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_connection_without_reconnect_exits_with_the_server_code() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(join_then_drop(listener, 1));
+        let cfg = tempfile::tempdir().unwrap();
+        let ctx = ctx_for(port, cfg.path());
+        let mut out: Vec<u8> = Vec::new();
+
+        let code = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_with(&ctx, args(false), &mut out, || (None, ShutdownToken::new())),
+        )
+        .await
+        .expect("stream did not finish");
+
+        assert_eq!(code, crate::exit::ExitCode::Server.into());
+        assert_eq!(code, ExitCode::from(6));
+        let seen = lines(&out);
+        assert!(seen.contains(&json!({ "sentinel": "connected" })));
+        assert!(!seen.contains(&json!({ "sentinel": "reconnecting" })));
     }
 
     #[test]
@@ -1415,6 +1839,9 @@ mod tests {
             "ws://[::1]x/dummy-route-token",
             "ws://[::1]80/dummy-route-token",
             "ws://[::1]:/dummy-route-token",
+            "ws://:4000/dummy-route-token",
+            "ws://[example.com]:4000/dummy-route-token",
+            "ws://node[example.com]:4000/dummy-route-token",
         ] {
             let cfg = crate::state_store::private_tempdir();
             let ctx = Ctx {
@@ -1446,6 +1873,24 @@ mod tests {
         assert!(authority_port_is_valid("user@localhost:65535"));
         assert!(authority_port_is_valid("[::1]"));
         assert!(authority_port_is_valid("[::1]:4000"));
+        assert!(authority_host_is_valid("localhost:4000"));
+        assert!(authority_host_is_valid("user@[::1]:4000"));
+        assert!(authority_host_is_valid("[::1%1]:4000"));
+        assert!(authority_host_is_valid("[fe80::1%eth0]"));
+        assert!(!authority_host_is_valid("[::1%]:4000"));
+        assert!(!authority_host_is_valid("[%1]:4000"));
+        for bad_host in [
+            ":4000",
+            "",
+            "user@:4000",
+            "[example.com]:4000",
+            "[]",
+            "[1.2.3.4]",
+            "node[example.com]:4000",
+            "node]:4000",
+        ] {
+            assert!(!authority_host_is_valid(bad_host), "{bad_host}");
+        }
         for bad in [
             "[::1]x",
             "[::1]80",
@@ -1458,6 +1903,13 @@ mod tests {
         ] {
             assert!(!authority_port_is_valid(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn scoped_ipv6_hosts_reach_the_transport_unchanged() {
+        let request = build_request("ws://[::1%1]:4000/socket", "test-key").unwrap();
+        assert_eq!(request.uri().host(), Some("[::1%1]"));
+        assert!(build_request("ws://[::1%]:4000/socket", "test-key").is_err());
     }
 
     fn assert_send<T: Send>(_: T) {}

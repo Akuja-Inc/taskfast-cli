@@ -534,8 +534,9 @@ impl ChainConnection {
         let node_chain = self.backend.chain_id().await.map_err(|e| {
             CmdError::Server(format!(
                 "eth_chainId from {} (check --rpc-url / TEMPO_RPC_URL, or --api-base / \
-                 TASKFAST_API): {e}",
-                crate::REDACTED_ENDPOINT
+                 TASKFAST_API): {}",
+                crate::REDACTED_ENDPOINT,
+                rpc_failure(&e)
             ))
         })?;
         if let Some(expected) = self.expected {
@@ -722,7 +723,7 @@ impl TempoSession {
             .backend
             .eth_call(Some(from), to, calldata)
             .await
-            .map_err(|e| CmdError::Server(format!("eth_call: {e}")))
+            .map_err(|e| CmdError::Server(format!("eth_call: {}", rpc_failure(&e))))
     }
 
     /// Query ERC-20 balance for an account.
@@ -856,12 +857,9 @@ impl TempoSession {
         })?;
         let chain_id = match self.chain.chain_id {
             Some(id) => id,
-            None => self
-                .chain
-                .backend
-                .chain_id()
-                .await
-                .map_err(|e| CmdError::Server(format!("tempo rpc eth_chainId: {e}")))?,
+            None => self.chain.backend.chain_id().await.map_err(|e| {
+                CmdError::Server(format!("tempo rpc eth_chainId: {}", rpc_failure(&e)))
+            })?,
         };
         if !ctx.allow_custom_endpoints && !is_known_network(chain_id) {
             return Err(CmdError::Validation {
@@ -914,7 +912,7 @@ impl TempoSession {
             .backend
             .broadcast(&self.signer, to, calldata, chain_id)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| rpc_failure(&e))
     }
 
     async fn wait_for_receipt(&self, tx_hash: TxHash) -> Result<bool, String> {
@@ -922,7 +920,18 @@ impl TempoSession {
             .backend
             .wait_for_receipt(tx_hash, self.receipt_timeout)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| rpc_failure(&e))
+    }
+}
+
+/// Render an RPC failure for the CLI's error output. A non-2xx response is
+/// reported by status only: a proxy's error page can echo the request path or
+/// query, which may carry a route token. [`RpcError`] itself keeps the body
+/// for library callers.
+pub(crate) fn rpc_failure(e: &RpcError) -> String {
+    match e {
+        RpcError::Http { status, .. } => format!("rpc returned non-2xx {status}"),
+        other => other.to_string(),
     }
 }
 
@@ -942,10 +951,10 @@ impl TempoRpcBackend {
         if let Some(mock) = registered_mock(rpc_url) {
             return Self::Mock(mock);
         }
-        Self::Client(TempoRpcClient::new(
-            rpc_http_client(ctx, client, rpc_url),
-            rpc_url,
-        ))
+        Self::Client(
+            TempoRpcClient::new(rpc_http_client(ctx, client, rpc_url), rpc_url)
+                .without_error_bodies(),
+        )
     }
 
     /// [`Self::for_url`] for an explicit `--rpc-url` with no deployment
@@ -961,7 +970,9 @@ impl TempoRpcBackend {
         } else {
             reqwest::Client::new()
         };
-        Ok(Self::Client(TempoRpcClient::new(http, url)))
+        Ok(Self::Client(
+            TempoRpcClient::new(http, url).without_error_bodies(),
+        ))
     }
 
     async fn chain_id(&self) -> Result<u64, RpcError> {
@@ -1373,6 +1384,20 @@ fn registered_mock(rpc_url: &str) -> Option<Arc<MockTempoRpc>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rpc_failure_drops_the_http_body_and_keeps_other_errors() {
+        let http = RpcError::Http {
+            status: 502,
+            body: "echo /dummy-route-token".into(),
+        };
+        assert_eq!(rpc_failure(&http), "rpc returned non-2xx 502");
+        let rpc = RpcError::Rpc {
+            code: 3,
+            message: "execution reverted".into(),
+        };
+        assert_eq!(rpc_failure(&rpc), rpc.to_string());
+    }
+
     use super::*;
 
     fn test_signer() -> PrivateKeySigner {
@@ -1866,6 +1891,21 @@ mod tests {
         );
         let raw = hex::decode(seen[4].2.trim_start_matches("0x")).unwrap();
         assert_eq!(signed_tx_chain_id(&raw).unwrap(), Some(42431));
+
+        Mock::given(method("POST"))
+            .and(path("/rpc/testnet"))
+            .respond_with(ResponseTemplate::new(502).set_body_string("echo /dummy-route-token"))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let err = session
+            .eth_call(Address::repeat_byte(0x05), &Bytes::from_static(&[0x01]))
+            .await
+            .expect_err("502");
+        assert!(
+            matches!(&err, RpcError::Http { status: 502, body } if body.is_empty()),
+            "{err:?}"
+        );
 
         // An off-host node with --allow-custom-endpoints: verified, but the
         // key never leaves the deployment.
