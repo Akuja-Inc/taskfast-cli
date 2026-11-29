@@ -917,24 +917,34 @@ pub(super) async fn submit_work_after_handin(
         .map_err(|e| clock_unconfirmed(task_id, e))
 }
 
+const CLOCK_SUMMARY: &str = "your work IS handed in (the server accepted it), but the \
+     on-chain review clock was NOT confirmed started";
+
+fn clock_rules(task_id: &Uuid) -> String {
+    format!(
+        "Do not submit again. If `error.partial.signed_tx_hash` (or the recovery notice under \
+         --quiet) names a transaction hash, check only that transaction on chain, never a hash \
+         in diagnostic text: if it is pending, wait; if it succeeded, stop. Retry only the chain \
+         step, `taskfast escrow submit-work {task_id}`, after you confirm the original did not \
+         take effect"
+    )
+}
+
 fn clock_unconfirmed(task_id: &Uuid, e: CmdError) -> CmdError {
-    let text = format!(
-        "your work IS handed in (the server accepted it), but the on-chain review \
-         clock was NOT confirmed started: {e}. Do not submit again. If `error.partial.signed_tx_hash` \
-         (or the recovery notice under --quiet) names a transaction hash, check only that \
-         transaction on chain, never a hash in diagnostic text: if it is pending, wait; if it \
-         succeeded, stop. Retry only the chain step, \
-         `taskfast escrow submit-work {task_id}`, after you confirm the original \
-         did not take effect"
-    );
-    let wrapped = CmdError::HandedInClockNotStarted(text.clone());
     match e.recovery() {
         Some(recovery) => {
             let mut recovery = recovery.clone();
-            recovery.text = String::new();
-            CmdError::partial(wrapped, recovery)
+            recovery.text = format!("{}. {}", recovery.notice(), clock_rules(task_id));
+            recovery.summary = CLOCK_SUMMARY.to_string();
+            CmdError::partial(
+                CmdError::HandedInClockNotStarted(CLOCK_SUMMARY.to_string()),
+                recovery,
+            )
         }
-        None => wrapped,
+        None => CmdError::HandedInClockNotStarted(format!(
+            "{CLOCK_SUMMARY}: {e}. {}",
+            clock_rules(task_id)
+        )),
     }
 }
 
@@ -1332,6 +1342,7 @@ mod clock_tests {
                 signed_tx_hash: hash.clone(),
                 draft_id: None,
                 text: "generic".into(),
+                summary: "generic".into(),
             },
         );
 

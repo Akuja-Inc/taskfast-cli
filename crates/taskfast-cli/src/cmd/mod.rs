@@ -462,8 +462,11 @@ impl CmdError {
     }
 
     /// Server-directed sleep hint, if any. Populated only for
-    /// [`Self::RateLimited`] so orchestrators can read it directly from the
-    /// envelope instead of parsing the message.
+    /// [`Self::RateLimited`] (including one wrapped in [`Self::Partial`]) so
+    /// orchestrators can read it directly from the envelope instead of parsing
+    /// the message. When the error carries [`Self::recovery`] facts, follow them
+    /// first: the delay then applies to the failed follow-up call, not to
+    /// repeating the whole command.
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
             Self::RateLimited { retry_after } => Some(*retry_after),
@@ -483,6 +486,15 @@ impl CmdError {
             Self::Partial(p) => Some(&p.recovery),
             _ => None,
         }
+    }
+
+    /// Append `note` to this error's recovery instruction, when it carries one.
+    #[must_use]
+    pub fn with_recovery_note(mut self, note: &str) -> Self {
+        if let Self::Partial(p) = &mut self {
+            p.recovery.text = format!("{} {note}", p.recovery.text);
+        }
+        self
     }
 
     /// Attach the draft a failed send paid for, when this error carries recovery facts.

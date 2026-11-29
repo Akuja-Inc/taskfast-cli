@@ -170,6 +170,7 @@ fn unconfirmed_broadcast(label: &str, operation: &str, tx_hash: TxHash, next: &s
     CmdError::partial(
         CmdError::Server(format!("{label}: the broadcast was not confirmed")),
         crate::partial::Recovery {
+            summary: format!("{label}: the broadcast was not confirmed"),
             operation: operation.to_string(),
             state: "broadcast_unconfirmed",
             signed_tx_hash: format!("{tx_hash:#x}"),
@@ -190,6 +191,10 @@ fn unobserved_receipt(receipt_msg: &str, operation: &str, tx_hash: TxHash) -> Cm
              observed"
         )),
         crate::partial::Recovery {
+            summary: format!(
+                "{receipt_msg} for {tx_hash:#x}: the transaction was sent but its receipt was not \
+                 observed"
+            ),
             operation: operation.to_string(),
             state: "receipt_unobserved",
             signed_tx_hash: format!("{tx_hash:#x}"),
@@ -202,8 +207,7 @@ fn unobserved_receipt(receipt_msg: &str, operation: &str, tx_hash: TxHash) -> Cm
 }
 
 const FEE_NEXT: &str = "If it succeeded, use its hash as the submission fee voucher \
-     (`taskfast fee retry <task_id> --submission-fee-voucher <hash>`) instead of paying again. \
-     The hash is saved: rerunning `fee retry` reuses it and does not pay again";
+     (`taskfast fee retry <task_id> --submission-fee-voucher <hash>`) instead of paying again";
 
 enum BroadcastError {
     BeforeSend(RpcError),

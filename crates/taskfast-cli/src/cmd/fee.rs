@@ -225,12 +225,35 @@ async fn retry(ctx: &Ctx, args: RetryArgs) -> CmdResult {
     let client = ctx.client()?;
     let pending_voucher = state_store.get_pending_fee_retry(&task_id);
 
-    let voucher_to_submit = if let Some(saved_tx_hash) = pending_voucher {
+    let voucher_to_submit = if let Some(saved) = pending_voucher {
+        if let Some(unconfirmed) = saved.strip_prefix(UNCONFIRMED_PREFIX) {
+            return Err(CmdError::Validation {
+                code: "unconfirmed_fee_transfer".into(),
+                message: format!(
+                    "an earlier fee transfer {unconfirmed} for task {task_id} was never confirmed, \
+                     so it was not submitted. Check that transaction on chain. If it succeeded, run \
+                     `taskfast fee retry {task_id} --submission-fee-voucher {unconfirmed}`. If it is \
+                     known not to have landed, remove task {task_id}'s entry from \
+                     `fee_retries.json` in the state directory (`.taskfast/`) and rerun"
+                ),
+            });
+        }
+        if ctx.dry_run {
+            return Ok(Envelope::success(
+                ctx.environment,
+                ctx.dry_run,
+                json!({
+                    "action": "would_submit_saved_voucher",
+                    "task_id": task_id.to_string(),
+                    "submission_fee_voucher": saved,
+                }),
+            ));
+        }
         eprintln!(
-            "taskfast: found pending broadcast transaction {saved_tx_hash} for task {task_id}; \
+            "taskfast: found pending broadcast transaction {saved} for task {task_id}; \
              reusing to avoid double-payment"
         );
-        saved_tx_hash
+        saved
     } else {
         // Read payment data from server. Server's GET /retry-fee guards status
         // and returns 409 retry_not_needed / invalid_status when not retryable.
@@ -305,19 +328,7 @@ async fn retry(ctx: &Ctx, args: RetryArgs) -> CmdResult {
                 alloy_primitives::Bytes::from(calldata),
             )
             .await
-            .inspect_err(|e| {
-                if let Some(recovery) = e.recovery() {
-                    if let Err(save) =
-                        state_store.record_pending_fee_retry(&task_id, &recovery.signed_tx_hash)
-                    {
-                        eprintln!(
-                            "taskfast: warning: failed to persist the unresolved fee transfer \
-                             {} to the state store: {save}",
-                            recovery.signed_tx_hash
-                        );
-                    }
-                }
-            })?;
+            .map_err(|e| remember_unconfirmed(&state_store, &task_id, e))?;
         let tx_hash_hex = format!("{tx_hash:#x}");
 
         if let Err(e) = state_store.record_pending_fee_retry(&task_id, &tx_hash_hex) {
@@ -369,4 +380,31 @@ async fn retry(ctx: &Ctx, args: RetryArgs) -> CmdResult {
             "submission_fee_voucher": voucher_to_submit,
         }),
     ))
+}
+
+const UNCONFIRMED_PREFIX: &str = "unconfirmed:";
+
+fn remember_unconfirmed(
+    state_store: &crate::state_store::StateStore,
+    task_id: &uuid::Uuid,
+    e: CmdError,
+) -> CmdError {
+    let Some(recovery) = e.recovery() else {
+        return e;
+    };
+    if recovery.state != "broadcast_unconfirmed" {
+        return e;
+    }
+    let record = format!("{UNCONFIRMED_PREFIX}{}", recovery.signed_tx_hash);
+    match state_store.record_pending_fee_retry(task_id, &record) {
+        Ok(()) => e.with_recovery_note(
+            "The hash is saved as unconfirmed: a rerun stops before paying again. Once you have \
+             verified the transfer, use --submission-fee-voucher; if it is known not to have \
+             landed, remove this task's entry from `fee_retries.json` in the state directory.",
+        ),
+        Err(_) => e.with_recovery_note(
+            "The hash could not be saved, so do not rerun `fee retry`: a rerun could pay again. \
+             Keep this hash and, once the transfer is verified, use --submission-fee-voucher.",
+        ),
+    }
 }

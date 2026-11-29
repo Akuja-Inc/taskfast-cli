@@ -116,6 +116,10 @@ async fn setup(ack: Ack, receipt: Receipt) -> Setup {
 }
 
 async fn setup_with_report(ack: Ack, receipt: Receipt, report_status: u16) -> Setup {
+    setup_full(ack, receipt, ResponseTemplate::new(report_status)).await
+}
+
+async fn setup_full(ack: Ack, receipt: Receipt, report: ResponseTemplate) -> Setup {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path(format!("/tasks/{TASK_ID}/stake/quote")))
@@ -128,7 +132,7 @@ async fn setup_with_report(ack: Ack, receipt: Receipt, report_status: u16) -> Se
         .await;
     Mock::given(method("POST"))
         .and(path(format!("/tasks/{TASK_ID}/stake/report")))
-        .respond_with(ResponseTemplate::new(report_status))
+        .respond_with(report)
         .mount(&server)
         .await;
     Mock::given(method("GET"))
@@ -422,4 +426,24 @@ async fn a_rate_limited_stake_report_marks_a_partial_failure_in_the_json_error()
         "{stdout}"
     );
     assert_eq!(setup.stake_reports().await, 1);
+}
+
+#[tokio::test]
+async fn under_quiet_a_hostile_api_error_after_a_mined_bond_is_not_echoed() {
+    let hostile =
+        ResponseTemplate::new(500).set_body_json(json!({"error": "boom", "message": HOSTILE}));
+    let setup = setup_full(Ack::Hash, Receipt::Mined, hostile).await;
+
+    let out = setup.run_bond_post(true).await;
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(6), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    assert!(stderr.contains(&setup.local_hash()), "{stderr}");
+    assert!(stderr.contains("report that same hash"), "{stderr}");
+    assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
+    assert!(
+        !stderr.contains("0xdead") && !stderr.contains("--force"),
+        "{stderr}"
+    );
 }

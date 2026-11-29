@@ -368,8 +368,14 @@ const POST_RECOVERY: &str = "Check that transaction: if it is pending, wait; if 
      `bond post` again while the outcome is unknown or the transaction succeeded. If it is \
      confirmed reverted, fix the cause or escalate";
 
-fn bond_recovery(state: &'static str, tx_hash: &str, text: String) -> crate::partial::Recovery {
+fn bond_recovery(
+    state: &'static str,
+    tx_hash: &str,
+    summary: String,
+    text: String,
+) -> crate::partial::Recovery {
     crate::partial::Recovery {
+        summary,
         operation: "bond_post".to_string(),
         state,
         signed_tx_hash: tx_hash.to_string(),
@@ -387,7 +393,15 @@ fn report_failed(tx_hash: &str, err: CmdError) -> CmdError {
          `bond post` again: it would send a new transaction with a new salt. Any retry delay \
          in this error applies to reporting, not to `bond post`"
     );
-    CmdError::partial(err, bond_recovery("confirmed_report_failed", tx_hash, note))
+    CmdError::partial(
+        err,
+        bond_recovery(
+            "confirmed_report_failed",
+            tx_hash,
+            format!("TaskBond.post {tx_hash} succeeded on chain but reporting it failed"),
+            note,
+        ),
+    )
 }
 
 fn unconfirmed_post_error(failure: WaitFailure) -> CmdError {
@@ -405,11 +419,10 @@ fn unconfirmed_post_error(failure: WaitFailure) -> CmdError {
         WaitFailure::Other(error) => return error,
     };
     let hash = format!("{tx_hash:#x}");
+    let summary = format!("TaskBond.post receipt for {hash}: the post transaction {state}");
     CmdError::partial(
-        CmdError::Server(format!(
-            "TaskBond.post receipt for {hash}: the post transaction {state}"
-        )),
-        bond_recovery(kind, &hash, POST_RECOVERY.to_string()),
+        CmdError::Server(summary.clone()),
+        bond_recovery(kind, &hash, summary, POST_RECOVERY.to_string()),
     )
 }
 

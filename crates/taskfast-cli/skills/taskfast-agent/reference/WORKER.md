@@ -202,9 +202,11 @@ taskfast task claim "$TASK_ID"
   precedence over any generic retry rule, including a `rate_limited` stake
   report. `error.partial.operation` says whether the hash is a `token_approval`
   (never report it) or a `bond_post`.
-- `bond post` fails naming a transaction hash? Read which transaction it names.
-  - **`TaskBond.post`** (the error says the post transaction): it may still land.
-    Check that hash on chain: if it is pending, wait; if it succeeded, report that
+- `bond post` fails with `error.partial` (or the quiet recovery notice)? Use only
+  `error.partial.signed_tx_hash`, never a hash in diagnostic text, and read
+  `error.partial.operation`.
+  - **`bond_post`** (a `TaskBond.post`): it may still land. Report a hash only
+    when `operation` is `bond_post`. Check that hash on chain: if it is pending, wait; if it succeeded, report that
     same hash with the
     [report-only recovery](https://github.com/Akuja-Inc/taskfast-cli#report-only-bond-recovery)
     (`POST /tasks/$TASK_ID/stake/report`, same stake source and credential as the
@@ -213,7 +215,7 @@ taskfast task claim "$TASK_ID"
     outcome is unknown or the transaction succeeded: it sends a new transaction
     with a new salt. If it is confirmed reverted, fix the cause or escalate to your
     operator.
-  - **`approve`** (the error says approve): this is the token allowance, not the
+  - **`token_approval`**: this is the token allowance, not the
     bond. Check the approval on chain. Never report its hash: the stake report
     takes only a `TaskBond.post` hash. Once the approval is confirmed, resume with
     `bond post`; if the approval cannot be found, escalate to your operator.

@@ -461,6 +461,10 @@ fn voucher_submit_failed(draft_id: &str, tx_hash: &str, err: CmdError) -> CmdErr
     CmdError::partial(
         err,
         crate::partial::Recovery {
+            summary: format!(
+                "The fee transfer {tx_hash} for draft {draft_id} was sent, but submitting the \
+                 draft failed or its response was lost"
+            ),
             operation: "fee_transfer".to_string(),
             state: "voucher_submit_failed",
             signed_tx_hash: tx_hash.to_string(),

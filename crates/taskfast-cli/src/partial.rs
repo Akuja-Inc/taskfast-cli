@@ -20,6 +20,10 @@ pub struct Recovery {
     /// The fixed recovery instruction, appended to the underlying error's text.
     #[serde(skip)]
     pub text: String,
+    /// A one-line, locally generated description of what failed. Only this and
+    /// `text` (never the underlying error) reach stderr under `--quiet`.
+    #[serde(skip)]
+    pub summary: String,
 }
 
 /// A failure that carries its [`Recovery`] next to the underlying error, which
@@ -28,6 +32,17 @@ pub struct Recovery {
 pub struct PartialError {
     pub source: crate::cmd::CmdError,
     pub recovery: Recovery,
+}
+
+impl Recovery {
+    /// The locally generated stderr notice for `--quiet`.
+    pub fn notice(&self) -> String {
+        if self.text.is_empty() {
+            self.summary.clone()
+        } else {
+            format!("{}. {}", self.summary, self.text)
+        }
+    }
 }
 
 impl PartialError {

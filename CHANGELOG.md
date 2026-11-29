@@ -135,8 +135,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   deadline after signing applies to locally signed CLI sends only; `cast rpc
   eth_sendRawTransaction` against an upstream node keeps no total timeout. Under
   `--quiet` the same recovery text goes to stderr and stdout stays empty, including for
-  `fee retry` (which points to `--submission-fee-voucher` and saves the unresolved hash, so a rerun
-  reuses it and never pays again) and the exit-8 wrapper of
+  `fee retry` (which points to `--submission-fee-voucher` and saves the hash as unconfirmed: a rerun stops
+  before posting it or paying again, and `--dry-run` never posts a saved voucher; if the
+  hash cannot be saved the error says not to rerun). Quiet stderr prints only locally
+  generated recovery text, never API or RPC error text and the exit-8 wrapper of
   `task submit`/`remedy`. `bond post` also names the confirmed `TaskBond.post` hash when
   the stake report fails. A receipt status must be exactly `0x0` or `0x1`.
 - **BREAKING (Rust):** `taskfast_cli::cmd::CmdError` gained a `Partial` variant (the
