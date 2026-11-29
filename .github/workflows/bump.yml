@@ -58,6 +58,7 @@ jobs:
         with:
           name: release-bundle
           path: release.bundle
+          overwrite: true
 
   push:
     needs: release
@@ -187,7 +188,22 @@ jobs:
           def neutral(rev, path):
               data = load(rev, path)
               if path == "Cargo.lock":
-                  for package in data.get("package", []):
+                  packages = data.get("package", [])
+                  workspace_versions = {
+                      (package["name"], package["version"])
+                      for package in packages
+                      if workspace_lock_entry(package)
+                  }
+                  for package in packages:
+                      package["dependencies"] = [
+                          f"{dep.split(' ')[0]} X"
+                          if len(dep.split(" ")) == 2 and (dep.split(" ")[0], dep.split(" ")[1]) in workspace_versions
+                          else dep
+                          for dep in package.get("dependencies", [])
+                      ] if "dependencies" in package else package.get("dependencies")
+                      if package["dependencies"] is None:
+                          del package["dependencies"]
+                  for package in packages:
                       if workspace_lock_entry(package):
                           package["version"] = "X"
               elif path == "Cargo.toml":

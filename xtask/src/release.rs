@@ -2349,7 +2349,13 @@ mod tests {
             assert!(format!("{err:#}").contains(".git"), "{spelling}: {err:#}");
         }
         assert_eq!(std::fs::read_to_string(&pointer).unwrap(), before);
-        assert!(!sibling.join(".GIT").exists() || sibling.join(".GIT") == pointer);
+        let mut entries: Vec<String> = std::fs::read_dir(&sibling)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_lowercase())
+            .filter(|n| n == ".git")
+            .collect();
+        entries.sort();
+        assert_eq!(entries, [".git"]);
         assert_eq!(git(&linked, &["rev-parse", "HEAD"]).unwrap(), head);
     }
 

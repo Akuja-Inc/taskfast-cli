@@ -632,7 +632,7 @@ const BASE_FILES: [(&str, &str); 7] = [
     ),
     (
         "Cargo.lock",
-        "version = 4\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.0\"\nchecksum = \"abc\"\n\n[[package]]\nname = \"taskfast-agent\"\nversion = \"0.28.0\"\n\n[[package]]\nname = \"taskfast-chains\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"taskfast-cli\"\nversion = \"0.28.0\"\n\n[[package]]\nname = \"xtask\"\nversion = \"0.28.0\"\n\n[[package]]\nname = \"taskfast-chains\"\nversion = \"9.9.9\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"def\"\n",
+        "version = 4\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.0\"\nchecksum = \"abc\"\n\n[[package]]\nname = \"taskfast-agent\"\nversion = \"0.28.0\"\n\n[[package]]\nname = \"taskfast-chains\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"taskfast-cli\"\nversion = \"0.28.0\"\ndependencies = [\n \"taskfast-chains 0.1.0\",\n]\n\n[[package]]\nname = \"xtask\"\nversion = \"0.28.0\"\n\n[[package]]\nname = \"taskfast-chains\"\nversion = \"9.9.9\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"def\"\n",
     ),
     ("CHANGELOG.md", "# Changelog\n\n## Unreleased\n\n- a change\n"),
     ("f", "1"),
@@ -644,7 +644,7 @@ const BASE_FILES: [(&str, &str); 7] = [
 type Edit<'a> = (&'a str, &'a str, &'a str);
 
 #[cfg(unix)]
-const REAL_BUMP: [Edit<'static>; 10] = [
+const REAL_BUMP: [Edit<'static>; 11] = [
     (
         "Cargo.toml",
         "version = \"0.28.0\" # the release version",
@@ -674,6 +674,11 @@ const REAL_BUMP: [Edit<'static>; 10] = [
         "Cargo.lock",
         "name = \"taskfast-chains\"\nversion = \"0.1.0\"",
         "name = \"taskfast-chains\"\nversion = \"0.1.1\"",
+    ),
+    (
+        "Cargo.lock",
+        "\"taskfast-chains 0.1.0\"",
+        "\"taskfast-chains 0.1.1\"",
     ),
     (
         "Cargo.lock",

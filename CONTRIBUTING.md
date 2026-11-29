@@ -181,7 +181,7 @@ Two ways to run it:
   button.
 
 Note that bare `vX.Y.Z` tags no longer publish crates, and a manual dispatch from `main` can only
-verify (`dry_run` or `recover`), never upload. `publish-crates.yml` then runs on the tag. Job `verify` has no secrets and
+verify (`dry_run=true` is required there, `recover=true` is optional), never upload. `publish-crates.yml` then runs on the tag. Job `verify` has no secrets and
 re-runs `verify-publish --require-tag`. Job `upload` runs only for a
 `taskfast-cli-v*` tag, in the `crates-io` environment, and publishes exactly the
 pending crates with `cargo publish --locked --no-verify`.
