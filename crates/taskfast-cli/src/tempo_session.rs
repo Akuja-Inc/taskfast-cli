@@ -180,6 +180,15 @@ pub(crate) fn rpc_http_client(
     }
 }
 
+fn upstream_rpc(rpc: TempoRpcClient) -> Result<TempoRpcClient, CmdError> {
+    let broadcast = reqwest::ClientBuilder::new()
+        .connect_timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| CmdError::Server(format!("rpc client: {}", e.without_url())))?;
+    Ok(rpc.with_broadcast_client(broadcast))
+}
+
 /// One entry of `GET /config/network`, selected for a [`ChainTarget`].
 struct Selected {
     entry: NetworkConfigEntry,
@@ -951,10 +960,13 @@ impl TempoRpcBackend {
         if let Some(mock) = registered_mock(rpc_url) {
             return Ok(Self::Mock(mock));
         }
-        Ok(Self::Client(
-            TempoRpcClient::new(rpc_http_client(ctx, client, rpc_url)?, rpc_url)
-                .without_error_bodies(),
-        ))
+        let rpc = TempoRpcClient::new(rpc_http_client(ctx, client, rpc_url)?, rpc_url)
+            .without_error_bodies();
+        Ok(Self::Client(if is_proxy_rpc_url(rpc_url, ctx.base_url()) {
+            rpc
+        } else {
+            upstream_rpc(rpc)?
+        }))
     }
 
     /// [`Self::for_url`] for an explicit `--rpc-url` with no deployment
@@ -965,14 +977,14 @@ impl TempoRpcBackend {
         if let Some(mock) = registered_mock(url) {
             return Ok(Self::Mock(mock));
         }
-        let http = if is_proxy_rpc_url(url, ctx.base_url()) {
+        let proxy = is_proxy_rpc_url(url, ctx.base_url());
+        let http = if proxy {
             ctx.client()?.http_client()
         } else {
             taskfast_client::keyless_http_client().map_err(CmdError::from)?
         };
-        Ok(Self::Client(
-            TempoRpcClient::new(http, url).without_error_bodies(),
-        ))
+        let rpc = TempoRpcClient::new(http, url).without_error_bodies();
+        Ok(Self::Client(if proxy { rpc } else { upstream_rpc(rpc)? }))
     }
 
     async fn chain_id(&self) -> Result<u64, RpcError> {
@@ -2095,5 +2107,62 @@ mod tests {
             .await;
 
         assert_redirect_refused_without_key(&target, &upstream, result).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_broadcast_the_node_answers_after_the_read_deadline_still_returns_its_hash() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let n = tcp.read(&mut buf).await.unwrap();
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let result = if req.contains("eth_sendRawTransaction") {
+                        tokio::time::sleep(Duration::from_secs(45)).await;
+                        format!("0x{}", "11".repeat(32))
+                    } else if req.contains("eth_chainId") {
+                        "0x1".into()
+                    } else if req.contains("eth_estimateGas") {
+                        "0x5208".into()
+                    } else {
+                        "0x1".into()
+                    };
+                    let body = format!(r#"{{"jsonrpc":"2.0","id":1,"result":"{result}"}}"#);
+                    let _ = tcp
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+        let ctx = Ctx {
+            api_key: Some("k".into()),
+            environment: Environment::Local,
+            api_base: Some("http://127.0.0.1:9".into()),
+            allow_custom_endpoints: true,
+            ..Default::default()
+        };
+        let session = TempoSession {
+            chain: ChainConnection::open_override(&ctx, &url).unwrap(),
+            signer: PrivateKeySigner::random(),
+            keystore_path: None,
+            receipt_timeout: Duration::from_mins(1),
+        };
+
+        let hash = session
+            .send_transaction(Address::repeat_byte(0x22), Bytes::from_static(b"\x01"))
+            .await
+            .expect("a late broadcast answer is not cut off");
+
+        assert_eq!(format!("{hash:#x}"), format!("0x{}", "11".repeat(32)));
     }
 }

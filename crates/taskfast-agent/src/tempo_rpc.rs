@@ -63,6 +63,7 @@ impl From<reqwest::Error> for RpcError {
 #[derive(Debug, Clone)]
 pub struct TempoRpcClient {
     http: reqwest::Client,
+    broadcast_http: Option<reqwest::Client>,
     url: String,
     read_error_bodies: bool,
 }
@@ -98,6 +99,7 @@ impl TempoRpcClient {
     pub fn new(http: reqwest::Client, url: impl Into<String>) -> Self {
         Self {
             http,
+            broadcast_http: None,
             url: url.into(),
             read_error_bodies: true,
         }
@@ -109,6 +111,15 @@ impl TempoRpcClient {
     #[must_use]
     pub fn without_error_bodies(mut self) -> Self {
         self.read_error_bodies = false;
+        self
+    }
+
+    /// Send `eth_sendRawTransaction` through `http` instead of the client the
+    /// reads use, so a node that accepts a transfer and answers late is not cut
+    /// off by the reads' deadline.
+    #[must_use]
+    pub fn with_broadcast_client(mut self, http: reqwest::Client) -> Self {
+        self.broadcast_http = Some(http);
         self
     }
 
@@ -281,8 +292,9 @@ impl TempoRpcClient {
     /// `eth_sendRawTransaction(0x<rlp>)` → tx hash.
     pub async fn send_raw_transaction(&self, raw_tx: &[u8]) -> Result<TxHash, RpcError> {
         let hex_str = format!("0x{}", hex::encode(raw_tx));
+        let http = self.broadcast_http.as_ref().unwrap_or(&self.http);
         let raw: String = self
-            .call("eth_sendRawTransaction", json!([hex_str]))
+            .call_via(http, "eth_sendRawTransaction", json!([hex_str]))
             .await?;
         let bytes = decode_0x(&raw)?;
         if bytes.len() != 32 {
@@ -308,6 +320,18 @@ impl TempoRpcClient {
     where
         R: for<'de> Deserialize<'de>,
     {
+        self.call_via(&self.http, method, params).await
+    }
+
+    async fn call_via<R>(
+        &self,
+        http: &reqwest::Client,
+        method: &str,
+        params: Value,
+    ) -> Result<R, RpcError>
+    where
+        R: for<'de> Deserialize<'de>,
+    {
         taskfast_client::clear_last_corr();
         let req = RpcRequest {
             jsonrpc: "2.0",
@@ -321,7 +345,7 @@ impl TempoRpcClient {
         // call. Every other non-2xx (incl. 5xx) surfaces immediately.
         let mut attempt: u32 = 0;
         let parsed: RpcResponse = loop {
-            let resp = self.http.post(&self.url).json(&req).send().await?;
+            let resp = http.post(&self.url).json(&req).send().await?;
             let status = resp.status();
             if status.is_success() {
                 break resp.json().await?;

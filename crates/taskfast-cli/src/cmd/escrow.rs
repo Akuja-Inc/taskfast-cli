@@ -1082,7 +1082,12 @@ async fn record_payout_approval(
         Err(taskfast_client::Error::Validation { code, message })
             if code == "payout_not_awaiting_approval" =>
         {
-            let current = client.call(|c| c.get_task(task_id)).await.ok();
+            let current = client
+                .inner()
+                .get_task(task_id)
+                .await
+                .ok()
+                .map(|t| t.into_inner());
             let payment = current
                 .as_ref()
                 .and_then(|t| t.settlement.as_ref())

@@ -434,9 +434,12 @@ mod tests {
     async fn poll_stops_at_the_verify_timeout_when_a_503_body_stalls() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sent_by_server = sent.clone();
         tokio::spawn(async move {
             loop {
                 let (mut tcp, _) = listener.accept().await.unwrap();
+                let sent = sent_by_server.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 8192];
                     let _ = tcp.read(&mut buf).await;
@@ -445,6 +448,7 @@ mod tests {
                     )
                     .await
                     .unwrap();
+                    sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     std::future::pending::<()>().await;
                 });
             }
@@ -465,6 +469,7 @@ mod tests {
         .expect("the poll must stop at its own deadline");
 
         assert_eq!(last, None);
+        assert!(sent.load(std::sync::atomic::Ordering::SeqCst) >= 1);
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

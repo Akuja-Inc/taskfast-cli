@@ -238,7 +238,8 @@ pub async fn run(ctx: &Ctx, args: Args) -> CmdResult {
             if matches!(&err, taskfast_client::Error::Validation { code, .. }
                 if matches!(code.as_str(), "task_not_eligible" | "escrow_not_ready"))
             {
-                if let Ok(advanced) = client.call(|c| c.get_task(&task_id)).await {
+                if let Ok(advanced) = client.inner().get_task(&task_id).await {
+                    let advanced = advanced.into_inner();
                     if let Some(note) = advanced.status.as_deref().and_then(settlement_note) {
                         return Ok(Envelope::success(
                             ctx.environment,
