@@ -85,9 +85,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Added
 
-- `fee retry <task> --discard-saved-voucher` forgets this task's saved fee voucher and
-  sends nothing (use it only after confirming the saved transaction is not on chain;
-  `--dry-run` shows what it would forget).
+- `fee retry <task> --discard-saved-voucher <hash>` forgets this task's saved fee voucher
+  and sends nothing. Pass the hash you checked is not on chain: under the lock it is
+  compared with the saved hash and refused (`saved_voucher_changed`) if it differs.
+  `--dry-run` shows what it would forget.
 
 ### Changed
 
@@ -323,7 +324,11 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   `fee_executed_unmatched` now keep the saved hash and say not to pay again; 409
   `submission_fee_hash_reused` clears the refused hash. An explicit
   `--submission-fee-voucher` clears only the matching saved hash, and `--dry-run` with a
-  saved voucher sends nothing and creates no files. The recovery docs say the same.
+  saved voucher sends nothing and creates no files. A hash is reported as saved only if
+  the state directory still has its name when the retry ends (a rename mid-retry gives
+  the explicit-voucher recovery), and after `submission_fee_hash_reused` the advice to
+  retry for fresh details is given only when the refused hash was really cleared. The
+  recovery docs say the same.
 
 - The stale-key hint printed by `taskfast init` now names `--env prod` (it printed `--env production`, which clap rejects). It no longer tells you to delete the whole config: it says to mint a replacement into a fresh `--config` path, keep the original environment, `--api-base` and `--allow-custom-endpoints`, and pass the PAT through `TASKFAST_HUMAN_API_KEY`. When the rejected key came from `--api-key` or `TASKFAST_API_KEY` and differs from the stored one, it says to replace that override with a valid key for the intended agent and deployment.
 - `taskfast init` and `taskfast skills` prompt only when stdin, stdout and stderr are all terminals (before, stdin and stdout were enough, so a redirected stderr turned the PAT prompt into a "stderr is not a terminal" usage error). `taskfast init` with only stderr redirected and no key now stops with a usage error that names `TASKFAST_HUMAN_API_KEY` and `--no-interactive`, instead of silently creating an unclaimed agent through `POST /new`.

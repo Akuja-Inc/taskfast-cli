@@ -50,6 +50,7 @@ pub(crate) enum AutoPlan {
     Fresh(Option<Lease>),
 }
 
+#[derive(Clone)]
 pub(crate) enum Persist {
     Saved,
     NotSaved(String),
@@ -147,6 +148,16 @@ impl Journal {
             }
             matches
         })
+    }
+
+    fn confirm(&self, persist: &Persist) -> Persist {
+        match persist {
+            Persist::Saved => match self.dir.still_named() {
+                Ok(()) => Persist::Saved,
+                Err(e) => Persist::NotSaved(e.to_string()),
+            },
+            other => other.clone(),
+        }
     }
 
     fn clear_or_warn(&self, task: Uuid, submitted: &FeeVoucher) {
@@ -251,7 +262,7 @@ impl Lease {
             true
         });
         match result {
-            Ok(()) => Persist::Saved,
+            Ok(()) => self.journal.confirm(&Persist::Saved),
             Err(e) => Persist::NotSaved(e.to_string()),
         }
     }
@@ -269,8 +280,8 @@ impl Lease {
             Persist::Saved => format!(
                 ". The hash is saved in this state directory. After checking the transaction, \
                  repeat `taskfast fee retry {task}` (same --config) to submit it; if it is \
-                 confirmed not on chain, run `taskfast fee retry {task} --discard-saved-voucher` \
-                 (same --config) to forget it first"
+                 confirmed not on chain, run `taskfast fee retry {task} --discard-saved-voucher \
+                 {voucher}` (same --config) to forget it first"
             ),
             Persist::NotSaved(why) => format!(
                 ". The hash is NOT saved ({why}); to submit it later pass \
@@ -307,15 +318,24 @@ impl Lease {
             CmdError::Validation { code, .. } => code.as_str(),
             _ => "",
         };
+        let persist = &self.journal.confirm(persist);
         let (summary, text) = if code == SERVER_REFUSED_HASH {
-            self.journal.clear_or_warn(task, submitted);
-            (
-                format!("The server refused fee transfer {submitted} for task {task}"),
-                format!(
+            let text = match self.journal.clear_matching(task, submitted) {
+                Ok(()) => format!(
                     "The server already holds that hash, so it was cleared from the saved \
                      vouchers. Run the same `taskfast fee retry {task}` again for fresh payment \
                      parameters; the server decides whether another payment is needed"
                 ),
+                Err(why) => format!(
+                    "The server already holds that hash, but it could NOT be cleared from the \
+                     saved vouchers ({why}), so the next run would submit it again. Fix that, \
+                     then run `taskfast fee retry {task} --discard-saved-voucher {submitted}` \
+                     (same --config) and retry"
+                ),
+            };
+            (
+                format!("The server refused fee transfer {submitted} for task {task}"),
+                text,
             )
         } else if LANDED_CODES.contains(&code) {
             (
@@ -337,7 +357,7 @@ impl Lease {
                         "The hash is saved in this state directory. Repeat the same invocation \
                          (same --config) to submit it again. If the transaction is confirmed not \
                          on chain and the server keeps refusing it, run `taskfast fee retry \
-                         {task} --discard-saved-voucher` (same --config), then retry"
+                         {task} --discard-saved-voucher {submitted}` (same --config), then retry"
                     ),
                     Persist::NotSaved(why) => format!(
                         "The hash is NOT saved ({why}). Repeat the original invocation adding \
@@ -401,6 +421,7 @@ pub(crate) fn finish_explicit<T>(
 pub(crate) fn discard(
     store: &StateStore,
     task: Uuid,
+    checked: &FeeVoucher,
     dry_run: bool,
 ) -> Result<Option<String>, CmdError> {
     let Some(dir) = store
@@ -410,21 +431,44 @@ pub(crate) fn discard(
         return Ok(None);
     };
     let key = task.to_string();
+    let matches = |saved: &str| saved.parse::<FeeVoucher>().ok().as_ref() == Some(checked);
+    let changed = |saved: &str| CmdError::Validation {
+        code: "saved_voucher_changed".into(),
+        message: format!(
+            "the saved voucher for task {task} is {saved}, not the {checked} you checked; \
+             nothing was discarded. Check {saved} on chain first"
+        ),
+    };
     if dry_run {
         let journal = Journal { dir };
         let map = journal.read().map_err(|e| journal_err(&journal.dir, e))?;
-        return Ok(map.get(&key).cloned());
+        return match map.get(&key) {
+            Some(saved) if matches(saved) => Ok(Some(saved.clone())),
+            Some(saved) => Err(changed(saved)),
+            None => Ok(None),
+        };
     }
     let _task_lock = task_lock(&dir, task)?;
     let journal = Journal { dir };
     let mut removed = None;
+    let mut found = None;
     journal
-        .update(None, |map| {
-            removed = map.remove(&key);
-            removed.is_some()
+        .update(None, |map| match map.get(&key) {
+            Some(saved) if matches(saved) => {
+                removed = map.remove(&key);
+                true
+            }
+            Some(saved) => {
+                found = Some(saved.clone());
+                false
+            }
+            None => false,
         })
         .map_err(|e| journal_err(&journal.dir, e))?;
-    Ok(removed)
+    match found {
+        Some(saved) => Err(changed(&saved)),
+        None => Ok(removed),
+    }
 }
 
 pub(crate) fn peek(store: &StateStore, task: &Uuid) -> Option<String> {
@@ -589,6 +633,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_failed_clear_after_hash_reused_does_not_promise_fresh_details() {
+        let dir = crate::state_store::private_tempdir();
+        let store = store_in(dir.path());
+        let task = Uuid::new_v4();
+        let voucher: FeeVoucher = format!("0x{}", "ab".repeat(32)).parse().unwrap();
+        let mut lease = fresh_lease(&store, task);
+        assert!(matches!(lease.record(&voucher), Persist::Saved));
+        let journal = dir.path().join("fee_retries.json");
+        std::fs::remove_file(&journal).unwrap();
+        std::fs::create_dir(&journal).unwrap();
+
+        let refused = Err::<(), _>(CmdError::Validation {
+            code: "submission_fee_hash_reused".into(),
+            message: "held elsewhere".into(),
+        });
+        let error = lease
+            .finish(&voucher, &Persist::Saved, refused)
+            .unwrap_err();
+        let notice = error.recovery().unwrap().notice();
+        assert!(notice.contains("could NOT be cleared"), "{notice}");
+        assert!(
+            notice.contains(&format!("--discard-saved-voucher {voucher}")),
+            "{notice}"
+        );
+        assert!(!notice.contains("fresh payment parameters"), "{notice}");
+        assert!(!notice.contains("was cleared"), "{notice}");
     }
 
     #[test]

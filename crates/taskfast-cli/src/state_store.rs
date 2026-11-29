@@ -123,6 +123,10 @@ impl PinnedDir {
     pub(crate) fn sync(&self) -> io::Result<()> {
         match *self {}
     }
+
+    pub(crate) fn still_named(&self) -> io::Result<()> {
+        match *self {}
+    }
 }
 
 #[cfg(unix)]
@@ -181,6 +185,10 @@ impl PinnedDir {
 
     pub(crate) fn sync(&self) -> io::Result<()> {
         safe_fs::sync_dir(&self.dir)
+    }
+
+    pub(crate) fn still_named(&self) -> io::Result<()> {
+        safe_fs::still_named(&self.dir)
     }
 }
 

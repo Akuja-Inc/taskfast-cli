@@ -63,7 +63,7 @@ fn retry_with_voucher(voucher: &str) -> Command {
     Command::Retry(RetryArgs {
         task_id: TASK_ID.into(),
         submission_fee_voucher: Some(voucher.into()),
-        discard_saved_voucher: false,
+        discard_saved_voucher: None,
         wallet_address: None,
         keystore: None,
         wallet_password_file: None,
@@ -80,7 +80,7 @@ fn retry_wallet(
     Command::Retry(RetryArgs {
         task_id: TASK_ID.into(),
         submission_fee_voucher: None,
-        discard_saved_voucher: false,
+        discard_saved_voucher: None,
         wallet_address: Some(wallet_addr.into()),
         keystore: Some(keystore.into()),
         wallet_password_file: Some(std::path::PathBuf::from(pw_file)),
@@ -772,7 +772,7 @@ async fn fee_retry_bad_uuid_is_usage_error_without_http() {
         Command::Retry(RetryArgs {
             task_id: "bad".into(),
             submission_fee_voucher: Some(VOUCHER.into()),
-            discard_saved_voucher: false,
+            discard_saved_voucher: None,
             wallet_address: None,
             keystore: None,
             wallet_password_file: None,
@@ -1444,6 +1444,18 @@ async fn a_journal_written_by_the_previous_release_is_reused() {
     assert_eq!(rig.broadcasts(), 0);
 }
 
+fn discard_cmd(checked: &str) -> Command {
+    Command::Retry(RetryArgs {
+        task_id: TASK_ID.into(),
+        submission_fee_voucher: None,
+        discard_saved_voucher: Some(checked.into()),
+        wallet_address: None,
+        keystore: None,
+        wallet_password_file: None,
+        rpc_url: None,
+    })
+}
+
 #[tokio::test]
 async fn discard_saved_voucher_forgets_only_this_task_and_sends_nothing() {
     let rig = Rig::new().await;
@@ -1451,28 +1463,20 @@ async fn discard_saved_voucher_forgets_only_this_task_and_sends_nothing() {
         &rig.state.path().join("fee_retries.json"),
         &json!({ TASK_ID: hash_of(0xaa), OTHER_TASK: hash_of(0x22) }).to_string(),
     );
-    let discard = || {
-        Command::Retry(RetryArgs {
-            task_id: TASK_ID.into(),
-            submission_fee_voucher: None,
-            discard_saved_voucher: true,
-            wallet_address: None,
-            keystore: None,
-            wallet_password_file: None,
-            rpc_url: None,
-        })
-    };
 
     let mut dry = rig.ctx();
     dry.dry_run = true;
-    let env = run(&dry, discard()).await.expect("dry run");
+    let env = run(&dry, discard_cmd(&hash_of(0xaa)))
+        .await
+        .expect("dry run");
     assert_eq!(
         envelope_value(&env)["data"]["submission_fee_voucher"],
         hash_of(0xaa)
     );
     assert_eq!(rig.journal().len(), 2, "a dry run changes nothing");
 
-    let env = run(&rig.ctx(), discard()).await.expect("discard");
+    let upper = hash_of(0xaa).replace("aa", "AA");
+    let env = run(&rig.ctx(), discard_cmd(&upper)).await.expect("discard");
     let v = envelope_value(&env);
     assert_eq!(v["data"]["action"], "discarded_saved_voucher");
     assert_eq!(v["data"]["submission_fee_voucher"], hash_of(0xaa));
@@ -1480,23 +1484,123 @@ async fn discard_saved_voucher_forgets_only_this_task_and_sends_nothing() {
     assert_eq!(saved.get(TASK_ID), None);
     assert!(saved.contains_key(OTHER_TASK));
 
-    let env = run(&rig.ctx(), discard()).await.expect("discard again");
+    let env = run(&rig.ctx(), discard_cmd(&hash_of(0xaa)))
+        .await
+        .expect("discard again");
     assert!(envelope_value(&env)["data"]["submission_fee_voucher"].is_null());
     assert_eq!(rig.requests("GET").await + rig.requests("POST").await, 0);
     assert_eq!(rig.broadcasts(), 0);
 }
 
+#[tokio::test]
+async fn discard_refuses_a_saved_hash_that_changed_since_it_was_checked() {
+    let rig = Rig::new().await;
+    write_private(
+        &rig.state.path().join("fee_retries.json"),
+        &json!({ TASK_ID: hash_of(0xbb) }).to_string(),
+    );
+
+    for dry_run in [true, false] {
+        let mut ctx = rig.ctx();
+        ctx.dry_run = dry_run;
+        match run(&ctx, discard_cmd(&hash_of(0xaa))).await {
+            Err(CmdError::Validation { code, message }) => {
+                assert_eq!(code, "saved_voucher_changed");
+                assert!(message.contains(&hash_of(0xbb)), "{message}");
+            }
+            other => panic!("dry_run={dry_run}: {other:?}"),
+        }
+        assert_eq!(
+            rig.journal().get(TASK_ID).and_then(Value::as_str),
+            Some(hash_of(0xbb).as_str()),
+            "dry_run={dry_run}"
+        );
+    }
+}
+
 #[test]
-fn discard_and_an_explicit_voucher_conflict() {
+fn discard_needs_the_checked_hash_and_conflicts_with_an_explicit_voucher() {
     use clap::Parser;
-    let parsed = RetryArgs::try_parse_from([
+    assert!(RetryArgs::try_parse_from(["retry", TASK_ID, "--discard-saved-voucher"]).is_err());
+    assert!(RetryArgs::try_parse_from([
         "retry",
         TASK_ID,
         "--discard-saved-voucher",
+        "0xaa",
         "--submission-fee-voucher",
         "0xaa",
-    ]);
-    assert!(parsed.is_err());
+    ])
+    .is_err());
+    assert!(
+        RetryArgs::try_parse_from(["retry", TASK_ID, "--discard-saved-voucher", "0xaa"]).is_ok()
+    );
+}
+
+struct RenameOn {
+    from: PathBuf,
+    to: PathBuf,
+    template: ResponseTemplate,
+}
+
+impl wiremock::Respond for RenameOn {
+    fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+        std::fs::rename(&self.from, &self.to).unwrap();
+        self.template.clone()
+    }
+}
+
+#[tokio::test]
+async fn a_state_dir_renamed_during_the_retry_is_not_reported_as_saved() {
+    for rename_on_get in [true, false] {
+        let rig = Rig::bare().await;
+        let work = common::private_tempdir();
+        let active = work.path().join(".taskfast");
+        let moved = work.path().join(".taskfast-backup");
+        let ok = ResponseTemplate::new(200).set_body_json(payment_json(TOKEN_ADDR));
+        let failed = ResponseTemplate::new(500).set_body_json(json!({
+            "error": "internal_server_error",
+            "message": "database exploded",
+        }));
+        let rename = |template| RenameOn {
+            from: active.clone(),
+            to: moved.clone(),
+            template,
+        };
+        let get = Mock::given(method("GET")).and(path(format!("/tasks/{TASK_ID}/retry-fee")));
+        let post = Mock::given(method("POST")).and(path(format!("/tasks/{TASK_ID}/retry-fee")));
+        if rename_on_get {
+            get.respond_with(rename(ok)).mount(&rig.api).await;
+            post.respond_with(failed).mount(&rig.api).await;
+        } else {
+            get.respond_with(ok).mount(&rig.api).await;
+            post.respond_with(rename(failed)).mount(&rig.api).await;
+        }
+        let mut ctx = rig.ctx();
+        ctx.config_path = active.join("config.json");
+
+        let err = run(&ctx, rig.cmd()).await.expect_err("500");
+        let (_, recovery) = partial_parts(err);
+        let case = format!("rename_on_get={rename_on_get}");
+        let hash = recovery.signed_tx_hash.clone();
+        assert!(
+            recovery.text.contains("NOT saved"),
+            "{case}: {}",
+            recovery.text
+        );
+        assert!(
+            !recovery.text.contains("is saved"),
+            "{case}: {}",
+            recovery.text
+        );
+        assert!(
+            recovery
+                .text
+                .contains(&format!("--submission-fee-voucher {hash}")),
+            "{case}: {}",
+            recovery.text
+        );
+        assert!(!active.exists(), "{case}");
+    }
 }
 
 #[tokio::test]

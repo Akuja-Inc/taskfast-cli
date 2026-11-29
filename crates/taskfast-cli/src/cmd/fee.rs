@@ -146,10 +146,11 @@ pub struct RetryArgs {
 
     #[arg(
         long,
+        value_name = "HASH",
         conflicts_with = "submission_fee_voucher",
-        help = "Forget the saved fee voucher for this task and send nothing; use only after confirming the saved transaction is not on chain"
+        help = "Forget the saved fee voucher for this task and send nothing. Pass the hash you checked is not on chain; it is refused if the saved hash differs"
     )]
-    pub discard_saved_voucher: bool,
+    pub discard_saved_voucher: Option<String>,
 
     /// Poster wallet address (0x-prefixed). Matches `TEMPO_WALLET_ADDRESS`.
     #[arg(long, env = "TEMPO_WALLET_ADDRESS")]
@@ -179,8 +180,13 @@ async fn retry(ctx: &Ctx, args: RetryArgs) -> CmdResult {
         .map_err(|e| CmdError::Usage(format!("task id must be a UUID: {e}")))?;
     let state_store = ctx.state_store();
 
-    if args.discard_saved_voucher {
-        let removed = fee_ledger::discard(&state_store, task_id, ctx.dry_run)?;
+    if let Some(checked) = &args.discard_saved_voucher {
+        let checked: FeeVoucher = checked.parse().map_err(|e| {
+            CmdError::Usage(format!(
+                "--discard-saved-voucher takes the 0x-hex hash you checked: {e}"
+            ))
+        })?;
+        let removed = fee_ledger::discard(&state_store, task_id, &checked, ctx.dry_run)?;
         return Ok(Envelope::success(
             ctx.environment,
             ctx.dry_run,
