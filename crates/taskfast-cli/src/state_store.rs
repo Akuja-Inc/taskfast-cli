@@ -1097,6 +1097,16 @@ mod tests {
         }
 
         #[test]
+        fn a_250_byte_destination_name_can_be_staged_and_committed() {
+            let tmp = private_tempdir();
+            let dest = tmp.path().join("a".repeat(250));
+            let staged = StateStore::stage_path(&dest).unwrap();
+            staged.commit(b"s").unwrap();
+            assert_eq!(fs::read(&dest).unwrap(), b"s");
+            assert_eq!(names(tmp.path()).len(), 1);
+        }
+
+        #[test]
         fn stage_path_commits_and_drop_cleans_up() {
             let tmp = private_tempdir();
             let dest = tmp.path().join("secret");

@@ -809,8 +809,7 @@ pub(super) fn stage_in(dir: Arc<VerifiedDir>, leaf: &OsStr) -> io::Result<Staged
         Err(Errno::NOENT) => {}
         Err(e) => return Err(os_err(path, e)),
     }
-    let mut tmp = leaf.to_os_string();
-    tmp.push(format!(".tmp.{}", uuid::Uuid::new_v4().simple()));
+    let tmp = OsString::from(format!(".tmp.{}", uuid::Uuid::new_v4().simple()));
     let fd = openat(
         &dir.0,
         &tmp,

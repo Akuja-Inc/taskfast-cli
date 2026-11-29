@@ -608,7 +608,12 @@ mod tests {
             let staged = std::fs::read_dir(&state)
                 .unwrap()
                 .map(|e| e.unwrap().path())
-                .find(|p| p.to_string_lossy().contains("events.cursor.tmp."))
+                .find(|p| {
+                    p.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with(".tmp.")
+                })
                 .unwrap();
             std::fs::set_permissions(&staged, std::os::unix::fs::PermissionsExt::from_mode(mode))
                 .unwrap();
@@ -657,7 +662,12 @@ mod tests {
         let staged = std::fs::read_dir(&state)
             .unwrap()
             .map(|e| e.unwrap().path())
-            .find(|p| p.to_string_lossy().contains("events.cursor.tmp."))
+            .find(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".tmp.")
+            })
             .unwrap();
         std::fs::write(&staged, "longer-garbage-bytes").unwrap();
         intake.ingest_poll_page(page_with_next("n"));
@@ -688,7 +698,7 @@ mod tests {
             .unwrap()
             .file_name()
             .to_string_lossy()
-            .starts_with("events.cursor.tmp.")));
+            .starts_with(".tmp.")));
     }
 
     #[cfg(unix)]
