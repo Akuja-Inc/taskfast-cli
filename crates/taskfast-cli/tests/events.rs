@@ -180,6 +180,8 @@ async fn schema_returns_full_spec_by_default() {
     let v = envelope_value(&envelope);
     assert_eq!(v["data"]["asyncapi"], "2.6.0");
     assert!(v["data"]["components"]["messages"]["TaskAssigned"].is_object());
+    let sent = &server.received_requests().await.unwrap()[0];
+    assert!(sent.headers.get("x-api-key").is_none());
 }
 
 #[tokio::test]
@@ -406,6 +408,8 @@ async fn schema_http_error_reports_the_status_without_waiting_for_the_body() {
     .expect_err("502 is an error");
 
     let msg = err.to_string();
+    assert_eq!(err.exit_code(), taskfast_cli::ExitCode::Server);
+    assert_eq!(err.code(), "server");
     assert!(msg.contains("502"), "{msg}");
     assert!(!msg.contains("dummy-route-token"), "{msg}");
 }

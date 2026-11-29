@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! JSON-RPC calls clear the trace request id and never record one.
 
-use taskfast_agent::tempo_rpc::TempoRpcClient;
+use taskfast_agent::tempo_rpc::{RpcError, TempoRpcClient};
 use taskfast_client::{take_last_corr, TaskFastClient};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -52,5 +52,20 @@ async fn rpc_calls_leave_no_stale_id_and_record_none() {
         take_last_corr().as_deref(),
         Some("api-1"),
         "non-RPC API calls keep recording"
+    );
+
+    let bad_gateway = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(502).insert_header("x-request-id", "rpc-502"))
+        .mount(&bad_gateway)
+        .await;
+    let failing = TempoRpcClient::with_default_client(bad_gateway.uri());
+    let _ = client.inner().get_platform_config().await;
+    let err = failing.chain_id().await.unwrap_err();
+    assert!(matches!(err, RpcError::Http { status: 502, .. }), "{err:?}");
+    assert_eq!(
+        take_last_corr(),
+        None,
+        "a 502 from the RPC node clears the id and records none"
     );
 }

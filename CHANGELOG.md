@@ -15,6 +15,15 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Security
 
+- `taskfast events schema` always fetches `/asyncapi.json` without the API key,
+  with the client's 15 s connect and 30 s total timeouts and a 16 MiB body cap, and
+  does not follow redirects; a missing key no longer falls back to an untimed
+  client. `init --fund`
+  calls the testnet faucet with the same timeouts and also refuses redirects: if
+  the faucet answers with a 3xx, the request fails and `init` reports it as a
+  funding failure with the usual warning. Added
+  `taskfast_client::keyless_http_client` and `TaskFastClient::get_asyncapi_raw`.
+
 - Endpoint values are no longer printed in the errors and warnings the CLI
   formats itself (`custom_endpoints_allowed`, `events stream` URL errors, the
   `--allow-custom-endpoints` guard, `tempo_rpc_url` refusals, network-config,
@@ -156,7 +165,9 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 - JSON-RPC calls (through the deployment proxy or a direct RPC URL) clear the trace
   request id before sending and never record one from the response. A chain failure
-  no longer carries the id of an earlier API call; it carries none. Added
+  no longer carries the id of an earlier API call; it carries none. An RPC call
+  clears the earlier correlation id and adds none, and a later REST response (for
+  example in `post`) can still set one. Added
   `taskfast_client::clear_last_corr`. See `docs/adr/0002-rpc-calls-clear-the-trace-request-id.md`.
 
 - **`events stream` reconnects promptly after a healthy connection.** The

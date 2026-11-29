@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Testnet faucet client. Wraps the public Tempo moderato faucet at
-//! `POST https://docs.tempo.xyz/api/faucet`, which returns `{"data": [{tx...}]}`
+//! `POST https://tempo.com/developers/api/faucet`, which returns `{"data": [{tx...}]}`
 //! with one entry per token dispensed (gas token + USDC).
 //!
 //! **Dev / staging only.** Production agents never hit a faucet — the
@@ -14,7 +14,7 @@
 
 use serde::Deserialize;
 
-pub const TEMPO_TESTNET_FAUCET_URL: &str = "https://docs.tempo.xyz/api/faucet";
+pub const TEMPO_TESTNET_FAUCET_URL: &str = "https://tempo.com/developers/api/faucet";
 
 #[derive(Debug, thiserror::Error)]
 pub enum FaucetError {
@@ -64,13 +64,27 @@ pub async fn request_testnet_funds(
     http: &reqwest::Client,
     address: &str,
 ) -> Result<Vec<FaucetDrop>, FaucetError> {
+    request_testnet_funds_at(http, TEMPO_TESTNET_FAUCET_URL, address).await
+}
+
+async fn request_testnet_funds_at(
+    http: &reqwest::Client,
+    url: &str,
+    address: &str,
+) -> Result<Vec<FaucetDrop>, FaucetError> {
     let resp = http
-        .post(TEMPO_TESTNET_FAUCET_URL)
+        .post(url)
         .json(&serde_json::json!({ "address": address }))
         .send()
         .await?;
 
     let status = resp.status();
+    if status.is_redirection() {
+        return Err(FaucetError::Status {
+            status: status.as_u16(),
+            body: String::new(),
+        });
+    }
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
         return Err(FaucetError::Status {
@@ -93,6 +107,61 @@ pub async fn request_testnet_funds(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_redirect_from_the_faucet_is_a_failure_with_its_status() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let faucet = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(308).insert_header("location", "/moved"))
+            .mount(&faucet)
+            .await;
+        let http = taskfast_client::keyless_http_client().unwrap();
+
+        let err = request_testnet_funds_at(&http, &faucet.uri(), "0xabc")
+            .await
+            .expect_err("a 3xx is not a success");
+
+        assert!(
+            matches!(err, FaucetError::Status { status: 308, .. }),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("308"));
+        assert_eq!(faucet.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_with_a_stalled_body_fails_at_once_without_body_text() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = tcp.read(&mut buf);
+            tcp.write_all(
+                b"HTTP/1.1 308 Permanent Redirect\r\nLocation: /moved\r\nContent-Length: 100\r\n\r\nbody-secret-token",
+            )
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(15));
+        });
+        let http = taskfast_client::keyless_http_client().unwrap();
+
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            request_testnet_funds_at(&http, &url, "0xabc"),
+        )
+        .await
+        .expect("faucet waited for the redirect body")
+        .expect_err("a 3xx is not a success");
+
+        assert!(
+            matches!(err, FaucetError::Status { status: 308, .. }),
+            "{err:?}"
+        );
+        assert!(!err.to_string().contains("body-secret-token"));
+    }
 
     #[tokio::test]
     async fn http_error_keeps_its_source_without_the_url() {
