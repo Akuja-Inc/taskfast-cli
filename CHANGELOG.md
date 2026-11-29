@@ -115,6 +115,9 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
+- `taskfast-codegen` now picks a response's schema the way Progenitor 0.17
+  does: the first `application/json` or `application/json;…` entry, with no
+  fallback to a non-JSON entry. The bundled spec normalizes to the same bytes.
 - `events poll` and `events stream` treat event state as belonging to the current
   user. `events poll` fails with a usage error before the `GET` when the state
   directory (and every `.taskfast` component below the first, checked before any is

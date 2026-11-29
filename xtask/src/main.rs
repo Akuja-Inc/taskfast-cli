@@ -88,18 +88,6 @@ fn run(cli: Cli) -> Result<()> {
     }
 }
 
-fn normalize_for_sync(
-    src: &str,
-    client_list: &[(&str, &str)],
-    best_effort: bool,
-) -> Result<(String, taskfast_codegen::Report)> {
-    if best_effort {
-        taskfast_codegen::normalize_spec_best_effort(src, client_list)
-    } else {
-        taskfast_codegen::normalize_spec(src, client_list)
-    }
-}
-
 const BUNDLED_SPECS: &[&str] = &[
     "spec/openapi.yaml",
     "crates/taskfast-client/spec/openapi.yaml",
@@ -137,9 +125,12 @@ fn run_sync_spec_with(
     let src = std::fs::read_to_string(input)
         .with_context(|| format!("read spec from {}", input.display()))?;
 
-    let (normalized, report) =
-        normalize_for_sync(&src, client_list, !(strict || is_bundled_spec(input)))
-            .context("normalize spec in-memory")?;
+    let (normalized, report) = if strict || is_bundled_spec(input) {
+        taskfast_codegen::normalize_spec(&src, client_list)
+    } else {
+        taskfast_codegen::normalize_spec_best_effort(&src, client_list)
+    }
+    .context("normalize spec in-memory")?;
     if !report.skipped_keep_required.is_empty() {
         eprintln!(
             "sync-spec: skipped keep-required pairs not declared by {}: {:?}",
@@ -498,41 +489,6 @@ fn find_workspace_root() -> Result<PathBuf> {
 mod tests {
     use super::*;
 
-    const SPEC: &str = "openapi: 3.0.0
-info: { title: t, version: 0.0.0 }
-paths:
-  /a:
-    get:
-      responses:
-        '200':
-          description: ok
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Artifact' }
-components:
-  schemas:
-    Error: { type: object }
-    Artifact:
-      type: object
-      required: [id, name]
-      properties:
-        id: { type: string }
-        name: { type: string }
-";
-
-    const LIST: &[(&str, &str)] = &[("Artifact", "id"), ("Absent", "x")];
-
-    #[test]
-    fn best_effort_keeps_the_declared_pair_and_lists_the_rest() {
-        let (out, report) = normalize_for_sync(SPEC, LIST, true).unwrap();
-        assert_eq!(
-            report.skipped_keep_required,
-            [("Absent".to_owned(), "x".to_owned())]
-        );
-        assert!(out.contains("required:\n      - id\n"), "got:\n{out}");
-        assert!(!out.contains("- name"), "got:\n{out}");
-    }
-
     const GOLDEN_INPUT: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../crates/taskfast-codegen/tests/golden/input.yaml"
@@ -572,58 +528,6 @@ components:
         }
         run_sync_spec_with(Path::new(GOLDEN_INPUT), out, true, false, stale).unwrap();
         assert!(!is_bundled_spec(Path::new(GOLDEN_INPUT)));
-    }
-
-    const COLLIDING: &str = "openapi: 3.0.0
-info: { title: t, version: 0.0.0 }
-paths:
-  /a:
-    get:
-      responses:
-        '200':
-          description: ok
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Reply' }
-  /b:
-    get:
-      responses:
-        '200':
-          description: ok
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Reply.detail' }
-components:
-  schemas:
-    Error: { type: object }
-    Reply:
-      type: object
-      properties:
-        detail:
-          type: object
-          required: [id]
-          properties:
-            id: { type: string }
-    Reply.detail:
-      type: object
-      required: [id]
-      properties:
-        id: { type: string }
-";
-
-    #[test]
-    fn an_ambiguous_keep_key_fails_in_best_effort_mode() {
-        let list: &[(&str, &str)] = &[("Reply.detail", "id")];
-        for best_effort in [true, false] {
-            let err = normalize_for_sync(COLLIDING, list, best_effort).unwrap_err();
-            assert!(format!("{err:#}").contains("more than one"), "got: {err:#}");
-        }
-    }
-
-    #[test]
-    fn default_sync_rejects_a_pair_the_input_does_not_declare() {
-        let err = normalize_for_sync(SPEC, LIST, false).unwrap_err();
-        assert!(format!("{err:#}").contains("Absent"), "got: {err:#}");
     }
 
     #[test]

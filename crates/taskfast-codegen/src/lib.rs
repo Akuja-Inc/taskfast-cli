@@ -170,22 +170,9 @@ fn structural_passes(doc: &mut Value) -> Result<Report> {
 
     report.stripped_operations = strip_multipart_operations(doc);
 
-    // Pass 4b: collapse request bodies with >1 media type to a single
-    // preferred type. Must run after the multipart strip so multipart ops are
-    // already removed rather than collapsed onto their JSON variant.
     report.request_media_collapsed = collapse_multi_media_request_bodies(doc);
-
-    // Pass 5: strip non-2xx responses from every surviving operation
-    // (progenitor extract_responses assertion, error side).
     report.error_responses_stripped = strip_non_success_responses(doc);
-
-    // Pass 6: strip OpenAPI 3.1 `{type: "null"}` variants from oneOf/anyOf
-    // arrays. progenitor panics on this nullable pattern; the caller's
-    // hand-rolled JSON-RPC forwarder uses serde_json::Value and doesn't
-    // need a generated type for the null branch.
     report.null_variants_stripped = strip_null_type_variants(doc);
-
-    // Pass 7: open closed objects (gh#172). See [`strip_closed_objects`].
     strip_closed_objects(doc);
 
     Ok(report)
@@ -419,10 +406,11 @@ fn local_ref_path(node: &Value) -> Option<Vec<String>> {
 }
 
 fn selected_media(content: &Mapping) -> Option<String> {
-    if content.contains_key("application/json") {
-        return Some("application/json".to_owned());
-    }
-    content.keys().find_map(Value::as_str).map(str::to_owned)
+    content
+        .keys()
+        .filter_map(Value::as_str)
+        .find(|media| *media == "application/json" || media.starts_with("application/json;"))
+        .map(str::to_owned)
 }
 
 fn collect_response_schemas(
@@ -1387,6 +1375,42 @@ components:
         assert!(format!("{err:#}").contains("\"n\""), "got: {err:#}");
     }
 
+    fn media_spec(entries: &[(&str, bool)]) -> String {
+        let mut content = String::new();
+        for (media, required) in entries {
+            let req = if *required { "required: [n], " } else { "" };
+            content.push_str(&format!(
+                "            {media}:\n              schema: {{ type: object, {req}properties: {{ n: {{ type: integer }} }} }}\n"
+            ));
+        }
+        format!("openapi: 3.0.0\ninfo: {{ title: t, version: 0.0.0 }}\npaths:\n  /q:\n    get:\n      operationId: getQuote\n      responses:\n        '200':\n          description: ok\n          content:\n{content}components:\n  schemas:\n    Error: {{ type: object }}\n")
+    }
+
+    #[test]
+    fn parameterized_json_after_a_non_json_entry_is_the_selected_media() {
+        let spec = media_spec(&[
+            ("text/plain", false),
+            ("'application/json; charset=utf-8'", true),
+        ]);
+        normalize_spec(&spec, &[("getQuote.200", "n")]).unwrap();
+    }
+
+    #[test]
+    fn parameterized_json_before_exact_json_is_the_selected_media() {
+        let spec = media_spec(&[
+            ("'application/json; charset=utf-8'", true),
+            ("application/json", false),
+        ]);
+        normalize_spec(&spec, &[("getQuote.200", "n")]).unwrap();
+    }
+
+    #[test]
+    fn a_response_without_a_json_entry_selects_nothing() {
+        let spec = media_spec(&[("text/plain", true)]);
+        let err = normalize_spec(&spec, &[("getQuote.200", "n")]).unwrap_err();
+        assert!(format!("{err:#}").contains("\"n\""), "got: {err:#}");
+    }
+
     #[test]
     fn keep_required_pair_must_be_reachable_from_a_response() {
         let err = normalize_spec(RELAX_SPEC, &[("Request", "url")]).unwrap_err();
@@ -1534,5 +1558,6 @@ components:
         let (out, report) = normalize_spec(&spec, &[]).unwrap();
         assert_eq!(report.stripped_operations, ["mixedUpload"]);
         assert!(!out.contains("mixedUpload"), "mixed op survived:\n{out}");
+        assert_eq!(report.request_media_collapsed, 0);
     }
 }
