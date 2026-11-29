@@ -81,7 +81,7 @@ enum Cmd {
         level: BumpLevel,
         #[arg(long)]
         push: bool,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "push")]
         github_output: Option<PathBuf>,
     },
 }
@@ -571,6 +571,22 @@ mod tests {
         let mut argv = vec!["xtask", "sync-spec", "--dry-run", "--input"];
         argv.extend_from_slice(args);
         run(Cli::try_parse_from(argv).unwrap())
+    }
+
+    #[test]
+    fn release_output_conflicts_with_push() {
+        let parsed = Cli::try_parse_from([
+            "xtask",
+            "release",
+            "patch",
+            "--push",
+            "--github-output",
+            "out",
+        ]);
+        assert!(parsed.is_err());
+        assert!(
+            Cli::try_parse_from(["xtask", "release", "patch", "--github-output", "out"]).is_ok()
+        );
     }
 
     #[test]

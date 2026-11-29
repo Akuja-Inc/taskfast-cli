@@ -46,7 +46,9 @@ jobs:
             refs/tags/*) git fetch --no-tags origin "+$REF:$REF" ;;
           esac
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
@@ -76,7 +78,9 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
 
       - name: Recompute the pending crates
         id: pending
@@ -92,13 +96,19 @@ jobs:
               exit 1
             fi
             version="$(jq -er --arg n "$name" '.packages[] | select(.name == $n) | .version' <<<"$metadata")"
-            code="$(curl -sS -o index.json -w '%{http_code}' "https://index.crates.io/${name:0:2}/${name:2:2}/${name}")"
+            code="$(curl -sS --connect-timeout 10 --max-time 30 -o index.json -w '%{http_code}' "https://index.crates.io/${name:0:2}/${name:2:2}/${name}")"
             case "$code" in
               404) still+=("$name") ;;
               200)
-                if jq -es --arg v "$version" 'map(.vers) | index($v) == null' index.json >/dev/null; then
-                  still+=("$name")
-                fi
+                published="$(jq -s --arg n "$name" --arg v "$version" 'if length > 0 and all(.[]; .name == $n and (.vers | type) == "string") then (map(.vers) | index($v) != null) else error("malformed index record") end' index.json)"
+                case "$published" in
+                  true) ;;
+                  false) still+=("$name") ;;
+                  *)
+                    echo "::error::unexpected index answer for $name: $published"
+                    exit 1
+                    ;;
+                esac
                 ;;
               *)
                 echo "::error::crates.io index returned $code for $name"

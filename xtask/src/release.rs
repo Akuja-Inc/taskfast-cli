@@ -710,6 +710,13 @@ pub(crate) fn run_release(
     push: bool,
     github_output: Option<&Path>,
 ) -> Result<()> {
+    if let Some(path) = github_output {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .with_context(|| format!("open {} before releasing", path.display()))?;
+    }
     let index = SparseHttpIndex::new(CRATES_IO_INDEX)?;
     let target = default_target_dir(root);
     let outcome = release(root, level, true, push, &mut |sha| {
@@ -1788,6 +1795,17 @@ mod tests {
                 v = outcome.version
             )
         );
+    }
+
+    #[test]
+    fn an_unwritable_output_path_is_refused_before_any_release_change() {
+        let repo = release_repo();
+        let before = snapshot(&repo.work);
+        let head = git(&repo.work, &["rev-parse", "HEAD"]).unwrap();
+        let bad = repo.work.join("missing-dir/out");
+        let err = run_release(&repo.work, BumpLevel::Patch, false, Some(&bad)).unwrap_err();
+        assert!(format!("{err:#}").contains("before releasing"), "{err:#}");
+        assert_untouched(&repo, &before, &head);
     }
 
     #[test]
