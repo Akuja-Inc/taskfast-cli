@@ -71,6 +71,10 @@ impl PinnedDir {
         match *self {}
     }
 
+    pub(crate) fn path_of(&self, _name: &str) -> PathBuf {
+        match *self {}
+    }
+
     pub(crate) fn read_cursor_strict(&self) -> io::Result<Option<String>> {
         match *self {}
     }
@@ -111,6 +115,10 @@ impl PinnedDir {
 
     pub(crate) fn recheck(&self) -> io::Result<()> {
         safe_fs::recheck_dir(&self.dir)
+    }
+
+    pub(crate) fn path_of(&self, name: &str) -> PathBuf {
+        safe_fs::shown_in(&self.dir).join(name)
     }
 
     pub(crate) fn read_cursor_strict(&self) -> io::Result<Option<String>> {

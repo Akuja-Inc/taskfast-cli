@@ -225,6 +225,14 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   case-insensitive volume cannot reach it under another spelling and skip its
   `0700` mode, `.gitignore` and no-symlink rules (a directory named `.TaskFast` on a
   case-sensitive volume gets the same treatment).
+- Symlinks under procfs (such as `/proc/<pid>/root`) are refused, a symlink is read
+  through a descriptor opened on the link itself so it cannot change between the
+  ownership check and the read, an entry that is the same directory as a sibling
+  `.taskfast` counts as the state directory whatever its spelling, and after a
+  poll's request every directory from the first `.taskfast` down is checked again
+  under the stricter state-directory rule (a sticky, group-writable intermediate
+  directory is refused). Poll refuses to write the cursor if it was not reserved
+  before the request.
 - New parent directories are requested with mode 0700 for a custom state path and
   0755 above `.taskfast`, then narrowed by the umask, so never looser than that. `..` in a state path now needs search
   permission on the directory it leaves.

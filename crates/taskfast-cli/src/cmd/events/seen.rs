@@ -163,7 +163,10 @@ impl SeenIds {
 
     fn display(&self) -> String {
         match &self.kind {
-            Kind::Seen => self.store.path_for(StateAsset::EventsSeen),
+            Kind::Seen => match &self.pinned {
+                Some(pinned) => Some(pinned.path_of(StateAsset::EventsSeen.filename())),
+                None => self.store.path_for(StateAsset::EventsSeen),
+            },
             Kind::Acked(file) => self.store.ack_path(file),
         }
         .map_or_else(|| "in-memory".to_string(), |p| p.display().to_string())

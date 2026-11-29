@@ -145,12 +145,12 @@ impl EventIntake {
         ))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn pinned_before_setup(store: StateStore, pinned: Option<PinnedDir>) -> Self {
         Self::build_with(store, None, true, false, None, String::new(), pinned)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn pinned_for_test(store: StateStore, cursor_arg: Option<&str>) -> Self {
         Self::build_with(
             store.clone(),
@@ -440,14 +440,11 @@ impl EventIntake {
             if let PendingCursor::Update(ref cursor_opt) = self.pending_cursor {
                 match (cursor_opt, self.staged_cursor.take()) {
                     (Some(cursor), Some(staged)) => staged.commit(cursor.as_bytes()).map(drop)?,
-                    (Some(cursor), None) if self.pinned.is_some() => self
-                        .pinned
-                        .as_ref()
-                        .map_or(Ok(false), |p| {
-                            p.stage_asset(StateAsset::EventsCursor)?
-                                .commit(cursor.as_bytes())
-                        })
-                        .map(drop)?,
+                    (Some(_), None) if self.pinned.is_some() => {
+                        return Err(io::Error::other(
+                            "events cursor was not reserved before the request",
+                        ));
+                    }
                     (cursor, _) => self.store.write_cursor(cursor.as_deref())?,
                 }
             }
@@ -576,6 +573,24 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn sticky_group_writable_intermediate_below_taskfast_is_refused_after_the_request() {
+        let tmp = crate::state_store::private_tempdir();
+        let team = tmp.path().join(".taskfast/team");
+        let store = StateStore::from_config_path(&team.join("state/config.json"));
+        let mut intake = EventIntake::pinned_for_test(store, None);
+        intake.reserve_state().unwrap();
+        std::fs::set_permissions(&team, std::os::unix::fs::PermissionsExt::from_mode(0o1770))
+            .unwrap();
+        intake.ingest_poll_page(page_with_next("next"));
+        let res = intake.commit();
+        std::fs::set_permissions(&team, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        assert!(res.is_err());
+        assert!(!team.join("state/events.cursor").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn directory_made_group_writable_during_the_request_is_not_written() {
         let tmp = crate::state_store::private_tempdir();
         let state = tmp.path().join("state");
@@ -620,7 +635,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn commit_without_reservation_writes_cursor_and_seen_to_one_store() {
+    fn commit_without_reservation_is_refused_and_writes_nothing() {
         let tmp = crate::state_store::private_tempdir();
         let (first, second) = (tmp.path().join("first"), tmp.path().join("second"));
         private_dir(&first);
@@ -640,14 +655,11 @@ mod tests {
             }))
             .unwrap(),
         );
-        intake.commit().unwrap();
-        assert_eq!(
-            std::fs::read_to_string(first.join("events.cursor")).unwrap(),
-            "next"
-        );
-        assert!(first.join("events.seen").exists());
-        assert!(!second.join("events.cursor").exists());
-        assert!(!second.join("events.seen").exists());
+        assert!(intake.commit().is_err());
+        for dir in [&first, &second] {
+            assert!(!dir.join("events.cursor").exists());
+            assert!(!dir.join("events.seen").exists());
+        }
     }
 
     #[cfg(unix)]

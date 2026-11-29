@@ -30,6 +30,7 @@ pub(super) struct VerifiedDir(OwnedFd, PathBuf, Option<Chain>);
 struct Chain {
     held: Vec<(OwnedFd, PathBuf)>,
     state: Vec<usize>,
+    first_state: Option<usize>,
 }
 
 pub(super) struct Staged {
@@ -292,6 +293,57 @@ fn check_edge(parent: &Held, child_uid: u32, dir: &Path, child: &OsStr) -> io::R
     }
 }
 
+fn same_link(a: &Stat, b: &Stat) -> bool {
+    same_entry(a, b) && a.st_uid == b.st_uid
+}
+
+#[cfg(target_os = "linux")]
+fn read_link_pinned(
+    parent: &OwnedFd,
+    seg: &OsStr,
+    seen: &Stat,
+    shown: &Path,
+) -> io::Result<Vec<u8>> {
+    let fd = openat(
+        parent,
+        seg,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| os_err(shown, e))?;
+    let now = fstat(&fd).map_err(|e| os_err(shown, e))?;
+    if !same_link(seen, &now) {
+        return refuse(shown, "symlink changed while it was being read").map(|()| Vec::new());
+    }
+    let fs = rustix::fs::fstatfs(&fd).map_err(|e| os_err(shown, e))?;
+    if i128::from(fs.f_type) == 0x9fa0 {
+        return refuse(shown, "symlinks under procfs are not followed").map(|()| Vec::new());
+    }
+    readlinkat(&fd, "", Vec::new())
+        .map(std::ffi::CString::into_bytes)
+        .map_err(|e| os_err(shown, e))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_link_pinned(
+    parent: &OwnedFd,
+    seg: &OsStr,
+    seen: &Stat,
+    shown: &Path,
+) -> io::Result<Vec<u8>> {
+    let target = readlinkat(parent, seg, Vec::new()).map_err(|e| os_err(shown, e))?;
+    let now = statat(parent, seg, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| os_err(shown, e))?;
+    if !same_link(seen, &now) {
+        return refuse(shown, "symlink changed while it was being read").map(|()| Vec::new());
+    }
+    Ok(target.into_bytes())
+}
+
+fn names_the_state_dir(entry: &Stat, taskfast: Result<Stat, Errno>) -> bool {
+    FileType::from_raw_mode(entry.st_mode) == FileType::Directory
+        && taskfast.is_ok_and(|tf| same_entry(entry, &tf))
+}
+
 fn open_failed(dir: &Path, seg: &OsStr, e: Errno) -> io::Error {
     if matches!(e, Errno::ACCESS | Errno::PERM) {
         return refusal(
@@ -357,6 +409,7 @@ fn open_dir_with(dir: &Path, create: bool, retain: bool) -> io::Result<Option<Ve
         search_only: true,
     }];
     let mut state_at: Vec<usize> = Vec::new();
+    let mut first_state_at: Option<usize> = None;
     let mut first_state = true;
     let mut queue: VecDeque<Item> = items.into();
     let mut links = 0usize;
@@ -386,7 +439,16 @@ fn open_dir_with(dir: &Path, create: bool, retain: bool) -> io::Result<Option<Ve
         let parent = stack.last().expect("root is never popped");
         let shown = parent.shown.join(&seg);
 
-        if item.in_state || state_mode || (item.spliced && is_taskfast(&seg)) {
+        let aliases_state = !item.in_state
+            && !state_mode
+            && !is_taskfast(&seg)
+            && statat(&parent.fd, &seg, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|entry| {
+                names_the_state_dir(
+                    &entry,
+                    statat(&parent.fd, TASKFAST_DIR, AtFlags::SYMLINK_NOFOLLOW),
+                )
+            });
+        if item.in_state || state_mode || aliases_state || (item.spliced && is_taskfast(&seg)) {
             state_mode = true;
             custom = false;
             let fd = match openat(&parent.fd, &seg, dir_flags(), Mode::empty()) {
@@ -418,7 +480,8 @@ fn open_dir_with(dir: &Path, create: bool, retain: bool) -> io::Result<Option<Ve
                 first_state = false;
             }
             trusted_state_dir(&fd, &shown)?;
-            if is_taskfast(&seg) {
+            first_state_at.get_or_insert(stack.len());
+            if is_taskfast(&seg) || aliases_state {
                 state_at.push(stack.len());
             }
             stack.push(Held {
@@ -478,14 +541,9 @@ fn open_dir_with(dir: &Path, create: bool, retain: bool) -> io::Result<Option<Ve
                 if links > MAX_LINKS {
                     return refuse(dir, "too many levels of symbolic links").map(|()| None);
                 }
-                let target =
-                    readlinkat(&parent.fd, &seg, Vec::new()).map_err(|e| os_err(&shown, e))?;
+                let target = read_link_pinned(&parent.fd, &seg, &st, &shown)?;
                 let mut spliced = Vec::new();
-                pieces(
-                    Path::new(&OsString::from_vec(target.into_bytes())),
-                    false,
-                    &mut spliced,
-                );
+                pieces(Path::new(&OsString::from_vec(target)), false, &mut spliced);
                 for mut item in spliced.into_iter().rev() {
                     item.spliced = true;
                     queue.push_front(item);
@@ -520,6 +578,7 @@ fn open_dir_with(dir: &Path, create: bool, retain: bool) -> io::Result<Option<Ve
     let chain = retain.then(|| Chain {
         held: stack.into_iter().map(|h| (h.fd, h.shown)).collect(),
         state: state_at,
+        first_state: first_state_at,
     });
     Ok(Some(VerifiedDir(top.fd, top.shown, chain)))
 }
@@ -629,6 +688,10 @@ pub(super) fn check_leaf_in(dir_fd: &VerifiedDir, leaf: &str) -> io::Result<()> 
     }
 }
 
+pub(super) fn shown_in(dir_fd: &VerifiedDir) -> &Path {
+    &dir_fd.1
+}
+
 pub(super) fn recheck_dir(dir_fd: &VerifiedDir) -> io::Result<()> {
     if let Some(chain) = &dir_fd.2 {
         let mut all: Vec<(&OwnedFd, &PathBuf)> = chain.held.iter().map(|(f, p)| (f, p)).collect();
@@ -641,6 +704,10 @@ pub(super) fn recheck_dir(dir_fd: &VerifiedDir) -> io::Result<()> {
             if let Some(why) = replaceable(Meta::of(&parent_st), child_st.st_uid, &who()) {
                 return refuse(child_shown, &why.about_edge(shown, name));
             }
+        }
+        for at in chain.first_state.iter().flat_map(|&first| first..all.len()) {
+            let (fd, shown) = all[at];
+            trusted_state_dir(fd, shown)?;
         }
         for &at in &chain.state {
             let (fd, shown) = all[at];
@@ -1096,5 +1163,48 @@ mod tests {
             .unwrap();
         let msg = err.expect("refused").to_string();
         assert!(msg.contains("search permission"), "{msg}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn procfs_magic_links_are_refused() {
+        let pid = std::process::id();
+        let err = open_dir(Path::new(&format!("/proc/{pid}/root/tmp")), false)
+            .err()
+            .expect("refused");
+        assert!(err.to_string().contains("procfs"), "{err}");
+    }
+
+    #[test]
+    fn a_link_that_changed_since_it_was_seen_is_refused() {
+        let tmp = crate::state_store::private_tempdir();
+        std::os::unix::fs::symlink("a", tmp.path().join("one")).unwrap();
+        std::os::unix::fs::symlink("b", tmp.path().join("two")).unwrap();
+        let fd = rustix::fs::open(tmp.path(), dir_flags(), Mode::empty()).unwrap();
+        let one = statat(&fd, "one", AtFlags::SYMLINK_NOFOLLOW).unwrap();
+        let name = OsStr::new("one");
+        assert_eq!(
+            read_link_pinned(&fd, name, &one, tmp.path()).unwrap(),
+            b"a".to_vec()
+        );
+        let stale = statat(&fd, "two", AtFlags::SYMLINK_NOFOLLOW).unwrap();
+        let err = read_link_pinned(&fd, name, &stale, tmp.path()).unwrap_err();
+        assert!(err.to_string().contains("changed"), "{err}");
+    }
+
+    #[test]
+    fn an_entry_with_the_identity_of_taskfast_is_the_state_dir() {
+        let tmp = crate::state_store::private_tempdir();
+        std::fs::create_dir(tmp.path().join(".taskfast")).unwrap();
+        std::fs::create_dir(tmp.path().join("other")).unwrap();
+        let fd = rustix::fs::open(tmp.path(), dir_flags(), Mode::empty()).unwrap();
+        let look = |name: &str| statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW);
+        let same = look(".taskfast").unwrap();
+        assert!(names_the_state_dir(&same, look(".taskfast")));
+        assert!(!names_the_state_dir(
+            &look("other").unwrap(),
+            look(".taskfast")
+        ));
+        assert!(!names_the_state_dir(&same, look("missing")));
     }
 }
