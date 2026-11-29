@@ -207,11 +207,11 @@ pub struct Args {
     #[arg(long, env = "TASKFAST_NO_INTERACTIVE")]
     pub no_interactive: bool,
 
-    /// Inline keystore password populated by the interactive wallet-
-    /// generate prompt. Never exposed as a CLI arg (would leak via
-    /// process args). Takes precedence over `--wallet-password-file`
-    /// when set, so the prompted value round-trips into the normal
-    /// password-resolution path.
+    /// Optional keystore password supplied by a library caller. Never
+    /// exposed as a CLI arg (would leak via process args). Takes
+    /// precedence over `--wallet-password-file` when set. The interactive
+    /// prompt does not write it: a prompted password is held in a
+    /// `Zeroizing` value and handed straight to wallet provisioning.
     #[arg(skip)]
     pub inline_wallet_password: Option<String>,
 }
@@ -352,9 +352,9 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
         }
         cfg.environment = Some(ctx.environment);
         cfg.api_key = Some(api_key.clone());
-        if let Some(id) = id {
-            cfg.agent_id = Some(id.clone());
-        }
+        cfg.agent_id = id.clone();
+        cfg.wallet_address = None;
+        cfg.keystore_path = None;
         cfg.claim_url = unclaimed.as_ref().and_then(|u| u.claim_url.clone());
         cfg.claim_expires_at = unclaimed
             .as_ref()
@@ -412,7 +412,14 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
         // forcing a new one.
         WalletOutcome::AlreadyConfigured
     } else {
-        provision_wallet(&client, &args, ctx.dry_run, preflight_password.take()).await?
+        provision_wallet(
+            &client,
+            &args,
+            ctx.dry_run,
+            preflight_password.take(),
+            &cfg_path,
+        )
+        .await?
     };
 
     // 4. Update the config in-memory (always — writing is gated by dry-run).
@@ -646,9 +653,10 @@ async fn resolve_pat<P: crate::cmd::init_tui::Prompter>(
     Ok(pat)
 }
 
-/// Drive the interactive wallet-mode prompt and fold the result back
-/// into `args` so the existing `provision_wallet` branches see the same
-/// state they would have after flag parsing.
+/// Drive the interactive wallet-mode prompt and fold the mode (address,
+/// generate or skip) back into `args` so the existing `provision_wallet`
+/// branches see the same state they would have after flag parsing. A
+/// prompted password is returned, not stored in `args`.
 fn apply_wallet_mode_prompt<P: crate::cmd::init_tui::Prompter>(
     args: &mut Args,
     prompter: &P,
@@ -1026,8 +1034,10 @@ fn stale_key_hint(msg: &str, cfg_path: &Path, cfg: &Config, ctx: &Ctx, args: &Ar
              stored key only after you verify it belongs to the agent and deployment you mean. Unless you have \
              verified the replacement key is for the same stored agent and deployment, retry with a separate \
              --config <new path>, so a different key is never saved over this config with its old wallet and \
-             agent ID. Add a wallet option (--wallet-address <0x...>, --generate-wallet or --skip-wallet) \
-             unless init can prompt for one.{pat_note}",
+             agent ID. Re-run with --env {env_flag} and keep any --api-base / TASKFAST_API and \
+             --allow-custom-endpoints / TASKFAST_ALLOW_CUSTOM_ENDPOINTS exactly as before. Pass a wallet \
+             option (--wallet-address <0x...>, --generate-wallet or --skip-wallet) if the replacement \
+             agent needs one.{pat_note}",
             path = cfg_path.display(),
         );
     }
@@ -1119,6 +1129,7 @@ async fn provision_wallet(
     args: &Args,
     dry_run: bool,
     resolved_password: Option<zeroize::Zeroizing<String>>,
+    config_path: &Path,
 ) -> Result<WalletOutcome, CmdError> {
     if let Some(addr) = args.wallet_address.as_deref() {
         if dry_run {
@@ -1155,6 +1166,13 @@ async fn provision_wallet(
         None => resolve_wallet_password(args, None)?,
     };
     let keystore_path = persist_keystore(&signer, args, &password)?;
+    if same_file(&keystore_path, config_path) {
+        let _ = std::fs::remove_file(&keystore_path);
+        return Err(CmdError::Usage(
+            "the keystore and the config (--config) are the same file; pick a different --keystore-path"
+                .into(),
+        ));
+    }
     match wallet::register_wallet(client, &address).await {
         Ok(wallet::WalletRegistration::Configured(_)) => Ok(WalletOutcome::Generated {
             address,
@@ -1212,10 +1230,61 @@ fn keystore_exists_error(path: &Path) -> CmdError {
 }
 
 fn check_keystore_path_is_free(args: &Args) -> Result<(), CmdError> {
-    match args.keystore_path.as_deref() {
-        Some(path) if path.exists() => Err(keystore_exists_error(path)),
-        _ => Ok(()),
+    let Some(path) = args.keystore_path.as_deref() else {
+        return Ok(());
+    };
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Err(keystore_exists_error(path)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(CmdError::Usage(format!(
+            "cannot inspect --keystore-path {}: {e}",
+            path.display()
+        ))),
     }
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(a), std::fs::metadata(b)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
+struct StagedFile(PathBuf);
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))]
+    {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        use rustix::io::Errno;
+        match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            Err(Errno::EXIST) => return Err(std::io::ErrorKind::AlreadyExists.into()),
+            Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    std::fs::hard_link(from, to)
 }
 
 fn save_keystore_no_replace(
@@ -1227,16 +1296,15 @@ fn save_keystore_no_replace(
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| CmdError::Usage("--keystore-path must name a file".into()))?;
-    let temp = path.with_file_name(format!(
-        ".{file_name}.{}.tmp",
-        uuid::Uuid::new_v4().simple()
-    ));
-    let written_temp = keystore::save_signer(signer, &temp, password).map_err(CmdError::from)?;
-    let final_path = written_temp.with_file_name(file_name);
-    let linked = std::fs::hard_link(&written_temp, &final_path);
-    let _ = std::fs::remove_file(&written_temp);
-    match linked {
-        Ok(()) => Ok(final_path),
+    let staging = path.with_file_name(format!(".tfks-{}.tmp", uuid::Uuid::new_v4().simple()));
+    let guard = StagedFile(staging.clone());
+    let written = keystore::save_signer(signer, &staging, password).map_err(CmdError::from)?;
+    let final_path = written.with_file_name(file_name);
+    match rename_no_replace(&written, &final_path) {
+        Ok(()) => {
+            drop(guard);
+            Ok(final_path)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(keystore_exists_error(path)),
         Err(e) => Err(CmdError::Usage(format!(
             "cannot create the keystore at {}: {e}",
@@ -2789,6 +2857,7 @@ mod tests {
             &args,
             false,
             Some(zeroize::Zeroizing::new("pw".to_string())),
+            &tmp.path().join("config.json"),
         )
         .await
         .err()
@@ -2875,6 +2944,160 @@ mod tests {
             "{err:?}"
         );
         assert!(server.received_requests().await.unwrap().is_empty());
+        assert!(!cfg_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_keystore_that_turns_out_to_be_the_config_file_is_removed_before_registration() {
+        use wiremock::MockServer;
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, tmp.path().join("alias")).unwrap();
+        let args = Args {
+            generate_wallet: true,
+            keystore_path: Some(tmp.path().join("alias").join("config.json")),
+            ..base_args()
+        };
+        let client = TaskFastClient::from_api_key(&server.uri(), "am_live_x").unwrap();
+
+        let err = provision_wallet(
+            &client,
+            &args,
+            false,
+            Some(zeroize::Zeroizing::new("pw".to_string())),
+            &real.join("config.json"),
+        )
+        .await
+        .err()
+        .expect("the same file reached through two paths is refused");
+
+        assert!(
+            matches!(&err, CmdError::Usage(m) if m.contains("same file")),
+            "{err:?}"
+        );
+        assert!(!real.join("config.json").exists());
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_240_byte_destination_name_still_stages_and_installs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let name = format!("{}.json", "k".repeat(235));
+        assert_eq!(name.len(), 240);
+        let path = tmp.path().join(&name);
+        let signer = wallet::generate_signer();
+
+        let written = save_keystore_no_replace(&signer, &path, "pw").unwrap();
+
+        assert_eq!(written.file_name().unwrap().to_str().unwrap(), name);
+        let names: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from(&name)]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dangling_symlink_at_the_keystore_path_is_refused_before_the_mint() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/agents"))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let link = tmp.path().join("wallet.json");
+        std::os::unix::fs::symlink(tmp.path().join("nowhere"), &link).unwrap();
+        let args = Args {
+            human_api_key: Some("tf_user_retry".into()),
+            generate_wallet: true,
+            keystore_path: Some(link),
+            inline_wallet_password: Some("pw".into()),
+            ..base_args()
+        };
+
+        let err = run_inner(
+            &local_ctx(&server, tmp.path().join(".taskfast").join("config.json")),
+            args,
+            &NoPrompts,
+            false,
+            false,
+        )
+        .await
+        .expect_err("a dangling symlink is not a free path");
+
+        assert!(
+            matches!(&err, CmdError::Usage(m) if m.contains("already exists")),
+            "{err:?}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_strict_network_mismatch_stops_a_pat_mint_before_the_post() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        struct StrictEnv;
+        impl Drop for StrictEnv {
+            fn drop(&mut self) {
+                std::env::remove_var("TASKFAST_STRICT_ENV_NETWORK");
+            }
+        }
+        std::env::set_var("TASKFAST_STRICT_ENV_NETWORK", "1");
+        let _strict = StrictEnv;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/config/network"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "networks": {
+                    "mainnet": {
+                        "chain_id": 4217,
+                        "rpc_url": "https://rpc.example/mainnet",
+                        "wss_url": null,
+                        "explorer_url": null,
+                    },
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/agents"))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join(".taskfast").join("config.json");
+        let ctx = Ctx {
+            environment: Environment::Staging,
+            ..local_ctx(&server, cfg_path.clone())
+        };
+        let args = Args {
+            human_api_key: Some("tf_user_retry".into()),
+            skip_wallet: true,
+            ..base_args()
+        };
+
+        let err = run_inner(&ctx, args, &NoPrompts, false, false)
+            .await
+            .expect_err("a staging deployment advertising mainnet is refused in strict mode");
+
+        assert!(matches!(&err, CmdError::Server(_)), "{err:?}");
+        let posts = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method.as_str() == "POST")
+            .count();
+        assert_eq!(posts, 0);
         assert!(!cfg_path.exists());
     }
 }

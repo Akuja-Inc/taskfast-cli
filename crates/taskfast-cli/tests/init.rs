@@ -1440,6 +1440,8 @@ async fn a_rejected_override_is_blamed_before_the_stored_key() {
     assert!(msg.contains("verify it belongs"), "{msg}");
     assert!(msg.contains("separate --config <new path>"), "{msg}");
     assert!(msg.contains("--skip-wallet"), "{msg}");
+    assert!(msg.contains("--env local"), "{msg}");
+    assert!(msg.contains("TASKFAST_ALLOW_CUSTOM_ENDPOINTS"), "{msg}");
     assert!(!msg.contains("re-run the same command"), "{msg}");
     assert!(!msg.contains("config set api_key --unset"), "{msg}");
     assert!(!msg.contains(&server.uri()), "{msg}");
@@ -1637,6 +1639,14 @@ async fn a_pat_minted_key_survives_a_later_failure_and_no_remint_happens() {
         .await;
     let tmp = TempDir::new().unwrap();
     let cfg_path = config_path_in(tmp.path());
+    Config {
+        agent_id: Some("99999999-9999-9999-9999-999999999999".into()),
+        wallet_address: Some(BYOW_ADDRESS.into()),
+        keystore_path: Some(PathBuf::from("/old/agent/keystore.json")),
+        ..Config::default()
+    }
+    .save(&cfg_path)
+    .unwrap();
     let mut args = base_args();
     args.human_api_key = Some("tf_user_test".into());
     args.skip_wallet = true;
@@ -1648,6 +1658,14 @@ async fn a_pat_minted_key_survives_a_later_failure_and_no_remint_happens() {
     assert_eq!(loaded.api_key.as_deref(), Some(MINTED_KEY));
     assert_eq!(loaded.agent_id.as_deref(), Some(MINTED_AGENT_ID));
     assert_eq!(loaded.claim_url, None);
+    assert_eq!(
+        loaded.wallet_address, None,
+        "the old agent's wallet is gone"
+    );
+    assert_eq!(
+        loaded.keystore_path, None,
+        "the old agent's keystore path is gone"
+    );
 
     let mut again = base_args();
     again.human_api_key = Some("tf_user_test".into());
