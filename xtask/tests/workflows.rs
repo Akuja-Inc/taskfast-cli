@@ -579,7 +579,14 @@ fn origin_with_release(changed: &[&str]) -> (Remote, String, String) {
     git(&work, &["push", "origin", "main"]);
     git(&work, &["fetch", "origin"]);
     for file in changed {
-        std::fs::write(work.join(file), "2").unwrap();
+        if let Some(path) = file.strip_prefix("rm:") {
+            std::fs::remove_file(work.join(path)).unwrap();
+        } else if let Some(path) = file.strip_prefix("new:") {
+            std::fs::create_dir_all(work.join(path).parent().unwrap()).unwrap();
+            std::fs::write(work.join(path), "1").unwrap();
+        } else {
+            std::fs::write(work.join(file), "2").unwrap();
+        }
     }
     git(&work, &["add", "-A"]);
     git(&work, &["commit", "-m", "release"]);
@@ -670,6 +677,36 @@ fn the_push_job_verifies_the_bundle_and_pushes_exactly_the_recorded_ids() {
         Case {
             label: "a bump plus a source file",
             changed: &["Cargo.toml", "f"],
+            commit: "",
+            tag_object: "",
+            tag,
+            token: "dummy",
+            advance_origin: false,
+            expect_push: false,
+        },
+        Case {
+            label: "a deleted release file",
+            changed: &["rm:CHANGELOG.md"],
+            commit: "",
+            tag_object: "",
+            tag,
+            token: "dummy",
+            advance_origin: false,
+            expect_push: false,
+        },
+        Case {
+            label: "a new file at a release path",
+            changed: &["new:crates/extra/Cargo.toml"],
+            commit: "",
+            tag_object: "",
+            tag,
+            token: "dummy",
+            advance_origin: false,
+            expect_push: false,
+        },
+        Case {
+            label: "a source file renamed onto a release path",
+            changed: &["rm:f", "new:crates/renamed/Cargo.toml"],
             commit: "",
             tag_object: "",
             tag,

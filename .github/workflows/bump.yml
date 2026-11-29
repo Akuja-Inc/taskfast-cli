@@ -98,9 +98,11 @@ jobs:
           [ "$(git cat-file -t "$TAG_OBJECT")" = "tag" ] || fail "the tag is not annotated"
           [ "$(git rev-parse "$TAG_OBJECT^{commit}")" = "$COMMIT" ] || fail "the tag does not point at the verified commit"
           [ "$(git rev-list --parents -n 1 "$COMMIT")" = "$COMMIT $(git rev-parse refs/remotes/origin/main)" ] || fail "the release commit is not a single commit on top of origin/main"
-          while IFS= read -r changed; do
-            [[ "$changed" =~ ^(Cargo\.toml|Cargo\.lock|CHANGELOG\.md|crates/[^/]+/Cargo\.toml)$ ]] || fail "the release commit changes $changed, which is not a release file"
-          done < <(git diff --name-only "refs/remotes/origin/main" "$COMMIT")
+          changes="$(git diff --no-renames --name-status "refs/remotes/origin/main" "$COMMIT")"
+          [ -n "$changes" ] || fail "the release commit changes nothing"
+          while IFS= read -r change; do
+            [[ "$change" =~ ^M[[:space:]](Cargo\.toml|Cargo\.lock|CHANGELOG\.md|crates/[^/]+/Cargo\.toml)$ ]] || fail "the release commit has a change that is not an edit of a release file: $change"
+          done <<<"$changes"
           auth="$(printf 'x-access-token:%s' "$RELEASE_MAIN_PUSH_TOKEN" | base64 | tr -d '\n')"
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
             push --atomic --no-follow-tags origin \

@@ -56,7 +56,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   tag trigger are gone, `bump.yml` runs `cargo xtask release` without any token and a
   separate `push` job (no Cargo, `release-main` environment, secret
   `RELEASE_MAIN_PUSH_TOKEN`) pushes the exact verified commit and tag object after
-  checking it changes only release files, actions are pinned to commit SHAs, `publish-crates.yml` is serialized per tag and `upload`
+  checking it only edits release files (no adds, deletes or renames), actions are pinned to commit SHAs, `publish-crates.yml` is serialized per tag and `upload`
   re-checks the registry before publishing, the crates.io token is the environment-only secret
   `CRATES_IO_PUBLISH_TOKEN`, and CONTRIBUTING.md is the one release guide.
 - `taskfast fee retry` calls the API through `TaskFastClient::call`, and
