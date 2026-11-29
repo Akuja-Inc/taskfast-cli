@@ -265,22 +265,16 @@ async fn run_once(
         }
     };
 
-    // Server must select `taskfast.v1`. If it didn't, either the socket
-    // rejected us or a middlebox rewrote the handshake — treat as auth.
-    if resp
+    match resp
         .headers()
         .get_all("sec-websocket-protocol")
         .iter()
-        .count()
-        != 1
+        .collect::<Vec<_>>()
+        .as_slice()
     {
-        return ConnectOutcome::Disconnected;
-    }
-    if !has_taskfast_subprotocol(&resp) {
-        return ConnectOutcome::AuthFailed;
-    }
-    if !has_single_taskfast_subprotocol(&resp) {
-        return ConnectOutcome::Disconnected;
+        [v] if v.as_bytes() == b"taskfast.v1" => {}
+        [v] if v.as_bytes().starts_with(b"bearer.") => return ConnectOutcome::AuthFailed,
+        _ => return ConnectOutcome::Disconnected,
     }
 
     let (mut sink, mut source) = ws.split();
@@ -528,9 +522,13 @@ fn is_subprotocol_token_byte(b: u8) -> bool {
 fn authority_host_is_valid(authority: &str) -> bool {
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
     match host_port.strip_prefix('[') {
-        Some(rest) => rest
-            .split_once(']')
-            .is_some_and(|(host, _)| host.parse::<std::net::Ipv6Addr>().is_ok()),
+        Some(rest) => rest.split_once(']').is_some_and(|(host, _)| {
+            let (addr, zone) = match host.split_once('%') {
+                Some((addr, zone)) => (addr, Some(zone)),
+                None => (host, None),
+            };
+            addr.parse::<std::net::Ipv6Addr>().is_ok() && zone.is_none_or(|z| !z.is_empty())
+        }),
         None => {
             let host = host_port
                 .rsplit_once(':')
@@ -565,22 +563,6 @@ fn fresh_handshake_request(request: &WsRequest) -> WsRequest {
         fresh.headers_mut().insert("Sec-WebSocket-Key", key);
     }
     fresh
-}
-
-fn has_taskfast_subprotocol(
-    resp: &tokio_tungstenite::tungstenite::handshake::client::Response,
-) -> bool {
-    resp.headers()
-        .get("sec-websocket-protocol")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.split(',').any(|tok| tok.trim() == "taskfast.v1"))
-}
-
-fn has_single_taskfast_subprotocol(
-    resp: &tokio_tungstenite::tungstenite::handshake::client::Response,
-) -> bool {
-    let mut values = resp.headers().get_all("sec-websocket-protocol").iter();
-    matches!((values.next(), values.next()), (Some(v), None) if v.as_bytes() == b"taskfast.v1")
 }
 
 fn is_auth_error(e: &tokio_tungstenite::tungstenite::Error) -> bool {
@@ -1404,7 +1386,9 @@ mod tests {
 
         assert_eq!(code, crate::exit::ExitCode::Server.into());
         assert_eq!(code, ExitCode::from(6));
-        assert!(!lines(&out).contains(&json!({ "sentinel": "reconnecting" })));
+        let seen = lines(&out);
+        assert!(seen.contains(&json!({ "sentinel": "connected" })));
+        assert!(!seen.contains(&json!({ "sentinel": "reconnecting" })));
     }
 
     #[test]
@@ -1891,6 +1875,10 @@ mod tests {
         assert!(authority_port_is_valid("[::1]:4000"));
         assert!(authority_host_is_valid("localhost:4000"));
         assert!(authority_host_is_valid("user@[::1]:4000"));
+        assert!(authority_host_is_valid("[::1%1]:4000"));
+        assert!(authority_host_is_valid("[fe80::1%eth0]"));
+        assert!(!authority_host_is_valid("[::1%]:4000"));
+        assert!(!authority_host_is_valid("[%1]:4000"));
         for bad_host in [
             ":4000",
             "",
@@ -1915,6 +1903,13 @@ mod tests {
         ] {
             assert!(!authority_port_is_valid(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn scoped_ipv6_hosts_reach_the_transport_unchanged() {
+        let request = build_request("ws://[::1%1]:4000/socket", "test-key").unwrap();
+        assert_eq!(request.uri().host(), Some("[::1%1]"));
+        assert!(build_request("ws://[::1%]:4000/socket", "test-key").is_err());
     }
 
     fn assert_send<T: Send>(_: T) {}
