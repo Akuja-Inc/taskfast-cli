@@ -1132,7 +1132,14 @@ async fn maybe_request_faucet(
             };
         }
     };
-    let http = reqwest::Client::new();
+    let http = match taskfast_client::keyless_http_client() {
+        Ok(h) => h,
+        Err(e) => {
+            return FaucetOutcome::Failed {
+                error: e.to_string(),
+            }
+        }
+    };
     match request_testnet_funds(&http, &address).await {
         Ok(drops) => FaucetOutcome::Requested { drops },
         Err(e) => FaucetOutcome::Failed {
