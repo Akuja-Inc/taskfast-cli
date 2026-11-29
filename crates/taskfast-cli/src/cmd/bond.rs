@@ -372,7 +372,6 @@ async fn poll_until_posted(
     let deadline = tokio::time::Instant::now() + timeout;
     let mut last: Option<String> = None;
     loop {
-        taskfast_client::clear_last_corr();
         let quote = tokio::time::timeout_at(
             deadline,
             client

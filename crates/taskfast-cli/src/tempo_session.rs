@@ -2367,7 +2367,14 @@ mod tests {
         );
         let message = err.to_string();
         assert!(message.contains(HASH.trim_matches('"')), "{message}");
-        assert!(message.contains("not mined within 35s"), "{message}");
+        assert!(
+            message.contains("not observed before the 35s deadline"),
+            "{message}"
+        );
+        assert!(
+            message.contains("check the transaction before retrying"),
+            "{message}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -2388,5 +2395,21 @@ mod tests {
             serde_json::json!(true)
         );
         assert!(read.is_err(), "a 45 s read hits the 30 s deadline");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_standard_read_outside_the_typed_wrappers_times_out() {
+        let node = spawn_node(|_, _| Reply::After(Duration::from_secs(45), "{}")).await;
+        let ctx = upstream_ctx();
+        let conn = ChainConnection::open_override(&ctx, &node.url).unwrap();
+
+        let err = drive(conn.raw_call("eth_getProof", serde_json::json!(["0x01", [], "latest"])))
+            .await
+            .expect_err("a 45 s read hits the 30 s deadline");
+
+        assert!(
+            matches!(&err, RpcError::Transport(e) if e.is_timeout()),
+            "{err:?}"
+        );
     }
 }
