@@ -392,7 +392,6 @@ async fn run_once(
                                     error = %e,
                                     "WS text frame was not valid JSON; surfacing as unparseable"
                                 );
-                                intake.lock().unwrap().record_unparseable();
                                 if emit_unparseable(out, &text, &e.to_string()).is_err() {
                                     return ConnectOutcome::OutputClosed;
                                 }

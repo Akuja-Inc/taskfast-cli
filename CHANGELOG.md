@@ -224,6 +224,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Removed
 
+- **BREAKING (Rust):** `taskfast_cli::cmd::events::IntakeMetrics`, `EventIntake::metrics()` and `EventIntake::record_unparseable()` are removed. The counters were never read or printed; the `taskfast::events` `tracing` warnings still report schema drift.
 - **BREAKING (Rust):** Removed the unused retry driver from `taskfast-client`: the
   `retry` module, `RetryPolicy`, `with_backoff`, `TaskFastClient::{call_with_retry,
   retry_policy, with_retry_policy}`. No in-repo production caller used the driver, so
