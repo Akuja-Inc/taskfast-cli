@@ -361,11 +361,10 @@ async fn post(ctx: &Ctx, args: PostArgs) -> CmdResult {
     ))
 }
 
-fn unconfirmed_post_text(hash: &str) -> String {
+fn unconfirmed_post_text(hash: &str, state: &str) -> String {
     format!(
-        "TaskBond.post receipt for {hash}: the post transaction was sent but its receipt was \
-         not observed. Check that transaction: if it is pending, wait; if it succeeded, report \
-         that same hash (steps: \
+        "TaskBond.post receipt for {hash}: the post transaction {state}. Check that \
+         transaction: if it is pending, wait; if it succeeded, report that same hash (steps: \
          https://github.com/Akuja-Inc/taskfast-cli#report-only-bond-recovery). Do not run \
          `bond post` again while the outcome is unknown or the transaction succeeded. If it \
          is confirmed reverted, fix the cause or escalate"
@@ -373,17 +372,22 @@ fn unconfirmed_post_text(hash: &str) -> String {
 }
 
 fn unconfirmed_post_error(ctx: &Ctx, failure: WaitFailure) -> CmdError {
-    match failure {
+    let (tx_hash, state) = match failure {
         WaitFailure::ReceiptUnobserved { tx_hash, .. } => {
-            let text = unconfirmed_post_text(&format!("{tx_hash:#x}"));
-            if ctx.quiet {
-                use std::io::Write as _;
-                let _ = writeln!(std::io::stderr(), "taskfast: {text}");
-            }
-            CmdError::Server(text)
+            (tx_hash, "was sent but its receipt was not observed")
         }
-        WaitFailure::Other(error) => error,
+        WaitFailure::BroadcastUnconfirmed { tx_hash, .. } => (
+            tx_hash,
+            "may have been sent: its broadcast was not acknowledged",
+        ),
+        WaitFailure::Other(error) => return error,
+    };
+    let text = unconfirmed_post_text(&format!("{tx_hash:#x}"), state);
+    if ctx.quiet {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), "taskfast: {text}");
     }
+    CmdError::Server(text)
 }
 
 /// Re-quote until `bond_status=posted` or `timeout` elapses. Returns the last

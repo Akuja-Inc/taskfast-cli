@@ -71,10 +71,14 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   error text; with `--quiet` the same text goes to stderr and stdout stays empty. The README's raw bond flow now sends `stake_source` as `operator_self`
   with a JSON content type, and its report-only recovery takes the hash verbatim
   and the original stake source as placeholders.
-  `eth_sendRawTransaction` now returns the keccak256 of the signed bytes rather
-  than the hash the node acknowledged, so a wrong acknowledgement cannot become
-  the hash used for the receipt wait and recovery. `TempoSession` gained
-  `send_transaction_and_wait_typed` and `WaitFailure`.
+  The signing helpers (`sign_and_broadcast_tx`, `sign_and_broadcast_tx_for_chain`,
+  `sign_and_broadcast_erc20_transfer`) now return the signed transaction's
+  canonical hash rather than the hash the node acknowledged, and a malformed
+  acknowledgement is still an error; `sign_tx_hashed` and
+  `sign_tx_for_chain_hashed` are new. A receipt must name the transaction and
+  carry status `0x0` or `0x1`, or the wait fails as unconfirmed. A broadcast
+  whose acknowledgement is lost or malformed now also shows the signed hash and
+  the check-before-retry guidance.
 - **BREAKING (Rust):** removed `taskfast_cli::cmd::Ctx::rpc_http_client`. Use
   `TaskFastClient::http_client()` for the deployment's own `/rpc/{network}`
   proxy URL. For any other node, `taskfast_client::keyless_http_client()` times
