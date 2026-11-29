@@ -420,6 +420,7 @@ fn the_upload_job_publishes_exactly_the_recomputed_crates() {
         &stubs,
         &[
             ("PENDING", "taskfast-a taskfast-b"),
+            ("CARGO_REGISTRY_TOKEN", "token"),
             ("ARGS_FILE", args_file.to_str().unwrap()),
         ],
     );
@@ -453,6 +454,22 @@ fn the_upload_job_publishes_exactly_the_recomputed_crates() {
         &[("PENDING", ""), ("ARGS_FILE", args_file.to_str().unwrap())],
     );
     assert!(output.status.success());
+    assert!(!args_file.exists());
+    let output = bash(
+        &script,
+        dir.path(),
+        &stubs,
+        &[
+            ("PENDING", "taskfast-a"),
+            ("CARGO_REGISTRY_TOKEN", ""),
+            ("ARGS_FILE", args_file.to_str().unwrap()),
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("CRATES_IO_PUBLISH_TOKEN"),
+        "the error must name the missing secret"
+    );
     assert!(!args_file.exists());
 }
 
@@ -615,7 +632,7 @@ const BASE_FILES: [(&str, &str); 7] = [
     ),
     (
         "Cargo.lock",
-        "version = 4\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.0\"\nchecksum = \"abc\"\n\n[[package]]\nname = \"taskfast-agent\"\nversion = \"0.28.0\"\n\n[[package]]\nname = \"taskfast-chains\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"taskfast-cli\"\nversion = \"0.28.0\"\n\n[[package]]\nname = \"xtask\"\nversion = \"0.28.0\"\n",
+        "version = 4\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.0\"\nchecksum = \"abc\"\n\n[[package]]\nname = \"taskfast-agent\"\nversion = \"0.28.0\"\n\n[[package]]\nname = \"taskfast-chains\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"taskfast-cli\"\nversion = \"0.28.0\"\n\n[[package]]\nname = \"xtask\"\nversion = \"0.28.0\"\n\n[[package]]\nname = \"taskfast-chains\"\nversion = \"9.9.9\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"def\"\n",
     ),
     ("CHANGELOG.md", "# Changelog\n\n## Unreleased\n\n- a change\n"),
     ("f", "1"),
@@ -1046,6 +1063,8 @@ fn the_push_job_verifies_the_bundle_and_pushes_exactly_the_recorded_ids() {
             REAL_BUMP.to_vec(),
         ),
         case("a release message with an extra body", REAL_BUMP.to_vec()),
+        case("a registry copy of a workspace crate name bumped", bump_plus(("Cargo.lock", "name = \"taskfast-chains\"\nversion = \"9.9.9\"", "name = \"taskfast-chains\"\nversion = \"9.9.10\""))),
+        case("a second workspace entry with the same name", bump_plus(("Cargo.lock", "name = \"xtask\"\nversion = \"0.28.1\"\n", "name = \"xtask\"\nversion = \"0.28.1\"\n\n[[package]]\nname = \"xtask\"\nversion = \"0.28.1\"\n"))),
         case("a source file", vec![("f", "1", "2")]),
         case("a workflow file", vec![(".github/x.yml", "1", "2")]),
         case("a bump plus a source file", bump_plus(("f", "1", "2"))),
@@ -1471,48 +1490,79 @@ fn the_bundle_is_uploaded_and_downloaded_under_the_same_name_and_location() {
 }
 
 #[cfg(unix)]
-fn bump_patch(version: &str) -> String {
-    let parts: Vec<u64> = version.split('.').map(|p| p.parse().unwrap()).collect();
-    format!("{}.{}.{}", parts[0], parts[1], parts[2] + 1)
+fn small_workspace(work: &Path) {
+    let crates: [(&str, &str, &str, &str, &str); 5] = [
+        ("taskfast-codegen", "version = \"0.4.0\"", "", "lib", ""),
+        (
+            "taskfast-client",
+            "version = \"0.24.0\"",
+            "taskfast-codegen = { workspace = true }",
+            "lib",
+            "",
+        ),
+        ("taskfast-chains", "version = \"0.1.0\"", "", "lib", ""),
+        (
+            "taskfast-agent",
+            "version.workspace = true",
+            "taskfast-client = { workspace = true }",
+            "lib",
+            "",
+        ),
+        (
+            "taskfast-cli",
+            "version.workspace = true",
+            "taskfast-agent = { workspace = true }\ntaskfast-chains = { workspace = true }\ntaskfast-client = { workspace = true }",
+            "main",
+            "",
+        ),
+    ];
+    for (name, version, deps, kind, _) in crates {
+        let dir = work.join("crates").join(name);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\n{version}\nedition = \"2021\"\n\n[dependencies]\n{deps}\n"),
+        )
+        .unwrap();
+        let file = if kind == "main" { "main.rs" } else { "lib.rs" };
+        let body = if kind == "main" { "fn main() {}\n" } else { "" };
+        std::fs::write(dir.join("src").join(file), body).unwrap();
+    }
+    std::fs::write(
+        work.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/taskfast-codegen\", \"crates/taskfast-client\", \"crates/taskfast-chains\", \"crates/taskfast-agent\", \"crates/taskfast-cli\"]\n\n[workspace.package]\nversion = \"0.28.0\"\n\n[workspace.dependencies]\ntaskfast-codegen = { path = \"crates/taskfast-codegen\", version = \"0.4.0\" }\ntaskfast-client = { path = \"crates/taskfast-client\", version = \"0.24.0\" }\ntaskfast-chains = { path = \"crates/taskfast-chains\", version = \"0.1.0\" }\ntaskfast-agent = { path = \"crates/taskfast-agent\", version = \"0.28.0\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        work.join("CHANGELOG.md"),
+        "# Changelog\n\n## Unreleased\n\n- a change\n",
+    )
+    .unwrap();
 }
 
 #[cfg(unix)]
-fn bump_lock_versions(lock: &str) -> String {
-    let mut out = String::new();
-    let mut release_package = false;
-    for line in lock.split_inclusive('\n') {
-        let trimmed = line.trim_end();
-        if trimmed == "[[package]]" {
-            release_package = false;
-        } else if let Some(name) = trimmed
-            .strip_prefix("name = \"")
-            .and_then(|n| n.strip_suffix('"'))
-        {
-            release_package = name.starts_with("taskfast-") || name == "xtask";
-        } else if release_package {
-            if let Some(version) = trimmed
-                .strip_prefix("version = \"")
-                .and_then(|v| v.strip_suffix('"'))
-            {
-                out.push_str("version = \"");
-                out.push_str(&bump_patch(version));
-                out.push_str("\"\n");
-                release_package = false;
-                continue;
-            }
-        }
-        out.push_str(line);
+fn cargo_in(dir: &Path, target: &Path, args: &[&str]) {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut command = Command::new(cargo);
+    command
+        .args(args)
+        .current_dir(dir)
+        .env("CARGO_TARGET_DIR", target)
+        .env("CARGO_NET_OFFLINE", "true");
+    for var in local_git_env() {
+        command.env_remove(var);
     }
-    out
+    let status = command.status().unwrap();
+    assert!(status.success(), "cargo {args:?} failed");
 }
 
 #[cfg(unix)]
 #[test]
-fn a_bump_made_by_xtask_over_the_real_manifest_layout_passes_the_push_gate() {
-    let real = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+fn a_bump_and_lock_refresh_made_by_xtask_and_cargo_pass_the_push_gate() {
     let dir = spaced_tempdir();
     let origin = dir.path().join("origin.git");
     let work = dir.path().join("work");
+    let target = dir.path().join("target");
     std::fs::create_dir_all(&origin).unwrap();
     std::fs::create_dir_all(&work).unwrap();
     git(&origin, &["init", "--bare", "-b", "main"]);
@@ -1530,55 +1580,30 @@ fn a_bump_made_by_xtask_over_the_real_manifest_layout_passes_the_push_gate() {
         &work,
         &["remote", "add", "origin", origin.to_str().unwrap()],
     );
-    let mut files = vec![
-        "Cargo.toml",
-        "Cargo.lock",
-        "CHANGELOG.md",
-        "xtask/Cargo.toml",
-    ];
-    let crate_manifests: Vec<String> = std::fs::read_dir(real.join("crates"))
-        .unwrap()
-        .map(|entry| {
-            format!(
-                "crates/{}/Cargo.toml",
-                entry.unwrap().file_name().to_string_lossy()
-            )
-        })
-        .collect();
-    files.extend(crate_manifests.iter().map(String::as_str));
-    for file in &files {
-        let dest = work.join(file);
-        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        std::fs::copy(real.join(file), dest).unwrap();
-    }
+    small_workspace(&work);
+    cargo_in(&work, &target, &["generate-lockfile", "--offline"]);
     git(&work, &["add", "-A"]);
     git(&work, &["commit", "-m", "base"]);
     git(&work, &["push", "origin", "main"]);
     git(&work, &["fetch", "origin"]);
 
-    let before = std::fs::read_to_string(work.join("Cargo.toml")).unwrap();
-    let old_version = before
-        .lines()
-        .find_map(|l| {
-            l.strip_prefix("version = \"")
-                .and_then(|v| v.split('"').next())
-        })
-        .unwrap()
-        .to_owned();
-    let version = bump_patch(&old_version);
     let status = Command::new(env!("CARGO_BIN_EXE_xtask"))
-        .args(["bump", "patch", "--no-lock"])
+        .args(["bump", "patch"])
         .current_dir(&work)
+        .env("CARGO_TARGET_DIR", &target)
+        .env("CARGO_NET_OFFLINE", "true")
         .status()
         .unwrap();
     assert!(status.success());
-    let lock = std::fs::read_to_string(work.join("Cargo.lock")).unwrap();
-    std::fs::write(work.join("Cargo.lock"), bump_lock_versions(&lock)).unwrap();
+    let version = "0.28.1";
     git(&work, &["add", "-A"]);
     git(
         &work,
         &["commit", "-m", &format!("chore(release): v{version}")],
     );
+    let changed = git(&work, &["diff", "--name-only", "HEAD~1", "HEAD"]);
+    assert!(changed.lines().any(|f| f == "Cargo.lock"), "{changed}");
+    assert!(changed.lines().any(|f| f == "CHANGELOG.md"), "{changed}");
     let tag = format!("taskfast-cli-v{version}");
     git(&work, &["tag", "-a", &tag, "-m", "r"]);
     let commit = git(&work, &["rev-parse", "HEAD"]);
@@ -1604,8 +1629,10 @@ fn a_bump_made_by_xtask_over_the_real_manifest_layout_passes_the_push_gate() {
     )
     .unwrap();
 
-    let push = job(&doc, "push");
-    let verify_script = run_of(step_named(push, "Import and verify the release"));
+    let verify_script = run_of(step_named(
+        job(&doc, "push"),
+        "Import and verify the release",
+    ));
     let main = git(&origin, &["rev-parse", "main"]);
     let env = [
         ("COMMIT", commit.as_str()),
@@ -1619,7 +1646,7 @@ fn a_bump_made_by_xtask_over_the_real_manifest_layout_passes_the_push_gate() {
     let verified = bash(&verify_script, &work, stubs.path(), &env);
     assert!(
         verified.status.success(),
-        "the push gate rejected a bump made by xtask: {}",
+        "the push gate rejected a bump and lock refresh made by xtask and cargo: {}",
         String::from_utf8_lossy(&verified.stderr)
     );
 }

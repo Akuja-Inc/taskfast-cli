@@ -173,7 +173,9 @@ Two ways to run it:
   right after `## Unreleased`. Only then does a separate final step, holding
   `RELEASE_MAIN_PUSH_TOKEN`, push exactly those two
   IDs. The job is bound to the `release-main` environment, which holds that token
-  and runs only from `main`.
+  and runs only from `main`. If `main` moves while a run waits for approval, the gate
+  refuses the stale commit and approving or retrying that run cannot fix it: reject it and
+  dispatch a fresh run from the current `main`.
 - **Local:** run the command yourself. Pushing needs the `main` ruleset bypass
   (organization admin); without it, ask an authorized operator to run the CI
   button.
@@ -184,30 +186,35 @@ re-runs `verify-publish --require-tag`. Job `upload` runs only for a
 `taskfast-cli-v*` tag, in the `crates-io` environment, and publishes exactly the
 pending crates with `cargo publish --locked --no-verify`.
 
-**Recovery.** If an upload stops partway, dispatch the workflow on the tag with
-recovery on (the GitHub UI branch picker does not offer tags, so use the CLI):
+**Recovery.** To resume a partly published release, dispatch the workflow on the
+release tag with recovery on (the GitHub UI branch picker does not offer tags, so use
+the CLI):
 
 ```bash
 gh workflow run publish-crates.yml --ref taskfast-cli-vX.Y.Z -f recover=true
 ```
 
-It verifies and uploads only the crates not yet on the registry. Runs are
-serialized per ref, and `upload` re-checks the registry right before it
+It verifies and uploads only the crates not yet on the registry. The rules for the
+two inputs, in one place:
+
+- On the release tag, `recover=true` resumes the upload. `dry_run` is not needed.
+- On a branch such as `main`, `dry_run=true` is required (`recover` is optional): the
+  run only verifies and uploads nothing. `recover=true` on its own fails, because it
+  needs the release tag as its ref. A dry run with recovery goes green without
+  packaging anything when every crate is already published.
+- On an un-bumped commit a plain dry run fails by design, because every version is
+  already published.
+
+Runs are serialized per ref, and `upload` re-checks the registry right before it
 publishes and skips the versions *visible in the sparse index*, so a stale
 **Re-run failed jobs** or an overlapping run does not upload an old list. The index
 can lag an accepted upload: if a run stopped right after an upload, wait a few
 minutes for it to appear before retrying, or the retry can try that crate again,
-be rejected as a duplicate, and stop before the remaining crates.
-
-A dispatch from a branch (such as `main`) must set `dry_run=true`, with `recover`
-optional: it verifies and uploads nothing, and on an un-bumped commit it fails by
-design, because every version is already published. `recover=true` on its own
-needs the release tag as its ref, because it then requires that tag. GitHub
-replaces a queued run in the same concurrency group with a newer one, so start a
-recovery only when `gh run list --workflow publish-crates.yml` shows no other run
-for that tag queued or running.
-`cargo xtask verify-publish [--recover]` runs the same check locally. `--github-output`
-is supported on Unix only.
+be rejected as a duplicate, and stop before the remaining crates. GitHub replaces a
+queued run in the same concurrency group with a newer one, so start a recovery only
+when `gh run list --workflow publish-crates.yml` shows no other run for that tag
+queued or running. `cargo xtask verify-publish [--recover]` runs the same check
+locally but never uploads. `--github-output` is supported on Unix only.
 
 **One-time repository setup (an operator does these in order).** The workflows
 read two environment-only secrets, `CRATES_IO_PUBLISH_TOKEN` in `crates-io` and
@@ -229,7 +236,8 @@ tag protection, then the environments, then the credentials.
    branches and tags choose Selected branches and tags, add a rule with ref type
    Tag and pattern `taskfast-cli-v*`, and add no branch rules or reviewers.
 4. Settings → Environments → New environment `release-main`. Add one deployment
-   rule, ref type Branch and pattern `main`, and add **required reviewers**: the release
+   rule, ref type Branch and pattern `main`, add **required reviewers**, and turn on **Prevent administrators from bypassing** (disable
+   administrator bypass) so an administrator outside the reviewer list cannot skip the approval: the release
    maintainers who may authorize a release. Anyone who can dispatch the workflow can
    start it, so this approval is the only check on who may release; the job then uses
    a token with bypass rights the dispatcher may not have.

@@ -155,6 +155,9 @@ jobs:
           def release_name(name):
               return name.startswith("taskfast-") or name == "xtask"
 
+          def workspace_lock_entry(package):
+              return release_name(package["name"]) and "source" not in package
+
           def crate_manifests(rev):
               paths = git("ls-tree", "-r", "--name-only", rev).splitlines()
               return sorted(p for p in paths if re.fullmatch(r"crates/[^/]+/Cargo\.toml", p))
@@ -171,8 +174,11 @@ jobs:
                   if isinstance(package.get("version"), str):
                       found[f"package:{path}"] = package["version"]
               for package in load(rev, "Cargo.lock").get("package", []):
-                  if release_name(package["name"]):
-                      found[f"lock:{package['name']}"] = package["version"]
+                  if workspace_lock_entry(package):
+                      key = f"lock:{package['name']}"
+                      if key in found:
+                          fail(f"Cargo.lock has more than one workspace entry named {package['name']}")
+                      found[key] = package["version"]
               return found
 
           def canonical(data):
@@ -182,7 +188,7 @@ jobs:
               data = load(rev, path)
               if path == "Cargo.lock":
                   for package in data.get("package", []):
-                      if release_name(package["name"]):
+                      if workspace_lock_entry(package):
                           package["version"] = "X"
               elif path == "Cargo.toml":
                   data["workspace"]["package"]["version"] = "X"

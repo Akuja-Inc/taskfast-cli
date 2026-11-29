@@ -240,7 +240,7 @@ pub(crate) fn plan_publish(
     }
     if !published.is_empty() && !recover {
         bail!(
-            "already published at this version: {}. To resume an existing partial release, run `cargo xtask verify-publish --recover`; it cannot continue a failed bump, because those versions are already released",
+            "already published at this version: {}. To resume a partly published release, dispatch publish-crates on the release tag with recover=true (gh workflow run publish-crates.yml --ref taskfast-cli-vX.Y.Z -f recover=true); `verify-publish --recover` only checks locally and does not upload. A failed bump cannot be resumed, because those versions are already released",
             published.join(", ")
         );
     }
@@ -843,7 +843,7 @@ fn open_output_with(
     let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) else {
         bail!("--github-output {} has no file name", path.display());
     };
-    if name == ".git" {
+    if name.to_string_lossy().eq_ignore_ascii_case(".git") {
         bail!(
             "--github-output {} is a .git entry, which Git reads as repository metadata; use another file name",
             path.display()
@@ -1056,8 +1056,9 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(
             msg.contains("taskfast-chains")
-                && msg.contains("cargo xtask verify-publish --recover")
-                && msg.contains("cannot continue a failed bump"),
+                && msg.contains("gh workflow run publish-crates.yml --ref")
+                && msg.contains("recover=true")
+                && msg.contains("only checks locally"),
             "{msg}"
         );
     }
@@ -2334,17 +2335,21 @@ mod tests {
         let pointer = sibling.join(".git");
         let before = std::fs::read_to_string(&pointer).unwrap();
         let head = git(&linked, &["rev-parse", "HEAD"]).unwrap();
-        let err = run_release_with(
-            &linked,
-            BumpLevel::Patch,
-            false,
-            false,
-            Some(&pointer),
-            &mut |_| panic!("verify must not run"),
-        )
-        .unwrap_err();
-        assert!(format!("{err:#}").contains(".git"), "{err:#}");
+        for spelling in [".git", ".GIT", ".Git"] {
+            let target = sibling.join(spelling);
+            let err = run_release_with(
+                &linked,
+                BumpLevel::Patch,
+                false,
+                false,
+                Some(&target),
+                &mut |_| panic!("verify must not run"),
+            )
+            .unwrap_err();
+            assert!(format!("{err:#}").contains(".git"), "{spelling}: {err:#}");
+        }
         assert_eq!(std::fs::read_to_string(&pointer).unwrap(), before);
+        assert!(!sibling.join(".GIT").exists() || sibling.join(".GIT") == pointer);
         assert_eq!(git(&linked, &["rev-parse", "HEAD"]).unwrap(), head);
     }
 
