@@ -9,7 +9,7 @@ const KEEP: &[(&str, &str)] = &[("Thing", "id"), ("ThingList", "items")];
 #[test]
 fn normalized_fixture_matches_the_checked_in_golden() {
     let (out, _) = normalize_spec(INPUT, KEEP).unwrap();
-    if std::env::var_os("UPDATE_GOLDEN").is_some() {
+    if std::env::var("UPDATE_GOLDEN").as_deref() == Ok("1") {
         std::fs::write(
             concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden/expected.yaml"),
             &out,

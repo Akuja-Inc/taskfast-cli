@@ -28,8 +28,9 @@
 //! The removed operationIds are reported via [`Report::stripped_operations`]
 //! so callers can verify nothing unexpected disappeared. Operations are
 //! visited under the seven methods progenitor generates (`get`, `put`, `post`,
-//! `delete`, `patch`, `options`, `head`); every strip and collapse pass shares
-//! that scope.
+//! `delete`, `patch`, `options`, `head`); the multipart strip, the media-type
+//! collapse and the non-2xx strip share that scope. The response-reachability
+//! walk behind the enum strip and the required relax also visits `trace`.
 //!
 //! ## Multi-media-type request collapse
 //!
@@ -300,7 +301,9 @@ fn response_schema_paths(doc: &Value) -> BTreeSet<Vec<String>> {
     let mut schemas = BTreeSet::new();
     if let Some(paths) = doc.get("paths").and_then(Value::as_mapping) {
         for (path, item) in paths {
-            let Some(path) = path.as_str() else { continue };
+            let Some(path) = path.as_str().filter(|path| path.starts_with('/')) else {
+                continue;
+            };
             for verb in [
                 "get", "put", "post", "delete", "patch", "options", "head", "trace",
             ] {
@@ -1171,18 +1174,27 @@ components:
     }
 
     #[test]
-    fn stale_keep_required_pair_is_an_error_naming_it() {
-        let err = normalize_spec(
-            BASE_SPEC,
-            &[("Error", "message"), ("Error", "renamed_field")],
-        )
-        .unwrap_err();
+    fn stale_keep_required_pair_is_an_error_naming_only_the_stale_pair() {
+        let err =
+            normalize_spec(RELAX_SPEC, &[("Reply", "id"), ("Reply", "renamed_field")]).unwrap_err();
         let msg = format!("{err:#}");
-        assert!(msg.contains("renamed_field"), "got: {msg}");
+        assert!(msg.contains("\"renamed_field\""), "got: {msg}");
         assert!(
-            !msg.contains("`message`"),
-            "kept pair reported stale: {msg}"
+            !msg.contains("\"id\""),
+            "reachable pair reported stale: {msg}"
         );
+    }
+
+    #[test]
+    fn operation_shaped_extension_does_not_make_a_schema_response_reachable() {
+        let spec = RELAX_SPEC.replacen(
+            "\npaths:\n",
+            "\npaths:\n  x-example:\n    get:\n      responses:\n        '200':\n          description: ext\n          content:\n            application/json:\n              schema: { $ref: '#/components/schemas/Request' }\n",
+            1,
+        );
+        assert_ne!(spec, RELAX_SPEC);
+        let err = normalize_spec(&spec, &[("Request", "url")]).unwrap_err();
+        assert!(format!("{err:#}").contains("\"url\""), "got: {err:#}");
     }
 
     #[test]
