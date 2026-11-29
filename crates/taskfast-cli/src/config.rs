@@ -216,6 +216,17 @@ impl Config {
         Ok(cfg)
     }
 
+    pub(crate) fn to_body(&self, path: &Path) -> Result<Vec<u8>, ConfigError> {
+        let mut to_write = self.clone();
+        if to_write.schema_version == 0 {
+            to_write.schema_version = CURRENT_SCHEMA_VERSION;
+        }
+        serde_json::to_vec_pretty(&to_write).map_err(|source| ConfigError::Parse {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+
     /// Atomic write: JSON-serialize, chmod `0600` on unix from creation, rename into place.
     /// Creates the parent directory if it doesn't exist and tightens to `0700`.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
@@ -229,14 +240,7 @@ impl Config {
                 })?;
             }
         }
-        let mut to_write = self.clone();
-        if to_write.schema_version == 0 {
-            to_write.schema_version = CURRENT_SCHEMA_VERSION;
-        }
-        let body = serde_json::to_vec_pretty(&to_write).map_err(|source| ConfigError::Parse {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let body = self.to_body(path)?;
 
         crate::state_store::StateStore::atomic_write_file(path, &body).map_err(|source| {
             ConfigError::Io {
