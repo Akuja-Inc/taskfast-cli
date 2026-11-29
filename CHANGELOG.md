@@ -83,8 +83,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   identical, the tag to match, and a dated heading right after `## Unreleased`. `publish-crates.yml` is
   serialized per tag: `verify` only dry-runs, `upload` re-checks the registry and then publishes with
   `cargo publish --locked --registry crates-io --no-verify`, using the environment-only secret
-  `CRATES_IO_PUBLISH_TOKEN`. `release --github-output` refuses symlinks, non-regular and hard-linked files
-  and paths inside the working tree or either git directory, and starts a new line when appending.
+  `CRATES_IO_PUBLISH_TOKEN`. `release --github-output` and `verify-publish --github-output` refuse symlinks, non-regular and
+  hard-linked files and paths inside the working tree or any git directory (and refuse when a git
+  directory cannot be resolved), and start a new line when appending. The push gate also requires
+  unchanged regular-file modes and byte-exact line endings in `CHANGELOG.md`.
   Actions are pinned to commit SHAs, the CI test and coverage jobs install Python 3.12 for the workflow
   tests, and CONTRIBUTING.md is the one release guide.
 - **BREAKING (refusals):** `events poll` (exit 2 before the `GET`) and the default

@@ -283,17 +283,14 @@ pub(crate) fn verify_publish(
     Ok(plan)
 }
 
-fn write_github_output(path: &Path, plan: &VerifyPlan) -> Result<()> {
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .with_context(|| format!("open {}", path.display()))?;
-    writeln!(
+fn write_github_output(file: &mut std::fs::File, path: &Path, plan: &VerifyPlan) -> Result<()> {
+    append_record(
         file,
-        "pending={}\nhas_pending={}",
-        plan.pending.join(" "),
-        !plan.pending.is_empty()
+        &format!(
+            "pending={}\nhas_pending={}\n",
+            plan.pending.join(" "),
+            !plan.pending.is_empty()
+        ),
     )
     .with_context(|| format!("write {}", path.display()))
 }
@@ -374,6 +371,9 @@ pub(crate) fn run_verify_publish(
     require_tag: Option<&str>,
     github_output: Option<&Path>,
 ) -> Result<()> {
+    let mut output_file = github_output
+        .map(|path| open_output(root, path))
+        .transpose()?;
     let index = SparseHttpIndex::new(CRATES_IO_INDEX)?;
     let target = default_target_dir(root);
     let sha = git(root, &["rev-parse", "HEAD^{commit}"])?;
@@ -390,8 +390,8 @@ pub(crate) fn run_verify_publish(
         plan.cli_version,
         plan.pending.join(" ")
     );
-    if let Some(path) = github_output {
-        write_github_output(path, &plan)?;
+    if let (Some(file), Some(path)) = (output_file.as_mut(), github_output) {
+        write_github_output(file, path, &plan)?;
     }
     Ok(())
 }
@@ -728,32 +728,9 @@ pub(crate) fn run_release_with(
     github_output: Option<&Path>,
     verify: &mut dyn FnMut(&str) -> Result<String>,
 ) -> Result<()> {
-    let mut output_file = match github_output {
-        Some(path) => {
-            reject_output_inside_worktree(root, path)?;
-            match std::fs::symlink_metadata(path) {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    bail!(
-                        "--github-output {} is a symlink; use a regular file",
-                        path.display()
-                    )
-                }
-                Ok(meta) if !meta.is_file() => {
-                    bail!("--github-output {} is not a regular file", path.display())
-                }
-                _ => {}
-            }
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .read(true)
-                .append(true)
-                .open(path)
-                .with_context(|| format!("open {} before releasing", path.display()))?;
-            check_output_handle(&file, path)?;
-            Some(file)
-        }
-        None => None,
-    };
+    let mut output_file = github_output
+        .map(|path| open_output(root, path))
+        .transpose()?;
     let outcome = release(root, level, lock, push, verify)?;
     if let (Some(file), Some(path)) = (output_file.as_mut(), github_output) {
         write_release_output(file, path, &outcome)?;
@@ -779,7 +756,32 @@ fn check_output_handle(file: &std::fs::File, path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn reject_output_inside_worktree(root: &Path, path: &Path) -> Result<()> {
+pub(crate) fn git_metadata_dirs(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for flag in ["--git-dir", "--git-common-dir"] {
+        let raw = git(root, &["rev-parse", flag])
+            .with_context(|| format!("resolve the git directory ({flag})"))?;
+        let found = Path::new(&raw);
+        let absolute = if found.is_absolute() {
+            found.to_path_buf()
+        } else {
+            root.join(found)
+        };
+        let resolved = absolute
+            .canonicalize()
+            .with_context(|| format!("resolve the git directory {}", absolute.display()))?;
+        if !dirs.contains(&resolved) {
+            dirs.push(resolved);
+        }
+    }
+    Ok(dirs)
+}
+
+fn reject_output_location(root: &Path, path: &Path) -> Result<()> {
+    let git_dirs = git_metadata_dirs(root)?;
+    let top = root
+        .canonicalize()
+        .with_context(|| format!("resolve {}", root.display()))?;
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -790,26 +792,17 @@ fn reject_output_inside_worktree(root: &Path, path: &Path) -> Result<()> {
     let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) else {
         return Ok(());
     };
-    let (Ok(parent), Ok(top)) = (parent.canonicalize(), root.canonicalize()) else {
+    let Ok(parent) = parent.canonicalize() else {
         return Ok(());
     };
     let target = parent.join(name);
-    for flag in ["--absolute-git-dir", "--path-format=absolute"] {
-        let args: Vec<&str> = if flag == "--absolute-git-dir" {
-            vec!["rev-parse", flag]
-        } else {
-            vec!["rev-parse", flag, "--git-common-dir"]
-        };
-        if let Ok(dir) = git(root, &args) {
-            if let Ok(dir) = Path::new(&dir).canonicalize() {
-                if target.starts_with(&dir) {
-                    bail!(
-                        "--github-output {} is inside a git directory ({}); use a path outside it",
-                        path.display(),
-                        dir.display()
-                    );
-                }
-            }
+    for dir in &git_dirs {
+        if target.starts_with(dir) {
+            bail!(
+                "--github-output {} is inside a git directory ({}); use a path outside it",
+                path.display(),
+                dir.display()
+            );
         }
     }
     if target.starts_with(&top) {
@@ -821,11 +814,31 @@ fn reject_output_inside_worktree(root: &Path, path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn write_release_output(
-    file: &mut std::fs::File,
-    path: &Path,
-    outcome: &ReleaseOutcome,
-) -> Result<()> {
+pub(crate) fn open_output(root: &Path, path: &Path) -> Result<std::fs::File> {
+    reject_output_location(root, path)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            bail!(
+                "--github-output {} is a symlink; use a regular file",
+                path.display()
+            )
+        }
+        Ok(meta) if !meta.is_file() => {
+            bail!("--github-output {} is not a regular file", path.display())
+        }
+        _ => {}
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("open {} before releasing", path.display()))?;
+    check_output_handle(&file, path)?;
+    Ok(file)
+}
+
+fn append_record(file: &mut std::fs::File, record: &str) -> std::io::Result<()> {
     use std::io::{Read, Seek, SeekFrom};
     let length = file.metadata().map_or(0, |meta| meta.len());
     if length > 0 {
@@ -834,13 +847,23 @@ fn write_release_output(
             .seek(SeekFrom::End(-1))
             .and_then(|_| file.read_exact(&mut last));
         if read.is_ok() && last[0] != b'\n' {
-            writeln!(file).with_context(|| format!("write {}", path.display()))?;
+            file.write_all(b"\n")?;
         }
     }
-    writeln!(
+    file.write_all(record.as_bytes())
+}
+
+fn write_release_output(
+    file: &mut std::fs::File,
+    path: &Path,
+    outcome: &ReleaseOutcome,
+) -> Result<()> {
+    append_record(
         file,
-        "version={}\ncommit={}\ntag=taskfast-cli-v{}\ntag_object={}",
-        outcome.version, outcome.sha, outcome.version, outcome.tag_object
+        &format!(
+            "version={}\ncommit={}\ntag=taskfast-cli-v{}\ntag_object={}\n",
+            outcome.version, outcome.sha, outcome.version, outcome.tag_object
+        ),
     )
     .with_context(|| {
         format!(
@@ -1323,12 +1346,18 @@ mod tests {
             cli_version: "1.2.3".to_owned(),
             pending: vec!["a".to_owned(), "b".to_owned()],
         };
-        write_github_output(&path, &plan).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        write_github_output(&mut file, &path, &plan).unwrap();
         let empty = VerifyPlan {
             cli_version: "1.2.3".to_owned(),
             pending: vec![],
         };
-        write_github_output(&path, &empty).unwrap();
+        write_github_output(&mut file, &path, &empty).unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "pending=a b\nhas_pending=true\npending=\nhas_pending=false\n"
@@ -2070,6 +2099,45 @@ mod tests {
                 "version={expected}\ncommit={sha}\ntag=taskfast-cli-v{expected}\ntag_object={tag_object}\n"
             )
         );
+    }
+
+    #[test]
+    fn verify_publish_output_inside_git_metadata_is_refused_before_any_work() {
+        let repo = release_repo();
+        let config = repo.work.join(".git/config");
+        let before = std::fs::read_to_string(&config).unwrap();
+        let err = run_verify_publish(&repo.work, false, None, Some(&config)).unwrap_err();
+        assert!(format!("{err:#}").contains("inside"), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), before);
+        git(&repo.work, &["checkout", "-q", "-b", "other"]).unwrap();
+        let linked = repo.work.with_file_name("linked-verify");
+        git(
+            &repo.work,
+            &["worktree", "add", linked.to_str().unwrap(), "main"],
+        )
+        .unwrap();
+        let shared = repo.work.join(".git/config");
+        let err = run_verify_publish(&linked, false, None, Some(&shared)).unwrap_err();
+        assert!(format!("{err:#}").contains("git directory"), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&shared).unwrap(), before);
+    }
+
+    #[test]
+    fn the_git_metadata_directories_include_the_shared_directory_of_a_linked_worktree() {
+        let repo = release_repo();
+        git(&repo.work, &["checkout", "-q", "-b", "other"]).unwrap();
+        let linked = repo.work.with_file_name("linked-dirs");
+        git(
+            &repo.work,
+            &["worktree", "add", linked.to_str().unwrap(), "main"],
+        )
+        .unwrap();
+        let dirs = git_metadata_dirs(&linked).unwrap();
+        let shared = repo.work.join(".git").canonicalize().unwrap();
+        assert!(dirs.contains(&shared), "{dirs:?}");
+        assert!(dirs.len() >= 2, "{dirs:?}");
+        let outside = tempfile::tempdir().unwrap();
+        assert!(git_metadata_dirs(outside.path()).is_err());
     }
 
     #[test]

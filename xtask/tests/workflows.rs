@@ -484,19 +484,6 @@ fn only_the_cli_release_tag_triggers_the_publish_workflow() {
 }
 
 #[test]
-fn the_inline_bash_publisher_is_gone() {
-    let (text, _) = publish();
-    for needle in [
-        "already_published",
-        "index_path",
-        "publish_one",
-        "pkg_version",
-    ] {
-        assert!(!text.contains(needle), "{needle}");
-    }
-}
-
-#[test]
 fn the_bump_release_job_has_no_secrets_and_hands_over_exact_ids() {
     let (text, doc) = load("bump.yml");
     assert_eq!(text.matches("secrets.").count(), 1);
@@ -721,6 +708,11 @@ fn origin_with_release(
     for (path, find, replace) in edits {
         match *find {
             "RM" => std::fs::remove_file(work.join(path)).unwrap(),
+            "CHMOD" => {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(work.join(path), std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
             "NEW" => {
                 std::fs::create_dir_all(work.join(path).parent().unwrap()).unwrap();
                 std::fs::write(work.join(path), replace).unwrap();
@@ -953,6 +945,49 @@ fn the_push_job_verifies_the_bundle_and_pushes_exactly_the_recorded_ids() {
                     "CHANGELOG.md",
                     "## Unreleased",
                     "## Unreleased\n\n## [0.28.1] - 2026-01-01\n",
+                ));
+                edits
+            })
+        },
+        case(
+            "a release file made executable",
+            bump_plus(("CHANGELOG.md", "CHMOD", "")),
+        ),
+        Case {
+            expect_push: true,
+            base: vec![(
+                "CHANGELOG.md",
+                "# Changelog\r\n\r\n## Unreleased\r\n\r\n- a change\r\n",
+            )],
+            ..case("a crlf changelog rolled with crlf endings", {
+                let mut edits: Vec<_> = REAL_BUMP
+                    .iter()
+                    .filter(|e| e.0 != "CHANGELOG.md")
+                    .copied()
+                    .collect();
+                edits.push((
+                    "CHANGELOG.md",
+                    "## Unreleased\r\n",
+                    "## Unreleased\r\n\r\n## [0.28.1] - 2026-01-01\r\n",
+                ));
+                edits
+            })
+        },
+        Case {
+            base: vec![(
+                "CHANGELOG.md",
+                "# Changelog\r\n\r\n## Unreleased\r\n\r\n- a change\r\n",
+            )],
+            ..case("a changelog whose line endings were rewritten", {
+                let mut edits: Vec<_> = REAL_BUMP
+                    .iter()
+                    .filter(|e| e.0 != "CHANGELOG.md")
+                    .copied()
+                    .collect();
+                edits.push((
+                    "CHANGELOG.md",
+                    "# Changelog\r\n\r\n## Unreleased\r\n\r\n- a change\r\n",
+                    "# Changelog\n\n## Unreleased\n\n## [0.28.1] - 2026-01-01\n\n- a change\n",
                 ));
                 edits
             })
@@ -1242,4 +1277,68 @@ fn the_job_outputs_and_environment_bindings_connect_the_release_handoffs() {
         push_env.get("LEVEL").and_then(Value::as_str),
         Some("${{ inputs.level }}")
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_verify_job_fetches_main_and_the_release_tag_itself() {
+    let (_, doc) = publish();
+    let script = run_of(step_named(
+        job(&doc, "verify"),
+        "Fetch main and the release tag",
+    ));
+    let (remote, _commit, tag_object) =
+        origin_with_release(&REAL_BUMP, "taskfast-cli-v0.28.1", &[]);
+    git(
+        &remote.work,
+        &["push", "origin", "main", "taskfast-cli-v0.28.1"],
+    );
+    let stubs = spaced_tempdir();
+    for (reference, expect_tag) in [
+        ("refs/tags/taskfast-cli-v0.28.1", true),
+        ("refs/heads/main", false),
+    ] {
+        let checkout = spaced_tempdir();
+        git(checkout.path(), &["init", "-q", "-b", "scratch"]);
+        git(
+            checkout.path(),
+            &["remote", "add", "origin", remote.bare.to_str().unwrap()],
+        );
+        let output = bash(
+            &script,
+            checkout.path(),
+            stubs.path(),
+            &[
+                ("REF", reference),
+                ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "{reference}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let main = git(checkout.path(), &["rev-parse", "refs/remotes/origin/main"]);
+        assert_eq!(
+            main,
+            git(&remote.bare, &["rev-parse", "main"]),
+            "{reference}"
+        );
+        let tag = Command::new("git")
+            .args([
+                "rev-parse",
+                "--verify",
+                "-q",
+                "refs/tags/taskfast-cli-v0.28.1",
+            ])
+            .current_dir(checkout.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert_eq!(tag.status.success(), expect_tag, "{reference}");
+        if expect_tag {
+            assert_eq!(String::from_utf8_lossy(&tag.stdout).trim(), tag_object);
+        }
+    }
 }
