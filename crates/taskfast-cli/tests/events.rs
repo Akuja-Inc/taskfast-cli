@@ -1062,6 +1062,12 @@ fn trace_warning_fires_on_symlinked_leaf() {
     for dir in [&state, &traces] {
         std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     }
+    std::fs::write(state.join(".gitignore"), "*\n").unwrap();
+    std::fs::set_permissions(
+        state.join(".gitignore"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
     let target = tmp.path().join("target");
     std::fs::write(&target, "keep\n").unwrap();
     let now = jiff::Timestamp::now();
@@ -1079,6 +1085,8 @@ fn trace_warning_fires_on_symlinked_leaf() {
     assert!(out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("trace not written"), "{stderr}");
+    assert!(stderr.contains("trace-unknown-"), "{stderr}");
+    assert!(stderr.contains("not a regular file"), "{stderr}");
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep\n");
 }
 

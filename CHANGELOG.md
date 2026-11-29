@@ -201,7 +201,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 - On Unix, `events poll` reserves the cursor file before it sends the request, so an
   unwritable state directory is refused with no request sent, and the cursor is
-  saved, with the seen IDs, into the directory that was verified, which is also where the saved cursor and seen IDs are read from. It and every ancestor on its path are checked again through the held handles after the request, so a directory made group-writable meanwhile is not written. A state symlink switched meanwhile cannot split the files. A poll that is killed leaves an
+  saved, with the seen IDs, into the directory that was verified, which is also where the saved cursor and seen IDs are read from. The retained directory chain (every ancestor on its path and the state directory) is checked again through the held handles after the request, so a directory made group-writable meanwhile is not written. A state symlink switched meanwhile cannot split the files. A poll that is killed leaves an
   `events.cursor.tmp.*` file behind.
 - The events seen-ID and poll warnings no longer crash on a broken stderr pipe either. A refused default trace no longer crashes when stderr is a broken pipe (a closed
   descriptor was already tolerated), and a symlinked trace file now prints the
@@ -225,12 +225,13 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   case-insensitive volume cannot reach it under another spelling and skip its
   `0700` mode, `.gitignore` and no-symlink rules (a directory named `.TaskFast` on a
   case-sensitive volume gets the same treatment).
-- Symlinks under procfs (such as `/proc/<pid>/root`) are refused, a symlink is read
-  through a descriptor opened on the link itself so it cannot change between the
-  ownership check and the read, an entry that is the same directory as a sibling
-  `.taskfast` counts as the state directory whatever its spelling, and after a
-  poll's request every directory from the first `.taskfast` down is checked again
-  under the stricter state-directory rule (a sticky, group-writable intermediate
+- Symlinks under procfs (such as `/proc/<pid>/root`) are refused, on Linux a
+  symlink is read through a descriptor opened on the link itself so it cannot change
+  between the ownership check and the read (macOS reads it by name and then checks
+  the entry again), an entry with the same identity as a sibling `.taskfast`, of any
+  type, counts as the state directory whatever its spelling, and after a poll's
+  request every directory of the retained chain from the first `.taskfast` down is
+  checked again under the stricter state-directory rule (a sticky, group-writable intermediate
   directory is refused). Poll refuses to write the cursor if it was not reserved
   before the request.
 - New parent directories are requested with mode 0700 for a custom state path and

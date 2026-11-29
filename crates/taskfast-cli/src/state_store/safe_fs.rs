@@ -340,8 +340,7 @@ fn read_link_pinned(
 }
 
 fn names_the_state_dir(entry: &Stat, taskfast: Result<Stat, Errno>) -> bool {
-    FileType::from_raw_mode(entry.st_mode) == FileType::Directory
-        && taskfast.is_ok_and(|tf| same_entry(entry, &tf))
+    taskfast.is_ok_and(|tf| same_entry(entry, &tf))
 }
 
 fn open_failed(dir: &Path, seg: &OsStr, e: Errno) -> io::Error {
@@ -622,9 +621,12 @@ fn publish_gitignore(dir: &OwnedFd, tmp: &str, publish: Publisher) -> io::Result
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         file_mode(),
     )?;
-    fchmod(&fd, file_mode())?;
-    File::from(fd).write_all(b"*\n")?;
-    publish(dir, tmp)
+    let published = fchmod(&fd, file_mode())
+        .map_err(io::Error::from)
+        .and_then(|()| File::from(fd).write_all(b"*\n"))
+        .and_then(|()| publish(dir, tmp));
+    let _ = unlinkat(dir, tmp, AtFlags::empty());
+    published
 }
 
 fn provision_gitignore(dir: &OwnedFd, shown: &Path) -> io::Result<()> {
@@ -637,9 +639,7 @@ fn provision_gitignore_with(dir: &OwnedFd, shown: &Path, publish: Publisher) -> 
         Ok(_) => tighten_gitignore(dir, &gitignore)?,
         Err(Errno::NOENT) => {
             let tmp = format!(".gitignore.tmp.{}", uuid::Uuid::new_v4().simple());
-            let published = publish_gitignore(dir, &tmp, publish);
-            let _ = unlinkat(dir, &tmp, AtFlags::empty());
-            match published
+            match publish_gitignore(dir, &tmp, publish)
                 .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", gitignore.display())))?
             {
                 Published::Done => {}
@@ -767,6 +767,7 @@ pub(super) fn stage_in(dir: Arc<VerifiedDir>, leaf: &OsStr) -> io::Result<Staged
 impl Staged {
     pub(super) fn commit(mut self, contents: &[u8]) -> io::Result<()> {
         if let Some(mut f) = self.file.take() {
+            trusted_leaf(&fstat(&f).map_err(io::Error::from)?, &self.shown)?;
             f.write_all(contents)?;
             f.sync_all()?;
             let mine = fstat(&f).map_err(io::Error::from)?;
@@ -1206,5 +1207,32 @@ mod tests {
             look(".taskfast")
         ));
         assert!(!names_the_state_dir(&same, look("missing")));
+    }
+
+    #[test]
+    fn an_existing_temp_name_is_never_unlinked() {
+        let (tmp, fd) = state_dir();
+        std::fs::write(tmp.path().join("taken"), "theirs").unwrap();
+        assert!(publish_gitignore(&fd, "taken", rename_no_replace).is_err());
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("taken")).unwrap(),
+            "theirs"
+        );
+    }
+
+    #[test]
+    fn a_symlink_entry_with_the_taskfast_identity_is_the_state_dir() {
+        let tmp = crate::state_store::private_tempdir();
+        std::os::unix::fs::symlink("elsewhere", tmp.path().join(".taskfast")).unwrap();
+        let fd = rustix::fs::open(tmp.path(), dir_flags(), Mode::empty()).unwrap();
+        let look = |name: &str| statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW);
+        assert!(names_the_state_dir(
+            &look(".taskfast").unwrap(),
+            look(".taskfast")
+        ));
+        let err = open_dir(&tmp.path().join(".taskfast/x"), false)
+            .err()
+            .expect("refused");
+        assert!(err.to_string().contains("symlink"), "{err}");
     }
 }
