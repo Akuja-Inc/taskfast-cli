@@ -81,8 +81,8 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   changed) is not owned by you or is group- or world-writable, when `events.cursor`
   is a symlink, FIFO, hard-linked, not owned by you or writable by others, or when a
   directory or symlink is named `.gitignore`; with no `--cursor` it also fails on an
-  undecodable cursor, while `--cursor VALUE` only checks that the saved file is safe
-  and does not decode it. `events stream` has no such preflight: it connects anyway,
+  undecodable cursor, while `--cursor VALUE` only checks the saved file's metadata
+  (never reads or decodes it). `events stream` has no such preflight: it connects anyway,
   and event-state writes that are refused only warn. In both commands an unsafe
   `events.seen` is not fatal: they warn and continue without disk deduplication, so
   duplicates can be printed, and writes to it are refused. A new custom state
@@ -94,8 +94,9 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   others; accepted trace files become 0600. With `TASKFAST_NO_CURSOR_STATE=1`
   neither `events poll` nor `events stream` loads `events.seen` from disk (a poll
   without a cursor can now return events the old version filtered out). A
-  `.gitignore` in `.taskfast` must be a regular, single-link file owned by you and
-  not writable by others; yours is kept as is. Internally, event state is written
+  `.gitignore` in `.taskfast` must be a regular, single-link file owned by you; new
+  ones (also from `init` and `config set`) are created 0600, and an existing one
+  writable by others is tightened to 0600 with its contents kept. Internally, event state is written
   through a crate-private staged writer (handle-relative on Unix; non-Unix keeps the
   one-shot writes).
 

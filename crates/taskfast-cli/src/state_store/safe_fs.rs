@@ -77,16 +77,21 @@ fn trusted_state_dir(dir: &OwnedFd, shown: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn trusted_leaf(st: &Stat, what: &Path) -> io::Result<()> {
+fn owned_single_regular(st: &Stat, what: &Path) -> io::Result<()> {
     require_regular(st, what)?;
     if st.st_nlink > 1 {
         return Err(refuse(what, "file has more than one hard link"));
     }
-    if st.st_uid != euid() || others_can_write(st) {
-        return Err(refuse(
-            what,
-            "file is owned by another user or writable by group or others",
-        ));
+    if st.st_uid != euid() {
+        return Err(refuse(what, "file is owned by another user"));
+    }
+    Ok(())
+}
+
+fn trusted_leaf(st: &Stat, what: &Path) -> io::Result<()> {
+    owned_single_regular(st, what)?;
+    if others_can_write(st) {
+        return Err(refuse(what, "file is writable by group or others"));
     }
     Ok(())
 }
@@ -211,12 +216,42 @@ fn provision_gitignore(dir: &OwnedFd, shown: &Path) -> io::Result<()> {
                 return Err(e);
             }
         }
-        Err(Errno::EXIST) => {}
+        Err(Errno::EXIST) => tighten_gitignore(dir, &gitignore)?,
         Err(e) => return Err(os_err(&gitignore, e)),
     }
     let st =
         statat(dir, ".gitignore", AtFlags::SYMLINK_NOFOLLOW).map_err(|e| os_err(&gitignore, e))?;
     trusted_leaf(&st, &gitignore)
+}
+
+fn tighten_gitignore(dir: &OwnedFd, gitignore: &Path) -> io::Result<()> {
+    let fd = match openat(
+        dir,
+        ".gitignore",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::LOOP) => return Err(refuse(gitignore, "not a regular file")),
+        Err(e) => return Err(os_err(gitignore, e)),
+    };
+    let st = fstat(&fd).map_err(|e| os_err(gitignore, e))?;
+    owned_single_regular(&st, gitignore)?;
+    if others_can_write(&st) {
+        fchmod(&fd, file_mode()).map_err(|e| os_err(gitignore, e))?;
+    }
+    Ok(())
+}
+
+pub(super) fn check_leaf(dir: &Path, leaf: &str) -> io::Result<()> {
+    let Some(dir_fd) = open_dir(dir, false)? else {
+        return Ok(());
+    };
+    match statat(&dir_fd.0, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => trusted_leaf(&st, &dir.join(leaf)),
+        Err(Errno::NOENT) => Ok(()),
+        Err(e) => Err(os_err(&dir.join(leaf), e)),
+    }
 }
 
 fn leaf_of(path: &Path) -> io::Result<&OsStr> {

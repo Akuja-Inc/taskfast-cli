@@ -96,7 +96,7 @@ impl EventIntake {
             Some(s) if s == DISABLE_SENTINEL => None,
             Some(s) => {
                 if persistence_enabled {
-                    state_error = store.read_regular_optional(StateAsset::EventsCursor).err();
+                    state_error = store.verify_leaf(StateAsset::EventsCursor).err();
                 }
                 Some(s.to_string())
             }

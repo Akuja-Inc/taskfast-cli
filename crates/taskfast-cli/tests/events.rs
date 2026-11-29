@@ -610,3 +610,71 @@ fn private_tempdir() -> tempfile::TempDir {
     }
     b.tempdir().unwrap()
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn explicit_cursor_reaches_the_get_without_reading_the_saved_cursor() {
+    use std::os::unix::fs::PermissionsExt;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me/events"))
+        .and(query_param("cursor", "given"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [],
+            "meta": { "next_cursor": "after", "has_more": false, "total_count": 0 },
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let tmp = private_tempdir();
+    let saved = tmp.path().join("events.cursor");
+    std::fs::write(&saved, "saved").unwrap();
+    std::fs::set_permissions(&saved, std::fs::Permissions::from_mode(0o200)).unwrap();
+    let mut ctx = ctx_for(&server, Some("test-key"));
+    ctx.config_path = tmp.path().join("config.json");
+
+    run(
+        &ctx,
+        Command::Poll(PollArgs {
+            cursor: Some("given".into()),
+            limit: 25,
+        }),
+    )
+    .await
+    .expect("explicit cursor must not depend on reading the saved one");
+    std::fs::set_permissions(&saved, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(std::fs::read_to_string(&saved).unwrap(), "after");
+}
+
+#[cfg(unix)]
+#[test]
+fn config_set_then_poll_under_umask_0002() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = private_tempdir();
+    let run_cli = |args: &[&str]| {
+        std::process::Command::new("sh")
+            .current_dir(tmp.path())
+            .env_clear()
+            .args([
+                "-c",
+                "umask 0002; exec \"$0\" \"$@\"",
+                env!("CARGO_BIN_EXE_taskfast"),
+            ])
+            .args(["--env", "local", "--allow-custom-endpoints"])
+            .args(["--api-base", "http://127.0.0.1:1", "--api-key", "k"])
+            .args(["--config", ".taskfast/config.json"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let set = run_cli(&["config", "set", "environment", "staging"]);
+    assert!(set.status.success(), "{set:?}");
+    let gitignore = tmp.path().join(".taskfast/.gitignore");
+    let mode = std::fs::metadata(&gitignore).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    let poll = run_cli(&["events", "poll"]);
+    let out = String::from_utf8_lossy(&poll.stdout);
+    assert!(!out.contains("not usable"), "{out}");
+    assert!(out.contains("network"), "{out}");
+}

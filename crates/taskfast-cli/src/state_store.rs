@@ -16,23 +16,12 @@ use crate::config::DEFAULT_CONFIG_PATH;
 mod safe_fs;
 
 /// A destination file reserved before the action that produces its contents.
+#[cfg(unix)]
 pub(crate) struct StagedWrite {
-    disk: Option<Disk>,
+    disk: Option<safe_fs::Staged>,
 }
 
 #[cfg(unix)]
-type Disk = safe_fs::Staged;
-
-#[cfg(not(unix))]
-enum Disk {}
-
-#[cfg(not(unix))]
-impl Disk {
-    fn commit(self, _contents: &[u8]) -> io::Result<()> {
-        match self {}
-    }
-}
-
 impl StagedWrite {
     /// Write `contents` to the reserved destination. `Ok(false)` when ephemeral.
     pub(crate) fn commit(self, contents: &[u8]) -> io::Result<bool> {
@@ -201,6 +190,7 @@ impl StateStore {
     }
 
     /// Stage a write to the path of `asset`; ephemeral stores stage nothing.
+    #[cfg(unix)]
     pub(crate) fn stage_asset(&self, asset: StateAsset) -> io::Result<StagedWrite> {
         match self.path_for(asset) {
             Some(path) => Self::stage_path(&path),
@@ -209,18 +199,11 @@ impl StateStore {
     }
 
     /// Reserve `path` for a later atomic write, always on disk.
+    #[cfg(unix)]
     pub(crate) fn stage_path(path: &Path) -> io::Result<StagedWrite> {
-        #[cfg(unix)]
-        {
-            Ok(StagedWrite {
-                disk: Some(safe_fs::stage(path)?),
-            })
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = path;
-            Err(io::Error::from(io::ErrorKind::Unsupported))
-        }
+        Ok(StagedWrite {
+            disk: Some(safe_fs::stage(path)?),
+        })
     }
 
     fn write_asset(&self, asset: StateAsset, contents: &[u8]) -> io::Result<()> {
@@ -233,6 +216,16 @@ impl StateStore {
             Some(path) => Self::atomic_write_file(&path, contents),
             None => Ok(()),
         }
+    }
+
+    pub(crate) fn verify_leaf(&self, asset: StateAsset) -> io::Result<()> {
+        #[cfg(unix)]
+        if let Some(dir) = self.root_dir() {
+            safe_fs::check_leaf(dir, asset.filename())?;
+        }
+        #[cfg(not(unix))]
+        let _ = asset;
+        Ok(())
     }
 
     pub(crate) fn read_regular_optional(&self, asset: StateAsset) -> io::Result<Option<Vec<u8>>> {
@@ -402,11 +395,14 @@ impl StateStore {
 
 fn ensure_dir_gitignore(dir: &Path) {
     let gitignore = dir.join(".gitignore");
-    match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&gitignore)
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(&gitignore) {
         Ok(mut f) => {
             if let Err(e) = f.write_all(b"*\n") {
                 tracing::warn!(path = %gitignore.display(), error = %e, "could not write .taskfast/.gitignore");
@@ -1101,18 +1097,19 @@ mod tests {
         }
 
         #[test]
-        fn untrusted_gitignore_is_refused_and_trusted_one_kept() {
+        fn legacy_gitignore_is_tightened_and_unsafe_ones_refused() {
             let tmp = private_tempdir();
             let dir = tmp.path().join(".taskfast");
             fs::create_dir(&dir).unwrap();
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
             let gitignore = dir.join(".gitignore");
             fs::write(&gitignore, "mine\n").unwrap();
-            fs::set_permissions(&gitignore, fs::Permissions::from_mode(0o644)).unwrap();
+            fs::set_permissions(&gitignore, fs::Permissions::from_mode(0o664)).unwrap();
             let store = StateStore::from_config_path(&dir.join("config.json"));
             store.write_cursor(Some("c")).unwrap();
-            store.verify_dir().unwrap();
             assert_eq!(fs::read_to_string(&gitignore).unwrap(), "mine\n");
+            assert_eq!(mode_of(&gitignore), 0o600);
+            store.verify_dir().unwrap();
 
             let other = tmp.path().join("other");
             fs::hard_link(&gitignore, &other).unwrap();
@@ -1121,10 +1118,26 @@ mod tests {
             fs::remove_file(&other).unwrap();
 
             fs::set_permissions(&gitignore, fs::Permissions::from_mode(0o664)).unwrap();
-            assert!(store.write_cursor(Some("d")).is_err());
-            assert!(store.verify_dir().is_err());
-            assert_eq!(fs::read_to_string(&gitignore).unwrap(), "mine\n");
+            assert!(store
+                .read_regular_optional(StateAsset::EventsCursor)
+                .is_err());
             assert_eq!(fs::read_to_string(dir.join("events.cursor")).unwrap(), "c");
+        }
+
+        #[test]
+        fn verify_leaf_checks_metadata_without_reading() {
+            let tmp = private_tempdir();
+            let store = StateStore::from_config_path(&tmp.path().join("config.json"));
+            store.verify_leaf(StateAsset::EventsCursor).unwrap();
+            let cursor = tmp.path().join("events.cursor");
+            fs::write(&cursor, "c").unwrap();
+            fs::set_permissions(&cursor, fs::Permissions::from_mode(0o200)).unwrap();
+            store.verify_leaf(StateAsset::EventsCursor).unwrap();
+            fs::set_permissions(&cursor, fs::Permissions::from_mode(0o620)).unwrap();
+            assert!(store.verify_leaf(StateAsset::EventsCursor).is_err());
+            fs::remove_file(&cursor).unwrap();
+            symlink(tmp.path(), &cursor).unwrap();
+            assert!(store.verify_leaf(StateAsset::EventsCursor).is_err());
         }
 
         #[test]
