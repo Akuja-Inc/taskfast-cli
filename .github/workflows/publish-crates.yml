@@ -1,8 +1,3 @@
-# Publishes the workspace crates to crates.io. Release procedure: CONTRIBUTING.md, "Release flow".
-#
-# verify has no secrets and read-only access. upload runs only for a
-# taskfast-cli-v* tag, in the crates-io environment, with the registry token.
-
 name: publish-crates
 
 on:
@@ -81,7 +76,7 @@ jobs:
 
       - name: Publish the verified crates
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_PUBLISH_TOKEN }}
           PENDING: ${{ needs.verify.outputs.pending }}
         run: |
           set -euo pipefail

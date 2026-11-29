@@ -1,11 +1,3 @@
-# Manually-triggered release workflow: runs `cargo xtask release <level> --push`
-# on main (bump, commit, verify-publish, tag, atomic push). The tag push starts
-# release.yml, docker.yml and publish-crates.yml. See CONTRIBUTING.md, "Release flow".
-#
-# RELEASE_PLZ_TOKEN: fine-grained PAT with `Contents: Read and write`, owned by
-# an actor that may push to main and to the release tag. A GITHUB_TOKEN push
-# would not start the tag workflows (GitHub anti-loop).
-
 name: Release bump
 
 on:
@@ -26,7 +18,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   bump:
@@ -35,8 +27,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6.0.2
         with:
-          token: ${{ secrets.RELEASE_PLZ_TOKEN }}
           fetch-depth: 0
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -48,4 +40,21 @@ jobs:
       - name: Release
         env:
           LEVEL: ${{ inputs.level }}
-        run: cargo xtask release "$LEVEL" --push
+        run: cargo xtask release "$LEVEL"
+
+      - name: Push the verified release
+        env:
+          RELEASE_PLZ_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          tag="$(git tag --points-at HEAD)"
+          if ! [[ "$tag" =~ ^taskfast-cli-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::expected exactly one release tag at HEAD, found: $tag"
+            exit 1
+          fi
+          tag_object="$(git rev-parse "refs/tags/$tag")"
+          auth="$(printf 'x-access-token:%s' "$RELEASE_PLZ_TOKEN" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
+            push --atomic --no-follow-tags origin \
+            "$sha:refs/heads/main" "$tag_object:refs/tags/$tag"

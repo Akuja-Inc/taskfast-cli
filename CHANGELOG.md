@@ -53,7 +53,9 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 - Releases run through `cargo xtask release`: `bump.yml` calls it, and `publish-crates.yml`
   is now a secret-free `verify` job plus an `upload` job limited to `taskfast-cli-v*`
   tags and the `crates-io` environment. The inline bash publisher and the bare `v*`
-  tag trigger are gone, and CONTRIBUTING.md is the one release guide.
+  tag trigger are gone, `bump.yml` runs `cargo xtask release` without the PAT and pushes
+  with a separate git-only step, the crates.io token is the environment-only secret
+  `CRATES_IO_PUBLISH_TOKEN`, and CONTRIBUTING.md is the one release guide.
 - `taskfast fee retry` calls the API through `TaskFastClient::call`, and
   `bond post --verify-timeout` bounds a quote request that stalls. The
   JSON-RPC client for a non-proxy (`--rpc-url` or upstream) endpoint is now a
@@ -90,8 +92,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   checkout created without git hooks. The preflight fetch updates only
   `refs/remotes/origin/main`, and a release commit with unexpected files is
   reported by SHA for inspection. It also refuses a release commit whose parent is not the starting commit, and after a failed push it tells the operator to check both remote refs before retrying. `release` also refuses release paths hidden by `assume-unchanged` or `skip-worktree`, an `origin` whose push URL is not its single fetch URL, and never reads replacement objects. `verify-publish --require-tag` needs an annotated tag at
-  `HEAD`, and the dry run targets crates.io. `bump.yml` stages every crate
-  manifest. The workflows are otherwise unchanged.
+  `HEAD`, and the dry run targets crates.io.
 - `events stream` no longer reads `events.cursor` at startup, so an unreadable cursor file cannot affect it.
 - **BREAKING (exit code):** `events stream` exits through the shared exit-code
   table; update supervisors that branch on `2` or `1`. Details in

@@ -94,14 +94,10 @@ fn the_upload_job_is_gated_on_verify_the_environment_and_a_release_tag() {
         upload.get("environment").and_then(Value::as_str),
         Some("crates-io")
     );
-    let condition = upload.get("if").and_then(Value::as_str).unwrap();
-    for needle in [
-        "!inputs.dry_run",
-        "needs.verify.outputs.has_pending == 'true'",
-        "startsWith(github.ref, 'refs/tags/taskfast-cli-v')",
-    ] {
-        assert!(condition.contains(needle), "{needle}: {condition}");
-    }
+    assert_eq!(
+        upload.get("if").and_then(Value::as_str),
+        Some("${{ !inputs.dry_run && needs.verify.outputs.has_pending == 'true' && startsWith(github.ref, 'refs/tags/taskfast-cli-v') }}")
+    );
     let permissions = upload.get("permissions").unwrap();
     assert_eq!(
         permissions.get("contents").and_then(Value::as_str),
@@ -142,14 +138,15 @@ fn the_upload_job_publishes_without_rebuilding_and_without_a_cache() {
 }
 
 #[test]
-fn the_registry_token_appears_only_in_the_upload_publish_step() {
+fn the_registry_token_is_an_environment_only_secret_used_in_one_step() {
     let (text, doc) = publish();
-    assert_eq!(text.matches("CARGO_REGISTRY_TOKEN").count(), 2);
     assert_eq!(text.matches("secrets.").count(), 1);
+    assert!(text.contains("CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_PUBLISH_TOKEN }}"));
+    assert!(!text.contains("secrets.CARGO_REGISTRY_TOKEN"));
     let upload = job(&doc, "upload");
     let holder = steps(upload)
         .into_iter()
-        .find(|step| dump(step).contains("secrets.CARGO_REGISTRY_TOKEN"))
+        .find(|step| dump(step).contains("secrets."))
         .unwrap();
     assert!(holder
         .get("run")
@@ -192,16 +189,53 @@ fn the_inline_bash_publisher_is_gone() {
 }
 
 #[test]
-fn the_bump_workflow_delegates_to_xtask_release() {
+fn the_bump_workflow_keeps_the_pat_out_of_the_release_and_checkout_steps() {
     let (text, doc) = load("bump.yml");
-    let runs: Vec<String> = steps(job(&doc, "bump"))
-        .into_iter()
-        .filter_map(|step| step.get("run").and_then(Value::as_str).map(str::to_owned))
-        .collect();
-    let joined = runs.join("\n");
-    assert!(joined.contains("cargo xtask release \"$LEVEL\" --push"));
-    for banned in ["git tag", "git push", "git commit", "xtask bump"] {
-        assert!(!joined.contains(banned), "{banned}");
+    assert_eq!(text.matches("secrets.").count(), 1);
+    let bump = job(&doc, "bump");
+    let all = steps(bump);
+    let holder = all
+        .iter()
+        .find(|step| dump(step).contains("secrets.RELEASE_PLZ_TOKEN"))
+        .unwrap();
+    let run = holder.get("run").and_then(Value::as_str).unwrap();
+    assert!(run.contains("push --atomic --no-follow-tags origin"));
+    assert!(
+        run.contains("\"$sha:refs/heads/main\"") && run.contains("\"$tag_object:refs/tags/$tag\"")
+    );
+    let release = all
+        .iter()
+        .find(|step| {
+            step.get("run").and_then(Value::as_str) == Some("cargo xtask release \"$LEVEL\"")
+        })
+        .unwrap();
+    assert!(!dump(release).contains("secrets."));
+    let checkout = all
+        .iter()
+        .find(|step| {
+            step.get("uses")
+                .and_then(Value::as_str)
+                .is_some_and(|uses| uses.starts_with("actions/checkout@"))
+        })
+        .unwrap();
+    let with = checkout.get("with").unwrap();
+    assert_eq!(
+        with.get("persist-credentials").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert!(with.get("token").is_none());
+    let permissions = doc.get("permissions").unwrap();
+    assert_eq!(
+        permissions.get("contents").and_then(Value::as_str),
+        Some("read")
+    );
+    for (i, step) in all.iter().enumerate() {
+        if let Some(run) = step.get("run").and_then(Value::as_str) {
+            if !std::ptr::eq(*step, *holder) {
+                for banned in ["git tag", "git push", "git commit", "xtask bump", "--push"] {
+                    assert!(!run.contains(banned), "step {i}: {banned}");
+                }
+            }
+        }
     }
-    assert!(text.contains("RELEASE_PLZ_TOKEN"));
 }

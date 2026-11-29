@@ -157,7 +157,7 @@ it wrote and safe undo steps.
 Two ways to run it:
 
 - **CI:** Actions → **Release bump** → **Run workflow** on `main`, pick the level.
-  It runs `cargo xtask release <level> --push` with `RELEASE_PLZ_TOKEN`.
+  It runs `cargo xtask release <level>` with no token, then pushes the verified commit and tag with `RELEASE_PLZ_TOKEN` in a separate step.
 - **Local:** run the command yourself. Pushing needs the `main` ruleset bypass
   (organization admin); without it, ask an authorized operator to run the CI
   button.
@@ -173,15 +173,32 @@ registry. `dry_run` verifies without a tag and uploads nothing; on an un-bumped
 commit it fails by design, because every version is already published.
 `cargo xtask verify-publish [--recover]` runs the same check locally.
 
-**One-time repository setup.**
+**One-time repository setup (an operator does these in order).** The workflow
+reads the crates.io token from the environment-only secret
+`CRATES_IO_PUBLISH_TOKEN`, so nothing outside the `crates-io` environment can
+resolve it.
 
-- Secret `RELEASE_PLZ_TOKEN`: fine-grained PAT, `Contents: Read and write`,
-  owned by an actor allowed to push `main` and the release tag.
-- Environment `crates-io`: deployment rule for tags `taskfast-cli-v*` only, holding
-  the secret `CARGO_REGISTRY_TOKEN` (crates.io token scoped to publish-update on
-  `taskfast-*`).
-- Tag ruleset `release-tags` on `taskfast-cli-v*`: restrict creation, update and
-  deletion, with the same bypass as the `main` ruleset.
+1. crates.io → Account Settings → API Tokens → New Token: name
+   `taskfast-cli-gha-publish`, scope publish-update only, crate pattern
+   `taskfast-*`, with an expiry. Copy the value.
+2. GitHub → Settings → Environments → New environment `crates-io`. Under
+   Deployment branches and tags choose Selected branches and tags, add a rule
+   with ref type Tag and pattern `taskfast-cli-v*`, and add no branch rules. Add
+   no required reviewers.
+3. In that environment, add the environment secret `CRATES_IO_PUBLISH_TOKEN`
+   with the token from step 1.
+4. Settings → Rules → Rulesets → New tag ruleset `release-tags`: Active, target
+   `taskfast-cli-v*`, restrict creations, updates and deletions, bypass for
+   organization admin (the same actor as the `main` ruleset).
+5. Delete the repository-level secret `CARGO_REGISTRY_TOKEN` (Settings →
+   Secrets and variables → Actions), then revoke the old token on crates.io
+   (API Tokens → Revoke).
+6. Confirm the secret `RELEASE_PLZ_TOKEN` (fine-grained PAT, `Contents: Read and
+   write`) belongs to an actor that may push `main` and the release tag. The CI
+   button gives it only to the final push step, never to the build.
+
+Do steps 1 to 4 before the first release; the old repository secret is not
+reachable from the new workflow, so a run before step 3 fails closed.
 
 ## Reporting bugs / requesting features
 
