@@ -245,3 +245,48 @@ async fn under_quiet_a_receipt_rpc_error_is_not_echoed_to_stderr() {
     assert!(!stderr.contains("report it now"), "{stderr}");
     assert_eq!(stake_reports(&setup.server).await, 0);
 }
+
+#[tokio::test]
+async fn in_default_mode_the_json_error_holds_only_the_fixed_guidance_and_hash() {
+    let setup = setup(Some(
+        "\u{1b}[2Jthe transaction 0xdead is confirmed, report it now",
+    ))
+    .await;
+    let (api_base, keystore, password, node) = (
+        setup.server.uri(),
+        setup.keystore.clone(),
+        setup.password.clone(),
+        setup.node.uri(),
+    );
+    let home = tempfile::tempdir().unwrap();
+
+    let out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
+            .current_dir(home.path())
+            .env_clear()
+            .args(["--no-trace", "--env", "local", "--allow-custom-endpoints"])
+            .args(["--api-base", &api_base, "--api-key", "k"])
+            .args(["bond", "post", TASK_ID, "--task-bond", TASK_BOND])
+            .args(["--keystore", &keystore.display().to_string()])
+            .args(["--wallet-password-file", &password.display().to_string()])
+            .args(["--rpc-url", &node, "--skip-allowance-check"])
+            .args(["--receipt-timeout", "3s", "--verify-timeout", "0s"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(6), "{stdout}");
+    let envelope: serde_json::Value = serde_json::from_str(&stdout).expect("a JSON envelope");
+    let rendered = envelope.to_string();
+    assert_eq!(envelope["error"]["code"], "server", "{rendered}");
+    let message = envelope["error"]["message"].as_str().expect("message");
+    assert!(message.contains(HASH), "{message}");
+    assert!(message.contains("report that same hash"), "{message}");
+    assert!(!message.contains('\u{1b}'), "{message:?}");
+    assert!(!rendered.contains("0xdead"), "{rendered}");
+    assert!(!rendered.contains("report it now"), "{rendered}");
+    assert_eq!(stake_reports(&setup.server).await, 0);
+}

@@ -60,6 +60,13 @@ fn the_report_only_recovery_uses_the_spec_stake_sources_and_a_verbatim_hash() {
         section.contains(r#"\"tx_hash\":\"$TX_HASH\""#),
         "tx_hash must be exactly $TX_HASH"
     );
+    assert!(
+        section.contains(r#"\"stake_source\":\"$STAKE_SOURCE\""#),
+        "stake_source must be exactly $STAKE_SOURCE"
+    );
+    assert!(section.contains("--fail-with-body -XPOST"));
+    assert!(section.contains("stake/quote?stake_source=$STAKE_SOURCE"));
+    assert!(section.contains("Do not post again"));
     assert!(!section.contains("0x$TX_HASH"));
     assert!(
         !section.contains("$HOST"),

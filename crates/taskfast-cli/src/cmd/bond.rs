@@ -363,46 +363,46 @@ async fn post(ctx: &Ctx, args: PostArgs) -> CmdResult {
 
 const POST_RECEIPT_MARKER: &str = "TaskBond.post receipt for ";
 
-/// The fixed stderr text for the `bond post` failure where the post transaction
-/// was sent but its receipt was not observed: only the validated hash and fixed
-/// recovery steps, never the RPC error text.
-pub fn unconfirmed_post_notice(err: &CmdError) -> Option<String> {
-    let CmdError::Server(message) = err else {
-        return None;
-    };
+fn validated_hash(message: &str) -> Option<&str> {
     let rest = message.strip_prefix(POST_RECEIPT_MARKER)?;
     let hash = rest.split(':').next().unwrap_or_default();
     let valid = hash.len() == 66
         && hash.starts_with("0x")
         && hash[2..].bytes().all(|b| b.is_ascii_hexdigit());
-    let sent = if valid {
-        format!("transaction {hash}")
-    } else {
-        "a transaction".to_string()
-    };
-    Some(format!(
-        "taskfast: bond post sent {sent} but its receipt was not observed. Check that \
-         transaction: if it is pending, wait; if it succeeded, report that same hash (steps: \
+    Some(if valid { hash } else { "(unreadable hash)" })
+}
+
+fn unconfirmed_post_text(hash: &str) -> String {
+    format!(
+        "{POST_RECEIPT_MARKER}{hash}: the post transaction was sent but its receipt was not \
+         observed. Check that transaction: if it is pending, wait; if it succeeded, report \
+         that same hash (steps: \
          https://github.com/Akuja-Inc/taskfast-cli#report-only-bond-recovery). Do not run \
          `bond post` again while the outcome is unknown or the transaction succeeded. If it \
          is confirmed reverted, fix the cause or escalate"
+    )
+}
+
+/// The stderr line for the `bond post` failure where the post transaction was
+/// sent but its receipt was not observed: only the validated hash and fixed
+/// recovery steps, never the RPC error text.
+pub fn unconfirmed_post_notice(err: &CmdError) -> Option<String> {
+    let CmdError::Server(message) = err else {
+        return None;
+    };
+    Some(format!(
+        "taskfast: {}",
+        unconfirmed_post_text(validated_hash(message)?)
     ))
 }
 
 fn unconfirmed_post_guidance(err: CmdError) -> CmdError {
-    match err {
-        CmdError::Server(message) if message.starts_with(POST_RECEIPT_MARKER) => {
-            CmdError::Server(format!(
-                "{message}. The post transaction was sent but its receipt was not observed. \
-                 Check that transaction: if it is pending, wait; if it succeeded, report that \
-                 same hash (steps: \
-                 https://github.com/Akuja-Inc/taskfast-cli#report-only-bond-recovery). Do not \
-                 run `bond post` again while the outcome is unknown or the transaction \
-                 succeeded: it would send a new transaction with a new salt. If it is \
-                 confirmed reverted, fix the cause or escalate"
-            ))
-        }
-        other => other,
+    match &err {
+        CmdError::Server(message) => match validated_hash(message) {
+            Some(hash) => CmdError::Server(unconfirmed_post_text(hash)),
+            None => err,
+        },
+        _ => err,
     }
 }
 

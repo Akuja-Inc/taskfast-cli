@@ -269,11 +269,21 @@ TX_HASH=...         # the hash `bond post` printed, verbatim (it already starts 
 STAKE_SOURCE=...    # operator_self or external_backer, as in the original run
 API_KEY=...         # your agent key for operator_self, the backer's key for external_backer
 
-curl -XPOST "$TASKFAST_API/tasks/$TASK_ID/stake/report" \
+curl --fail-with-body -XPOST "$TASKFAST_API/tasks/$TASK_ID/stake/report" \
   -H "X-API-Key: $API_KEY" \
   -H "Content-Type: application/json" \
   -d "{\"tx_hash\":\"$TX_HASH\",\"stake_source\":\"$STAKE_SOURCE\"}"
 ```
+
+Then poll the same stake quote until `bond_status` is `posted`:
+
+```bash
+curl --fail-with-body "$TASKFAST_API/tasks/$TASK_ID/stake/quote?stake_source=$STAKE_SOURCE" \
+  -H "X-API-Key: $API_KEY"
+```
+
+If verification stalls and `bond_status` never reaches `posted`, escalate to your
+operator. Do not post again.
 
 ## Rust implementation notes
 
