@@ -65,7 +65,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   planned tag version, and verification runs on the recorded release commit in a
   checkout created without git hooks. The preflight fetch updates only
   `refs/remotes/origin/main`, and a release commit with unexpected files is
-  reported by SHA for inspection. `verify-publish --require-tag` needs an annotated tag at
+  reported by SHA for inspection. It also refuses a release commit whose parent is not the starting commit, and after a failed push it tells the operator to check both remote refs before retrying. `verify-publish --require-tag` needs an annotated tag at
   `HEAD`, and the dry run targets crates.io. `bump.yml` stages every crate
   manifest. The workflows are otherwise unchanged.
 - `events stream` no longer reads `events.cursor` at startup, so an unreadable cursor file cannot affect it.

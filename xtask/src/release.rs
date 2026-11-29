@@ -490,6 +490,18 @@ fn ensure_main_at(root: &Path, tip: &str) -> Result<()> {
     Ok(())
 }
 
+fn check_commit_parent(root: &Path, sha: &str, orig_head: &str) -> Result<()> {
+    let line = git(root, &["rev-list", "--parents", "-n", "1", sha])?;
+    let ids: Vec<&str> = line.split_whitespace().collect();
+    if ids.len() != 2 || ids[1] != orig_head {
+        bail!(
+            "release commit {sha} must have exactly one parent, {orig_head}; found [{}]",
+            ids.iter().skip(1).copied().collect::<Vec<_>>().join(", ")
+        );
+    }
+    Ok(())
+}
+
 fn check_commit_contents(root: &Path, sha: &str, files: &[&str]) -> Result<()> {
     let changed = git(
         root,
@@ -567,6 +579,7 @@ pub(crate) fn release(
     let mut release_commit: Option<String> = None;
     let mut tagged: Option<String> = None;
     let mut unexpected_commit = false;
+    let mut push_attempt: Option<(String, String, String)> = None;
 
     let outcome = (|| -> Result<(String, String, String)> {
         ensure_clean(root)?;
@@ -576,7 +589,9 @@ pub(crate) fn release(
         commit_release(root, &files, &version)?;
         let sha = git(root, &["rev-parse", "HEAD"])?;
         release_commit = Some(sha.clone());
-        if let Err(err) = check_commit_contents(root, &sha, &files) {
+        if let Err(err) = check_commit_parent(root, &sha, &orig_head)
+            .and_then(|()| check_commit_contents(root, &sha, &files))
+        {
             unexpected_commit = true;
             return Err(err);
         }
@@ -598,6 +613,7 @@ pub(crate) fn release(
         let tag_object = git(root, &["rev-parse", &format!("refs/tags/{tag}")])?;
         if push {
             let args = push_args(&sha, &tag_object, &version);
+            push_attempt = Some((sha.clone(), tag.clone(), args.join(" ")));
             git(root, &args.iter().map(String::as_str).collect::<Vec<_>>())
                 .context("atomic push of main and the release tag")?;
         }
@@ -606,16 +622,21 @@ pub(crate) fn release(
     let (version, sha, tag_object) = match outcome {
         Ok(done) => done,
         Err(err) => {
-            let hint = match (&release_commit, unexpected_commit) {
-                (Some(sha), true) => format!(
+            let hint = if let Some((sha, tag, command)) = &push_attempt {
+                format!(
+                    "the push failed, but the remote may have accepted it before the error.\nKeep the verified release commit {sha} and tag {tag}; do not reset, delete or rerun anything yet.\nCheck both remote refs first: git ls-remote origin refs/heads/main refs/tags/{tag}\nIf neither landed, retry the same push: git {command}"
+                )
+            } else if let (Some(sha), true) = (&release_commit, unexpected_commit) {
+                format!(
                     "nothing was verified, tagged, pushed, reset or restored.\nInspect the release commit before doing anything else: git show --stat {sha}\nStarting commit: {orig_head}."
-                ),
-                _ => undo_hint(
+                )
+            } else {
+                undo_hint(
                     &orig_head,
                     release_commit.as_deref(),
                     &files,
                     tagged.as_deref(),
-                ),
+                )
             };
             return Err(err.context(format!("release failed; {hint}")));
         }
@@ -1295,6 +1316,7 @@ mod tests {
 
         let repo = release_repo();
         let orig = git(&repo.work, &["rev-parse", "HEAD"]).unwrap();
+        let expected = next_version(&repo.work);
         let hooks = repo.work.with_file_name("hooks");
         let snap = repo.work.with_file_name("snap");
         std::fs::create_dir_all(&hooks).unwrap();
@@ -1326,7 +1348,12 @@ mod tests {
         assert!(read("cached").contains("version"));
         let after = state(&repo.work);
         assert_eq!(after[2], "");
-        assert!(after[1].contains("# hook edit") && after[1].contains("0.28.1"));
+        assert!(after[1].contains("# hook edit"));
+        let doc = doc_of(&repo.work, "Cargo.toml");
+        assert_eq!(
+            crate::read_toml_string(&doc, &["workspace", "package", "version"]).unwrap(),
+            expected
+        );
         assert_eq!(after[0].lines().count(), 5);
         assert!(std::fs::read_to_string(repo.work.join("Cargo.toml"))
             .unwrap()
@@ -1487,7 +1514,21 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         let origin_head = git(&repo.origin, &["rev-parse", "main"]).unwrap();
-        run(&repo.work, true, &mut || Ok(())).unwrap_err();
+        let err = run(&repo.work, true, &mut || Ok(())).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("git ls-remote origin refs/heads/main"),
+            "{msg}"
+        );
+        assert!(msg.contains("may have accepted"), "{msg}");
+        for banned in [
+            "git reset",
+            "git tag -d",
+            "git restore",
+            "No release commit",
+        ] {
+            assert!(!msg.contains(banned), "{banned}: {msg}");
+        }
         assert_eq!(git(&repo.origin, &["tag", "--list"]).unwrap(), "");
         assert_eq!(
             git(&repo.origin, &["rev-parse", "main"]).unwrap(),
@@ -1539,6 +1580,28 @@ mod tests {
             git(&repo.origin, &["tag", "--list"]).unwrap(),
             format!("taskfast-cli-v{version}")
         );
+    }
+
+    #[test]
+    fn the_release_commit_must_have_exactly_the_starting_commit_as_parent() {
+        let repo = repo();
+        let work = &repo.work;
+        let start = git(work, &["rev-parse", "HEAD"]).unwrap();
+        commit_file(work, "a", "a");
+        let a = git(work, &["rev-parse", "HEAD"]).unwrap();
+        check_commit_parent(work, &a, &start).unwrap();
+        let err = check_commit_parent(work, &a, &a).unwrap_err();
+        assert!(format!("{err:#}").contains("exactly one parent"), "{err:#}");
+        commit_file(work, "b", "b");
+        let b = git(work, &["rev-parse", "HEAD"]).unwrap();
+        assert!(check_commit_parent(work, &b, &start).is_err());
+
+        git(work, &["checkout", "-q", "-b", "side", &start]).unwrap();
+        commit_file(work, "c", "c");
+        git(work, &["checkout", "-q", "main"]).unwrap();
+        git(work, &["merge", "--no-ff", "-m", "merge", "side"]).unwrap();
+        let merge = git(work, &["rev-parse", "HEAD"]).unwrap();
+        assert!(check_commit_parent(work, &merge, &b).is_err());
     }
 
     #[test]
