@@ -21,7 +21,12 @@ const TASKFAST_DIR: &str = ".taskfast";
 const MAX_LINKS: usize = 40;
 const NO_CHILD: u32 = u32::MAX;
 
-pub(super) struct VerifiedDir(OwnedFd, PathBuf, Vec<(OwnedFd, PathBuf)>);
+pub(super) struct VerifiedDir(OwnedFd, PathBuf, Option<Chain>);
+
+struct Chain {
+    held: Vec<(OwnedFd, PathBuf)>,
+    state: Vec<usize>,
+}
 
 pub(super) struct Staged {
     dir: Arc<VerifiedDir>,
@@ -284,7 +289,7 @@ fn not_a_dir(dir: &Path, seg: &OsStr, e: Errno) -> io::Error {
         return refusal(
             dir,
             &format!(
-                "cannot open {}: {}; the state path needs search permission on every directory above the state directory",
+                "cannot open {}: {}; the state path needs search permission on every directory above the state directory, and read permission on the state directory and every directory below `.taskfast`",
                 seg.to_string_lossy(),
                 io::Error::from(e)
             ),
@@ -497,20 +502,22 @@ pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDi
             verify_gitignore(&held.fd, &held.shown)?;
         }
     }
-    let mut kept = Vec::new();
+    let mut chain = None;
     if create {
-        for &at in &state_at {
-            let held = &stack[at];
-            kept.push((
-                held.fd.try_clone().map_err(|e| {
-                    io::Error::new(e.kind(), format!("{}: {e}", held.shown.display()))
-                })?,
-                held.shown.clone(),
-            ));
-        }
+        let dup = |held: &Held| {
+            held.fd
+                .try_clone()
+                .map(|fd| (fd, held.shown.clone()))
+                .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", held.shown.display())))
+        };
+        let held = stack.iter().map(dup).collect::<io::Result<Vec<_>>>()?;
+        chain = Some(Chain {
+            held,
+            state: state_at.clone(),
+        });
     }
     let top = stack.pop().expect("root is never popped");
-    Ok(Some(VerifiedDir(top.fd, top.shown, kept)))
+    Ok(Some(VerifiedDir(top.fd, top.shown, chain)))
 }
 
 fn no_atomic_publish() -> io::Error {
@@ -619,10 +626,22 @@ pub(super) fn check_leaf_in(dir_fd: &VerifiedDir, leaf: &str) -> io::Result<()> 
 }
 
 pub(super) fn recheck_dir(dir_fd: &VerifiedDir) -> io::Result<()> {
-    for (fd, shown) in &dir_fd.2 {
-        trusted_state_dir(fd, shown)?;
-        fchmod(fd, Mode::RWXU).map_err(|e| os_err(shown, e))?;
-        provision_gitignore(fd, shown)?;
+    if let Some(chain) = &dir_fd.2 {
+        for pair in chain.held.windows(2) {
+            let ((parent, shown), (child, child_shown)) = (&pair[0], &pair[1]);
+            let parent_st = fstat(parent).map_err(|e| os_err(shown, e))?;
+            let child_st = fstat(child).map_err(|e| os_err(child_shown, e))?;
+            let name = child_shown.file_name().unwrap_or_default();
+            if let Some(why) = replaceable(Meta::of(&parent_st), child_st.st_uid, &who()) {
+                return refuse(child_shown, &why.about_edge(shown, name));
+            }
+        }
+        for &at in &chain.state {
+            let (fd, shown) = &chain.held[at];
+            trusted_state_dir(fd, shown)?;
+            fchmod(fd, Mode::RWXU).map_err(|e| os_err(shown, e))?;
+            provision_gitignore(fd, shown)?;
+        }
     }
     trusted_state_dir(&dir_fd.0, &dir_fd.1)
 }
@@ -917,6 +936,7 @@ mod tests {
         Err(no_atomic_publish())
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     fn racing_writer(dir: &OwnedFd, tmp: &str) -> io::Result<Published> {
         let fd = openat(
             dir,
@@ -954,6 +974,7 @@ mod tests {
         assert_eq!(names(tmp.path()).len(), 0);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     #[test]
     fn gitignore_created_while_publishing_keeps_its_rules() {
         let (tmp, fd) = state_dir();
@@ -976,6 +997,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     fn inspecting(dir: &OwnedFd, tmp: &str) -> io::Result<Published> {
         assert_eq!(
             statat(dir, ".gitignore", AtFlags::SYMLINK_NOFOLLOW).unwrap_err(),
@@ -988,6 +1010,7 @@ mod tests {
         rename_no_replace(dir, tmp)
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     #[test]
     fn gitignore_is_complete_before_it_is_published() {
         let (tmp, fd) = state_dir();

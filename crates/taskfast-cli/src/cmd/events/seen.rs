@@ -266,4 +266,39 @@ mod tests {
         assert!(s.warned);
         assert!(!dir.path().join("events.seen").exists());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn pinned_compaction_rewrites_the_pinned_store_only() {
+        let tmp = crate::state_store::private_tempdir();
+        let (first, second) = (tmp.path().join("first"), tmp.path().join("second"));
+        for dir in [&first, &second] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                .unwrap();
+        }
+        std::fs::write(second.join("events.seen"), "keep-second\n").unwrap();
+        std::fs::set_permissions(
+            second.join("events.seen"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .unwrap();
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&first, &alias).unwrap();
+        let store = store_in(&alias);
+        let pinned = store.pin().unwrap();
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&second, &alias).unwrap();
+
+        let mut s = SeenIds::with_pinned(store, pinned, true);
+        let ids: Vec<String> = (0..=2 * CAP).map(|i| format!("id{i}")).collect();
+        s.commit_ids(&ids);
+
+        let written = std::fs::read_to_string(first.join("events.seen")).unwrap();
+        assert_eq!(written.lines().count(), CAP);
+        assert_eq!(
+            std::fs::read_to_string(second.join("events.seen")).unwrap(),
+            "keep-second\n"
+        );
+    }
 }

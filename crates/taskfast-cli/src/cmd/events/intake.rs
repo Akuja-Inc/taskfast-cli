@@ -141,13 +141,13 @@ impl EventIntake {
             env_disabled,
             None,
             String::new(),
-            Some(Ok(pinned)),
+            pinned,
         ))
     }
 
     #[cfg(test)]
-    fn pinned_before_setup(store: StateStore, pinned: io::Result<Option<PinnedDir>>) -> Self {
-        Self::build_with(store, None, true, false, None, String::new(), Some(pinned))
+    fn pinned_before_setup(store: StateStore, pinned: Option<PinnedDir>) -> Self {
+        Self::build_with(store, None, true, false, None, String::new(), pinned)
     }
 
     #[cfg(test)]
@@ -159,7 +159,7 @@ impl EventIntake {
             false,
             None,
             String::new(),
-            Some(store.pin()),
+            store.pin().unwrap(),
         )
     }
 
@@ -189,22 +189,14 @@ impl EventIntake {
         env_disabled: bool,
         stream_defer_acks: Option<bool>,
         ack_file: String,
-        pinned: Option<io::Result<Option<PinnedDir>>>,
+        pinned: Option<PinnedDir>,
     ) -> Self {
-        let sentinel = matches!(cursor_arg, Some(s) if s == DISABLE_SENTINEL);
-        let persistence_enabled = !env_disabled && !sentinel && !store.is_ephemeral();
+        let persistence_enabled = persists(&store, cursor_arg, env_disabled);
 
         let replay_mode = cursor_arg.is_some();
 
-        let (pinned, mut state_error) = if persistence_enabled {
-            match pinned.unwrap_or(Ok(None)) {
-                Ok(pinned) => (pinned, None),
-                Err(e) => (None, Some(e)),
-            }
-        } else {
-            (None, None)
-        };
-        let readable = persistence_enabled && state_error.is_none();
+        let mut state_error = None;
+        let readable = persistence_enabled;
         let request_cursor = match cursor_arg {
             Some(s) if s == DISABLE_SENTINEL => None,
             Some(s) => {
@@ -540,7 +532,7 @@ mod tests {
         std::os::unix::fs::symlink(&first, &alias).unwrap();
 
         let store = StateStore::from_config_path(&alias.join("config.json"));
-        let pinned = store.pin();
+        let pinned = store.pin().unwrap();
         std::fs::remove_file(&alias).unwrap();
         std::os::unix::fs::symlink(&second, &alias).unwrap();
         let mut intake = EventIntake::pinned_before_setup(store, pinned);
@@ -559,6 +551,27 @@ mod tests {
             std::fs::read_to_string(second.join("events.cursor")).unwrap(),
             "from-second"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ancestor_made_group_writable_during_the_request_is_not_written() {
+        let tmp = crate::state_store::private_tempdir();
+        let mid = tmp.path().join("mid");
+        private_dir(&mid);
+        let state = mid.join("state");
+        private_dir(&state);
+        let store = StateStore::from_config_path(&state.join("config.json"));
+        let mut intake = EventIntake::pinned_for_test(store, None);
+        intake.reserve_state().unwrap();
+        std::fs::set_permissions(&mid, std::os::unix::fs::PermissionsExt::from_mode(0o770))
+            .unwrap();
+        intake.ingest_poll_page(page_with_next("next"));
+        let res = intake.commit();
+        std::fs::set_permissions(&mid, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        assert!(res.is_err());
+        assert!(!state.join("events.cursor").exists());
     }
 
     #[cfg(unix)]

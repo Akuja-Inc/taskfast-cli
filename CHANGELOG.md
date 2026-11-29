@@ -19,12 +19,12 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   along its whole path from `/`, not only from `.taskfast`. A directory on the path
   that another user could use to replace the next entry is refused: one owned by
   another non-root user, or one writable by group or others without the sticky bit.
-  A sticky directory is accepted when the next entry is yours or root's. A symlink
+  A sticky directory is accepted when the next entry is yours or root's, even if it is also group-writable. A symlink
   is followed only when its parent directory passes and its target exists (a target that is `.taskfast` gets the usual 0700 and `.gitignore` treatment); a symlink in an untrusted
   parent is refused before it is read, so a custom state directory can no longer be
   redirected through one. Nothing is created under a parent that is refused. The
   error names the directory and the property to fix, and gives no shell command.
-  On Linux and macOS 13 or later, read access is not needed on parent directories, only search; on macOS 12 and older a search-only ancestor is refused with a permission error.
+  On Linux and macOS 13 or later, read access is not needed on the directories above the state directory, only search; the state directory and everything below `.taskfast` need read access too, and on macOS 12 and older a search-only ancestor is refused with a permission error.
 - A directory or file that is writable by its group is always refused, even when
   the group is your own: another account can be a member of it.
 - On macOS, poll trusts ownership and mode bits and does not read ACLs, so do not
@@ -181,7 +181,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 - On Unix, `events poll` reserves the cursor file before it sends the request, so an
   unwritable state directory is refused with no request sent, and the cursor is
-  saved, with the seen IDs, into the directory that was verified, which is also where the saved cursor and seen IDs are read from. It is checked again after the request, so a directory made group-writable meanwhile is not written. A state symlink switched meanwhile cannot split the files. A poll that is killed leaves an
+  saved, with the seen IDs, into the directory that was verified, which is also where the saved cursor and seen IDs are read from. It and every ancestor on its path are checked again through the held handles after the request, so a directory made group-writable meanwhile is not written. A state symlink switched meanwhile cannot split the files. A poll that is killed leaves an
   `events.cursor.tmp.*` file behind.
 - The events seen-ID and poll warnings no longer crash on a broken stderr pipe either. A refused default trace no longer crashes when stderr is a broken pipe (a closed
   descriptor was already tolerated), and a symlinked trace file now prints the
@@ -201,10 +201,9 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   that became group- or other-writable, before it writes. `events stream` keeps
   validating each write by path. A relative `--config` path finds the `.taskfast`
   boundary the same way an absolute one does.
-- New parent directories are created 0700 for a custom state path and at most
-  0755 above `.taskfast`, whatever the umask. `..` in a state path now needs search
+- New parent directories are requested with mode 0700 for a custom state path and
+  0755 above `.taskfast`, then narrowed by the umask, so never looser than that. `..` in a state path now needs search
   permission on the directory it leaves.
-- `events stream --ack-stdin` no longer loses an event that was printed but not yet acked. A restart before the ack prints it again (it was auto-acked and hidden). A re-send while it still waits for your ack (after a dropped socket) is neither printed nor acked, so the server no longer moves on while you still handle it. Under `--ack-stdin` an event counts as handled only after its id is acked on stdin, recorded in a new private `events.acked.<fingerprint>` file scoped to the endpoint and API key (a hash; the key is never stored); `events.seen` is never read as an ack, so the first run after upgrade prints a replay of ids that only the old cache holds. The stream holds one pending id; if stdin closes while an event still awaits its ack (also while reconnecting), it exits `6` with a message and records nothing; an event id that cannot be written back on stdin (empty, padded with whitespace or containing a newline) also stops the stream with `6` before printing it, so the next run prints that event. Without `--ack-stdin` events are remembered when printed, as before.
 - `taskfast-codegen` now picks a response's schema the way Progenitor 0.17
   does: the first `application/json` or `application/json;…` entry, with no
   fallback to a non-JSON entry. The bundled spec normalizes to the same bytes.
