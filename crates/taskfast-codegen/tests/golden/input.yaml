@@ -1,0 +1,80 @@
+openapi: 3.0.0
+info: { title: golden, version: 0.0.0 }
+paths:
+  /things:
+    get:
+      operationId: listThings
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ThingList' }
+        '404':
+          description: missing
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+    post:
+      operationId: createThing
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NewThing' }
+          application/x-www-form-urlencoded:
+            schema: { $ref: '#/components/schemas/NewThing' }
+      responses:
+        '201':
+          description: created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Thing' }
+  /things/{id}/files:
+    post:
+      operationId: uploadThingFile
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file: { type: string, format: binary }
+      responses:
+        '201': { description: stored }
+components:
+  schemas:
+    Error:
+      type: object
+      required: [error, message]
+      properties:
+        error: { type: string }
+        message: { type: string }
+    NewThing:
+      type: object
+      additionalProperties: false
+      required: [name, kind]
+      properties:
+        name: { type: string }
+        kind: { type: string, enum: [small, large] }
+    Thing:
+      type: object
+      additionalProperties: false
+      required: [id, name, state, note]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        state: { type: string, enum: [new, done] }
+        note:
+          oneOf:
+            - { type: string }
+            - { type: "null" }
+    ThingList:
+      type: object
+      required: [items, total]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/Thing' }
+        total: { type: integer }
