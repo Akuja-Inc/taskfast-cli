@@ -26,7 +26,7 @@ pub mod seen;
 pub mod stream;
 
 pub use ack::AckArgs;
-pub use intake::{EventIntake, IngestBatchOutcome, IntakeMetrics, StreamItemOutcome};
+pub use intake::{EventIntake, IngestBatchOutcome, StreamItemOutcome};
 pub use poll::PollArgs;
 pub use schema::SchemaArgs;
 pub use stream::StreamArgs;
