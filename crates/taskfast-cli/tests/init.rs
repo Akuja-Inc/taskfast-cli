@@ -1677,6 +1677,16 @@ async fn stale_key_hint_points_a_replacement_at_a_fresh_config_and_keeps_the_end
         "{msg}"
     );
     assert!(msg.contains("--skip-wallet"), "{msg}");
+    assert!(
+        msg.contains("--generate-wallet --wallet-password-file <path>"),
+        "{msg}"
+    );
+    assert!(!msg.contains("--generate-wallet or"), "{msg}");
+    assert!(msg.contains("TASKFAST_CONFIG"), "{msg}");
+    assert!(
+        msg.contains("--config <new path> on every command"),
+        "{msg}"
+    );
     assert!(!msg.contains(&server.uri()), "{msg}");
 }
 
@@ -1721,6 +1731,16 @@ async fn a_rejected_override_is_blamed_before_the_stored_key() {
     assert!(msg.contains("TASKFAST_ALLOW_CUSTOM_ENDPOINTS"), "{msg}");
     assert!(!msg.contains("re-run the same command"), "{msg}");
     assert!(!msg.contains("config set api_key --unset"), "{msg}");
+    assert!(
+        msg.contains("--generate-wallet --wallet-password-file <path>"),
+        "{msg}"
+    );
+    assert!(!msg.contains("--generate-wallet or"), "{msg}");
+    assert!(msg.contains("TASKFAST_CONFIG"), "{msg}");
+    assert!(
+        msg.contains("--config <new path> on every command"),
+        "{msg}"
+    );
     assert!(!msg.contains(&server.uri()), "{msg}");
 }
 

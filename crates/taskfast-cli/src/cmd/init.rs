@@ -630,7 +630,7 @@ async fn resolve_pat<P: crate::cmd::init_tui::Prompter>(
                  re-run with stderr attached to a terminal to get the masked prompt. For a headless run, \
                  provide the PAT through TASKFAST_HUMAN_API_KEY (not on the command line), or pass \
                  --no-interactive to create an unclaimed agent through POST /new. \
-                 Either way add a wallet option: --wallet-address <0x...>, --generate-wallet or --skip-wallet"
+                 Either way add a wallet option: --wallet-address <0x...>, --generate-wallet --wallet-password-file <path> or --skip-wallet"
                     .into(),
             ));
         }
@@ -1012,9 +1012,10 @@ fn stale_key_hint(msg: &str, cfg_path: &Path, cfg: &Config, ctx: &Ctx, args: &Ar
              drop it and re-run: the stored key may belong to a different agent or deployment. Fall back to the \
              stored key only after you verify it belongs to the agent and deployment you mean. Unless you have \
              verified the replacement key is for the same stored agent and deployment, retry with a separate \
-             --config <new path>. Re-run with --env {env_flag} and keep any --api-base / TASKFAST_API and \
+             --config <new path>, and use that new file for every later command of the replacement agent: \
+             point TASKFAST_CONFIG at it or pass --config <new path> on every command. Re-run with --env {env_flag} and keep any --api-base / TASKFAST_API and \
              --allow-custom-endpoints / TASKFAST_ALLOW_CUSTOM_ENDPOINTS exactly as before. Pass a wallet \
-             option (--wallet-address <0x...>, --generate-wallet or --skip-wallet) if the replacement \
+             option (--wallet-address <0x...>, --generate-wallet --wallet-password-file <path> or --skip-wallet) if the replacement \
              agent needs one.{pat_note}",
             path = cfg_path.display(),
         );
@@ -1037,9 +1038,11 @@ fn stale_key_hint(msg: &str, cfg_path: &Path, cfg: &Config, ctx: &Ctx, args: &Ar
          --config <new path> [--api-base <url>] [--allow-custom-endpoints] init` with the PAT in \
          TASKFAST_HUMAN_API_KEY (or typed at the prompt), keeping the original environment, endpoint and \
          endpoint opt-in (--env, --api-base and --allow-custom-endpoints, or TASKFAST_ENV, TASKFAST_API and \
-         TASKFAST_ALLOW_CUSTOM_ENDPOINTS) so the PAT goes to the deployment you meant. Leave the original \
+         TASKFAST_ALLOW_CUSTOM_ENDPOINTS) so the PAT goes to the deployment you meant. Then point TASKFAST_CONFIG \
+         at the new file, or pass --config <new path> on every command for the replacement agent, so \
+         later commands do not keep using the old file. Leave the original \
          config alone, and give the new run its own --keystore-path or omit it. Add a wallet option \
-         (--wallet-address <0x...>, --generate-wallet or --skip-wallet) unless init can prompt for one.{pat_note}"
+         (--wallet-address <0x...>, --generate-wallet --wallet-password-file <path> or --skip-wallet) unless init can prompt for one.{pat_note}"
     )
 }
 
@@ -2405,6 +2408,11 @@ mod tests {
         assert!(msg.contains("--no-interactive"), "{msg}");
         assert!(msg.contains("TASKFAST_HUMAN_API_KEY"), "{msg}");
         assert!(!msg.contains("--human-api-key"), "{msg}");
+        assert!(
+            msg.contains("--generate-wallet --wallet-password-file <path>"),
+            "{msg}"
+        );
+        assert!(!msg.contains("--generate-wallet or"), "{msg}");
         assert!(msg.contains("--skip-wallet"), "{msg}");
         assert!(server.received_requests().await.unwrap().is_empty());
         assert!(!cfg_path.exists());
