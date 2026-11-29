@@ -52,6 +52,7 @@ pub mod review;
 pub mod settle;
 pub mod skills;
 pub mod task;
+pub(crate) mod terminal;
 pub mod wallet;
 pub mod wallet_args;
 pub mod webhook;

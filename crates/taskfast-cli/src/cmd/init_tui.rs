@@ -10,12 +10,14 @@
 //! All interactive surface goes through [`Prompter`] so tests can inject
 //! a scripted implementation without driving a real TTY.
 
-use std::io::{self, IsTerminal};
+use std::io;
 
 use dialoguer::console::{Key, Term};
 use dialoguer::theme::{ColorfulTheme, Theme};
 use dialoguer::{Input, Password, Select};
 use taskfast_client::UserProfile;
+
+use super::terminal::dialoguer_err;
 
 /// Wallet-provisioning choice surfaced by the interactive prompt.
 /// Mirrors the three mutually-exclusive flag paths (`--wallet-address`,
@@ -139,12 +141,6 @@ fn read_masked(prompt: &str) -> io::Result<String> {
     Ok(secret)
 }
 
-fn dialoguer_err(e: dialoguer::Error) -> io::Error {
-    match e {
-        dialoguer::Error::IO(io) => io,
-    }
-}
-
 /// `0x` + 40 hex chars. Trims surrounding whitespace before checking so
 /// copy-paste with a trailing newline is tolerated.
 fn validate_wallet_address(s: &str) -> Result<(), &'static str> {
@@ -161,11 +157,11 @@ fn validate_wallet_address(s: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// True when both stdin and stdout are attached to a terminal. False in
-/// pipes, redirects, CI, and under the test harness — callers use this
+/// True when stdin, stdout and stderr are all attached to a terminal. False
+/// in pipes, redirects, CI, and under the test harness — callers use this
 /// to decide whether prompting is safe.
 pub fn is_interactive() -> bool {
-    io::stdin().is_terminal() && io::stdout().is_terminal()
+    super::terminal::is_interactive()
 }
 
 /// Format the post-auth greeting. With a profile: `"Hi Name <email>"`.

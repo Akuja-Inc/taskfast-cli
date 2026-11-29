@@ -290,6 +290,8 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
+- The stale-key hint printed by `taskfast init` now names `--env prod` (it printed `--env production`, which clap rejects). It no longer tells you to delete the whole config: it says to mint a replacement into a fresh `--config` path, keep the original environment, `--api-base` and `--allow-custom-endpoints`, and pass the PAT through `TASKFAST_HUMAN_API_KEY`. When the rejected key came from `--api-key` or `TASKFAST_API_KEY` and differs from the stored one, it says to replace that override with a valid key for the intended agent and deployment.
+- `taskfast init` and `taskfast skills` prompt only when stdin, stdout and stderr are all terminals (before, stdin and stdout were enough, so a redirected stderr turned the PAT prompt into a "stderr is not a terminal" usage error). `taskfast init` with only stderr redirected and no key now stops with a usage error that names `TASKFAST_HUMAN_API_KEY` and `--no-interactive`, instead of silently creating an unclaimed agent through `POST /new`.
 - A FIFO at an ordinary config path no longer hangs every command: it is refused with an
   I/O error before it is read. `/dev/stdin`, `/dev/fd/N` and `/proc/self/fd/N` are read as streams as before, and a terminal such as `/dev/tty` still waits for input.
 - On Unix, `events poll` reserves the cursor file before it sends the request, so an

@@ -1591,6 +1591,264 @@ async fn a_malformed_minted_key_still_prints_the_claim_link_and_is_not_saved() {
     assert!(!tmp.path().join(".taskfast/config.json").exists());
 }
 
+#[tokio::test]
+async fn stale_key_hint_names_an_env_value_clap_accepts() {
+    use clap::ValueEnum;
+
+    for environment in Environment::ALL {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/agents/me"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+                "error": "unauthorized",
+                "message": "invalid api key",
+            })))
+            .mount(&server)
+            .await;
+        let tmp = private_tempdir();
+        let ctx = Ctx {
+            environment: *environment,
+            allow_custom_endpoints: true,
+            ..ctx_for(
+                &server,
+                Some("am_live_stale"),
+                config_path_in(tmp.path()),
+                false,
+            )
+        };
+
+        let err = run(&ctx, base_args())
+            .await
+            .expect_err("a rejected key is an auth error");
+
+        let CmdError::Auth(msg) = err else {
+            panic!("expected Auth for {environment:?}, got {err:?}");
+        };
+        let token = msg
+            .split("--env ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or_else(|| panic!("no --env in the hint: {msg}"));
+        assert_eq!(
+            Environment::from_str(token, false),
+            Ok(*environment),
+            "{msg}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stale_key_hint_points_a_replacement_at_a_fresh_config_and_keeps_the_endpoint_flags() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": "unauthorized",
+            "message": "invalid api key",
+        })))
+        .mount(&server)
+        .await;
+    let tmp = private_tempdir();
+    let cfg_path = config_path_in(tmp.path());
+    let cfg = Config {
+        api_key: Some("am_live_stale".into()),
+        ..Config::default()
+    };
+    cfg.save(&cfg_path).unwrap();
+
+    let err = run(
+        &ctx_for(&server, None, cfg_path.clone(), false),
+        base_args(),
+    )
+    .await
+    .expect_err("a rejected key is an auth error");
+
+    let CmdError::Auth(msg) = err else {
+        panic!("expected Auth, got {err:?}");
+    };
+    assert!(msg.contains("--config <new dir>/config.json"), "{msg}");
+    assert!(msg.contains("Leave the original"), "{msg}");
+    assert!(msg.contains("--keystore-path or omit it"), "{msg}");
+    assert!(msg.contains("unset TASKFAST_API_KEY"), "{msg}");
+    assert!(!msg.contains("config set api_key"), "{msg}");
+    assert!(!msg.contains("fix: delete"), "{msg}");
+    assert!(
+        msg.contains("--config") && msg.contains("--api-base"),
+        "{msg}"
+    );
+    assert!(msg.contains("--skip-wallet"), "{msg}");
+    assert!(
+        msg.contains("--generate-wallet --wallet-password-file <path>"),
+        "{msg}"
+    );
+    assert!(!msg.contains("--generate-wallet or"), "{msg}");
+    assert!(msg.contains("TASKFAST_CONFIG"), "{msg}");
+    assert!(msg.contains("pass --config on every command"), "{msg}");
+    assert!(msg.contains(".taskfast/replacement/config.json"), "{msg}");
+    assert!(msg.contains("share events.cursor"), "{msg}");
+    assert!(
+        msg.contains("because the config does not store them"),
+        "{msg}"
+    );
+    assert!(msg.contains("--keystore-path or omit it"), "{msg}");
+    assert!(
+        msg.contains("Verify the destination before you give a personal key"),
+        "{msg}"
+    );
+    assert!(msg.contains("only if that is the"), "{msg}");
+    assert!(!msg.contains(&server.uri()), "{msg}");
+}
+
+#[tokio::test]
+async fn a_rejected_override_is_blamed_before_the_stored_key() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": "unauthorized",
+            "message": "invalid api key",
+        })))
+        .mount(&server)
+        .await;
+    let tmp = private_tempdir();
+    let cfg_path = config_path_in(tmp.path());
+    let cfg = Config {
+        api_key: Some("am_live_stored".into()),
+        ..Config::default()
+    };
+    cfg.save(&cfg_path).unwrap();
+
+    let err = run(
+        &ctx_for(&server, Some("am_live_override"), cfg_path.clone(), false),
+        base_args(),
+    )
+    .await
+    .expect_err("the override is rejected");
+
+    let CmdError::Auth(msg) = err else {
+        panic!("expected Auth, got {err:?}");
+    };
+    assert!(msg.contains("TASKFAST_API_KEY"), "{msg}");
+    assert!(
+        msg.contains("replace that override with a valid key"),
+        "{msg}"
+    );
+    assert!(msg.contains("verify it belongs"), "{msg}");
+    assert!(
+        msg.contains("separate --config <new dir>/config.json"),
+        "{msg}"
+    );
+    assert!(msg.contains("--skip-wallet"), "{msg}");
+    assert!(msg.contains("--env local"), "{msg}");
+    assert!(msg.contains("TASKFAST_ALLOW_CUSTOM_ENDPOINTS"), "{msg}");
+    assert!(!msg.contains("re-run the same command"), "{msg}");
+    assert!(!msg.contains("config set api_key --unset"), "{msg}");
+    assert!(
+        msg.contains("--generate-wallet --wallet-password-file <path>"),
+        "{msg}"
+    );
+    assert!(!msg.contains("--generate-wallet or"), "{msg}");
+    assert!(msg.contains("TASKFAST_CONFIG"), "{msg}");
+    assert!(msg.contains("pass --config on every command"), "{msg}");
+    assert!(msg.contains(".taskfast/replacement/config.json"), "{msg}");
+    assert!(msg.contains("share events.cursor"), "{msg}");
+    assert!(
+        msg.contains("because the config does not store them"),
+        "{msg}"
+    );
+    assert!(msg.contains("--keystore-path or omit it"), "{msg}");
+    assert!(
+        msg.contains("Verify the destination before you give a personal key"),
+        "{msg}"
+    );
+    assert!(msg.contains("only if that is the"), "{msg}");
+    assert!(
+        msg.contains("unset TASKFAST_API_KEY and omit --api-key"),
+        "{msg}"
+    );
+    assert!(!msg.contains(&server.uri()), "{msg}");
+}
+
+#[tokio::test]
+async fn an_env_key_equal_to_the_rejected_stored_key_is_still_blamed() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": "unauthorized",
+            "message": "invalid api key",
+        })))
+        .mount(&server)
+        .await;
+    let tmp = private_tempdir();
+    let cfg_path = config_path_in(tmp.path());
+    Config {
+        api_key: Some("am_live_same".into()),
+        ..Config::default()
+    }
+    .save(&cfg_path)
+    .unwrap();
+
+    let err = run(
+        &ctx_for(&server, Some("am_live_same"), cfg_path, false),
+        base_args(),
+    )
+    .await
+    .expect_err("the shared key is rejected");
+
+    let CmdError::Auth(msg) = err else {
+        panic!("expected Auth, got {err:?}");
+    };
+    assert!(
+        msg.contains("drop --api-key and unset TASKFAST_API_KEY"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("an --api-key / TASKFAST_API_KEY value equal to it"),
+        "{msg}"
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_dev_override_is_not_told_to_fall_back_to_a_production_key() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": "unauthorized",
+            "message": "invalid api key",
+        })))
+        .mount(&server)
+        .await;
+    let tmp = private_tempdir();
+    let cfg_path = config_path_in(tmp.path());
+    Config {
+        environment: Some(Environment::Prod),
+        api_key: Some("am_live_production".into()),
+        ..Config::default()
+    }
+    .save(&cfg_path)
+    .unwrap();
+
+    let err = run(
+        &ctx_for(&server, Some("am_dev_override"), cfg_path, false),
+        base_args(),
+    )
+    .await
+    .expect_err("the dev override is rejected");
+
+    let CmdError::Auth(msg) = err else {
+        panic!("expected Auth, got {err:?}");
+    };
+    assert!(
+        msg.contains("replace that override with a valid key"),
+        "{msg}"
+    );
+    assert!(msg.contains("different agent or deployment"), "{msg}");
+    assert!(msg.contains("Do not simply drop it"), "{msg}");
+    assert!(!msg.contains("remove that override"), "{msg}");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_new_agent_refusal_quoting_the_receipt_text_prints_no_bond_notice() {
