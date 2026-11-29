@@ -798,10 +798,28 @@ fn leaf_of(path: &Path) -> io::Result<&OsStr> {
 pub(super) fn stage(path: &Path) -> io::Result<Staged> {
     let leaf = leaf_of(path)?;
     let dir = open_dir_pinned(path.parent().unwrap_or(Path::new("")))?;
-    stage_in(Arc::new(dir), leaf)
+    stage_named_in(Arc::new(dir), leaf, true)
 }
 
 pub(super) fn stage_in(dir: Arc<VerifiedDir>, leaf: &OsStr) -> io::Result<Staged> {
+    stage_named_in(dir, leaf, false)
+}
+
+fn kept_name(leaf: &OsStr) -> OsString {
+    let id = uuid::Uuid::new_v4().simple();
+    let path = Path::new(leaf);
+    let mut name = path
+        .file_stem()
+        .map_or_else(|| leaf.to_os_string(), OsStr::to_os_string);
+    name.push(format!(".tmp-{id}"));
+    if let Some(ext) = path.extension() {
+        name.push(".");
+        name.push(ext);
+    }
+    name
+}
+
+fn stage_named_in(dir: Arc<VerifiedDir>, leaf: &OsStr, keep_ext: bool) -> io::Result<Staged> {
     let path = dir.1.join(leaf);
     let path = path.as_path();
     match statat(&dir.0, leaf, AtFlags::SYMLINK_NOFOLLOW) {
@@ -810,7 +828,11 @@ pub(super) fn stage_in(dir: Arc<VerifiedDir>, leaf: &OsStr) -> io::Result<Staged
         Err(e) => return Err(os_err(path, e)),
     }
     let mut tmp = leaf.to_os_string();
-    tmp.push(format!(".tmp.{}", uuid::Uuid::new_v4().simple()));
+    if keep_ext {
+        tmp = kept_name(leaf);
+    } else {
+        tmp.push(format!(".tmp.{}", uuid::Uuid::new_v4().simple()));
+    }
     let fd = openat(
         &dir.0,
         &tmp,
@@ -853,7 +875,7 @@ impl Staged {
                 Err(io::Error::new(
                     e.kind(),
                     format!(
-                        "could not move {} into place: {e}; it holds the value, so move it there yourself",
+                        "could not move {} into place: {e}; it holds a secret, so move it there yourself and do not commit it to Git",
                         kept.display()
                     ),
                 ))

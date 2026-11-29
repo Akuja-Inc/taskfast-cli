@@ -1516,11 +1516,11 @@ mod hardening {
             .await
             .expect_err("publish fails");
 
-        assert!(err.to_string().contains("config.json.tmp."), "{err}");
+        assert!(err.to_string().contains("config.tmp-"), "{err}");
         let kept = fs::read_dir(tmp.path().join(".taskfast"))
             .unwrap()
             .map(|e| e.unwrap().path())
-            .find(|p| p.to_string_lossy().contains("config.json.tmp."))
+            .find(|p| p.to_string_lossy().contains("config.tmp-"))
             .expect("temp kept");
         assert!(fs::read_to_string(kept).unwrap().contains(MINTED_KEY));
     }

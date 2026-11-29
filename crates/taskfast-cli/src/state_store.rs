@@ -983,7 +983,7 @@ mod tests {
             }
             let dir = tmp.path().join(".taskfast");
             assert_eq!(fs::read_to_string(dir.join(".gitignore")).unwrap(), "*\n");
-            assert!(names(&dir).iter().all(|n| !n.contains(".tmp.")));
+            assert!(names(&dir).iter().all(|n| !n.contains(".tmp")));
 
             let tmp = private_tempdir();
             let dir = tmp.path().join(".taskfast");
@@ -1128,7 +1128,7 @@ mod tests {
             let dest = tmp.path().join("secret");
             let staged = StateStore::stage_path(&dest).unwrap();
             let tmp_name = names(tmp.path()).pop().unwrap();
-            assert!(tmp_name.contains(".tmp."));
+            assert!(tmp_name.contains(".tmp"));
             fs::rename(tmp.path().join(&tmp_name), tmp.path().join("moved")).unwrap();
             fs::write(tmp.path().join(&tmp_name), "attacker").unwrap();
             assert!(staged.commit(b"s3").is_err());

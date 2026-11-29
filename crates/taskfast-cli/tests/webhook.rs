@@ -424,11 +424,15 @@ mod hardening {
             .expect_err("commit fails");
 
         let msg = err.to_string();
-        assert!(msg.contains("hook.secret.tmp."), "{msg}");
+        assert!(msg.contains("hook.tmp-"), "{msg}");
+        assert!(msg.contains("do not commit it to Git"), "{msg}");
         let kept = fs::read_dir(tmp.path())
             .unwrap()
             .map(|e| e.unwrap().path())
-            .find(|p| p.to_string_lossy().contains("hook.secret.tmp."))
+            .find(|p| {
+                p.to_string_lossy().contains("hook.tmp-")
+                    && p.to_string_lossy().ends_with(".secret")
+            })
             .expect("temp kept");
         assert_eq!(fs::read_to_string(&kept).unwrap(), "whsec_one_time");
         assert_eq!(
@@ -490,6 +494,6 @@ mod hardening {
 
         fs::set_permissions(&mid, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(!secret.exists());
-        assert!(err.to_string().contains("hook.secret.tmp."), "{err}");
+        assert!(err.to_string().contains("hook.tmp-"), "{err}");
     }
 }

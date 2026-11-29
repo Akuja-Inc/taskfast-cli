@@ -126,7 +126,7 @@ fn set(ctx: &Ctx, args: SetArgs) -> CmdResult {
         ));
     }
 
-    cfg.save(&ctx.config_path)?;
+    let written = cfg.save_reporting(&ctx.config_path)?;
     Ok(Envelope::success(
         ctx.environment,
         ctx.dry_run,
@@ -134,7 +134,7 @@ fn set(ctx: &Ctx, args: SetArgs) -> CmdResult {
             "key": args.key,
             "before": before,
             "after": after,
-            "written": true,
+            "written": written,
             "path": ctx.config_path.display().to_string(),
         }),
     ))
@@ -525,6 +525,37 @@ mod tests {
         let env = run(&ctx_with(missing, false), Command::Path).await.unwrap();
         let v = serde_json::to_value(&env).unwrap();
         assert_eq!(v["data"]["exists"], true);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn set_through_a_stream_path_reports_written_false() {
+        use std::os::fd::AsRawFd;
+        let tmp = crate::state_store::private_tempdir();
+        let file = tmp.path().join("config.json");
+        std::fs::write(&file, r#"{"agent_id": "old"}"#).unwrap();
+        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        let open = std::fs::File::open(&file).unwrap();
+        let path = PathBuf::from(format!("/dev/fd/{}", open.as_raw_fd()));
+
+        let env = run(
+            &ctx_with(path, false),
+            Command::Set(SetArgs {
+                key: "wallet_address".into(),
+                value: Some("0xabc".into()),
+                unset: false,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let v = serde_json::to_value(&env).unwrap();
+        assert_eq!(v["data"]["written"], false);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            r#"{"agent_id": "old"}"#
+        );
     }
 
     #[tokio::test]

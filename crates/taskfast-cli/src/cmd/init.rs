@@ -447,11 +447,10 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
             None => Config::stage(&cfg_path)?,
         };
         if matches!(agent_outcome, AgentOutcome::Minted(_)) {
-            cfg.commit_staged_or_keep(stage)?;
+            cfg.commit_staged_or_keep(stage)?
         } else {
-            cfg.commit_staged(stage)?;
+            cfg.commit_staged(stage)?
         }
-        true
     };
 
     // 4b. Testnet funding. When a wallet was just generated on `--network

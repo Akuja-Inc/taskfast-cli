@@ -259,6 +259,10 @@ impl Config {
     /// writable by group or others; every `.taskfast` level is hardened (`0700`,
     /// `.gitignore`). A path of exactly `/dev/null` is ephemeral and nothing is written.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        self.save_reporting(path).map(drop)
+    }
+
+    pub(crate) fn save_reporting(&self, path: &Path) -> Result<bool, ConfigError> {
         self.commit_staged(Self::stage(path)?)
     }
 
@@ -286,18 +290,18 @@ impl Config {
         })
     }
 
-    pub(crate) fn commit_staged(&self, stage: ConfigStage) -> Result<(), ConfigError> {
+    pub(crate) fn commit_staged(&self, stage: ConfigStage) -> Result<bool, ConfigError> {
         self.commit_with(stage, false)
     }
 
-    pub(crate) fn commit_staged_or_keep(&self, stage: ConfigStage) -> Result<(), ConfigError> {
+    pub(crate) fn commit_staged_or_keep(&self, stage: ConfigStage) -> Result<bool, ConfigError> {
         self.commit_with(stage, true)
     }
 
-    fn commit_with(&self, stage: ConfigStage, keep: bool) -> Result<(), ConfigError> {
+    fn commit_with(&self, stage: ConfigStage, keep: bool) -> Result<bool, ConfigError> {
         let ConfigStage { path, staged } = stage;
         if crate::state_store::StateStore::from_config_path(&path).is_ephemeral() {
-            return Ok(());
+            return Ok(false);
         }
         let mut to_write = self.clone();
         if to_write.schema_version == 0 {
@@ -312,18 +316,20 @@ impl Config {
             source,
         };
         match staged {
-            Some(staged) if keep => staged.commit_or_keep(&body).map_err(io),
-            Some(staged) => staged.commit(&body).map_err(io),
+            Some(staged) if keep => staged.commit_or_keep(&body).map(|()| true).map_err(io),
+            Some(staged) => staged.commit(&body).map(|()| true).map_err(io),
             None => {
                 #[cfg(not(unix))]
                 {
                     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                         crate::state_store::StateStore::ensure_dir_path(parent).map_err(io)?;
                     }
-                    crate::state_store::StateStore::atomic_write_file(&path, &body).map_err(io)
+                    crate::state_store::StateStore::atomic_write_file(&path, &body)
+                        .map(|()| true)
+                        .map_err(io)
                 }
                 #[cfg(unix)]
-                Ok(())
+                Ok(false)
             }
         }
     }
