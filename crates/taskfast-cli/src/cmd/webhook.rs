@@ -155,7 +155,7 @@ pub async fn provision_webhook(
                 .commit(secret.as_bytes())
                 .map_err(|e| {
                     CmdError::Usage(format!(
-                        "the webhook secret was lost and could not be saved to {path}: {e}; register the webhook again to get a new one"
+                        "the webhook secret was lost and could not be saved to {path}: {e}; fix the file path, run `taskfast webhook delete`, then register again to get a new secret"
                     ))
                 })?;
             true

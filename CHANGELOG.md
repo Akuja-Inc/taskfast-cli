@@ -23,7 +23,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   the directory that was verified, whose directory chain is checked again before the
   move. If the final move fails, the temp file is deleted and the error says the key or
   secret was lost and could not be saved, naming the destination (a lost webhook
-  secret cannot be fetched again: register the webhook again). `config set` and every other config save go
+  secret cannot be fetched again: fix the path, run `taskfast webhook delete`, then register again). `config set` and every other config save go
   through the same checks, and `.taskfast` is hardened at every level of the path.
 - Local state (the events cursor and seen IDs, and the default traces) is checked
   along its whole path from `/`, not only from `.taskfast`. A directory on the path

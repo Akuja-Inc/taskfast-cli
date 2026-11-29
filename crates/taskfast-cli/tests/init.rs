@@ -1497,6 +1497,46 @@ mod hardening {
         }
     }
 
+    struct BlocksFinalSave(PathBuf);
+
+    impl wiremock::Respond for BlocksFinalSave {
+        fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+            fs::remove_file(&self.0).unwrap();
+            fs::create_dir(&self.0).unwrap();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id": NEW_AGENT_ID,
+                "name": "taskfast-agent",
+                "status": "active",
+                "capabilities": [],
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_final_save_after_the_early_save_is_not_reported_as_a_lost_key() {
+        let tmp = private_tempdir();
+        let cfg_path = config_path_in(tmp.path());
+        let server = MockServer::start().await;
+        mount_post_new(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/agents/me"))
+            .respond_with(BlocksFinalSave(cfg_path.clone()))
+            .mount(&server)
+            .await;
+        mount_readiness(&server, "complete", true).await;
+
+        let err = run(
+            &ctx_for(&server, None, cfg_path.clone(), false),
+            keyless_args(),
+        )
+        .await
+        .expect_err("the final save fails");
+
+        let msg = err.to_string();
+        assert!(!msg.contains("was lost"), "{msg}");
+        assert!(msg.contains("config.json"), "{msg}");
+    }
+
     #[tokio::test]
     async fn pat_minted_key_is_reported_lost_and_the_temp_is_deleted_when_publishing_fails() {
         let tmp = private_tempdir();

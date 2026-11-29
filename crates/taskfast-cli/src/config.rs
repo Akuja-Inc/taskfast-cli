@@ -544,6 +544,29 @@ mod tests {
         assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn only_a_minted_commit_says_the_key_was_lost() {
+        let tmp = crate::state_store::private_tempdir();
+        let path = tmp.path().join("config.json");
+        let blocked = |minted: bool| {
+            let stage = Config::stage(&path).unwrap();
+            fs::create_dir(&path).unwrap();
+            let res = if minted {
+                sample().commit_staged_minted(stage)
+            } else {
+                sample().commit_staged(stage)
+            };
+            fs::remove_dir(&path).unwrap();
+            res.unwrap_err().to_string()
+        };
+        let lost = blocked(true);
+        assert!(lost.contains("was lost and could not be saved"), "{lost}");
+        assert!(lost.contains("config.json"), "{lost}");
+        let plain = blocked(false);
+        assert!(!plain.contains("was lost"), "{plain}");
+    }
+
     #[test]
     fn save_to_dev_null_writes_nothing() {
         sample()

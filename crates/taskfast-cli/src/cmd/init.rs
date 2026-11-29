@@ -310,6 +310,7 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
     //      needs to claim the agent, and a save can fail (an unwritable
     //      working directory is enough) — the note must not go down with
     //      it.
+    let mut key_on_disk = false;
     if let AgentOutcome::Minted(MintedAgent::Live {
         id,
         unclaimed: Some(unclaimed),
@@ -328,6 +329,7 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
             None => Config::stage(&cfg_path)?,
         };
         cfg.commit_staged_minted(stage)?;
+        key_on_disk = true;
     }
 
     // 1b. Interactive wallet-mode prompt. Only fires when this run just
@@ -447,7 +449,7 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
             Some(stage) => stage,
             None => Config::stage(&cfg_path)?,
         };
-        if matches!(agent_outcome, AgentOutcome::Minted(_)) {
+        if matches!(agent_outcome, AgentOutcome::Minted(_)) && !key_on_disk {
             cfg.commit_staged_minted(stage)?
         } else {
             cfg.commit_staged(stage)?
