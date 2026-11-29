@@ -361,7 +361,8 @@ async fn run_once(
                             }
                             FrameKind::Event(payload) => {
                                 match intake.classify_stream_payload(&payload) {
-                                    super::intake::StreamItemOutcome::Duplicate { event_id } => {
+                                    super::intake::StreamClass::AwaitingAck => {}
+                                    super::intake::StreamClass::Item(super::intake::StreamItemOutcome::Duplicate { event_id }) => {
                                         // Duplicate (replay after a lost ack): re-ack so the
                                         // server moves on, print nothing.
                                         msg_ref += 1;
@@ -370,8 +371,7 @@ async fn run_once(
                                             return ConnectOutcome::Disconnected;
                                         }
                                     }
-                                    super::intake::StreamItemOutcome::AwaitingAck { .. } => {}
-                                    super::intake::StreamItemOutcome::Accepted { event_id } => {
+                                    super::intake::StreamClass::Item(super::intake::StreamItemOutcome::Accepted { event_id }) => {
                                         if emit_event(out, &payload).is_err() {
                                             return ConnectOutcome::OutputClosed;
                                         }
@@ -381,7 +381,7 @@ async fn run_once(
                                             return ConnectOutcome::OnceDone;
                                         }
                                     }
-                                    super::intake::StreamItemOutcome::Malformed { error } => {
+                                    super::intake::StreamClass::Item(super::intake::StreamItemOutcome::Malformed { error }) => {
                                         if emit_unparseable(out, &payload.to_string(), &error).is_err() {
                                             return ConnectOutcome::OutputClosed;
                                         }
@@ -1003,6 +1003,23 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn id_only_in_the_old_seen_cache_is_printed_not_acked() {
+        let cfg = crate::state_store::private_tempdir();
+        let seen = cfg.path().join("events.seen");
+        std::fs::write(&seen, format!("{EVENT_A}\n")).unwrap();
+        std::fs::set_permissions(&seen, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        let lines = stream_until_printed(cfg.path(), EVENT_A, false).await;
+        assert!(
+            lines
+                .iter()
+                .any(|l| l["event_id"] == EVENT_A && l.get("sentinel").is_none()),
+            "{lines:?}"
+        );
+        assert!(!lines.iter().any(|l| l["sentinel"] == "acked"), "{lines:?}");
+    }
+
     #[derive(Clone, Default)]
     struct SharedOut(Arc<std::sync::Mutex<Vec<u8>>>);
 
@@ -1023,7 +1040,7 @@ mod tests {
         acks: Arc<std::sync::Mutex<Vec<String>>>,
         replayed: Arc<tokio::sync::Notify>,
     ) {
-        for connection in 0..2 {
+        for connection in 0..3 {
             let (tcp, _) = listener.accept().await.unwrap();
             let mut ws =
                 tokio_tungstenite::accept_hdr_async(tcp, |_: &Request, mut resp: Response| {
@@ -1036,6 +1053,9 @@ mod tests {
                 .await
                 .unwrap();
             while let Some(Ok(msg)) = ws.next().await {
+                if matches!(msg, Message::Pong(_)) && connection == 1 {
+                    replayed.notify_one();
+                }
                 let Message::Text(raw) = msg else { continue };
                 let frame: Value = serde_json::from_str(&raw).unwrap();
                 match frame[3].as_str().unwrap_or("") {
@@ -1044,16 +1064,23 @@ mod tests {
                             { "status": "ok", "response": {} }]);
                         ws.send(text(reply)).await.unwrap();
                         ws.send(push(EVENT_A)).await.unwrap();
-                        if connection == 0 {
-                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        match connection {
+                            0 => {
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                                break;
+                            }
+                            1 => ws.send(Message::Ping(Vec::new().into())).await.unwrap(),
+                            _ => {}
+                        }
+                    }
+                    "ack" => {
+                        acks.lock()
+                            .unwrap()
+                            .push(frame[4]["event_id"].as_str().unwrap().to_string());
+                        if connection == 1 {
                             break;
                         }
-                        replayed.notify_one();
                     }
-                    "ack" => acks
-                        .lock()
-                        .unwrap()
-                        .push(frame[4]["event_id"].as_str().unwrap().to_string()),
                     _ => {}
                 }
             }
@@ -1077,27 +1104,30 @@ mod tests {
             no_reconnect: false,
             ..ack_args()
         };
+        let printed = || {
+            lines(&out.0.lock().unwrap())
+                .iter()
+                .filter(|l| l["event_id"] == EVENT_A && l.get("sentinel").is_none())
+                .count()
+        };
 
         let run = run_with(&ctx, args, &mut writer, || (Some(rx), shutdown.clone()));
         let drive = async {
             replayed.notified().await;
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            let printed = lines(&out.0.lock().unwrap())
-                .iter()
-                .filter(|l| l["event_id"] == EVENT_A)
-                .count();
-            assert_eq!(printed, 1, "replay must not print the event again");
+            assert_eq!(printed(), 1, "replay must not print the event again");
             assert!(
                 acks.lock().unwrap().is_empty(),
                 "replay was auto-acked before the consumer acked"
             );
             tx.send(EVENT_A.to_string()).unwrap();
-            for _ in 0..60 {
-                if !acks.lock().unwrap().is_empty() {
+            for _ in 0..120 {
+                if acks.lock().unwrap().len() >= 2 {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(printed(), 1, "a re-sent handled event must stay silent");
             shutdown.trigger();
         };
         let (code, ()) = tokio::time::timeout(
@@ -1108,7 +1138,10 @@ mod tests {
         .expect("stream did not finish");
 
         assert_eq!(code, ExitCode::SUCCESS);
-        assert_eq!(*acks.lock().unwrap(), vec![EVENT_A.to_string()]);
+        assert_eq!(
+            *acks.lock().unwrap(),
+            vec![EVENT_A.to_string(), EVENT_A.to_string()]
+        );
     }
 
     #[tokio::test]

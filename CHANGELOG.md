@@ -38,7 +38,6 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Changed
 
-- **BREAKING (Rust):** `StreamItemOutcome` has a new variant, `AwaitingAck`, for an event the stream printed and still waits to have acked.
 - `events stream` no longer reads `events.cursor` at startup, so an unreadable cursor file cannot affect it.
 - **BREAKING (exit code):** `events stream` exits through the shared exit-code
   table; update supervisors that branch on `2` or `1`. Details in
@@ -117,7 +116,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
-- `events stream --ack-stdin` no longer loses an event that was printed but not yet acked. A restart before the ack prints it again (it was auto-acked and hidden). A re-send while it still waits for your ack (after a dropped socket) is neither printed nor acked, so the server no longer moves on while you still handle it. Events are remembered in `events.seen` when their id is acked on stdin; without `--ack-stdin` they are remembered when printed, as before.
+- `events stream --ack-stdin` no longer loses an event that was printed but not yet acked. A restart before the ack prints it again (it was auto-acked and hidden). A re-send while it still waits for your ack (after a dropped socket) is neither printed nor acked, so the server no longer moves on while you still handle it. Under `--ack-stdin` an event counts as handled only after its id is acked on stdin, recorded as an `acked:<event_id>` line in `events.seen`; ids already in `events.seen` from older versions or from `events poll` are not treated as acked, so the first run after upgrade prints a replay of them. Without `--ack-stdin` events are remembered when printed, as before.
 - `events poll` and `events stream` treat event state as belonging to the current
   user. `events poll` fails with a usage error before the `GET` when the state
   directory (and every `.taskfast` component below the first, checked before any is

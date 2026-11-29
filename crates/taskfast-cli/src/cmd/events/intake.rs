@@ -56,9 +56,16 @@ pub struct IngestBatchOutcome {
 pub enum StreamItemOutcome {
     Accepted { event_id: String },
     Duplicate { event_id: String },
-    AwaitingAck { event_id: String },
     Malformed { error: String },
 }
+
+#[derive(Debug, Clone)]
+pub(super) enum StreamClass {
+    Item(StreamItemOutcome),
+    AwaitingAck,
+}
+
+const ACKED_PREFIX: &str = "acked:";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 enum PendingCursor {
@@ -97,9 +104,10 @@ impl EventIntake {
     }
 
     /// Construct the intake for `events stream`: it never reads `events.cursor`.
-    /// With `defer_acks`, an emitted event is remembered on disk only once its
-    /// id is acked on stdin.
-    pub fn for_stream(ctx: &Ctx, defer_acks: bool) -> Self {
+    /// With `defer_acks`, an event counts as handled only once its id is acked
+    /// on stdin, recorded as an `acked:<event_id>` line in `events.seen`; plain
+    /// ids in that file never count as acks.
+    pub(crate) fn for_stream(ctx: &Ctx, defer_acks: bool) -> Self {
         Self::build(
             ctx.state_store(),
             None,
@@ -262,34 +270,38 @@ impl EventIntake {
 
     /// Ingest a single WebSocket event payload.
     pub fn ingest_stream_payload(&mut self, payload: &Value) -> StreamItemOutcome {
-        let outcome = self.classify_stream_payload(payload);
-        if let StreamItemOutcome::Accepted { event_id } = &outcome {
-            self.stream_emitted(event_id);
+        match self.classify_stream_payload(payload) {
+            StreamClass::Item(outcome) => {
+                if let StreamItemOutcome::Accepted { event_id } = &outcome {
+                    self.stream_emitted(event_id);
+                }
+                outcome
+            }
+            StreamClass::AwaitingAck => StreamItemOutcome::Duplicate {
+                event_id: payload["event_id"].as_str().unwrap_or_default().to_string(),
+            },
         }
-        outcome
     }
 
-    pub(super) fn classify_stream_payload(&mut self, payload: &Value) -> StreamItemOutcome {
+    pub(super) fn classify_stream_payload(&mut self, payload: &Value) -> StreamClass {
         self.metrics.total_received += 1;
         let Some(event_id) = payload.get("event_id").and_then(Value::as_str) else {
             self.metrics.unparseable_events += 1;
-            return StreamItemOutcome::Malformed {
+            return StreamClass::Item(StreamItemOutcome::Malformed {
                 error: "missing event_id in event payload".to_string(),
-            };
+            });
         };
 
         if self.awaiting_ack.contains(event_id) {
             self.metrics.deduplicated_events += 1;
-            return StreamItemOutcome::AwaitingAck {
-                event_id: event_id.to_string(),
-            };
+            return StreamClass::AwaitingAck;
         }
 
-        if self.seen.contains(event_id) {
+        if self.handled(event_id) {
             self.metrics.deduplicated_events += 1;
-            return StreamItemOutcome::Duplicate {
+            return StreamClass::Item(StreamItemOutcome::Duplicate {
                 event_id: event_id.to_string(),
-            };
+            });
         }
 
         if let Err(u) = decode_event_item(payload.clone()) {
@@ -304,8 +316,16 @@ impl EventIntake {
             self.metrics.accepted_events += 1;
         }
 
-        StreamItemOutcome::Accepted {
+        StreamClass::Item(StreamItemOutcome::Accepted {
             event_id: event_id.to_string(),
+        })
+    }
+
+    fn handled(&self, event_id: &str) -> bool {
+        if self.defer_acks {
+            self.seen.contains(&format!("{ACKED_PREFIX}{event_id}"))
+        } else {
+            self.seen.contains(event_id)
         }
     }
 
@@ -313,20 +333,24 @@ impl EventIntake {
         if self.defer_acks {
             self.awaiting_ack.insert(event_id.to_string());
         } else {
-            self.remember_and_commit(event_id);
+            self.persist_seen(&[event_id.to_string()]);
         }
     }
 
     pub(super) fn stream_acked(&mut self, event_id: &str) {
         if self.awaiting_ack.remove(event_id) {
-            self.remember_and_commit(event_id);
+            self.persist_seen(&[event_id.to_string(), format!("{ACKED_PREFIX}{event_id}")]);
         }
     }
 
-    fn remember_and_commit(&mut self, event_id: &str) {
-        self.seen.remember(event_id);
-        self.pending_seen.push(event_id.to_string());
-        let _ = self.commit();
+    fn persist_seen(&mut self, ids: &[String]) {
+        if self.persistence_enabled {
+            self.seen.commit_ids(ids);
+        } else {
+            for id in ids {
+                self.seen.remember(id);
+            }
+        }
     }
 
     /// Record an unparseable non-JSON text frame.
@@ -717,7 +741,7 @@ mod tests {
         ));
         assert!(matches!(
             intake.classify_stream_payload(&p),
-            StreamItemOutcome::AwaitingAck { .. }
+            StreamClass::AwaitingAck
         ));
         assert_eq!(store.load_seen_lines().unwrap(), Vec::<String>::new());
 
@@ -725,16 +749,41 @@ mod tests {
         assert_eq!(store.load_seen_lines().unwrap(), Vec::<String>::new());
 
         intake.stream_acked(ID_A);
-        assert_eq!(store.load_seen_lines().unwrap(), vec![ID_A.to_string()]);
+        assert_eq!(
+            store.load_seen_lines().unwrap(),
+            vec![ID_A.to_string(), format!("acked:{ID_A}")]
+        );
         assert!(matches!(
             intake.classify_stream_payload(&p),
-            StreamItemOutcome::Duplicate { .. }
+            StreamClass::Item(StreamItemOutcome::Duplicate { .. })
         ));
 
         let mut restarted = EventIntake::build(store, None, true, false, Some(true));
         assert!(matches!(
+            restarted.classify_stream_payload(&p),
+            StreamClass::Item(StreamItemOutcome::Duplicate { .. })
+        ));
+        assert!(matches!(
             restarted.classify_stream_payload(&stream_payload("other")),
-            StreamItemOutcome::Accepted { .. }
+            StreamClass::Item(StreamItemOutcome::Accepted { .. })
+        ));
+    }
+
+    #[test]
+    fn plain_seen_id_does_not_count_as_acked_under_ack_stdin() {
+        let tmp = crate::state_store::private_tempdir();
+        let store = StateStore::from_config_path(&tmp.path().join("config.json"));
+        store.append_seen_line(ID_A).unwrap();
+
+        let mut deferred = EventIntake::build(store.clone(), None, true, false, Some(true));
+        assert!(matches!(
+            deferred.classify_stream_payload(&stream_payload(ID_A)),
+            StreamClass::Item(StreamItemOutcome::Accepted { .. })
+        ));
+        let mut plain = EventIntake::build(store, None, true, false, Some(false));
+        assert!(matches!(
+            plain.classify_stream_payload(&stream_payload(ID_A)),
+            StreamClass::Item(StreamItemOutcome::Duplicate { .. })
         ));
     }
 
@@ -750,7 +799,33 @@ mod tests {
         let mut second = EventIntake::build(store, None, true, false, Some(true));
         assert!(matches!(
             second.classify_stream_payload(&p),
-            StreamItemOutcome::Accepted { .. }
+            StreamClass::Item(StreamItemOutcome::Accepted { .. })
         ));
+    }
+
+    #[test]
+    fn stream_ingest_leaves_a_staged_poll_page_uncommitted() {
+        let tmp = crate::state_store::private_tempdir();
+        let store = StateStore::from_config_path(&tmp.path().join("config.json"));
+        let mut intake = EventIntake::new(store.clone(), None, true);
+        intake.ingest_batch(
+            vec![sample_event(
+                "00000000-0000-0000-0000-000000000002",
+                "bid_placed",
+            )],
+            Vec::new(),
+            PaginatedMeta {
+                has_more: false,
+                next_cursor: Some("staged".to_string()),
+                total_count: Some(1),
+            },
+        );
+
+        intake.ingest_stream_payload(&stream_payload(ID_A));
+
+        assert_eq!(store.read_cursor(), None);
+        assert_eq!(store.load_seen_lines().unwrap(), vec![ID_A.to_string()]);
+        intake.commit().unwrap();
+        assert_eq!(store.read_cursor(), Some("staged".to_string()));
     }
 }
