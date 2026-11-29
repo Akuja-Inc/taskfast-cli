@@ -71,6 +71,16 @@ enum PendingCursor {
     Update(Option<String>),
 }
 
+fn ack_file_for(ctx: &Ctx) -> String {
+    let scope = format!(
+        "{}\0{}",
+        ctx.base_url().trim_end_matches('/'),
+        ctx.api_key.as_deref().unwrap_or_default()
+    );
+    let digest = alloy_primitives::keccak256(scope.as_bytes());
+    format!("events.acked.{}", hex::encode(&digest[..8]))
+}
+
 fn env_disabled() -> bool {
     std::env::var(DISABLE_ENV).is_ok_and(|v| v == "1")
 }
@@ -111,12 +121,20 @@ impl EventIntake {
             ctx.quiet,
             env_disabled(),
             Some(defer_acks),
+            ack_file_for(ctx),
         )
     }
 
     /// Construct an intake instance with explicit store, cursor argument, and quiet flag.
     pub fn new(store: StateStore, cursor_arg: Option<&str>, quiet: bool) -> Self {
-        Self::build(store, cursor_arg, quiet, env_disabled(), None)
+        Self::build(
+            store,
+            cursor_arg,
+            quiet,
+            env_disabled(),
+            None,
+            String::new(),
+        )
     }
 
     fn build(
@@ -125,6 +143,7 @@ impl EventIntake {
         quiet: bool,
         env_disabled: bool,
         stream_defer_acks: Option<bool>,
+        ack_file: String,
     ) -> Self {
         let sentinel = matches!(cursor_arg, Some(s) if s == DISABLE_SENTINEL);
         let persistence_enabled = !env_disabled && !sentinel && !store.is_ephemeral();
@@ -162,7 +181,7 @@ impl EventIntake {
         };
         let acked = stream_defer_acks
             .unwrap_or(false)
-            .then(|| SeenIds::acked(seen_store.clone(), quiet));
+            .then(|| SeenIds::acked(seen_store.clone(), quiet, ack_file));
         let seen = SeenIds::new(seen_store, quiet);
 
         Self {
@@ -673,6 +692,7 @@ mod tests {
         assert!(matches!(intake.pending_cursor, PendingCursor::Update(_)));
     }
 
+    const ACK_FILE: &str = "events.acked.test";
     const ID_A: &str = "00000000-0000-0000-0000-0000000000a1";
     const ID_B: &str = "00000000-0000-0000-0000-0000000000b2";
 
@@ -708,11 +728,18 @@ mod tests {
         let tmp = crate::state_store::private_tempdir();
         let store = StateStore::from_config_path(&tmp.path().join("config.json"));
         store.append_seen_line(ID_A).unwrap();
-        store.append_ack_line(ID_A).unwrap();
+        store.append_ack_line(ACK_FILE, ID_A).unwrap();
         let before = tree(tmp.path());
 
         for defer in [false, true] {
-            let mut intake = EventIntake::build(store.clone(), None, true, true, Some(defer));
+            let mut intake = EventIntake::build(
+                store.clone(),
+                None,
+                true,
+                true,
+                Some(defer),
+                ACK_FILE.to_string(),
+            );
             assert!(!intake.persistence_enabled());
             let p = stream_payload(ID_A);
             assert!(matches!(
@@ -735,10 +762,11 @@ mod tests {
         )
         .unwrap();
 
-        let poll = EventIntake::build(store.clone(), None, true, false, None);
+        let poll = EventIntake::build(store.clone(), None, true, false, None, ACK_FILE.to_string());
         assert!(poll.verify_state_dir().is_err());
 
-        let stream = EventIntake::build(store, None, true, false, Some(false));
+        let stream =
+            EventIntake::build(store, None, true, false, Some(false), ACK_FILE.to_string());
         assert!(stream.verify_state_dir().is_ok());
         assert_eq!(stream.effective_cursor(), None);
     }
@@ -747,7 +775,14 @@ mod tests {
     fn deferred_event_is_held_until_acked_then_deduplicated() {
         let tmp = crate::state_store::private_tempdir();
         let store = StateStore::from_config_path(&tmp.path().join("config.json"));
-        let mut intake = EventIntake::build(store.clone(), None, true, false, Some(true));
+        let mut intake = EventIntake::build(
+            store.clone(),
+            None,
+            true,
+            false,
+            Some(true),
+            ACK_FILE.to_string(),
+        );
         let p = stream_payload(ID_A);
 
         assert!(matches!(
@@ -765,13 +800,17 @@ mod tests {
 
         intake.stream_acked(ID_A);
         assert_eq!(store.load_seen_lines().unwrap(), vec![ID_A.to_string()]);
-        assert_eq!(store.load_ack_lines().unwrap(), vec![ID_A.to_string()]);
+        assert_eq!(
+            store.load_ack_lines(ACK_FILE).unwrap(),
+            vec![ID_A.to_string()]
+        );
         assert!(matches!(
             intake.classify_stream_payload(&p),
             StreamClass::Item(StreamItemOutcome::Duplicate { .. })
         ));
 
-        let mut restarted = EventIntake::build(store, None, true, false, Some(true));
+        let mut restarted =
+            EventIntake::build(store, None, true, false, Some(true), ACK_FILE.to_string());
         assert!(matches!(
             restarted.classify_stream_payload(&p),
             StreamClass::Item(StreamItemOutcome::Duplicate { .. })
@@ -788,12 +827,20 @@ mod tests {
         let store = StateStore::from_config_path(&tmp.path().join("config.json"));
         store.append_seen_line(ID_A).unwrap();
 
-        let mut deferred = EventIntake::build(store.clone(), None, true, false, Some(true));
+        let mut deferred = EventIntake::build(
+            store.clone(),
+            None,
+            true,
+            false,
+            Some(true),
+            ACK_FILE.to_string(),
+        );
         assert!(matches!(
             deferred.classify_stream_payload(&stream_payload(ID_A)),
             StreamClass::Item(StreamItemOutcome::Accepted { .. })
         ));
-        let mut plain = EventIntake::build(store, None, true, false, Some(false));
+        let mut plain =
+            EventIntake::build(store, None, true, false, Some(false), ACK_FILE.to_string());
         assert!(matches!(
             plain.classify_stream_payload(&stream_payload(ID_A)),
             StreamClass::Item(StreamItemOutcome::Duplicate { .. })
@@ -805,11 +852,19 @@ mod tests {
         let tmp = crate::state_store::private_tempdir();
         let store = StateStore::from_config_path(&tmp.path().join("config.json"));
         let p = stream_payload(ID_A);
-        let mut first = EventIntake::build(store.clone(), None, true, false, Some(true));
+        let mut first = EventIntake::build(
+            store.clone(),
+            None,
+            true,
+            false,
+            Some(true),
+            ACK_FILE.to_string(),
+        );
         first.ingest_stream_payload(&p);
         drop(first);
 
-        let mut second = EventIntake::build(store, None, true, false, Some(true));
+        let mut second =
+            EventIntake::build(store, None, true, false, Some(true), ACK_FILE.to_string());
         assert!(matches!(
             second.classify_stream_payload(&p),
             StreamClass::Item(StreamItemOutcome::Accepted { .. })
@@ -849,7 +904,14 @@ mod tests {
         for line in [ID_A.to_string(), format!("acked:{ID_A}")] {
             store.append_seen_line(&line).unwrap();
         }
-        let mut intake = EventIntake::build(store.clone(), None, true, false, Some(true));
+        let mut intake = EventIntake::build(
+            store.clone(),
+            None,
+            true,
+            false,
+            Some(true),
+            ACK_FILE.to_string(),
+        );
         assert!(matches!(
             intake.classify_stream_payload(&stream_payload(ID_A)),
             StreamClass::Item(StreamItemOutcome::Accepted { .. })
@@ -860,35 +922,58 @@ mod tests {
     fn only_valid_event_ids_are_persisted_as_acks() {
         let tmp = crate::state_store::private_tempdir();
         let store = StateStore::from_config_path(&tmp.path().join("config.json"));
-        let mut intake = EventIntake::build(store.clone(), None, true, false, Some(true));
+        let mut intake = EventIntake::build(
+            store.clone(),
+            None,
+            true,
+            false,
+            Some(true),
+            ACK_FILE.to_string(),
+        );
         let odd = "not-a-uuid";
         intake.ingest_stream_payload(&stream_payload(odd));
         intake.stream_acked(odd);
-        assert_eq!(store.load_ack_lines().unwrap(), Vec::<String>::new());
+        assert_eq!(
+            store.load_ack_lines(ACK_FILE).unwrap(),
+            Vec::<String>::new()
+        );
         assert!(matches!(
             intake.classify_stream_payload(&stream_payload(odd)),
             StreamClass::Item(StreamItemOutcome::Duplicate { .. })
         ));
 
-        let path = store.root_dir().unwrap().join("events.acked");
+        let path = store.root_dir().unwrap().join(ACK_FILE);
         std::fs::write(&path, format!("{odd}\n{ID_B}\n")).unwrap();
         #[cfg(unix)]
         std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
             .unwrap();
-        assert_eq!(store.load_ack_lines().unwrap(), vec![ID_B.to_string()]);
+        assert_eq!(
+            store.load_ack_lines(ACK_FILE).unwrap(),
+            vec![ID_B.to_string()]
+        );
     }
 
     #[test]
     fn a_new_event_never_auto_acks_the_pending_one() {
         let tmp = crate::state_store::private_tempdir();
         let store = StateStore::from_config_path(&tmp.path().join("config.json"));
-        let mut intake = EventIntake::build(store.clone(), None, true, false, Some(true));
+        let mut intake = EventIntake::build(
+            store.clone(),
+            None,
+            true,
+            false,
+            Some(true),
+            ACK_FILE.to_string(),
+        );
         intake.ingest_stream_payload(&stream_payload(ID_A));
         intake.ingest_stream_payload(&stream_payload(ID_B));
 
         assert_eq!(intake.awaiting_ack(), Some(ID_B));
         intake.stream_acked(ID_A);
-        assert_eq!(store.load_ack_lines().unwrap(), Vec::<String>::new());
+        assert_eq!(
+            store.load_ack_lines(ACK_FILE).unwrap(),
+            Vec::<String>::new()
+        );
         assert!(matches!(
             intake.classify_stream_payload(&stream_payload(ID_A)),
             StreamClass::Item(StreamItemOutcome::Accepted { .. })
@@ -900,9 +985,12 @@ mod tests {
         let tmp = crate::state_store::private_tempdir();
         let store = StateStore::from_config_path(&tmp.path().join("config.json"));
         let rows: std::collections::VecDeque<String> = ["odd".to_string(), ID_A.to_string()].into();
-        store.rewrite_ack_lines(&rows).unwrap();
-        assert_eq!(store.load_ack_lines().unwrap(), vec![ID_A.to_string()]);
-        let raw = std::fs::read_to_string(store.root_dir().unwrap().join("events.acked")).unwrap();
+        store.rewrite_ack_lines(ACK_FILE, &rows).unwrap();
+        assert_eq!(
+            store.load_ack_lines(ACK_FILE).unwrap(),
+            vec![ID_A.to_string()]
+        );
+        let raw = std::fs::read_to_string(store.root_dir().unwrap().join(ACK_FILE)).unwrap();
         assert!(!raw.contains("odd"));
     }
 }

@@ -57,8 +57,6 @@ impl StateAsset {
     }
 }
 
-const ACKED_FILE: &str = "events.acked";
-
 /// Unified state store for `.taskfast/` local files.
 #[derive(Debug, Clone)]
 pub struct StateStore {
@@ -364,8 +362,8 @@ impl StateStore {
         self.rewrite_lines(StateAsset::EventsSeen.filename(), ids)
     }
 
-    pub(crate) fn load_ack_lines(&self) -> io::Result<Vec<String>> {
-        let Some(raw) = self.read_named(ACKED_FILE)? else {
+    pub(crate) fn load_ack_lines(&self, name: &str) -> io::Result<Vec<String>> {
+        let Some(raw) = self.read_named(name)? else {
             return Ok(Vec::new());
         };
         let raw =
@@ -377,24 +375,24 @@ impl StateStore {
             .collect())
     }
 
-    pub(crate) fn append_ack_line(&self, id: &str) -> io::Result<()> {
+    pub(crate) fn append_ack_line(&self, name: &str, id: &str) -> io::Result<()> {
         if uuid::Uuid::parse_str(id).is_err() {
             return Ok(());
         }
-        self.append_named(ACKED_FILE, id)
+        self.append_named(name, id)
     }
 
-    pub(crate) fn rewrite_ack_lines(&self, ids: &VecDeque<String>) -> io::Result<()> {
+    pub(crate) fn rewrite_ack_lines(&self, name: &str, ids: &VecDeque<String>) -> io::Result<()> {
         let valid: VecDeque<String> = ids
             .iter()
             .filter(|id| uuid::Uuid::parse_str(id).is_ok())
             .cloned()
             .collect();
-        self.rewrite_lines(ACKED_FILE, &valid)
+        self.rewrite_lines(name, &valid)
     }
 
-    pub(crate) fn ack_path(&self) -> Option<PathBuf> {
-        self.root_dir().map(|dir| dir.join(ACKED_FILE))
+    pub(crate) fn ack_path(&self, name: &str) -> Option<PathBuf> {
+        self.root_dir().map(|dir| dir.join(name))
     }
 
     /// Read any pending fee retry transaction hash for `task_id`.

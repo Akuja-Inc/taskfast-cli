@@ -215,6 +215,7 @@ async fn stream_loop(
                 let _ = emit_sentinel(out, "auth_failed");
                 return crate::exit::ExitCode::Auth.into();
             }
+            ConnectOutcome::BadEventId => return bad_event_id(),
             ConnectOutcome::Shutdown => {
                 let _ = emit_sentinel(out, "closing");
                 return ExitCode::SUCCESS;
@@ -255,6 +256,18 @@ async fn stream_loop(
     }
 }
 
+fn bad_event_id() -> ExitCode {
+    let _ = writeln!(
+        std::io::stderr(),
+        "events stream: the server sent an event id that cannot be acked on stdin (empty, padded with whitespace or containing a newline); not printing it"
+    );
+    crate::exit::ExitCode::Server.into()
+}
+
+fn id_survives_stdin(id: &str) -> bool {
+    !id.is_empty() && id.trim() == id && !id.contains(['\n', '\r'])
+}
+
 fn ack_input_closed() -> ExitCode {
     let _ = writeln!(
         std::io::stderr(),
@@ -264,6 +277,7 @@ fn ack_input_closed() -> ExitCode {
 }
 
 enum ConnectOutcome {
+    BadEventId,
     AuthFailed,
     RateLimited,
     Shutdown,
@@ -394,6 +408,9 @@ async fn run_once(
                                         }
                                     }
                                     super::intake::StreamClass::Item(super::intake::StreamItemOutcome::Accepted { event_id }) => {
+                                        if input.is_some() && !id_survives_stdin(&event_id) {
+                                            return ConnectOutcome::BadEventId;
+                                        }
                                         if emit_event(out, &payload).is_err() {
                                             return ConnectOutcome::OutputClosed;
                                         }
@@ -1111,6 +1128,23 @@ mod tests {
         assert!(printed(&second), "{second:?}");
     }
 
+    struct Tee<'a, W: Write> {
+        first: &'a mut OnLine,
+        second: W,
+    }
+
+    impl<W: Write> Write for Tee<'_, W> {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.first.write_all(data)?;
+            self.second.write_all(data)?;
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     struct OnLine {
         buf: Vec<u8>,
         needle: &'static str,
@@ -1289,16 +1323,16 @@ mod tests {
     #[tokio::test]
     async fn matching_ack_written_just_before_closing_stdin_still_reaches_the_server() {
         for _ in 0..12 {
-            ack_then_close_reaches_the_server().await;
+            let cfg = crate::state_store::private_tempdir();
+            ack_then_close_reaches_the_server(cfg.path()).await;
         }
     }
 
-    async fn ack_then_close_reaches_the_server() {
+    async fn ack_then_close_reaches_the_server(cfg: &std::path::Path) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(fake_channel(listener, vec![push(EVENT_A)]));
-        let cfg = crate::state_store::private_tempdir();
-        let ctx = ctx_for(port, cfg.path());
+        let ctx = ctx_for(port, cfg);
         let shutdown = ShutdownToken::new();
         let (tx, rx) = unbounded_channel::<String>();
         let mut tx = Some(tx);
@@ -1332,6 +1366,107 @@ mod tests {
             "{out:?}"
         );
         assert!(out.iter().any(|l| l["event_id"] == EVENT_B), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn an_ack_recorded_for_one_endpoint_does_not_suppress_the_event_on_another() {
+        let cfg = crate::state_store::private_tempdir();
+        ack_then_close_reaches_the_server(cfg.path()).await;
+
+        let (_, lines) = stream_until_printed(cfg.path(), EVENT_A).await;
+
+        assert!(printed(&lines), "{lines:?}");
+        assert!(!lines.iter().any(|l| l["sentinel"] == "acked"), "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn event_ids_that_cannot_round_trip_through_stdin_stop_the_stream() {
+        for bad in ["", "padded ", " padded", "two\nlines"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(fake_channel(listener, vec![push(bad)]));
+            let cfg = crate::state_store::private_tempdir();
+            let ctx = ctx_for(port, cfg.path());
+            let (_stdin, rx) = unbounded_channel::<String>();
+            let mut out = Vec::new();
+
+            let code = tokio::time::timeout(
+                Duration::from_secs(5),
+                run_with(&ctx, ack_args(), &mut out, || {
+                    (Some(rx), ShutdownToken::new())
+                }),
+            )
+            .await
+            .expect("stream kept running on an unackable id");
+
+            assert_eq!(code, ExitCode::from(6), "{bad:?}");
+            assert!(
+                !lines(&out).iter().any(|l| l["event"] == "task_assigned"),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn matching_ack_then_eof_during_reconnect_acks_the_replay_without_a_second_print() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let acks = Arc::new(std::sync::Mutex::new(Vec::new()));
+        tokio::spawn(drop_then_replay(
+            listener,
+            acks.clone(),
+            Arc::new(Notify::new()),
+        ));
+        let cfg = crate::state_store::private_tempdir();
+        let ctx = ctx_for(port, cfg.path());
+        let shutdown = ShutdownToken::new();
+        let (tx, rx) = unbounded_channel::<String>();
+        let mut tx = Some(tx);
+        let out = SharedOut::default();
+        let mut writer = OnLine {
+            buf: Vec::new(),
+            needle: "reconnecting",
+            act: Box::new(move || {
+                if let Some(tx) = tx.take() {
+                    tx.send(EVENT_A.to_string()).unwrap();
+                }
+            }),
+        };
+        let mut tee = Tee {
+            first: &mut writer,
+            second: out.clone(),
+        };
+        let args = StreamArgs {
+            no_reconnect: false,
+            ..ack_args()
+        };
+
+        let run = run_with(&ctx, args, &mut tee, || (Some(rx), shutdown.clone()));
+        let drive = async {
+            for _ in 0..120 {
+                if !acks.lock().unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            shutdown.trigger();
+        };
+        let (code, ()) = tokio::time::timeout(
+            Duration::from_secs(10),
+            Box::pin(async { tokio::join!(run, drive) }),
+        )
+        .await
+        .expect("stream did not finish");
+
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(acks.lock().unwrap().iter().all(|id| id == EVENT_A));
+        assert!(!acks.lock().unwrap().is_empty());
+        let printed_count = lines(&out.0.lock().unwrap())
+            .iter()
+            .filter(|l| l["event_id"] == EVENT_A && l.get("sentinel").is_none())
+            .count();
+        assert_eq!(printed_count, 1);
     }
 
     #[tokio::test]
