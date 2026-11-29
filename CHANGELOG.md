@@ -70,6 +70,24 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   out every request after 30 s, which can hide an accepted write: build a
   client that refuses redirects and has a connect timeout but no total timeout,
   and give `TempoRpcClient::with_read_timeout` the 30 s for reads.
+- `cargo xtask bump` now bumps `taskfast-chains` and `taskfast-codegen` with each
+  release, so a release publishes the current fee-token allowlist. New
+  `cargo xtask verify-publish` and `cargo xtask release <level> [--push]` check
+  the registry, dry-run the unpublished crates together, and tag only after both
+  pass. A failed `release` never resets or restores files: it prints what it wrote
+  and safe undo steps for those paths. It commits only the release paths, and
+  tags and pushes the recorded release commit and tag object with
+  `--atomic --no-follow-tags`, printing that push when run without `--push`.
+  `verify-publish` runs `cargo metadata` and the dry run from a temporary
+  checkout pinned to `HEAD`, and does not follow index redirects. `release`
+  refuses a release commit that holds files outside the release paths, and its
+  preflight fetch neither prunes nor fetches tags. The release tag is only made when the verified `taskfast-cli` version equals the
+  planned tag version, and verification runs on the recorded release commit in a
+  checkout created without git hooks. The preflight fetch updates only
+  `refs/remotes/origin/main`, and a release commit with unexpected files is
+  reported by SHA for inspection. It also refuses a release commit whose parent is not the starting commit, and after a failed push it tells the operator to check both remote refs before retrying. `release` also refuses release paths hidden by `assume-unchanged` or `skip-worktree`, an `origin` whose push URL is not its single fetch URL, and never reads replacement objects. `verify-publish --require-tag` needs an annotated tag at
+  `HEAD`, and the dry run targets crates.io. `bump.yml` stages every crate
+  manifest. The workflows are otherwise unchanged.
 - `events stream` no longer reads `events.cursor` at startup, so an unreadable cursor file cannot affect it.
 - **BREAKING (exit code):** `events stream` exits through the shared exit-code
   table; update supervisors that branch on `2` or `1`. Details in
@@ -148,6 +166,9 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
+- `taskfast-codegen` now picks a response's schema the way Progenitor 0.17
+  does: the first `application/json` or `application/json;…` entry, with no
+  fallback to a non-JSON entry. The bundled spec normalizes to the same bytes.
 - `events stream --ack-stdin` no longer loses an event that was printed but not yet acked. A restart before the ack prints it again (it was auto-acked and hidden). A re-send while it still waits for your ack (after a dropped socket) is neither printed nor acked, so the server no longer moves on while you still handle it. Under `--ack-stdin` an event counts as handled only after its id is acked on stdin, recorded in a new private `events.acked.<fingerprint>` file scoped to the endpoint and API key (a hash; the key is never stored); `events.seen` is never read as an ack, so the first run after upgrade prints a replay of ids that only the old cache holds. The stream holds one pending id; if stdin closes while an event still awaits its ack (also while reconnecting), it exits `6` with a message and records nothing, so the next run prints that event; an event id that cannot be written back on stdin (empty, padded with whitespace or containing a newline) also stops the stream with `6` before printing it, and restarting does not help while the server keeps sending it. `--once` does not read or forward stdin. Without `--ack-stdin` events are remembered when printed, as before.
 - `events poll` and `events stream` treat event state as belonging to the current
   user. `events poll` fails with a usage error before the `GET` when the state
