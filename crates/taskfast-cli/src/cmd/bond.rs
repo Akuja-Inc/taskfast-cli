@@ -406,21 +406,26 @@ fn report_failed(tx_hash: &str, err: CmdError) -> CmdError {
 }
 
 fn unconfirmed_post_error(failure: WaitFailure) -> CmdError {
-    let (tx_hash, state, kind) = match failure {
+    let (tx_hash, state, kind, status) = match failure {
         WaitFailure::ReceiptUnobserved { tx_hash, .. } => (
             tx_hash,
             "was sent but its receipt was not observed",
             "receipt_unobserved",
+            None,
         ),
-        WaitFailure::BroadcastUnconfirmed { tx_hash, .. } => (
+        WaitFailure::BroadcastUnconfirmed {
+            tx_hash, status, ..
+        } => (
             tx_hash,
             "may have been sent: its broadcast was not acknowledged",
             "broadcast_unconfirmed",
+            status,
         ),
         WaitFailure::Other(error) => return error,
     };
     let hash = format!("{tx_hash:#x}");
-    let summary = format!("TaskBond.post receipt for {hash}: the post transaction {state}");
+    let status = status.map_or_else(String::new, |s| format!(" (HTTP {s})"));
+    let summary = format!("TaskBond.post receipt for {hash}: the post transaction {state}{status}");
     CmdError::partial(
         CmdError::Server(summary.clone()),
         bond_recovery(kind, &hash, summary, POST_RECOVERY.to_string()),

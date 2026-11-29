@@ -24,6 +24,7 @@ enum Ack {
     AlreadyKnown,
     InternalError,
     GatewayTimeout,
+    Forbidden,
 }
 
 #[derive(Clone, Copy)]
@@ -74,6 +75,7 @@ impl wiremock::Respond for Node {
                         }));
                     }
                     Ack::GatewayTimeout => return ResponseTemplate::new(504),
+                    Ack::Forbidden => return ResponseTemplate::new(403).set_body_string(HOSTILE),
                 }
             }
             "eth_getTransactionReceipt" => match self.receipt {
@@ -446,4 +448,26 @@ async fn under_quiet_a_hostile_api_error_after_a_mined_bond_is_not_echoed() {
         !stderr.contains("0xdead") && !stderr.contains("--force"),
         "{stderr}"
     );
+}
+
+#[tokio::test]
+async fn a_refused_bond_send_shows_the_http_status_and_the_hash_but_no_body() {
+    let setup = setup(Ack::Forbidden, Receipt::Pending).await;
+
+    let out = setup.run_bond_post(false).await;
+
+    assert_eq!(out.status.code(), Some(6));
+    let message = envelope_message(&out);
+    assert!(message.contains("HTTP 403"), "{message}");
+    assert!(message.contains(&setup.local_hash()), "{message}");
+    assert!(
+        message.contains("Do not run `bond post` again"),
+        "{message}"
+    );
+    assert!(
+        !message.contains('\u{1b}') && !message.contains("0xdead"),
+        "{message:?}"
+    );
+    assert!(!message.contains(&setup.node.uri()), "{message}");
+    assert_eq!(setup.stake_reports().await, 0);
 }
