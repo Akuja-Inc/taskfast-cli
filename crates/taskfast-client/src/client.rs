@@ -47,8 +47,6 @@ const COMPLETE_BASE_DELAY: Duration = Duration::from_millis(500);
 /// Backoff ceiling between upload complete retries.
 const MAX_COMPLETE_BACKOFF: Duration = Duration::from_secs(10);
 
-/// The one place a reqwest client is built: 15 s connect and 30 s total
-/// timeouts, and no redirects, so a 3xx can never replay `X-API-Key`.
 fn build_http(headers: HeaderMap) -> Result<reqwest::Client> {
     Ok(reqwest::ClientBuilder::new()
         .default_headers(headers)
