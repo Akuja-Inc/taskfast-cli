@@ -15,6 +15,8 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Added
 
+- `escrow sign` opens a v4 escrow with the terms the server froze and no salt: it recomputes the escrow id and refuses to sign on an id or poster mismatch, checks the funding key and the block clock before `approve` and `open`, and reports `already_funded` instead of opening a second escrow. It declares `review_clock=2` and retries once with `3` on a v4 intent. `v1` to `v3` requests are unchanged (taskfast#2350 slice 6a).
+- `taskfast-agent::chain` gains `compute_escrow_id_v4`, `open_calldata_v4`, `obligation_escrow_calldata` and `decode_b256`, pinned by the shared escrow id vectors.
 - Vendored spec: `review_clock` accepts `3`; the escrow params response carries the v4 fields `poster_address`, `task_ref`, `revision`, `open_deadline` and `expected_escrow_id`; the `already_funded` error carries `escrow_id` (taskfast#2350 slice 4). Nothing reads them yet.
 - **Breaking for `taskfast-client`:** the regenerated client gains the `GetBidEscrowParamsReviewClock::X3` variant (an exhaustive `match` stops compiling) five optional fields on `BidEscrowParamsResponse`, and the optional `escrow_id` field on `api::types::Error` (code that builds either struct by listing every field stops compiling). `cargo semver-checks` does not cover `taskfast-client`. The next release needs a minor bump, not a patch.
 - `taskfast-agent::chain` now holds the review-clock and `openWithReview` calldata

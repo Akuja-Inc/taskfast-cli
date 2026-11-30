@@ -11,6 +11,8 @@ These look like violations of the above but are intentional — don't "fix" them
 - **Client-operational tuning**: HTTP/receipt timeouts, poll cadence, retry backoff — the CLI's own runtime behavior, not protocol policy.
 - **Env→network mapping** (`crates/taskfast-cli/src/lib.rs`): transitional until the server's one-network invariant lets the CLI select the sole advertised `/config/network` entry.
 - **`taskRef` derivation** (`crates/taskfast-cli/src/cmd/bond.rs`): verifier protocol layout computed client-side because it feeds locally-signed calldata; ideally server-issued bond-post params later.
+- **v4 escrow id check** (`crates/taskfast-cli/src/cmd/escrow_v4.rs`): the CLI recomputes the salt-free escrow id from the served terms and refuses to sign when it differs from `expected_escrow_id` or when the keystore wallet is not `poster_address`. Signing safety is the CLI's one unique job, so it does not trust the id it is about to commit funds to.
+- **v4 open-deadline margin** (`MARGIN_SECONDS` in `crates/taskfast-cli/src/cmd/escrow_v4.rs`): a fixed 60 s, the browser's margin. `escrow sign` refuses to send `open` when the latest block time is within that margin of `open_deadline`, so a doomed transaction is never paid for. Switch to a server-published margin once the API exposes one.
 - **Payout-approval lifetime** (`PAYOUT_APPROVAL_LIFETIME_SECS` in `crates/taskfast-cli/src/cmd/escrow.rs`): a fixed 36 h, the midpoint of the server's 24-48 h window for `payout-approval`, so a client clock off by up to about 12 h still passes. Switch to a server-published bound once the API exposes one.
 - **Webhook `--default-events` list** (`crates/taskfast-cli/src/cmd/webhook.rs`): CLI convenience default for a flag, not server policy.
 

@@ -42,7 +42,6 @@
 //! nothing to the server: the reconciler mirrors the `EscrowDisputeTimedOut` log.
 
 use std::path::PathBuf;
-use std::str::FromStr;
 use std::time::Duration;
 
 use alloy_primitives::{Address, Bytes};
@@ -394,14 +393,7 @@ async fn timeout_resolve(ctx: &Ctx, args: TimeoutResolveArgs) -> CmdResult {
     }
     let eligible_at = disputed_at.saturating_add(timeout);
     // The contract compares block.timestamp, so we compare the latest block's.
-    let block = session
-        .raw_call("eth_getBlockByNumber", json!(["latest", false]))
-        .await
-        .map_err(|e| chain_read_err("eth_getBlockByNumber", rpc_failure(&e)))?;
-    let now = block["timestamp"]
-        .as_str()
-        .and_then(|t| alloy_primitives::U256::from_str(t).ok())
-        .ok_or_else(|| CmdError::Decode("latest block has no readable timestamp".into()))?;
+    let now = session.latest_block_timestamp().await?;
     if now < eligible_at {
         let at = i64::try_from(eligible_at)
             .ok()

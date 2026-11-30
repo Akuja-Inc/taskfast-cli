@@ -38,6 +38,7 @@ pub mod discover;
 pub mod dispute;
 pub mod escalate;
 pub mod escrow;
+mod escrow_v4;
 pub mod events;
 pub mod fee;
 pub mod init;

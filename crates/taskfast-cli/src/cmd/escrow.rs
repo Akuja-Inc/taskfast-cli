@@ -175,6 +175,9 @@ async fn sign(ctx: &Ctx, args: SignArgs) -> CmdResult {
     // 2. Fetch escrow params — server enforces poster-auth + bid status.
     let params = match fetch_params(&client, &bid_id).await {
         Ok(v) => v,
+        Err(taskfast_client::Error::Validation { code, .. }) if code == "already_funded" => {
+            return Ok(super::escrow_v4::already_funded(ctx, None));
+        }
         Err(mapped) => {
             // Version-skew hint: a server predating the v2 arbitrated-escrow
             // rollout omits `arbitrator_address`, which this CLI now requires,
@@ -203,6 +206,10 @@ async fn sign(ctx: &Ctx, args: SignArgs) -> CmdResult {
             return Err(mapped.into());
         }
     };
+
+    if super::escrow_v4::is_v4(&params) {
+        return super::escrow_v4::sign_v4(ctx, &args, &client, bid_id, params).await;
+    }
 
     // 3. The EIP-712 signing domain comes from the escrow params themselves
     //    (chain_id + task_escrow_contract), built below once task_escrow is
@@ -479,14 +486,35 @@ async fn sign(ctx: &Ctx, args: SignArgs) -> CmdResult {
 
 /// `GET /bids/:id/escrow/params`, always declaring the review clock. Every
 /// fetch goes through here so none can forget the flag (a v3 venue answers 409
-/// `review_clock_client_required` without it).
+/// `review_clock_client_required` without it). A v4 intent accepts only `3`, so
+/// that 409 on `2` is answered once with `3`.
 async fn fetch_params(
     client: &TaskFastClient,
     bid_id: &Uuid,
 ) -> Result<BidEscrowParamsResponse, taskfast_client::Error> {
-    client
+    match client
         .call(|c| c.get_bid_escrow_params(bid_id, Some(GetBidEscrowParamsReviewClock::X2)))
         .await
+    {
+        Err(taskfast_client::Error::Validation { code, .. })
+            if code == "review_clock_client_required" =>
+        {
+            let params = client
+                .call(|c| c.get_bid_escrow_params(bid_id, Some(GetBidEscrowParamsReviewClock::X3)))
+                .await?;
+            if super::escrow_v4::is_v4(&params) {
+                Ok(params)
+            } else {
+                Err(taskfast_client::Error::Validation {
+                    code: "funding_terms_invalid".into(),
+                    message: "server answered review_clock=3 without the v4 funding terms; \
+                              no transaction was sent"
+                        .into(),
+                })
+            }
+        }
+        other => other,
+    }
 }
 
 /// Largest window the browser accepts (`Number.isSafeInteger`). A client-side
@@ -495,7 +523,9 @@ const MAX_REVIEW_WINDOW_SECONDS: i64 = (1 << 53) - 1;
 
 /// `None` (absent or null) → legacy `open`. A present window must be a
 /// positive safe integer or we abort before any transaction (browser parity).
-fn review_window_from(params: &BidEscrowParamsResponse) -> Result<Option<U256>, CmdError> {
+pub(super) fn review_window_from(
+    params: &BidEscrowParamsResponse,
+) -> Result<Option<U256>, CmdError> {
     match params.review_window_seconds {
         None => Ok(None),
         Some(s) if (1..=MAX_REVIEW_WINDOW_SECONDS).contains(&s) => Ok(Some(U256::from(s))),
@@ -573,7 +603,7 @@ fn is_deadline_below_minimum(err: &taskfast_client::Error) -> bool {
 /// Scale a decimal string (`"75.00"`) to raw U256 token units given `decimals`.
 /// Rejects negatives, exponential notation, and fractional digits that exceed
 /// `decimals` (would silently truncate user intent).
-fn decimal_to_u256(s: &str, decimals: u8) -> Result<U256, CmdError> {
+pub(super) fn decimal_to_u256(s: &str, decimals: u8) -> Result<U256, CmdError> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
         return Err(CmdError::Decode("empty decimal amount".into()));

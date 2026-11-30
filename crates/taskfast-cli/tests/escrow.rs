@@ -645,12 +645,15 @@ async fn malformed_review_window_says_no_transaction_was_sent() {
 async fn review_clock_required_409_surfaces_server_code() {
     let server = MockServer::start().await;
     let keys = fresh_keys();
-    mount_params(
-        &server,
-        json!({"error": "review_clock_client_required", "message": "Upgrade your CLI; send review_clock=2"}),
-        409,
-    )
-    .await;
+    for clock in ["2", "3"] {
+        mount_params_for(
+            &server,
+            clock,
+            json!({"error": "review_clock_client_required", "message": "Upgrade your CLI; send review_clock=2"}),
+            409,
+        )
+        .await;
+    }
     let err = run(
         &ctx_for(&server, Some("k")),
         Command::Sign(base_args(&keys)),
@@ -804,4 +807,734 @@ async fn escrow_sign_refuses_zero_task_escrow_contract_before_any_tx() {
         CmdError::Decode(m) => assert!(m.contains("zero address"), "{m}"),
         other => panic!("expected Decode, got {other:?}"),
     }
+}
+
+// ---- v4 salt-free open (taskfast#2350 slice 6a) -----------------------------
+
+use alloy_primitives::{keccak256, B256, U256};
+use taskfast_agent::chain::{compute_escrow_id_v4, EscrowIdV4Params};
+
+const V4_TASK_REF: &str = "0x0000000000000000000000000000000000000000000000000000000000000077";
+const BLOCK_TIME: u64 = 1_700_000_000;
+const V4_DEADLINE: u64 = BLOCK_TIME + 900;
+const V4_OPEN_SIG: &str = "openWithReview(address,uint256,address,uint256,address,address,bytes32,uint256,uint256,uint256,bytes32)";
+
+fn sel(sig: &str) -> [u8; 4] {
+    keccak256(sig.as_bytes())[..4].try_into().unwrap()
+}
+
+fn v4_id_params(poster: Address) -> EscrowIdV4Params {
+    EscrowIdV4Params {
+        chain_id: CHAIN_ID,
+        contract: TASK_ESCROW.parse().unwrap(),
+        poster,
+        task_ref: V4_TASK_REF.parse().unwrap(),
+        revision: 0,
+        worker: WORKER_ADDR.parse().unwrap(),
+        token: TOKEN_ADDR.parse().unwrap(),
+        deposit: U256::from(75_000_000u64),
+        platform_fee_amount: U256::from(3_750_000u64),
+        platform: PLATFORM_WALLET.parse().unwrap(),
+        arbitrator: ARBITRATOR_ADDR.parse().unwrap(),
+        review_window: U256::from(86_400u64),
+    }
+}
+
+fn v4_expected_id(poster: Address) -> String {
+    format!("{:#x}", compute_escrow_id_v4(&v4_id_params(poster)))
+}
+
+fn v4_params(poster: Address) -> Value {
+    let mut params = v3_params();
+    let o = params.as_object_mut().unwrap();
+    o.insert("poster_address".into(), json!(format!("{poster:#x}")));
+    o.insert("task_ref".into(), json!(V4_TASK_REF));
+    o.insert("revision".into(), json!(0));
+    o.insert("open_deadline".into(), json!(V4_DEADLINE));
+    o.insert("expected_escrow_id".into(), json!(v4_expected_id(poster)));
+    params
+}
+
+async fn mount_params_for(server: &MockServer, clock: &str, body: Value, status: u16) {
+    Mock::given(method("GET"))
+        .and(path(format!("/bids/{BID_ID}/escrow/params")))
+        .and(query_param("review_clock", clock))
+        .respond_with(ResponseTemplate::new(status).set_body_json(body))
+        .mount(server)
+        .await;
+}
+
+async fn mount_v4_params(server: &MockServer, body: Value) {
+    mount_params_for(
+        server,
+        "2",
+        json!({"error": "review_clock_client_required", "message": "send review_clock=3"}),
+        409,
+    )
+    .await;
+    mount_params_for(server, "3", body, 200).await;
+}
+
+async fn mount_finalize(server: &MockServer, expect: u64) {
+    Mock::given(method("POST"))
+        .and(path(format!("/bids/{BID_ID}/escrow/finalize")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "bid_id": BID_ID,
+            "task_id": TASK_ID,
+            "status": "accepted",
+            "task_status": "payment_pending",
+        })))
+        .expect(expect)
+        .mount(server)
+        .await;
+}
+
+fn block_json(ts: u64) -> Value {
+    json!({ "timestamp": format!("{ts:#x}") })
+}
+
+struct V4World {
+    api: MockServer,
+    node: Arc<MockTempoRpc>,
+    keys: Keys,
+}
+
+async fn v4_world(mutate: impl FnOnce(&mut Value, Address)) -> V4World {
+    let api = MockServer::start().await;
+    let keys = fresh_keys();
+    let mut params = v4_params(keys.address);
+    mutate(&mut params, keys.address);
+    mount_v4_params(&api, params).await;
+    mount_readiness(&api).await;
+    mount_network(&api).await;
+    let node = Arc::new(MockTempoRpc::new());
+    node.set_chain_id(CHAIN_ID);
+    node.set_balance(
+        TOKEN_ADDR.parse().unwrap(),
+        keys.address,
+        U256::from(100_000_000u64),
+    );
+    node.set_allowance(
+        TOKEN_ADDR.parse().unwrap(),
+        keys.address,
+        TASK_ESCROW.parse().unwrap(),
+        U256::from(100_000_000u64),
+    );
+    node.set_raw("eth_getBlockByNumber", block_json(BLOCK_TIME));
+    node.set_call_result(sel("obligationEscrow(address,bytes32)"), vec![0u8; 32]);
+    register_mock_rpc(&format!("{}/rpc/testnet", api.uri()), node.clone());
+    V4World { api, node, keys }
+}
+
+fn live_args(keys: &Keys) -> SignArgs {
+    let mut args = base_args(keys);
+    args.rpc_url = None;
+    args
+}
+
+async fn v4_sign(w: &V4World) -> Result<Envelope, CmdError> {
+    run(
+        &ctx_for(&w.api, Some("k")),
+        Command::Sign(live_args(&w.keys)),
+    )
+    .await
+}
+
+fn refusal_code(r: Result<Envelope, CmdError>) -> String {
+    match r.expect_err("refusal") {
+        CmdError::Validation { code, .. } => code,
+        other => panic!("expected Validation, got {other:?}"),
+    }
+}
+
+async fn params_requests(api: &MockServer) -> Vec<String> {
+    api.received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path().ends_with("/escrow/params"))
+        .map(|r| r.url.query().unwrap_or("").to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn s6_e1_v4_intent_retries_with_review_clock_3_and_opens_v4() {
+    let w = v4_world(|_, _| {}).await;
+    mount_finalize(&w.api, 1).await;
+    let env = v4_sign(&w).await.expect("v4 live open");
+    let v = envelope_value(&env);
+    assert_eq!(v["data"]["escrow_id"], v4_expected_id(w.keys.address));
+    let sent = w.node.sent_transactions();
+    assert_eq!(sent.len(), 1, "allowance already covers the deposit");
+    assert_eq!(sent[0].0, TASK_ESCROW.parse::<Address>().unwrap());
+    assert_eq!(&sent[0].1[..4], sel(V4_OPEN_SIG));
+    assert_eq!(
+        params_requests(&w.api).await,
+        ["review_clock=2", "review_clock=3"]
+    );
+    let finalize: Vec<Value> = w
+        .api
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path().ends_with("/escrow/finalize"))
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    let body = finalize[0].as_object().unwrap();
+    assert!(body.contains_key("voucher"));
+    assert!(!body.contains_key("poster_approval_signature"));
+    assert!(!body.contains_key("poster_approval_deadline"));
+}
+
+#[tokio::test]
+async fn s6_e2_v3_payload_sends_one_params_request_and_the_v3_selector() {
+    let api = MockServer::start().await;
+    let keys = fresh_keys();
+    mount_params(&api, v3_params(), 200).await;
+    mount_readiness(&api).await;
+    mount_network(&api).await;
+    let mut ctx = ctx_for(&api, Some("k"));
+    ctx.dry_run = true;
+    let env = run(&ctx, Command::Sign(base_args(&keys)))
+        .await
+        .expect("v3");
+    assert_eq!(params_requests(&api).await, ["review_clock=2"]);
+    let cd = envelope_value(&env)["data"]["open_calldata"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(cd.starts_with("0xf1e32bb8"), "{cd}");
+    assert!(envelope_value(&env)["data"].get("salt").is_some());
+}
+
+#[tokio::test]
+async fn s6_e3_each_missing_or_malformed_v4_field_refuses_before_the_chain() {
+    let breaks: Vec<(&str, Option<Value>)> = vec![
+        ("poster_address", None),
+        ("task_ref", None),
+        ("revision", None),
+        ("open_deadline", None),
+        ("expected_escrow_id", None),
+        ("review_window_seconds", None),
+        ("task_ref", Some(json!("0x1234"))),
+        ("expected_escrow_id", Some(json!("nothex"))),
+        ("poster_address", Some(json!("0x123"))),
+        ("revision", Some(json!(4_294_967_296i64))),
+        ("revision", Some(json!(-1))),
+        ("open_deadline", Some(json!(0))),
+    ];
+    for (field, value) in breaks {
+        let w = v4_world(|p, _| {
+            let o = p.as_object_mut().unwrap();
+            match &value {
+                Some(v) => o.insert(field.into(), v.clone()),
+                None => o.remove(field),
+            };
+        })
+        .await;
+        assert_eq!(
+            refusal_code(v4_sign(&w).await),
+            "funding_terms_invalid",
+            "{field} {value:?}"
+        );
+        assert!(w.node.sent_transactions().is_empty(), "{field}");
+        assert_eq!(w.node.request_count(), 0, "{field}: no chain contact");
+    }
+}
+
+#[tokio::test]
+async fn s6_e4_a_wallet_that_is_not_the_poster_sends_nothing() {
+    let other: Address = "0x00000000000000000000000000000000000000aa"
+        .parse()
+        .unwrap();
+    let w = v4_world(|p, _| {
+        p["poster_address"] = json!(format!("{other:#x}"));
+        p["expected_escrow_id"] = json!(v4_expected_id(other));
+    })
+    .await;
+    assert_eq!(refusal_code(v4_sign(&w).await), "poster_wallet_mismatch");
+    assert_eq!(w.node.sent_transactions().len(), 0);
+}
+
+#[tokio::test]
+async fn s6_e4_twin_a_checksummed_poster_address_matches() {
+    let w = v4_world(|p, poster| {
+        p["poster_address"] = json!(poster.to_checksum(None));
+    })
+    .await;
+    mount_finalize(&w.api, 1).await;
+    v4_sign(&w).await.expect("checksummed poster matches");
+}
+
+#[tokio::test]
+async fn s6_e5_one_changed_term_refuses_on_the_local_id() {
+    let w = v4_world(|p, _| {
+        p["platform_fee_amount"] = json!("3.76");
+    })
+    .await;
+    assert_eq!(refusal_code(v4_sign(&w).await), "funding_terms_mismatch");
+    assert_eq!(w.node.sent_transactions().len(), 0);
+}
+
+#[tokio::test]
+async fn s6_e6_a_key_that_holds_the_expected_id_is_already_funded() {
+    let w = v4_world(|_, _| {}).await;
+    let id: B256 = v4_expected_id(w.keys.address).parse().unwrap();
+    w.node.set_call_result(
+        sel("obligationEscrow(address,bytes32)"),
+        id.as_slice().to_vec(),
+    );
+    mount_finalize(&w.api, 0).await;
+    let env = v4_sign(&w).await.expect("already funded is success");
+    let v = envelope_value(&env);
+    assert_eq!(v["data"]["action"], "already_funded");
+    assert_eq!(v["data"]["escrow_id"], v4_expected_id(w.keys.address));
+    assert_eq!(w.node.sent_transactions().len(), 0);
+}
+
+#[tokio::test]
+async fn s6_e7_the_margin_is_read_from_the_block_not_the_host_clock() {
+    let near = v4_world(|_, _| {}).await;
+    near.node
+        .set_raw("eth_getBlockByNumber", block_json(V4_DEADLINE - 59));
+    assert_eq!(
+        refusal_code(v4_sign(&near).await),
+        "funding_request_expiring"
+    );
+    assert_eq!(near.node.sent_transactions().len(), 0);
+
+    let ok = v4_world(|_, _| {}).await;
+    ok.node
+        .set_raw("eth_getBlockByNumber", block_json(V4_DEADLINE - 61));
+    mount_finalize(&ok.api, 1).await;
+    v4_sign(&ok).await.expect("61 s left opens");
+
+    let past_host = v4_world(|p, _| {
+        let now = jiff::Timestamp::now().as_second() as u64;
+        p["open_deadline"] = json!(now - 3_600);
+        let poster: Address = p["poster_address"].as_str().unwrap().parse().unwrap();
+        p["expected_escrow_id"] = json!(v4_expected_id(poster));
+    })
+    .await;
+    past_host
+        .node
+        .set_raw("eth_getBlockByNumber", block_json(V4_DEADLINE - 600));
+    mount_finalize(&past_host.api, 1).await;
+    v4_sign(&past_host)
+        .await
+        .expect("a deadline in the host's past still opens while the chain has time");
+}
+
+#[tokio::test]
+async fn s6_e8_time_that_runs_out_during_approve_stops_the_open() {
+    let w = v4_world(|_, _| {}).await;
+    w.node.set_allowance(
+        TOKEN_ADDR.parse().unwrap(),
+        w.keys.address,
+        TASK_ESCROW.parse().unwrap(),
+        U256::ZERO,
+    );
+    w.node.after_broadcast_set_raw(
+        sel("approve(address,uint256)"),
+        "eth_getBlockByNumber",
+        block_json(V4_DEADLINE - 10),
+    );
+    let err = v4_sign(&w).await.expect_err("expiring");
+    let approval = format!("{:#x}", w.node.tx_hashes()[0]);
+    let recovery = err
+        .recovery()
+        .unwrap_or_else(|| panic!("approval hash lost: {err:?}"));
+    assert_eq!(recovery.signed_tx_hash, approval);
+    assert!(
+        recovery.text.contains("no open was sent"),
+        "{}",
+        recovery.text
+    );
+    assert!(recovery.text.contains("still active"), "{}", recovery.text);
+    let sent = w.node.sent_transactions();
+    assert_eq!(sent.len(), 1, "only the approve");
+    assert_eq!(&sent[0].1[..4], sel("approve(address,uint256)"));
+}
+
+#[tokio::test]
+async fn s6_r5_a_clock_read_failure_after_approve_keeps_the_approval_hash() {
+    let w = v4_world(|_, _| {}).await;
+    w.node.set_allowance(
+        TOKEN_ADDR.parse().unwrap(),
+        w.keys.address,
+        TASK_ESCROW.parse().unwrap(),
+        U256::ZERO,
+    );
+    w.node.after_broadcast_set_raw(
+        sel("approve(address,uint256)"),
+        "eth_getBlockByNumber",
+        json!({}),
+    );
+    let err = v4_sign(&w).await.expect_err("clock unreadable");
+    let recovery = err
+        .recovery()
+        .unwrap_or_else(|| panic!("approval hash lost: {err:?}"));
+    assert_eq!(
+        recovery.signed_tx_hash,
+        format!("{:#x}", w.node.tx_hashes()[0])
+    );
+    assert!(recovery.text.contains("still active"), "{}", recovery.text);
+    assert_eq!(w.node.sent_transactions().len(), 1, "no open");
+}
+
+#[tokio::test]
+async fn s6_r6_time_that_runs_out_while_waiting_for_the_wallet_lock_sends_no_approve() {
+    let w = v4_world(|_, _| {}).await;
+    w.node.set_allowance(
+        TOKEN_ADDR.parse().unwrap(),
+        w.keys.address,
+        TASK_ESCROW.parse().unwrap(),
+        U256::ZERO,
+    );
+    let held = taskfast_cli::wallet_lock::acquire(&w.keys.keystore_path).expect("hold the lock");
+    let node = w.node.clone();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        node.set_raw("eth_getBlockByNumber", block_json(V4_DEADLINE - 10));
+        drop(held);
+    });
+    let r = v4_sign(&w).await;
+    releaser.join().unwrap();
+    assert_eq!(refusal_code(r), "funding_request_expiring");
+    assert_eq!(w.node.sent_transactions().len(), 0, "no approve was sent");
+}
+
+#[tokio::test]
+async fn s6_e9_a_reverted_open_that_left_the_expected_id_is_already_funded() {
+    let w = v4_world(|_, _| {}).await;
+    let id: B256 = v4_expected_id(w.keys.address).parse().unwrap();
+    w.node.revert_estimate(sel(V4_OPEN_SIG));
+    w.node.after_broadcast_set_call(
+        sel(V4_OPEN_SIG),
+        sel("obligationEscrow(address,bytes32)"),
+        id.as_slice().to_vec(),
+    );
+    mount_finalize(&w.api, 0).await;
+    let env = v4_sign(&w).await.expect("already funded after revert");
+    assert_eq!(envelope_value(&env)["data"]["action"], "already_funded");
+}
+
+#[tokio::test]
+async fn s6_e9_twin_a_reverted_open_with_an_empty_key_keeps_the_error() {
+    let w = v4_world(|_, _| {}).await;
+    w.node.revert_estimate(sel(V4_OPEN_SIG));
+    mount_finalize(&w.api, 0).await;
+    let err = v4_sign(&w).await.expect_err("revert surfaces");
+    assert!(
+        !matches!(&err, CmdError::Validation { code, .. } if code == "already_funded"),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn s6_e10_a_409_already_funded_from_the_server_is_a_success() {
+    let api = MockServer::start().await;
+    let keys = fresh_keys();
+    mount_params_for(
+        &api,
+        "2",
+        json!({"error": "review_clock_client_required", "message": "x"}),
+        409,
+    )
+    .await;
+    mount_params_for(
+        &api,
+        "3",
+        json!({"error": "already_funded", "message": "funded", "escrow_id": v4_expected_id(keys.address)}),
+        409,
+    )
+    .await;
+    let env = run(&ctx_for(&api, Some("k")), Command::Sign(base_args(&keys)))
+        .await
+        .expect("already_funded 409 is success");
+    assert_eq!(envelope_value(&env)["data"]["action"], "already_funded");
+}
+
+#[tokio::test]
+async fn s6_e11_server_refusals_on_the_v4_request_keep_their_codes() {
+    for code in [
+        "funding_request_expired",
+        "funding_key_occupied",
+        "funding_terms_unavailable",
+    ] {
+        let api = MockServer::start().await;
+        let keys = fresh_keys();
+        mount_params_for(
+            &api,
+            "2",
+            json!({"error": "review_clock_client_required", "message": "x"}),
+            409,
+        )
+        .await;
+        mount_params_for(&api, "3", json!({"error": code, "message": "m"}), 409).await;
+        let r = run(&ctx_for(&api, Some("k")), Command::Sign(base_args(&keys))).await;
+        assert_eq!(refusal_code(r), code);
+    }
+}
+
+#[tokio::test]
+async fn s6_e12_v4_dry_run_has_no_salt_and_the_v4_fields() {
+    let api = MockServer::start().await;
+    let keys = fresh_keys();
+    mount_v4_params(&api, v4_params(keys.address)).await;
+    mount_readiness(&api).await;
+    mount_network(&api).await;
+    let mut ctx = ctx_for(&api, Some("k"));
+    ctx.dry_run = true;
+    let env = run(&ctx, Command::Sign(base_args(&keys)))
+        .await
+        .expect("dry run");
+    let d = &envelope_value(&env)["data"];
+    assert_eq!(d["action"], "would_sign_escrow");
+    assert_eq!(d["escrow_id"], v4_expected_id(keys.address));
+    assert_eq!(d["task_ref"], V4_TASK_REF);
+    assert_eq!(d["revision"], 0);
+    assert_eq!(d["open_deadline"], V4_DEADLINE);
+    for gone in ["salt", "deadline", "signature"] {
+        assert!(d.get(gone).is_none(), "{gone} must be absent: {d}");
+    }
+    let cd = d["open_calldata"].as_str().unwrap();
+    assert!(cd.starts_with(&format!("0x{}", hex::encode(sel(V4_OPEN_SIG)))));
+}
+
+#[tokio::test]
+async fn s6_e13_a_balance_that_covers_the_deposit_but_not_the_fee_opens() {
+    let w = v4_world(|_, _| {}).await;
+    w.node.set_balance(
+        TOKEN_ADDR.parse().unwrap(),
+        w.keys.address,
+        U256::from(75_000_000u64),
+    );
+    mount_finalize(&w.api, 1).await;
+    v4_sign(&w).await.expect("deposit alone is enough on v4");
+}
+
+#[tokio::test]
+async fn s6_e9_twin_a_reverted_open_past_the_deadline_says_the_request_expired() {
+    let w = v4_world(|_, _| {}).await;
+    w.node.revert_estimate(sel(V4_OPEN_SIG));
+    w.node.after_broadcast_set_raw(
+        sel(V4_OPEN_SIG),
+        "eth_getBlockByNumber",
+        block_json(V4_DEADLINE + 1),
+    );
+    assert_eq!(refusal_code(v4_sign(&w).await), "funding_request_expired");
+}
+
+#[tokio::test]
+async fn s6_r1_an_unverifiable_open_keeps_its_recovery_error_not_expired() {
+    let w = v4_world(|_, _| {}).await;
+    w.node.lose_broadcast_ack();
+    w.node.after_broadcast_set_call(
+        sel(V4_OPEN_SIG),
+        sel("obligationEscrow(address,bytes32)"),
+        vec![1, 2, 3],
+    );
+    w.node.after_broadcast_set_raw(
+        sel(V4_OPEN_SIG),
+        "eth_getBlockByNumber",
+        block_json(V4_DEADLINE + 1),
+    );
+    mount_finalize(&w.api, 0).await;
+    let err = v4_sign(&w).await.expect_err("ambiguous open");
+    let recovery = err
+        .recovery()
+        .unwrap_or_else(|| panic!("recovery lost: {err:?}"));
+    let open_hash = format!("{:#x}", w.node.tx_hashes()[0]);
+    assert_eq!(recovery.signed_tx_hash, open_hash);
+}
+
+#[tokio::test]
+async fn s6_r2_skipping_the_allowance_check_still_checks_the_deadline_before_open() {
+    let w = v4_world(|_, _| {}).await;
+    w.node.after_broadcast_set_raw(
+        sel("balanceOf(address)"),
+        "eth_getBlockByNumber",
+        block_json(V4_DEADLINE - 10),
+    );
+    let mut args = live_args(&w.keys);
+    args.skip_allowance_check = true;
+    let r = run(&ctx_for(&w.api, Some("k")), Command::Sign(args)).await;
+    assert_eq!(refusal_code(r), "funding_request_expiring");
+    assert_eq!(w.node.sent_transactions().len(), 0);
+}
+
+async fn mount_finalize_409(server: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path(format!("/bids/{BID_ID}/escrow/finalize")))
+        .respond_with(ResponseTemplate::new(409).set_body_json(
+            json!({"error": "invalid_status", "message": "Bid is not awaiting escrow signature"}),
+        ))
+        .mount(server)
+        .await;
+}
+
+async fn mount_task_settlement(server: &MockServer, status: &str, escrow_id: &str) {
+    Mock::given(method("GET"))
+        .and(path(format!("/tasks/{TASK_ID}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": TASK_ID,
+            "status": "payment_pending",
+            "settlement": { "payment_status": status, "escrow_id": escrow_id },
+        })))
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn s6_r3_a_a_finalize_conflict_is_success_only_when_taskfast_shows_the_hold() {
+    let w = v4_world(|_, _| {}).await;
+    mount_task_settlement(&w.api, "held", &v4_expected_id(w.keys.address)).await;
+    mount_finalize_409(&w.api).await;
+    let env = v4_sign(&w).await.expect("TaskFast confirms the hold");
+    let v = envelope_value(&env);
+    assert_eq!(v["data"]["action"], "confirmed_by_server");
+    assert_eq!(
+        v["data"]["voucher_tx_hash"],
+        format!("{:#x}", w.node.tx_hashes()[0])
+    );
+}
+
+#[tokio::test]
+async fn s6_r3_a_on_chain_state_alone_does_not_confirm_a_finalize_conflict() {
+    let w = v4_world(|_, _| {}).await;
+    let id: B256 = v4_expected_id(w.keys.address).parse().unwrap();
+    w.node.after_broadcast_set_call(
+        sel(V4_OPEN_SIG),
+        sel("obligationEscrow(address,bytes32)"),
+        id.as_slice().to_vec(),
+    );
+    mount_task_settlement(&w.api, "pending_hold", &v4_expected_id(w.keys.address)).await;
+    mount_finalize_409(&w.api).await;
+    let err = v4_sign(&w).await.expect_err("not confirmed by TaskFast");
+    let recovery = err
+        .recovery()
+        .unwrap_or_else(|| panic!("hash lost: {err:?}"));
+    assert_eq!(
+        recovery.signed_tx_hash,
+        format!("{:#x}", w.node.tx_hashes()[0])
+    );
+}
+
+#[tokio::test]
+async fn s6_r3_a_a_hold_for_another_escrow_id_does_not_confirm() {
+    let w = v4_world(|_, _| {}).await;
+    mount_task_settlement(&w.api, "held", &format!("0x{}", "ab".repeat(32))).await;
+    mount_finalize_409(&w.api).await;
+    assert!(v4_sign(&w)
+        .await
+        .expect_err("other id")
+        .recovery()
+        .is_some());
+}
+
+#[tokio::test]
+async fn s6_r3_twin_an_unverified_finalize_failure_keeps_the_open_hash() {
+    let w = v4_world(|_, _| {}).await;
+    mount_finalize_409(&w.api).await;
+    let err = v4_sign(&w).await.expect_err("cannot verify");
+    let recovery = err
+        .recovery()
+        .unwrap_or_else(|| panic!("hash lost: {err:?}"));
+    assert_eq!(
+        recovery.signed_tx_hash,
+        format!("{:#x}", w.node.tx_hashes()[0])
+    );
+    let text = &err.recovery().unwrap().text;
+    assert!(text.contains("taskfast task get"), "{text}");
+    assert!(!text.contains("Re-run"), "{text}");
+    assert!(!text.contains("already_funded"), "{text}");
+}
+
+#[tokio::test]
+async fn s6_r4_a_zero_arbitrator_refuses_before_any_approval() {
+    let w = v4_world(|p, poster| {
+        p["arbitrator_address"] = json!(ZERO_ADDR);
+        let mut id = v4_id_params(poster);
+        id.arbitrator = Address::ZERO;
+        p["expected_escrow_id"] = json!(format!("{:#x}", compute_escrow_id_v4(&id)));
+    })
+    .await;
+    w.node.set_allowance(
+        TOKEN_ADDR.parse().unwrap(),
+        w.keys.address,
+        TASK_ESCROW.parse().unwrap(),
+        U256::ZERO,
+    );
+    match v4_sign(&w).await.expect_err("zero arbitrator") {
+        CmdError::Decode(m) => assert!(m.contains("arbitrator"), "{m}"),
+        other => panic!("expected Decode, got {other:?}"),
+    }
+    assert_eq!(w.node.sent_transactions().len(), 0);
+}
+
+#[tokio::test]
+async fn s6_r1_twin_an_unconfirmed_open_with_an_empty_key_past_the_deadline_keeps_its_hash() {
+    let w = v4_world(|_, _| {}).await;
+    w.node.lose_broadcast_ack();
+    w.node.after_broadcast_set_raw(
+        sel(V4_OPEN_SIG),
+        "eth_getBlockByNumber",
+        block_json(V4_DEADLINE + 1),
+    );
+    mount_finalize(&w.api, 0).await;
+    let err = v4_sign(&w).await.expect_err("unconfirmed open");
+    let recovery = err
+        .recovery()
+        .unwrap_or_else(|| panic!("recovery lost: {err:?}"));
+    assert_eq!(
+        recovery.signed_tx_hash,
+        format!("{:#x}", w.node.tx_hashes()[0])
+    );
+}
+
+#[tokio::test]
+async fn s6_r2_a_legacy_shaped_review_clock_3_reply_sends_nothing() {
+    let api = MockServer::start().await;
+    let keys = fresh_keys();
+    mount_params_for(
+        &api,
+        "2",
+        json!({"error": "review_clock_client_required", "message": "x"}),
+        409,
+    )
+    .await;
+    mount_params_for(&api, "3", v3_params(), 200).await;
+    mount_readiness(&api).await;
+    mount_network(&api).await;
+    let node = Arc::new(MockTempoRpc::new());
+    node.set_chain_id(CHAIN_ID);
+    node.set_balance(
+        TOKEN_ADDR.parse().unwrap(),
+        keys.address,
+        U256::from(100_000_000u64),
+    );
+    register_mock_rpc(&format!("{}/rpc/testnet", api.uri()), node.clone());
+    let r = run(&ctx_for(&api, Some("k")), Command::Sign(live_args(&keys))).await;
+    assert_eq!(refusal_code(r), "funding_terms_invalid");
+    assert_eq!(node.sent_transactions().len(), 0);
+}
+
+#[tokio::test]
+async fn s6_r3_b_the_clock_is_rechecked_after_the_allowance_lookup_before_approve() {
+    let w = v4_world(|_, _| {}).await;
+    w.node.set_allowance(
+        TOKEN_ADDR.parse().unwrap(),
+        w.keys.address,
+        TASK_ESCROW.parse().unwrap(),
+        U256::ZERO,
+    );
+    w.node.after_broadcast_set_raw(
+        sel("allowance(address,address)"),
+        "eth_getBlockByNumber",
+        block_json(V4_DEADLINE - 10),
+    );
+    assert_eq!(refusal_code(v4_sign(&w).await), "funding_request_expiring");
+    assert_eq!(w.node.sent_transactions().len(), 0, "no approve was sent");
 }

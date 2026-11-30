@@ -221,6 +221,24 @@ enum BroadcastError {
     Unconfirmed(TxHash, Option<u16>),
 }
 
+/// Outcome of a send that runs a guard inside the wallet lock.
+#[derive(Debug)]
+pub enum Guarded<T> {
+    /// The guard refused; nothing was sent.
+    Refused(CmdError),
+    /// The guard passed and the send failed.
+    Failed(T),
+}
+
+impl Guarded<CmdError> {
+    /// The underlying error, whichever stage produced it.
+    pub fn into_error(self) -> CmdError {
+        match self {
+            Self::Refused(e) | Self::Failed(e) => e,
+        }
+    }
+}
+
 /// Why [`TempoSession::send_transaction_and_wait_typed`] failed.
 #[derive(Debug)]
 pub(crate) enum WaitFailure {
@@ -851,6 +869,19 @@ impl TempoSession {
         decode_u256(&raw).map_err(CmdError::Decode)
     }
 
+    /// Timestamp of the node's latest block, the clock the escrow contracts
+    /// compare against.
+    pub async fn latest_block_timestamp(&self) -> Result<U256, CmdError> {
+        let block = self
+            .raw_call("eth_getBlockByNumber", serde_json::json!(["latest", false]))
+            .await
+            .map_err(|e| chain_read_err("eth_getBlockByNumber", rpc_failure(&e)))?;
+        block["timestamp"]
+            .as_str()
+            .and_then(|t| <U256 as std::str::FromStr>::from_str(t).ok())
+            .ok_or_else(|| CmdError::Decode("latest block has no readable timestamp".into()))
+    }
+
     /// Query ERC-20 allowance for (owner, spender).
     pub async fn erc20_allowance(
         &self,
@@ -932,7 +963,65 @@ impl TempoSession {
         action: &str,
         revert_suffix: Option<&str>,
     ) -> Result<TxHash, WaitFailure> {
-        let _guard = self.acquire_lock().map_err(WaitFailure::Other)?;
+        self.send_guarded_typed(to, calldata, action, revert_suffix, || async { Ok(()) })
+            .await
+            .map_err(|e| match e {
+                Guarded::Refused(error) => WaitFailure::Other(error),
+                Guarded::Failed(failure) => failure,
+            })
+    }
+
+    /// [`Self::send_transaction_and_wait`] that runs `guard` once the wallet
+    /// lock is held, just before the transaction is sent. A refusal from the
+    /// guard means nothing was sent.
+    pub async fn send_transaction_and_wait_guarded<F, Fut>(
+        &self,
+        to: Address,
+        calldata: Bytes,
+        action: &str,
+        revert_suffix: Option<&str>,
+        guard: F,
+    ) -> Result<TxHash, Guarded<CmdError>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), CmdError>>,
+    {
+        self.send_guarded_typed(to, calldata, action, revert_suffix, guard)
+            .await
+            .map_err(|e| match e {
+                Guarded::Refused(error) => Guarded::Refused(error),
+                Guarded::Failed(failure) => Guarded::Failed(Self::render(failure)),
+            })
+    }
+
+    async fn send_guarded_typed<F, Fut>(
+        &self,
+        to: Address,
+        calldata: Bytes,
+        action: &str,
+        revert_suffix: Option<&str>,
+        guard: F,
+    ) -> Result<TxHash, Guarded<WaitFailure>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), CmdError>>,
+    {
+        let _lock = self
+            .acquire_lock()
+            .map_err(|e| Guarded::Failed(WaitFailure::Other(e)))?;
+        guard().await.map_err(Guarded::Refused)?;
+        self.send_locked_typed(to, calldata, action, revert_suffix)
+            .await
+            .map_err(Guarded::Failed)
+    }
+
+    async fn send_locked_typed(
+        &self,
+        to: Address,
+        calldata: Bytes,
+        action: &str,
+        revert_suffix: Option<&str>,
+    ) -> Result<TxHash, WaitFailure> {
         let (broadcast_msg, receipt_msg, tx_prefix) = if action.is_empty() {
             (
                 "broadcast failed".to_string(),
@@ -985,6 +1074,24 @@ impl TempoSession {
         spender: Address,
         required: U256,
     ) -> Result<Option<TxHash>, CmdError> {
+        self.ensure_allowance_checked(token, spender, required, || async { Ok(()) })
+            .await
+    }
+
+    /// [`Self::ensure_allowance`] that runs `before_approve` inside the wallet
+    /// lock, just before `approve` is sent, so a check that must hold at send
+    /// time cannot go stale during the lookup or while waiting for the lock.
+    pub async fn ensure_allowance_checked<F, Fut>(
+        &self,
+        token: Address,
+        spender: Address,
+        required: U256,
+        before_approve: F,
+    ) -> Result<Option<TxHash>, CmdError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), CmdError>>,
+    {
         let current_allowance = self.erc20_allowance(token, self.address(), spender).await?;
         if current_allowance >= required {
             return Ok(None);
@@ -996,8 +1103,15 @@ impl TempoSession {
         .abi_encode()
         .into();
         let approve_hash = self
-            .send_transaction_and_wait(token, approve_calldata, "approve", None)
-            .await?;
+            .send_transaction_and_wait_guarded(
+                token,
+                approve_calldata,
+                "approve",
+                None,
+                before_approve,
+            )
+            .await
+            .map_err(Guarded::into_error)?;
         let new_allowance = self.erc20_allowance(token, self.address(), spender).await?;
         if new_allowance < required {
             return Err(CmdError::Server(format!(
@@ -1268,6 +1382,14 @@ impl TempoRpcBackend {
 
 // ─── In-memory node for tests ─────────────────────────────────────────────
 
+/// An `eth_call` answer that starts once a trigger tx arrives: `(selector, result)`.
+#[cfg(any(test, feature = "test-support"))]
+type CallChange = ([u8; 4], Vec<u8>);
+
+/// A raw JSON-RPC answer that starts once a trigger tx arrives: `(method, result)`.
+#[cfg(any(test, feature = "test-support"))]
+type RawChange = (String, Value);
+
 /// A scripted `eth_call` answer: `Ok(bytes)` or a revert message.
 #[cfg(any(test, feature = "test-support"))]
 type ScriptedCall = Result<Vec<u8>, String>;
@@ -1314,6 +1436,10 @@ pub struct MockTempoRpc {
     /// (`None` = pre-EIP-155), aligned with `sent_transactions`.
     signed_chain_ids: Mutex<Vec<Option<u64>>>,
     lose_broadcast_ack: std::sync::atomic::AtomicBool,
+    /// World changes applied when a tx with the trigger selector reaches the
+    /// node: `eth_call` answers by selector, and raw results by method.
+    after_broadcast_calls: Mutex<HashMap<[u8; 4], Vec<CallChange>>>,
+    after_broadcast_raw: Mutex<HashMap<[u8; 4], Vec<RawChange>>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1339,6 +1465,8 @@ impl Default for MockTempoRpc {
             raw_calls: Mutex::new(Vec::new()),
             lose_broadcast_ack: std::sync::atomic::AtomicBool::new(false),
             signed_chain_ids: Mutex::new(Vec::new()),
+            after_broadcast_calls: Mutex::new(HashMap::new()),
+            after_broadcast_raw: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -1392,6 +1520,28 @@ impl MockTempoRpc {
             .lock()
             .unwrap()
             .insert(selector, Err("execution reverted".to_string()));
+    }
+
+    /// When a tx or `eth_call` starting with `trigger` reaches the node, `eth_call`s starting
+    /// with `selector` begin answering `result`.
+    pub fn after_broadcast_set_call(&self, trigger: [u8; 4], selector: [u8; 4], result: Vec<u8>) {
+        self.after_broadcast_calls
+            .lock()
+            .unwrap()
+            .entry(trigger)
+            .or_default()
+            .push((selector, result));
+    }
+
+    /// When a tx or `eth_call` starting with `trigger` reaches the node, the raw JSON-RPC
+    /// `method` begins answering `result`.
+    pub fn after_broadcast_set_raw(&self, trigger: [u8; 4], method: &str, result: Value) {
+        self.after_broadcast_raw
+            .lock()
+            .unwrap()
+            .entry(trigger)
+            .or_default()
+            .push((method.to_string(), result));
     }
 
     /// Answer a raw JSON-RPC `method` with `result`.
@@ -1449,12 +1599,29 @@ impl MockTempoRpc {
         self.rpc_calls.load(Ordering::SeqCst)
     }
 
+    fn apply_triggers(&self, selector: [u8; 4]) {
+        if let Some(changes) = self.after_broadcast_calls.lock().unwrap().get(&selector) {
+            for (sel, result) in changes {
+                self.calls.lock().unwrap().insert(*sel, Ok(result.clone()));
+            }
+        }
+        if let Some(changes) = self.after_broadcast_raw.lock().unwrap().get(&selector) {
+            for (method, result) in changes {
+                self.raw
+                    .lock()
+                    .unwrap()
+                    .insert(method.clone(), result.clone());
+            }
+        }
+    }
+
     fn touch(&self) {
         self.rpc_calls.fetch_add(1, Ordering::SeqCst);
     }
 
     fn eth_call(&self, to: Address, calldata: &[u8]) -> Result<Vec<u8>, RpcError> {
         self.touch();
+        self.apply_triggers(selector_of(calldata));
         if let Ok(call) = IERC20::balanceOfCall::abi_decode(calldata) {
             let bal = self
                 .balances
@@ -1509,6 +1676,7 @@ impl MockTempoRpc {
         self.touch();
         let from = signer.address();
         let selector = selector_of(&calldata);
+        self.apply_triggers(selector);
         if self.estimate_reverts.lock().unwrap().contains(&selector) {
             return Err(RpcError::Rpc {
                 code: 3,
