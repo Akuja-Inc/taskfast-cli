@@ -85,6 +85,12 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Added
 
+- `taskfast_client::retry` adds `Retry`, `Step` and `parse_retry_after`: one transient-retry
+  policy (wait `min(base * 2^n, cap)`, or the server's `Retry-After` clamped to a ceiling,
+  with an optional retry limit and a deadline). Artifact upload complete, the Tempo RPC 429
+  retry and the `events stream` reconnect now run on it, with the same waits and stop rules
+  as before, and `Retry-After` parsing lives in one place. The retry timings are tested
+  with paused time.
 - `fee retry <task> --discard-saved-voucher <hash>` forgets this task's saved fee voucher
   and sends nothing. Pass the hash you checked is not on chain: under the lock it is
   compared with the saved hash and refused (`saved_voucher_changed`) if it differs.

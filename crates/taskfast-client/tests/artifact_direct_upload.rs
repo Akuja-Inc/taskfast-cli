@@ -425,3 +425,22 @@ async fn complete_does_not_retry_409() {
     assert!(matches!(err, Error::Validation { ref code, .. } if code == "upload_not_found"));
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
+
+/// Decision (#270 S8): complete stays a 503/transport-only retry. A 429 is
+/// fatal and its `Retry-After` is not waited on.
+#[tokio::test]
+async fn complete_does_not_retry_429_or_wait_for_retry_after() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "30"))
+        .mount(&server)
+        .await;
+    let started = std::time::Instant::now();
+    let err = client(&server)
+        .complete_artifact_upload(&task_id(), &UPLOAD.parse().unwrap(), far_future())
+        .await
+        .expect_err("429");
+    assert!(matches!(err, Error::RateLimited { retry_after } if retry_after.as_secs() == 30));
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}

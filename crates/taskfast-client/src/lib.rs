@@ -10,6 +10,7 @@
 pub mod client;
 pub mod corr;
 pub mod errors;
+pub mod retry;
 
 pub use client::{
     keyless_http_client, put_presigned_upload, ArtifactUpload, NetworkConfigEntry,
