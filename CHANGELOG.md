@@ -28,6 +28,14 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
+- `bond post`: when reporting a confirmed `TaskBond.post` is refused for access (401/403, for example
+  `backer_auth_required`), the recovery text now says to fix the credential or escalate before reporting
+  the same hash, instead of telling the caller to report it again at once. The README and worker guide say
+  the same (#324).
+- `taskfast post`: when the draft submit reply cannot be read (`decode`), the recovery text now allows one
+  retry of the same draft with the same voucher, and says to escalate with the draft id and the hash if that
+  retry also fails. Before, it allowed a retry only on 429, 5xx or a network error (#325).
+
 - `init`: `--keystore-path` is now checked before any request, after `init` takes its config lock and
   creates the pending directory. A path that is the config file, `.taskfast-config.lock` or inside a
   `.taskfast-pending` directory is refused, also through symlinks and relative paths. A file that is already
