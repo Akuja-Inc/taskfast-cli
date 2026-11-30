@@ -387,6 +387,17 @@ async fn non_interactive_no_key_falls_through_to_post_new() {
     );
 }
 
+#[test]
+fn prompted_secret_debug_hides_the_value() {
+    let prompter = MockPrompter::new()
+        .with_pat("tf_user_s3kret")
+        .with_wallet_password("s3kret-prompt");
+    let pat = prompter.pat("").unwrap();
+    let password = prompter.wallet_password().unwrap();
+    assert!(!format!("{pat:?}").contains("tf_user_s3kret"));
+    assert!(!format!("{password:?}").contains("s3kret-prompt"));
+}
+
 #[tokio::test]
 async fn interactive_generate_wallet_uses_prompted_password() {
     // Generate path must pick up the prompted password (the only route

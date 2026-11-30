@@ -768,18 +768,13 @@ fn apply_wallet_mode_prompt<P: crate::cmd::init_tui::Prompter>(
     let mode = prompter
         .wallet_mode()
         .map_err(|e| CmdError::Usage(format!("wallet-mode prompt failed: {e}")))?;
-    let mut prompted = PromptedWallet {
-        address: None,
-        password: None,
-    };
+    let mut prompted = PromptedWallet { password: None };
     match mode {
         WalletMode::Byow => {
             let addr = prompter
                 .wallet_address()
                 .map_err(|e| CmdError::Usage(format!("wallet-address prompt failed: {e}")))?;
-            let addr = addr.trim().to_string();
-            args.wallet_address = Some(addr.clone());
-            prompted.address = Some(addr);
+            args.wallet_address = Some(addr.trim().to_string());
         }
         WalletMode::Generate => {
             args.generate_wallet = true;
@@ -796,14 +791,12 @@ fn apply_wallet_mode_prompt<P: crate::cmd::init_tui::Prompter>(
 }
 
 struct PromptedWallet {
-    address: Option<String>,
     password: Option<Zeroizing<String>>,
 }
 
 impl std::fmt::Debug for PromptedWallet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PromptedWallet")
-            .field("address", &self.address)
             .field("password", &format_args!("<redacted>"))
             .finish()
     }
@@ -2423,7 +2416,6 @@ mod tests {
         let mut inline = base_args();
         inline.generate_wallet = true;
         let prompted = PromptedWallet {
-            address: None,
             password: Some(Zeroizing::new("pw".into())),
         };
         assert!(preflight_wallet_args(&inline, Some(&prompted)).is_ok());
@@ -2432,7 +2424,6 @@ mod tests {
     #[test]
     fn prompted_wallet_debug_hides_the_password() {
         let prompted = PromptedWallet {
-            address: None,
             password: Some(zeroize::Zeroizing::new("s3kret-prompt".into())),
         };
         let shown = format!("{prompted:?}");
