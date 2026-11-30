@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: MIT
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use rustix::fs::{fstat, openat, Mode, OFlags};
+use rustix::fs::{fstat, openat, statat, AtFlags, Mode, OFlags};
+use rustix::io::Errno;
 
 use super::{
-    create_pending, is_reservation_name, listed, named, open_pending, os_err, publish, read_capped,
-    refusal, remove_own, same_entry, scan, store, sync_dirs, sync_plan, wait_for_lock, Destination,
-    Pending, Point, Staged, Stored, SyncDirs, VerifiedDir, ATTEMPTS_DIR, CONFIG_LOCK, KEY_PREFIX,
+    create_pending, is_reservation_name, listed, named, open_pending, os_err, publish, refusal,
+    remove_own, same_entry, scan, store, sync_dirs, sync_plan, trusted_leaf, wait_for_lock,
+    Destination, Pending, Point, Staged, Stored, SyncDirs, VerifiedDir, ATTEMPTS_DIR, CONFIG_LOCK,
+    KEY_PREFIX,
 };
 use crate::state_store::KeyFields;
 
@@ -158,6 +160,19 @@ impl KeyAttempt {
     }
 }
 
+fn read_whole(file: &File, path: &Path) -> io::Result<Vec<u8>> {
+    let mut file = file;
+    let mut bytes = Vec::new();
+    file.seek(SeekFrom::Start(0))
+        .and_then(|_| file.read_to_end(&mut bytes))
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+    Ok(bytes)
+}
+
+fn single_component(name: &[u8]) -> bool {
+    !name.is_empty() && name != b"." && name != b".." && !name.contains(&b'/') && !name.contains(&0)
+}
+
 pub(in crate::state_store) fn find_key_records(
     root: &Path,
     config: &OsStr,
@@ -168,10 +183,21 @@ pub(in crate::state_store) fn find_key_records(
         if !is_reservation_name(&name) || !name.as_bytes().starts_with(KEY_PREFIX.as_bytes()) {
             continue;
         }
-        let Ok(Some(bytes)) = read_capped(&dir, &name, u64::MAX) else {
-            continue;
+        let shown = dir.1.join(&name);
+        let fd = match openat(
+            &dir.0,
+            &name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => continue,
+            Err(e) => return Err(os_err(&shown, e)),
         };
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        trusted_leaf(&fstat(&fd).map_err(|e| os_err(&shown, e))?, &shown)?;
+        let file = File::from(fd);
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&read_whole(&file, &shown)?)
+        else {
             continue;
         };
         let Some(theirs) = value["config_hex"]
@@ -182,39 +208,51 @@ pub(in crate::state_store) fn find_key_records(
         };
         let path = named(&dir, &name, None);
         if theirs != config.as_bytes() {
-            if theirs.eq_ignore_ascii_case(config.as_bytes())
+            if single_component(&theirs)
+                && single_component(config.as_bytes())
                 && same_file(&dir, OsStr::from_bytes(&theirs), config)
             {
                 return Err(io::Error::other(format!(
-                    "the key record {path} belongs to a config whose name differs only in letter case; it is kept"
+                    "the key record {path} belongs to a config whose name is another spelling of this one; it is kept"
                 )));
             }
             continue;
         }
-        let Some(body) = (value["kind"] == "key")
-            .then(|| serde_json::from_value::<Body>(value).ok())
-            .flatten()
-        else {
+        #[cfg(test)]
+        super::run_found_hook();
+        let fd = OwnedFd::from(file);
+        wait_for_lock(&fd, &shown)?;
+        let ident = fstat(&fd).map_err(|e| os_err(&shown, e))?;
+        let file = File::from(fd);
+        let still_named = statat(&dir.0, &name, AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|now| same_entry(&now, &ident));
+        if !still_named {
+            return Err(io::Error::other(format!(
+                "the key record {path} changed while it was being locked; it is kept"
+            )));
+        }
+        let verified = serde_json::from_slice::<serde_json::Value>(&read_whole(&file, &shown)?)
+            .ok()
+            .filter(|v| {
+                v["kind"] == "key"
+                    && v["config_hex"]
+                        .as_str()
+                        .and_then(|h| hex::decode(h).ok())
+                        .is_some_and(|h| h == config.as_bytes())
+            })
+            .and_then(|v| serde_json::from_value::<Body>(v).ok());
+        let Some(body) = verified else {
             return Err(io::Error::other(format!(
                 "the key record {path} is malformed; it is kept"
             )));
         };
-        let fd = openat(
-            &dir.0,
-            &name,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|e| os_err(&dir.1.join(&name), e))?;
-        wait_for_lock(&fd, &dir.1.join(&name))?;
-        let ident = fstat(&fd).map_err(|e| os_err(&dir.1.join(&name), e))?;
         found.push(FoundKey {
             key: body.key,
             path,
             _pending: Pending {
                 dir: dir.clone(),
                 name,
-                file: File::from(fd),
+                file,
                 ident,
                 holds: true,
                 prefix: KEY_PREFIX,

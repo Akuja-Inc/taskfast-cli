@@ -879,20 +879,27 @@ pub(crate) fn private_tempdir() -> tempfile::TempDir {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_key_attempt_through_the_store_writes_and_publishes_or_does_nothing() {
-        let key = || KeyFields {
+    fn key() -> KeyFields {
+        KeyFields {
             api_key: "k".into(),
             agent_id: "a".into(),
             claim_url: None,
             claim_expires_at: None,
             endpoint: "e".into(),
             mint: "new".into(),
-        };
+        }
+    }
+
+    #[test]
+    fn an_ephemeral_key_attempt_writes_nothing() {
         let mut none = StateStore::ephemeral().reserve_key(None, None).unwrap();
         none.store(key()).unwrap();
         assert_eq!(none.activate(b"{}").unwrap(), (false, Vec::new()));
+    }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_key_attempt_through_the_store_writes_and_publishes() {
         let tmp = private_tempdir();
         let config = tmp.path().join("config.json");
         let store = StateStore::from_config_path(&config);

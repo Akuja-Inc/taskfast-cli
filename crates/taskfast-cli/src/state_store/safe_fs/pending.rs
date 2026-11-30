@@ -846,6 +846,20 @@ fn run_scan_hook() {
 
 #[cfg(test)]
 thread_local! {
+    static FOUND_HOOK: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_found_hook() {
+    FOUND_HOOK.with(|h| {
+        if let Some(hook) = h.borrow().as_ref() {
+            hook();
+        }
+    });
+}
+
+#[cfg(test)]
+thread_local! {
     static RESERVE_HOOK: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -2087,39 +2101,98 @@ mod tests {
         assert!(err.is_some_and(|e| e.to_string().contains("Input/output")));
     }
 
-    #[test]
-    fn a_case_only_name_is_refused_when_the_attempt_locks_are_one_file() {
+    fn assert_merged_lock_names_are_refused(a: &str, b: &str) {
         let tmp = private();
         let root = root_in(tmp.path(), "root");
         drop(key_attempt(&root, "config.json"));
-        seed_record(&root, &"01".repeat(16), &record_for(b"a.json", ""));
-        seed_record(&root, &"02".repeat(16), &record_for(b"A.json", ""));
-        drop(attempt_guard(&root, OsStr::new("a.json")).unwrap());
-        drop(attempt_guard(&root, OsStr::new("A.json")).unwrap());
+        seed_record(&root, &"01".repeat(16), &record_for(a.as_bytes(), ""));
+        seed_record(&root, &"02".repeat(16), &record_for(b.as_bytes(), ""));
+        drop(attempt_guard(&root, OsStr::new(a)).unwrap());
+        drop(attempt_guard(&root, OsStr::new(b)).unwrap());
         let locks = root.join(PENDING_DIR).join(ATTEMPTS_DIR);
         let ino = |n: &str| fs::metadata(locks.join(n)).unwrap().ino();
 
-        let merged = ino("a.json") == ino("A.json");
-        if !merged {
-            assert_eq!(
-                find_key_records(&root, OsStr::new("A.json")).unwrap().len(),
-                1
-            );
-            assert_eq!(
-                find_key_records(&root, OsStr::new("a.json")).unwrap().len(),
-                1
-            );
-            fs::remove_file(locks.join("A.json")).unwrap();
-            fs::hard_link(locks.join("a.json"), locks.join("A.json")).unwrap();
+        if ino(a) != ino(b) {
+            assert_eq!(find_key_records(&root, OsStr::new(b)).unwrap().len(), 1);
+            assert_eq!(find_key_records(&root, OsStr::new(a)).unwrap().len(), 1);
+            fs::remove_file(locks.join(b)).unwrap();
+            fs::hard_link(locks.join(a), locks.join(b)).unwrap();
         }
 
-        assert_eq!(ino("a.json"), ino("A.json"));
-        assert!(!root.join("a.json").exists());
-        let err = find_key_records(&root, OsStr::new("A.json"))
+        assert_eq!(ino(a), ino(b));
+        let err = find_key_records(&root, OsStr::new(b))
             .err()
             .unwrap()
             .to_string();
-        assert!(err.contains("letter case"), "{err}");
+        assert!(err.contains("another spelling"), "{err}");
+    }
+
+    #[test]
+    fn a_case_only_name_is_refused_when_the_attempt_locks_are_one_file() {
+        assert_merged_lock_names_are_refused("a.json", "A.json");
+    }
+
+    #[test]
+    fn a_unicode_equivalent_name_is_refused_when_the_attempt_locks_are_one_file() {
+        assert_merged_lock_names_are_refused("\u{e9}.json", "e\u{301}.json");
+    }
+
+    #[test]
+    fn a_key_record_that_cannot_be_read_is_an_error_naming_its_path() {
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        drop(key_attempt(&root, "config.json"));
+        let unreadable = root
+            .join(PENDING_DIR)
+            .join(format!("key-{}.json", "01".repeat(16)));
+        fs::create_dir(&unreadable).unwrap();
+
+        let err = find_key_records(&root, OsStr::new("a.json"))
+            .err()
+            .unwrap()
+            .to_string();
+
+        assert!(err.contains(unreadable.to_str().unwrap()), "{err}");
+    }
+
+    fn swap_between_read_and_lock(in_place: bool) -> io::Result<Vec<key::FoundKey>> {
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        drop(key_attempt(&root, "config.json"));
+        let record = |key: &str| {
+            record_for(b"a.json", "").replace(r#""api_key":"k""#, &format!(r#""api_key":"{key}""#))
+        };
+        let seeded = seed_record(&root, &"01".repeat(16), &record("old"));
+        let target = seeded.clone();
+        FOUND_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                if in_place {
+                    fs::write(&target, record("new")).unwrap();
+                } else {
+                    fs::remove_file(&target).unwrap();
+                    fs::write(&target, record("new")).unwrap();
+                    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+                }
+            }));
+        });
+        let found = find_key_records(&root, OsStr::new("a.json"));
+        FOUND_HOOK.with(|h| *h.borrow_mut() = None);
+        found
+    }
+
+    #[test]
+    fn a_record_replaced_between_read_and_lock_is_never_returned_from_the_old_file() {
+        let err = swap_between_read_and_lock(false).err().unwrap().to_string();
+
+        assert!(err.contains("changed while it was being locked"), "{err}");
+    }
+
+    #[test]
+    fn a_record_rewritten_between_read_and_lock_is_read_again_from_the_locked_file() {
+        let found = swap_between_read_and_lock(true).unwrap();
+
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].key.api_key, "new");
     }
 
     #[test]
