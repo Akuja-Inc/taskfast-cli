@@ -425,6 +425,33 @@ pub enum CmdError {
 }
 
 impl CmdError {
+    /// Appends `note` to the message and keeps the error code; a variant
+    /// with no message text gets the note on stderr instead.
+    pub(crate) fn with_note(self, note: &str) -> Self {
+        let add = |m: String| format!("{m} ({note})");
+        match self {
+            Self::Usage(m) => Self::Usage(add(m)),
+            Self::Auth(m) => Self::Auth(add(m)),
+            Self::Server(m) => Self::Server(add(m)),
+            Self::Network(m) => Self::Network(add(m)),
+            Self::Decode(m) => Self::Decode(add(m)),
+            Self::Keystore(m) => Self::Keystore(add(m)),
+            Self::Signing(m) => Self::Signing(add(m)),
+            Self::Validation { code, message } => Self::Validation {
+                code,
+                message: add(message),
+            },
+            Self::Config(ConfigError::Io { path, source }) => Self::Config(ConfigError::Io {
+                path,
+                source: std::io::Error::new(source.kind(), add(source.to_string())),
+            }),
+            other => {
+                let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{note}\n"));
+                other
+            }
+        }
+    }
+
     /// Short, stable code string for the JSON envelope's `error.code` field.
     pub fn code(&self) -> &'static str {
         match self {
