@@ -1412,11 +1412,14 @@ paths:
             Send `2` to declare that the client opens the escrow with
             `openWithReview` and signs no open-time approval when the response
             carries `review_window_seconds`. A task on a review-clock venue
-            answers 409 `review_clock_client_required` without it. Other venues
+            answers 409 `review_clock_client_required` without it. Send `3` to
+            declare a client that opens a v4 escrow with the served `taskRef`,
+            `revision` and `openDeadline` and no salt. A v4 intent answers 409
+            `review_clock_client_required` for any other value. Other venues
             accept `1` and `2` alike.
           schema:
             type: string
-            enum: ["1", "2"]
+            enum: ["1", "2", "3"]
       responses:
         '200':
           description: Escrow staging parameters
@@ -1434,15 +1437,31 @@ paths:
           description: >-
             Bid is not awaiting escrow signature (`invalid_status`), or the task
             settles on a review-clock venue and the request did not send
-            `review_clock=2` (`review_clock_client_required`; upgrade the CLI)
+            `review_clock=2` or, for a v4 escrow, `review_clock=3`
+            (`review_clock_client_required`; upgrade the CLI), or the escrow is
+            already funded (`already_funded`, with its `escrow_id`), or another
+            escrow holds the task's funding key (`funding_key_occupied`), or
+            the funding request ran out of time (`funding_request_expired`)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '422':
-          $ref: '#/components/responses/UnprocessableEntity'
+          description: >-
+            The poster has no Tempo wallet address (`poster_wallet_missing`),
+            the accepted agent has no Tempo wallet address
+            (`worker_wallet_missing`), the settlement rail is not yet available
+            on-chain (`payment_token_address_unconfigured`), or the task amount
+            is too small to settle in escrow (`invalid_escrow_amount`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '503':
-          description: Platform escrow configuration is incomplete
+          description: >-
+            Platform escrow configuration is incomplete
+            (`task_escrow_contract_unconfigured`), or the chain could not be
+            read for the funding key or the block clock (`chain_unavailable`)
           content:
             application/json:
               schema:
@@ -6219,6 +6238,27 @@ components:
             `openWithReview(..., salt, review_window_seconds, memoHash)`; the memo
             hash is the zero hash when `memo_hash` is null. An escrow opened with
             another window is not confirmed.
+        poster_address:
+          type: string
+          description: >-
+            Present only for a v4 escrow. The poster wallet the escrow id commits
+            to. Open the escrow from this wallet.
+        task_ref:
+          type: string
+          description: Present only for a v4 escrow. The 32-byte `taskRef` argument of `open`.
+        revision:
+          type: integer
+          description: Present only for a v4 escrow. The `revision` argument of `open`.
+        open_deadline:
+          type: integer
+          description: >-
+            Present only for a v4 escrow. The `openDeadline` argument of `open`, in
+            unix seconds. The contract refuses an open past it.
+        expected_escrow_id:
+          type: string
+          description: >-
+            Present only for a v4 escrow. The escrow id the app will bind. It
+            commits to every served term and carries no salt.
 
     BidEscrowFinalizeRequest:
       type: object
@@ -8541,6 +8581,9 @@ components:
           type: string
           description: Human-readable error message
           example: "You do not have permission to perform this action"
+        escrow_id:
+          type: string
+          description: Present only when `error` is `already_funded`. The funding key the escrow occupies.
         claim_url:
           type: string
           format: uri
