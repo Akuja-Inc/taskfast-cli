@@ -51,6 +51,63 @@ impl SecretWrite {
     }
 }
 
+pub(crate) struct SecretAttempt(AttemptKind);
+
+enum AttemptKind {
+    #[cfg(unix)]
+    Pending(Box<safe_fs::SecretAttempt>),
+    Plain {
+        write: Option<Box<SecretWrite>>,
+        dest: Option<PathBuf>,
+    },
+}
+
+pub(crate) struct SecretSaved {
+    pub(crate) persisted: bool,
+    pub(crate) pending: Option<String>,
+    pub(crate) warnings: Vec<String>,
+}
+
+impl SecretAttempt {
+    pub(crate) fn notes(&self) -> &[String] {
+        match &self.0 {
+            #[cfg(unix)]
+            AttemptKind::Pending(attempt) => attempt.notes(),
+            AttemptKind::Plain { .. } => &[],
+        }
+    }
+
+    pub(crate) fn save(self, secret: &str) -> io::Result<SecretSaved> {
+        match self.0 {
+            #[cfg(unix)]
+            AttemptKind::Pending(attempt) => attempt.save(secret).map(|saved| SecretSaved {
+                persisted: saved.persisted,
+                pending: saved.pending,
+                warnings: saved.warnings,
+            }),
+            AttemptKind::Plain { write, dest } => {
+                let persisted = match write {
+                    Some(write) => {
+                        write.commit(secret.as_bytes()).map_err(|e| {
+                            let at = dest.map_or_else(String::new, |p| p.display().to_string());
+                            io::Error::other(format!(
+                                "the webhook secret was lost and could not be saved to {at}: {e}; fix the file path, run `taskfast webhook delete`, then register again to get a new secret"
+                            ))
+                        })?;
+                        true
+                    }
+                    None => false,
+                };
+                Ok(SecretSaved {
+                    persisted,
+                    pending: None,
+                    warnings: Vec::new(),
+                })
+            }
+        }
+    }
+}
+
 pub(crate) fn is_stream_alias(path: &Path) -> bool {
     let numbered = |dir: &str| {
         path.parent() == Some(Path::new(dir))
@@ -400,7 +457,21 @@ impl StateStore {
             .transpose()
     }
 
-    pub(crate) fn stage_secret(path: &Path) -> io::Result<SecretWrite> {
+    pub(crate) fn reserve_secret(&self, dest: Option<&Path>) -> io::Result<SecretAttempt> {
+        #[cfg(unix)]
+        if let Some(root) = self.root_dir() {
+            return safe_fs::reserve_secret(root, dest)
+                .map(|a| SecretAttempt(AttemptKind::Pending(Box::new(a))));
+        }
+        Ok(SecretAttempt(AttemptKind::Plain {
+            write: dest
+                .map(|p| Self::stage_secret(p).map(Box::new))
+                .transpose()?,
+            dest: dest.map(Path::to_path_buf),
+        }))
+    }
+
+    fn stage_secret(path: &Path) -> io::Result<SecretWrite> {
         #[cfg(unix)]
         return Self::stage_path(path);
         #[cfg(not(unix))]

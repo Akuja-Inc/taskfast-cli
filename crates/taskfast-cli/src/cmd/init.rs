@@ -501,7 +501,7 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
     //     is provided; otherwise the envelope reports `status: "skipped"`
     //     so orchestrators can tell the step ran and found nothing to do
     //     (vs. the CLI not supporting webhooks at all).
-    let webhook_outcome = maybe_configure_webhook(&client, &args, ctx.dry_run).await;
+    let webhook_outcome = maybe_configure_webhook(&client, &args, &cfg_path, ctx.dry_run).await;
 
     // 5. Final readiness check — surfaces any remaining gates (webhook,
     //    funding) the caller still has to clear.
@@ -1344,6 +1344,7 @@ enum WebhookOutcome {
         secret_returned: bool,
         secret_persisted: bool,
         secret_file: Option<PathBuf>,
+        secret_pending: Option<String>,
         subscribed: Option<Vec<String>>,
     },
     Failed {
@@ -1374,6 +1375,7 @@ fn resolve_webhook_events(args: &Args) -> Vec<String> {
 async fn maybe_configure_webhook(
     client: &TaskFastClient,
     args: &Args,
+    config_path: &Path,
     dry_run: bool,
 ) -> WebhookOutcome {
     let Some(url) = args.webhook_url.as_deref().filter(|s| !s.trim().is_empty()) else {
@@ -1391,6 +1393,7 @@ async fn maybe_configure_webhook(
         client,
         url,
         args.webhook_secret_file.as_deref(),
+        config_path,
         &events,
     )
     .await
@@ -1400,6 +1403,7 @@ async fn maybe_configure_webhook(
             secret_returned: outcome.secret_returned,
             secret_persisted: outcome.secret_persisted,
             secret_file: outcome.secret_file,
+            secret_pending: outcome.secret_pending,
             subscribed: outcome.subscribed,
         },
         Err(e) => WebhookOutcome::Failed {
@@ -1488,6 +1492,7 @@ fn build_envelope_data(
             secret_returned,
             secret_persisted,
             secret_file,
+            secret_pending,
             subscribed,
         } => {
             let mut o = json!({
@@ -1498,6 +1503,9 @@ fn build_envelope_data(
             });
             if let Some(p) = secret_file {
                 o["secret_file"] = json!(p.display().to_string());
+            }
+            if let Some(at) = secret_pending {
+                o["secret_pending"] = json!(at);
             }
             if let Some(subs) = subscribed {
                 o["subscribed"] = json!(subs);
@@ -1881,7 +1889,7 @@ mod tests {
             webhook_url: Some("https://h.example/x".into()),
             ..base_args()
         };
-        let outcome = maybe_configure_webhook(&client, &args, true).await;
+        let outcome = maybe_configure_webhook(&client, &args, Path::new("/dev/null"), true).await;
         match outcome {
             WebhookOutcome::DryRun { events, url, .. } => {
                 assert_eq!(url, "https://h.example/x");
@@ -1899,7 +1907,7 @@ mod tests {
             no_default_events: true,
             ..base_args()
         };
-        let outcome = maybe_configure_webhook(&client, &args, true).await;
+        let outcome = maybe_configure_webhook(&client, &args, Path::new("/dev/null"), true).await;
         match outcome {
             WebhookOutcome::DryRun { events, .. } => {
                 assert!(events.is_empty(), "expected no events, got {events:?}");
@@ -1913,7 +1921,8 @@ mod tests {
         // Regression guard: the auto-subscribe branch must not fire
         // when the URL is absent — init stays single-purpose.
         let client = TaskFastClient::from_api_key("http://127.0.0.1:1/", "k").unwrap();
-        let outcome = maybe_configure_webhook(&client, &base_args(), true).await;
+        let outcome =
+            maybe_configure_webhook(&client, &base_args(), Path::new("/dev/null"), true).await;
         assert!(matches!(outcome, WebhookOutcome::Skipped));
     }
 
