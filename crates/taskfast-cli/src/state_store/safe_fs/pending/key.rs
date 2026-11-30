@@ -11,7 +11,7 @@ use rustix::fs::{fstat, openat, Mode, OFlags};
 use super::{
     create_pending, is_reservation_name, listed, named, open_pending, os_err, publish, read_capped,
     refusal, remove_own, same_entry, scan, store, sync_dirs, sync_plan, wait_for_lock, Destination,
-    Pending, Point, Staged, Stored, SyncDirs, VerifiedDir, CONFIG_LOCK, KEY_PREFIX, MAX_BASELINE,
+    Pending, Point, Staged, Stored, SyncDirs, VerifiedDir, ATTEMPTS_DIR, CONFIG_LOCK, KEY_PREFIX,
 };
 use crate::state_store::KeyFields;
 
@@ -78,10 +78,17 @@ pub(in crate::state_store) fn reserve_key(
 }
 
 fn same_file(dir: &VerifiedDir, a: &OsStr, b: &OsStr) -> bool {
+    let Ok(locks) = openat(
+        &dir.0,
+        ATTEMPTS_DIR,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
     let open = |n: &OsStr| {
-        let fd = dir.2.as_ref()?.held.last()?;
         let fd = openat(
-            &fd.0,
+            &locks,
             n,
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
@@ -158,7 +165,10 @@ pub(in crate::state_store) fn find_key_records(
     let dir = open_pending(root)?;
     let mut found = Vec::new();
     for name in listed(&dir)? {
-        let Ok(Some(bytes)) = read_capped(&dir, &name, MAX_BASELINE + 1) else {
+        if !is_reservation_name(&name) || !name.as_bytes().starts_with(KEY_PREFIX.as_bytes()) {
+            continue;
+        }
+        let Ok(Some(bytes)) = read_capped(&dir, &name, u64::MAX) else {
             continue;
         };
         let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
@@ -170,9 +180,6 @@ pub(in crate::state_store) fn find_key_records(
         else {
             continue;
         };
-        if !is_reservation_name(&name) || !name.as_bytes().starts_with(KEY_PREFIX.as_bytes()) {
-            continue;
-        }
         let path = named(&dir, &name, None);
         if theirs != config.as_bytes() {
             if theirs.eq_ignore_ascii_case(config.as_bytes())
@@ -184,7 +191,10 @@ pub(in crate::state_store) fn find_key_records(
             }
             continue;
         }
-        let Ok(body) = serde_json::from_value::<Body>(value) else {
+        let Some(body) = (value["kind"] == "key")
+            .then(|| serde_json::from_value::<Body>(value).ok())
+            .flatten()
+        else {
             return Err(io::Error::other(format!(
                 "the key record {path} is malformed; it is kept"
             )));

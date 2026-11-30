@@ -915,7 +915,7 @@ pub(super) fn set_lock_wait_ms(ms: u64) {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     use super::super::dir_flags;
     use super::*;
@@ -2088,33 +2088,78 @@ mod tests {
     }
 
     #[test]
-    fn a_case_only_name_is_refused_only_when_the_filesystem_merges_it() {
+    fn a_case_only_name_is_refused_when_the_attempt_locks_are_one_file() {
         let tmp = private();
         let root = root_in(tmp.path(), "root");
         drop(key_attempt(&root, "config.json"));
         seed_record(&root, &"01".repeat(16), &record_for(b"a.json", ""));
         seed_record(&root, &"02".repeat(16), &record_for(b"A.json", ""));
+        drop(attempt_guard(&root, OsStr::new("a.json")).unwrap());
+        drop(attempt_guard(&root, OsStr::new("A.json")).unwrap());
+        let locks = root.join(PENDING_DIR).join(ATTEMPTS_DIR);
+        let ino = |n: &str| fs::metadata(locks.join(n)).unwrap().ino();
 
-        // distinct names: each config resumes only its own record
-        assert_eq!(
-            find_key_records(&root, OsStr::new("A.json")).unwrap().len(),
-            1
-        );
-        assert_eq!(
-            find_key_records(&root, OsStr::new("a.json")).unwrap().len(),
-            1
-        );
-
-        // one file, two spellings: real on a case-merging volume, a hard link elsewhere
-        fs::write(root.join("a.json"), "{}").unwrap();
-        if !root.join("A.json").exists() {
-            fs::hard_link(root.join("a.json"), root.join("A.json")).unwrap();
+        let merged = ino("a.json") == ino("A.json");
+        if !merged {
+            assert_eq!(
+                find_key_records(&root, OsStr::new("A.json")).unwrap().len(),
+                1
+            );
+            assert_eq!(
+                find_key_records(&root, OsStr::new("a.json")).unwrap().len(),
+                1
+            );
+            fs::remove_file(locks.join("A.json")).unwrap();
+            fs::hard_link(locks.join("a.json"), locks.join("A.json")).unwrap();
         }
+
+        assert_eq!(ino("a.json"), ino("A.json"));
+        assert!(!root.join("a.json").exists());
         let err = find_key_records(&root, OsStr::new("A.json"))
             .err()
             .unwrap()
             .to_string();
         assert!(err.contains("letter case"), "{err}");
+    }
+
+    #[test]
+    fn a_key_record_over_the_webhook_size_limit_is_saved_and_recovered() {
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        let mut attempt = key_attempt(&root, "config.json");
+        let mut key = fields("minted-key");
+        key.claim_url = Some(format!("https://example.test/{}", "x".repeat(70 * 1024)));
+        attempt.store(key).unwrap();
+        drop(attempt);
+
+        let found = find_key_records(&root, OsStr::new("config.json")).unwrap();
+
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].key.api_key, "minted-key");
+        assert_eq!(
+            found[0].key.claim_url.as_ref().unwrap().len(),
+            70 * 1024 + 21
+        );
+    }
+
+    #[test]
+    fn a_matching_record_of_the_wrong_kind_is_malformed() {
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        drop(key_attempt(&root, "config.json"));
+        let path = seed_record(
+            &root,
+            &"01".repeat(16),
+            &record_for(b"a.json", "").replace(r#""kind":"key""#, r#""kind":"secret""#),
+        );
+
+        let err = find_key_records(&root, OsStr::new("a.json"))
+            .err()
+            .unwrap()
+            .to_string();
+
+        assert!(err.contains("malformed"), "{err}");
+        assert!(path.exists());
     }
 
     #[test]
