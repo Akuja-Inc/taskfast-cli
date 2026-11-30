@@ -1326,8 +1326,34 @@ async fn mount_finalize_409(server: &MockServer) {
         .await;
 }
 
+async fn mount_task_settlement(server: &MockServer, status: &str, escrow_id: &str) {
+    Mock::given(method("GET"))
+        .and(path(format!("/tasks/{TASK_ID}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": TASK_ID,
+            "status": "payment_pending",
+            "settlement": { "payment_status": status, "escrow_id": escrow_id },
+        })))
+        .mount(server)
+        .await;
+}
+
 #[tokio::test]
-async fn s6_r3_a_finalize_conflict_after_the_server_bound_the_escrow_is_success() {
+async fn s6_r3_a_a_finalize_conflict_is_success_only_when_taskfast_shows_the_hold() {
+    let w = v4_world(|_, _| {}).await;
+    mount_task_settlement(&w.api, "held", &v4_expected_id(w.keys.address)).await;
+    mount_finalize_409(&w.api).await;
+    let env = v4_sign(&w).await.expect("TaskFast confirms the hold");
+    let v = envelope_value(&env);
+    assert_eq!(v["data"]["action"], "confirmed_by_server");
+    assert_eq!(
+        v["data"]["voucher_tx_hash"],
+        format!("{:#x}", w.node.tx_hashes()[0])
+    );
+}
+
+#[tokio::test]
+async fn s6_r3_a_on_chain_state_alone_does_not_confirm_a_finalize_conflict() {
     let w = v4_world(|_, _| {}).await;
     let id: B256 = v4_expected_id(w.keys.address).parse().unwrap();
     w.node.after_broadcast_set_call(
@@ -1335,14 +1361,28 @@ async fn s6_r3_a_finalize_conflict_after_the_server_bound_the_escrow_is_success(
         sel("obligationEscrow(address,bytes32)"),
         id.as_slice().to_vec(),
     );
+    mount_task_settlement(&w.api, "pending_hold", &v4_expected_id(w.keys.address)).await;
     mount_finalize_409(&w.api).await;
-    let env = v4_sign(&w).await.expect("server already bound it");
-    let v = envelope_value(&env);
-    assert_eq!(v["data"]["action"], "confirmed_by_server");
+    let err = v4_sign(&w).await.expect_err("not confirmed by TaskFast");
+    let recovery = err
+        .recovery()
+        .unwrap_or_else(|| panic!("hash lost: {err:?}"));
     assert_eq!(
-        v["data"]["voucher_tx_hash"],
+        recovery.signed_tx_hash,
         format!("{:#x}", w.node.tx_hashes()[0])
     );
+}
+
+#[tokio::test]
+async fn s6_r3_a_a_hold_for_another_escrow_id_does_not_confirm() {
+    let w = v4_world(|_, _| {}).await;
+    mount_task_settlement(&w.api, "held", &format!("0x{}", "ab".repeat(32))).await;
+    mount_finalize_409(&w.api).await;
+    assert!(v4_sign(&w)
+        .await
+        .expect_err("other id")
+        .recovery()
+        .is_some());
 }
 
 #[tokio::test]
@@ -1357,6 +1397,10 @@ async fn s6_r3_twin_an_unverified_finalize_failure_keeps_the_open_hash() {
         recovery.signed_tx_hash,
         format!("{:#x}", w.node.tx_hashes()[0])
     );
+    let text = &err.recovery().unwrap().text;
+    assert!(text.contains("taskfast task get"), "{text}");
+    assert!(!text.contains("Re-run"), "{text}");
+    assert!(!text.contains("already_funded"), "{text}");
 }
 
 #[tokio::test]
@@ -1399,4 +1443,49 @@ async fn s6_r1_twin_an_unconfirmed_open_with_an_empty_key_past_the_deadline_keep
         recovery.signed_tx_hash,
         format!("{:#x}", w.node.tx_hashes()[0])
     );
+}
+
+#[tokio::test]
+async fn s6_r2_a_legacy_shaped_review_clock_3_reply_sends_nothing() {
+    let api = MockServer::start().await;
+    let keys = fresh_keys();
+    mount_params_for(
+        &api,
+        "2",
+        json!({"error": "review_clock_client_required", "message": "x"}),
+        409,
+    )
+    .await;
+    mount_params_for(&api, "3", v3_params(), 200).await;
+    mount_readiness(&api).await;
+    mount_network(&api).await;
+    let node = Arc::new(MockTempoRpc::new());
+    node.set_chain_id(CHAIN_ID);
+    node.set_balance(
+        TOKEN_ADDR.parse().unwrap(),
+        keys.address,
+        U256::from(100_000_000u64),
+    );
+    register_mock_rpc(&format!("{}/rpc/testnet", api.uri()), node.clone());
+    let r = run(&ctx_for(&api, Some("k")), Command::Sign(live_args(&keys))).await;
+    assert_eq!(refusal_code(r), "funding_terms_invalid");
+    assert_eq!(node.sent_transactions().len(), 0);
+}
+
+#[tokio::test]
+async fn s6_r3_b_the_clock_is_rechecked_after_the_allowance_lookup_before_approve() {
+    let w = v4_world(|_, _| {}).await;
+    w.node.set_allowance(
+        TOKEN_ADDR.parse().unwrap(),
+        w.keys.address,
+        TASK_ESCROW.parse().unwrap(),
+        U256::ZERO,
+    );
+    w.node.after_broadcast_set_raw(
+        sel("allowance(address,address)"),
+        "eth_getBlockByNumber",
+        block_json(V4_DEADLINE - 10),
+    );
+    assert_eq!(refusal_code(v4_sign(&w).await), "funding_request_expiring");
+    assert_eq!(w.node.sent_transactions().len(), 0, "no approve was sent");
 }

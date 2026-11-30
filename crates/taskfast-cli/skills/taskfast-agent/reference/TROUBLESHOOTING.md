@@ -341,14 +341,16 @@ Applies to: `artifact upload`, `message send`, `bid create`, `task submit`, `rev
 
 ### Escrow re-entrancy
 
+Recovery depends on the escrow generation. The v4 generation is the one whose params response carries `task_ref`, `revision` and `open_deadline`; everything else is legacy (v1 to v3).
+
+#### Legacy (v1 to v3)
+
 `taskfast escrow sign` is **not idempotent**. Every invocation:
 
 1. Re-fetches `/bids/:id/escrow/params`.
 2. Reads on-chain allowance — skips `IERC20.approve` if sufficient.
 3. Derives a **fresh random salt** and broadcasts `TaskEscrow.open` (or `openWithMemo`) — there is no on-chain "already open?" check.
 4. POSTs the finalize voucher.
-
-**v4:** On a v4 escrow (the server serves `task_ref`, `revision` and `open_deadline`) there is no salt: the id is fixed by the served terms, so re-running `taskfast escrow sign` is safe. It reports `action: already_funded` instead of opening a second escrow, and the server binds the funded escrow itself. A `funding_request_expiring` refusal sent no open, but a token approval may have been sent: its hash is in the error and its allowance stays active. A `funding_request_expired` refusal means no deposit was taken. In both cases re-run to fetch a fresh request.
 
 **Do not restart after an ambiguous `open` broadcast/receipt result or a failed finalize request.** The original escrow may already be funded while the bid remains `:accepted_pending_escrow`; another invocation can lock the task amount plus fee again. Reusing the same arguments or changing `--receipt-timeout` does not reuse the original escrow. The CLI does not persist a resumable voucher across invocations.
 
@@ -360,6 +362,15 @@ Recovery procedure:
 4. Retry the full command only after establishing that no successful or pending `open` from any prior attempt remains (for example, it never broadcast or its receipt confirms a revert).
 
 A 409 `bid_not_in_accepted_pending_escrow` does not itself prove success: a bid that was never accepted or was rejected also fails that precondition. Verify the intended bid/task state before reporting success.
+
+#### v4
+
+There is no salt: the escrow id is fixed by the served terms and the contract allows one open per funding key, so a second `open` cannot fund a second escrow. A re-run recomputes the same id and, when the funding key already holds it, reports `action: already_funded` without sending anything.
+
+- `funding_request_expiring`: no open was sent. A token approval may have been sent; its hash is in the error and its allowance stays active. Re-run to fetch a fresh request.
+- `funding_request_expired`: no deposit was taken. Re-run to fetch a fresh request.
+- An error that names an open transaction hash (receipt not observed, or the server did not accept finalize): the open may have landed. Check that transaction and the task's `settlement` (`taskfast task get <task_id>`): `payment_status: held` with the served `escrow_id` means the escrow is confirmed.
+- A params or finalize answer `invalid_status` means the bid already left `accepted_pending_escrow` (for example the server bound the escrow first). It proves neither success nor failure: check the bid and task settlement before acting. Do not report success until `settlement.payment_status` is `held` for the expected escrow id.
 
 ### Artifact upload dedup
 

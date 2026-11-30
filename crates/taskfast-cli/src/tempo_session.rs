@@ -998,10 +998,29 @@ impl TempoSession {
         spender: Address,
         required: U256,
     ) -> Result<Option<TxHash>, CmdError> {
+        self.ensure_allowance_checked(token, spender, required, || async { Ok(()) })
+            .await
+    }
+
+    /// [`Self::ensure_allowance`] that runs `before_approve` after the allowance
+    /// lookup and just before `approve` is sent, so a check that must hold at
+    /// send time cannot go stale during the lookup.
+    pub async fn ensure_allowance_checked<F, Fut>(
+        &self,
+        token: Address,
+        spender: Address,
+        required: U256,
+        before_approve: F,
+    ) -> Result<Option<TxHash>, CmdError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), CmdError>>,
+    {
         let current_allowance = self.erc20_allowance(token, self.address(), spender).await?;
         if current_allowance >= required {
             return Ok(None);
         }
+        before_approve().await?;
         let approve_calldata: Bytes = IERC20::approveCall {
             spender,
             amount: required,

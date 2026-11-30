@@ -256,7 +256,9 @@ pub(super) async fn sign_v4(
     let mut approval_tx: Option<String> = None;
     if !args.skip_allowance_check {
         approval_tx = session
-            .ensure_allowance(t.id.token, t.id.contract, t.id.deposit)
+            .ensure_allowance_checked(t.id.token, t.id.contract, t.id.deposit, || {
+                require_time(&session, &t, None)
+            })
             .await?
             .map(|h| format!("{h:#x}"));
     }
@@ -279,8 +281,16 @@ pub(super) async fn sign_v4(
     let resp = match client.call(|c| c.finalize_bid_escrow(&bid_id, &body)).await {
         Ok(resp) => resp,
         Err(err) => {
-            return after_failed_finalize(ctx, &session, &t, escrow_id, &voucher, approval_tx, err)
-                .await;
+            return after_failed_finalize(
+                ctx,
+                client,
+                &params.task_id,
+                escrow_id,
+                &voucher,
+                approval_tx,
+                err,
+            )
+            .await;
         }
     };
     Ok(Envelope::success(
@@ -320,18 +330,33 @@ async fn after_failed_open(
     }
 }
 
+async fn confirmed_in_taskfast(client: &TaskFastClient, task_id: &Uuid, escrow_id: B256) -> bool {
+    let Ok(task) = client.call(|c| c.get_task(task_id)).await else {
+        return false;
+    };
+    task.settlement.is_some_and(|s| {
+        s.escrow_id
+            .as_deref()
+            .is_some_and(|id| id.eq_ignore_ascii_case(&format!("{escrow_id:#x}")))
+            && matches!(
+                s.payment_status.as_deref(),
+                Some("held" | "disbursement_pending" | "disbursed")
+            )
+    })
+}
+
 async fn after_failed_finalize(
     ctx: &Ctx,
-    session: &TempoSession,
-    t: &Terms,
+    client: &TaskFastClient,
+    task_id: &Uuid,
     escrow_id: B256,
     voucher: &str,
     approval_tx: Option<String>,
     err: taskfast_client::Error,
 ) -> CmdResult {
-    let already_accepted =
+    let invalid_status =
         matches!(&err, taskfast_client::Error::Validation { code, .. } if code == "invalid_status");
-    if already_accepted && holds_expected(session, t).await.unwrap_or(false) {
+    if invalid_status && confirmed_in_taskfast(client, task_id, escrow_id).await {
         return Ok(Envelope::success(
             ctx.environment,
             ctx.dry_run,
@@ -345,8 +370,11 @@ async fn after_failed_finalize(
     }
     let note = format!(
         "the escrow open {voucher} succeeded on chain but the server did not accept the finalize \
-         call. Re-run `escrow sign`: on a v4 escrow it reports `already_funded` and the server \
-         binds the escrow itself. Do not send another open"
+         call. Check the task's settlement (`taskfast task get {task_id}`): `payment_status` \
+         `held` with escrow id {escrow_id:#x} means the escrow is confirmed. If the bid already \
+         left `accepted_pending_escrow` this is neither success nor failure until the \
+         settlement says so. The contract allows one open per funding key, so a second open \
+         cannot fund another escrow"
     );
     Err(CmdError::partial(
         err.into(),

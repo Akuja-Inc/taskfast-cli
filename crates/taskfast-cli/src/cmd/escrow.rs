@@ -499,9 +499,19 @@ async fn fetch_params(
         Err(taskfast_client::Error::Validation { code, .. })
             if code == "review_clock_client_required" =>
         {
-            client
+            let params = client
                 .call(|c| c.get_bid_escrow_params(bid_id, Some(GetBidEscrowParamsReviewClock::X3)))
-                .await
+                .await?;
+            if super::escrow_v4::is_v4(&params) {
+                Ok(params)
+            } else {
+                Err(taskfast_client::Error::Validation {
+                    code: "funding_terms_invalid".into(),
+                    message: "server answered review_clock=3 without the v4 funding terms; \
+                              no transaction was sent"
+                        .into(),
+                })
+            }
         }
         other => other,
     }
