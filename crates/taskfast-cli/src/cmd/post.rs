@@ -506,6 +506,7 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("/task_drafts/draft-1/submit"), "{text}");
+        assert!(text.contains("signature set to 0xabc"), "{text}");
         assert!(
             text.contains("If that retry also fails, escalate with the draft id and the hash"),
             "{text}"
