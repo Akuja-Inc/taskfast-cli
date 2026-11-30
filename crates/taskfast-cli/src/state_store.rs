@@ -29,6 +29,14 @@ impl StagedWrite {
     pub(crate) fn commit(self, contents: &[u8]) -> io::Result<()> {
         self.disk.commit(contents)
     }
+
+    pub(crate) fn commit_guarded(
+        self,
+        contents: &[u8],
+        baseline: Option<Vec<u8>>,
+    ) -> io::Result<()> {
+        self.disk.commit_guarded(contents, baseline)
+    }
 }
 
 #[cfg(not(unix))]
@@ -36,7 +44,23 @@ impl StagedWrite {
     pub(crate) fn commit(self, _contents: &[u8]) -> io::Result<()> {
         match self {}
     }
+
+    pub(crate) fn commit_guarded(
+        self,
+        _contents: &[u8],
+        _baseline: Option<Vec<u8>>,
+    ) -> io::Result<()> {
+        match self {}
+    }
 }
+
+#[cfg(unix)]
+pub(crate) struct AttemptGuard {
+    _guard: safe_fs::AttemptGuard,
+}
+
+#[cfg(not(unix))]
+pub(crate) struct AttemptGuard;
 
 #[cfg(unix)]
 pub(crate) type SecretWrite = StagedWrite;
@@ -457,6 +481,15 @@ impl StateStore {
             .transpose()
     }
 
+    pub(crate) fn attempt_guard(&self, config_path: &Path) -> io::Result<Option<AttemptGuard>> {
+        #[cfg(unix)]
+        if let (Some(root), Some(leaf)) = (self.root_dir(), config_path.file_name()) {
+            return safe_fs::attempt_guard(root, leaf).map(|g| Some(AttemptGuard { _guard: g }));
+        }
+        let _ = config_path;
+        Ok(None)
+    }
+
     pub(crate) fn reserve_secret(&self, dest: Option<&Path>) -> io::Result<SecretAttempt> {
         #[cfg(unix)]
         if let Some(root) = self.root_dir() {
@@ -479,6 +512,13 @@ impl StateStore {
     }
 
     /// Reserve `path` for a later atomic write, always on disk.
+    #[cfg(unix)]
+    pub(crate) fn stage_config(path: &Path) -> io::Result<StagedWrite> {
+        Ok(StagedWrite {
+            disk: safe_fs::stage_config(path)?,
+        })
+    }
+
     #[cfg(unix)]
     pub(crate) fn stage_path(path: &Path) -> io::Result<StagedWrite> {
         Ok(StagedWrite {

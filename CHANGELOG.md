@@ -15,6 +15,17 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Security
 
+- `init`, `config set` and `config migrate` save the config only if it still holds the bytes they read
+  at load, under an exclusive lock on `<state dir>/.taskfast-config.lock`, and never replace a config
+  that appeared after the check. A config changed by another command while `init` ran is no longer
+  overwritten: the save is refused and the error says the file changed. A key minted in the same run is
+  not yet kept in that case (the pending file for keys follows in the next slice of #308).
+  (#322)
+- `init` takes a per-config guard before it loads the config. A second `init` for the same config, started
+  while the first is waiting on the server, no longer sends a second mint request: it fails with
+  "already minting for this config". `config set api_key --unset` takes the same guard and refuses
+  while a mint is live. (#315, #319)
+
 - `webhook register` and `init --webhook-url` keep a returned webhook secret in a private
   pending file (`<state dir>/.taskfast-pending/secret-<id>.json`, mode `0600`, ignored by git) until it is in
   its final file and synced to disk, including the parent of every directory the CLI created for the path. A failed move, a destination

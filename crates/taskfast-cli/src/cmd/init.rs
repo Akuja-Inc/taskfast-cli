@@ -263,14 +263,21 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
     // 1. Load any existing config so re-running init is idempotent. A
     //    config-supplied api_key is layered under the CLI/env sources
     //    Ctx already resolved (flag > env var > config).
-    let mut cfg = Config::load(&cfg_path)?;
+    let _attempt = if ctx.dry_run {
+        None
+    } else {
+        crate::state_store::StateStore::from_config_path(&cfg_path)
+            .attempt_guard(&cfg_path)
+            .map_err(|e| CmdError::Usage(e.to_string()))?
+    };
+    let (mut cfg, mut baseline) = Config::load_baselined(&cfg_path)?;
     // The key as it was on disk when the run started, for step 4's check
     // that a claim link saved earlier still belongs to the key in use.
     let config_api_key_on_start = cfg.api_key.clone();
     let mut staged = if ctx.dry_run {
         None
     } else {
-        Some(Config::stage(&cfg_path)?)
+        Some(Config::stage(&cfg_path)?.with_baseline(baseline.clone()))
     };
 
     // 1a. Resolve the agent API key. If none is available, mint one:
@@ -347,9 +354,11 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
         cfg.claim_expires_at = unclaimed.expires_at.map(|t| t.to_string());
         let stage = match staged.take() {
             Some(stage) => stage,
-            None => Config::stage(&cfg_path)?,
+            None => Config::stage(&cfg_path)?.with_baseline(baseline.clone()),
         };
+        let early_body = cfg.body(&cfg_path)?;
         cfg.commit_staged_minted(stage)?;
+        baseline = Some(early_body);
         key_on_disk = true;
     }
 
@@ -468,7 +477,7 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
     } else {
         let stage = match staged.take() {
             Some(stage) => stage,
-            None => Config::stage(&cfg_path)?,
+            None => Config::stage(&cfg_path)?.with_baseline(baseline.clone()),
         };
         if matches!(agent_outcome, AgentOutcome::Minted(_)) && !key_on_disk {
             cfg.commit_staged_minted(stage)?

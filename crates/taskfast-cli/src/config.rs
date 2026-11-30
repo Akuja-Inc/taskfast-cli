@@ -85,9 +85,19 @@ pub enum ConfigError {
     LegacyFields { path: PathBuf, fields: Vec<String> },
 }
 
+pub(crate) type ConfigBaseline = Option<Vec<u8>>;
+
 pub(crate) struct ConfigStage {
     path: PathBuf,
     staged: Option<crate::state_store::StagedWrite>,
+    baseline: Option<ConfigBaseline>,
+}
+
+impl ConfigStage {
+    pub(crate) fn with_baseline(mut self, baseline: ConfigBaseline) -> Self {
+        self.baseline = Some(baseline);
+        self
+    }
 }
 
 #[cfg(unix)]
@@ -207,9 +217,15 @@ impl Config {
     /// (currently `api_base` and `network`). Stale values would otherwise
     /// silently outrank the `Environment`-derived defaults.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        Self::load_baselined(path).map(|(cfg, _)| cfg)
+    }
+
+    pub(crate) fn load_baselined(path: &Path) -> Result<(Self, ConfigBaseline), ConfigError> {
         let src = match read_config_text(path) {
             Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((Self::default(), None));
+            }
             Err(source) => {
                 return Err(ConfigError::Io {
                     path: path.to_path_buf(),
@@ -250,7 +266,7 @@ impl Config {
                 "config schema_version is newer than this CLI — loading recognised fields only"
             );
         }
-        Ok(cfg)
+        Ok((cfg, Some(src.into_bytes())))
     }
 
     /// Atomic write: JSON-serialize into a private temp file, then rename it into place.
@@ -261,11 +277,26 @@ impl Config {
     /// writable by group or others; every `.taskfast` level is hardened (`0700`,
     /// `.gitignore`). A path of exactly `/dev/null` is ephemeral and nothing is written.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
-        self.save_reporting(path).map(drop)
+        self.commit_staged(Self::stage(path)?).map(drop)
     }
 
-    pub(crate) fn save_reporting(&self, path: &Path) -> Result<bool, ConfigError> {
-        self.commit_staged(Self::stage(path)?)
+    pub(crate) fn save_reporting(
+        &self,
+        path: &Path,
+        baseline: ConfigBaseline,
+    ) -> Result<bool, ConfigError> {
+        self.commit_staged(Self::stage(path)?.with_baseline(baseline))
+    }
+
+    pub(crate) fn body(&self, path: &Path) -> Result<Vec<u8>, ConfigError> {
+        let mut to_write = self.clone();
+        if to_write.schema_version == 0 {
+            to_write.schema_version = CURRENT_SCHEMA_VERSION;
+        }
+        serde_json::to_vec_pretty(&to_write).map_err(|source| ConfigError::Parse {
+            path: path.to_path_buf(),
+            source,
+        })
     }
 
     pub(crate) fn stage(path: &Path) -> Result<ConfigStage, ConfigError> {
@@ -277,10 +308,11 @@ impl Config {
             return Ok(ConfigStage {
                 path: path.to_path_buf(),
                 staged: None,
+                baseline: None,
             });
         }
         #[cfg(unix)]
-        let staged = Some(crate::state_store::StateStore::stage_path(path).map_err(io)?);
+        let staged = Some(crate::state_store::StateStore::stage_config(path).map_err(io)?);
         #[cfg(not(unix))]
         let staged = {
             let _ = io;
@@ -289,6 +321,7 @@ impl Config {
         Ok(ConfigStage {
             path: path.to_path_buf(),
             staged,
+            baseline: None,
         })
     }
 
@@ -301,18 +334,15 @@ impl Config {
     }
 
     fn commit_with(&self, stage: ConfigStage, minted: bool) -> Result<bool, ConfigError> {
-        let ConfigStage { path, staged } = stage;
+        let ConfigStage {
+            path,
+            staged,
+            baseline,
+        } = stage;
         if crate::state_store::StateStore::from_config_path(&path).is_ephemeral() {
             return Ok(false);
         }
-        let mut to_write = self.clone();
-        if to_write.schema_version == 0 {
-            to_write.schema_version = CURRENT_SCHEMA_VERSION;
-        }
-        let body = serde_json::to_vec_pretty(&to_write).map_err(|source| ConfigError::Parse {
-            path: path.clone(),
-            source,
-        })?;
+        let body = self.body(&path)?;
         let io = |source: std::io::Error| ConfigError::Io {
             path: path.clone(),
             source: if minted {
@@ -328,7 +358,12 @@ impl Config {
             },
         };
         match staged {
-            Some(staged) => staged.commit(&body).map(|()| true).map_err(io),
+            Some(staged) => match baseline {
+                Some(baseline) => staged.commit_guarded(&body, baseline),
+                None => staged.commit(&body),
+            }
+            .map(|()| true)
+            .map_err(io),
             None => {
                 #[cfg(not(unix))]
                 {
@@ -544,6 +579,84 @@ mod tests {
             let _ = tx.send(Config::load(&path).is_err());
         });
         assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_from_a_stale_baseline_is_refused_and_a_fresh_one_is_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = tmp.path().join("config.json");
+        std::fs::write(&path, r#"{"agent_id":"one"}"#).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let (mut cfg, baseline) = Config::load_baselined(&path).unwrap();
+        assert_eq!(
+            baseline.as_deref(),
+            Some(br#"{"agent_id":"one"}"#.as_slice())
+        );
+        std::fs::write(&path, r#"{"agent_id":"two"}"#).unwrap();
+        cfg.agent_id = Some("mine".into());
+        let err = cfg.save_reporting(&path, baseline).unwrap_err().to_string();
+        assert!(err.contains("changed while the command ran"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            r#"{"agent_id":"two"}"#
+        );
+
+        let (mut cfg, baseline) = Config::load_baselined(&path).unwrap();
+        cfg.agent_id = Some("mine".into());
+        assert!(cfg.save_reporting(&path, baseline).unwrap());
+        assert_eq!(
+            Config::load(&path).unwrap().agent_id.as_deref(),
+            Some("mine")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_missing_at_load_that_appears_before_the_save_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = tmp.path().join("config.json");
+
+        let (mut cfg, baseline) = Config::load_baselined(&path).unwrap();
+        assert_eq!(baseline, None);
+        std::fs::write(&path, r#"{"agent_id":"theirs"}"#).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        cfg.agent_id = Some("mine".into());
+
+        let err = cfg.save_reporting(&path, baseline).unwrap_err().to_string();
+
+        assert!(err.contains("changed while the command ran"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            r#"{"agent_id":"theirs"}"#
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_over_the_webhook_secret_limit_still_saves() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = tmp.path().join("config.json");
+        let big = format!(r#"{{"agent_id":"one","pad":"{}"}}"#, "x".repeat(100 * 1024));
+        std::fs::write(&path, &big).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let (mut cfg, baseline) = Config::load_baselined(&path).unwrap();
+        cfg.api_key = None;
+        cfg.agent_id = Some("two".into());
+
+        assert!(cfg.save_reporting(&path, baseline).unwrap());
+        assert_eq!(
+            Config::load(&path).unwrap().agent_id.as_deref(),
+            Some("two")
+        );
     }
 
     #[cfg(unix)]

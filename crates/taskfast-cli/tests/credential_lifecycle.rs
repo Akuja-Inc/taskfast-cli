@@ -76,7 +76,10 @@ impl Fixture {
             .map(|d| {
                 d.filter_map(Result::ok)
                     .map(|e| e.path())
-                    .filter(|p| p.file_name().is_some_and(|n| n != ".gitignore"))
+                    .filter(|p| {
+                        p.file_name()
+                            .is_some_and(|n| n.as_encoded_bytes().starts_with(b"secret-"))
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -295,6 +298,326 @@ async fn a_failed_request_leaves_no_pending_file() {
     assert_eq!(fx.pending(), Vec::<PathBuf>::new());
     assert!(!dest.exists());
     assert_eq!(fs::read_dir(fx.tmp.path()).unwrap().count(), 1);
+}
+
+mod mint {
+    use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use taskfast_cli::cmd::config::{self, Command as ConfigCommand, SetArgs};
+    use taskfast_cli::cmd::init::{self, Args};
+
+    use super::*;
+
+    struct PausedMint {
+        paused: Mutex<Sender<()>>,
+        release: Mutex<Receiver<()>>,
+        used: std::sync::atomic::AtomicBool,
+        body: Option<serde_json::Value>,
+    }
+
+    impl Respond for PausedMint {
+        fn respond(&self, _: &Request) -> ResponseTemplate {
+            if self.used.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return ResponseTemplate::new(503);
+            }
+            self.paused.lock().unwrap().send(()).unwrap();
+            let _ = self
+                .release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(20));
+            match &self.body {
+                Some(body) => ResponseTemplate::new(201).set_body_json(body),
+                None => ResponseTemplate::new(503),
+            }
+        }
+    }
+
+    fn keyless_args() -> Args {
+        Args {
+            wallet_address: None,
+            generate_wallet: false,
+            wallet_password_file: None,
+            keystore_path: None,
+            skip_wallet: true,
+            fund: false,
+            human_api_key: None,
+            agent_name: "taskfast-agent".into(),
+            agent_description: "Headless agent registered taskfast init".into(),
+            agent_capabilities: Vec::new(),
+            webhook_url: None,
+            webhook_secret_file: None,
+            webhook_events: Vec::new(),
+            no_default_events: false,
+            no_interactive: true,
+            inline_wallet_password: None,
+        }
+    }
+
+    fn ctx(server: &MockServer, config_path: PathBuf) -> Ctx {
+        Ctx {
+            api_key: None,
+            environment: Environment::Local,
+            api_base: Some(server.uri()),
+            config_path,
+            quiet: true,
+            ..Default::default()
+        }
+    }
+
+    async fn mints(server: &MockServer) -> usize {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path() == "/new")
+            .count()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn overlapping_init_runs_for_one_config_mint_once_and_clearing_the_key_is_refused() {
+        let tmp = private_tempdir();
+        let cfg_path = tmp.path().join(".taskfast/config.json");
+        let server = MockServer::start().await;
+        let (paused_tx, paused_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        Mock::given(method("POST"))
+            .and(path("/new"))
+            .respond_with(PausedMint {
+                paused: Mutex::new(paused_tx),
+                release: Mutex::new(release_rx),
+                used: std::sync::atomic::AtomicBool::new(false),
+                body: None,
+            })
+            .mount(&server)
+            .await;
+
+        let first_ctx = ctx(&server, cfg_path.clone());
+        let first = tokio::spawn(async move { init::run(&first_ctx, keyless_args()).await });
+        tokio::task::spawn_blocking(move || paused_rx.recv_timeout(Duration::from_secs(20)))
+            .await
+            .unwrap()
+            .expect("the first run reached POST /new");
+
+        let second = init::run(&ctx(&server, cfg_path.clone()), keyless_args())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(second.contains("already minting"), "{second}");
+
+        let clear = config::run(
+            &ctx(&server, cfg_path.clone()),
+            ConfigCommand::Set(SetArgs {
+                key: "api_key".into(),
+                value: None,
+                unset: true,
+            }),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(clear.contains("cannot clear api_key"), "{clear}");
+
+        let other_field = config::run(
+            &ctx(&server, cfg_path.clone()),
+            ConfigCommand::Set(SetArgs {
+                key: "agent_id".into(),
+                value: Some("someone".into()),
+                unset: false,
+            }),
+        )
+        .await;
+        assert!(other_field.is_ok(), "{other_field:?}");
+
+        release_tx.send(()).unwrap();
+        assert!(first.await.unwrap().is_err());
+        assert_eq!(mints(&server).await, 1);
+
+        let again = init::run(&ctx(&server, cfg_path), keyless_args()).await;
+        assert!(again.is_err());
+        assert_eq!(mints(&server).await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_reserved_config_name_is_refused_before_any_mint() {
+        let tmp = private_tempdir();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/new"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+
+        for name in [
+            ".taskfast-config.lock",
+            ".TASKFAST-CONFIG.LOCK",
+            ".Taskfast-Pending",
+        ] {
+            let cfg_path = tmp.path().join(".taskfast").join(name);
+            let err = init::run(&ctx(&server, cfg_path), keyless_args())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("reserved"), "{name}: {err}");
+        }
+
+        assert_eq!(mints(&server).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_save_lock_that_cannot_be_opened_is_refused_before_any_mint() {
+        let tmp = private_tempdir();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/new"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        let state = tmp.path().join(".taskfast");
+        let lock = state.join(".taskfast-config.lock");
+        fs::create_dir_all(&lock).unwrap();
+        for dir in [&state, &lock] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let result = init::run(&ctx(&server, state.join("config.json")), keyless_args()).await;
+
+        assert!(result.is_err());
+        assert_eq!(mints(&server).await, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_mint_that_succeeds_after_another_writer_saved_reports_the_change_and_keeps_their_bytes(
+    ) {
+        let tmp = private_tempdir();
+        let cfg_path = tmp.path().join(".taskfast/config.json");
+        let server = MockServer::start().await;
+        let (paused_tx, paused_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        Mock::given(method("POST"))
+            .and(path("/new"))
+            .respond_with(PausedMint {
+                paused: Mutex::new(paused_tx),
+                release: Mutex::new(release_rx),
+                used: std::sync::atomic::AtomicBool::new(false),
+                body: Some(json!({
+                    "agent_id": "11111111-1111-1111-1111-111111111111",
+                    "api_key": "minted-test-key",
+                    "claim_url": "https://staging.taskfast.app/claim/abc",
+                    "expires_at": "2026-12-03T00:00:00Z",
+                    "terms_accepted": true,
+                    "terms_url": "https://staging.taskfast.app/terms/agents",
+                    "terms_version": "2026-11-15",
+                    "terms_notice": "Accepted.",
+                    "wallet_required": true,
+                    "quick_start": "Set a wallet.",
+                    "links": {
+                        "mcp": "https://staging.taskfast.app/mcp",
+                        "openapi": "https://staging.taskfast.app/api/docs/spec",
+                        "tasks": "https://staging.taskfast.app/api/tasks",
+                        "wallet": "https://staging.taskfast.app/api/agents/me/wallet",
+                    },
+                })),
+            })
+            .mount(&server)
+            .await;
+        let first_ctx = ctx(&server, cfg_path.clone());
+        let first = tokio::spawn(async move { init::run(&first_ctx, keyless_args()).await });
+        tokio::task::spawn_blocking(move || paused_rx.recv_timeout(Duration::from_secs(20)))
+            .await
+            .unwrap()
+            .expect("the first run reached POST /new");
+
+        config::run(
+            &ctx(&server, cfg_path.clone()),
+            ConfigCommand::Set(SetArgs {
+                key: "agent_id".into(),
+                value: Some("theirs".into()),
+                unset: false,
+            }),
+        )
+        .await
+        .unwrap();
+        let theirs = fs::read(&cfg_path).unwrap();
+        release_tx.send(()).unwrap();
+
+        let err = first.await.unwrap().unwrap_err().to_string();
+
+        assert!(err.contains("changed while the command ran"), "{err}");
+        assert_eq!(fs::read(&cfg_path).unwrap(), theirs);
+    }
+
+    #[tokio::test]
+    async fn clearing_the_key_reports_the_real_error_when_the_guard_cannot_be_taken() {
+        let tmp = private_tempdir();
+        let server = MockServer::start().await;
+        let root = tmp.path().join("state");
+        let pending = root.join(".taskfast-pending");
+        fs::create_dir_all(&pending).unwrap();
+        for dir in [&root, &pending] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let ignore = pending.join(".gitignore");
+        fs::write(&ignore, "*.json\n").unwrap();
+        fs::set_permissions(&ignore, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let err = config::run(
+            &ctx(&server, root.join("config.json")),
+            ConfigCommand::Set(SetArgs {
+                key: "api_key".into(),
+                value: None,
+                unset: true,
+            }),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert!(err.contains("ignore file"), "{err}");
+        assert!(!err.contains("minting"), "{err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_spellings_of_one_config_on_a_case_insensitive_volume_mint_once() {
+        let tmp = private_tempdir();
+        fs::write(tmp.path().join("CaseProbe"), "").unwrap();
+        if !tmp.path().join("caseprobe").exists() {
+            return;
+        }
+        let server = MockServer::start().await;
+        let (paused_tx, paused_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        Mock::given(method("POST"))
+            .and(path("/new"))
+            .respond_with(PausedMint {
+                paused: Mutex::new(paused_tx),
+                release: Mutex::new(release_rx),
+                used: std::sync::atomic::AtomicBool::new(false),
+                body: None,
+            })
+            .mount(&server)
+            .await;
+        let dir = tmp.path().join(".taskfast");
+        let first_ctx = ctx(&server, dir.join("config.json"));
+        let first = tokio::spawn(async move { init::run(&first_ctx, keyless_args()).await });
+        tokio::task::spawn_blocking(move || paused_rx.recv_timeout(Duration::from_secs(20)))
+            .await
+            .unwrap()
+            .expect("the first run reached POST /new");
+
+        let second = init::run(&ctx(&server, dir.join("Config.json")), keyless_args())
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(second.contains("already minting"), "{second}");
+        release_tx.send(()).unwrap();
+        assert!(first.await.unwrap().is_err());
+        assert_eq!(mints(&server).await, 1);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

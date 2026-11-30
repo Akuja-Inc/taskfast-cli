@@ -40,6 +40,12 @@ reached the server.
 - **Baseline**: the exact bytes of the credential's own destination, or "absent". For a key that is
   `config.json` as read at load. For a webhook secret it is the secret file as read at R. An edit to any
   other file never blocks the publish.
+- **Attempt guard**: an exclusive, non-blocking `flock` on `<state root>/.taskfast-pending/attempts/<config file name>`.
+  The file system compares the name, so two spellings of one file on a case-insensitive volume share one
+  lock. A live `init` holds it from before it loads the config until
+  it ends. The kernel releases it if the process dies. A second `init` for the same config and
+  `config set api_key --unset` fail at once while it is held. Other config writes do not take it and rely on
+  the byte check.
 - **Verified path**: a path that, reopened from `/` when it is printed, names the same file
   (device and inode) the CLI wrote.
 
@@ -107,6 +113,8 @@ Each row is one test row (section 5). "Key" is `init`; "Secret" is the webhook s
 | T29 | M (secret) | Secret returned and no secret-file flag | Kept | pending holds the secret | verified path |
 | T30 | P (resumed key) | The record's endpoint differs from the effective endpoint, also with `--allow-custom-endpoints` | Kept | pending kept | usage error with `<redacted endpoint>`; no request to either API |
 | T31 | A | Destination dir `fsync` fails | Kept | destination and pending kept | pending path plus "final copy may not be durable" |
+| T33 | I | `init` finds the attempt guard for this config held by another run | Refused | unchanged | "already minting for this config"; 0 requests |
+| T34 | I (`config set api_key --unset`, or an empty value) | The attempt guard for this config is held | Refused | unchanged | "cannot clear api_key while `taskfast init` is minting" |
 | T32 | I (`config set api_key --unset`, or an empty value) | Key records name this config path | I | each renamed in place to `retired-key-<uuid>.json`, contents kept | each retired path, "kept for manual recovery; `init` will not resume it" |
 
 The dry run never leaves I and writes nothing (PR 307 behaviour, unchanged).
@@ -144,8 +152,9 @@ Each one can be checked from outside: requests seen by the mock server, bytes on
   an older CLI (v2 loader) refuses to parse, so a rollback sends 0 requests. (T16, T30)
 - **I7. No lost update [D2].** Activation publishes only if its own destination still equals its baseline:
   `config.json` for a key, the secret file for a secret. For a key, the check and the rename run under the
-  state-root lock. For a secret, they run under a lock on the destination's directory, taken through the
-  pinned directory handle, so two state roots that write one secret file share the lock. The lock is taken before any secret byte is written to the staging file. Every CLI writer of
+  state-root lock, whose file is opened and validated when the config is staged, before any mint, and
+  taken only for the check and the rename. For a secret, they run under a lock on the destination's directory, taken through the
+  pinned directory handle, so two state roots that write one secret file share the lock. The lock is taken before any byte of a credential is written to the staging file. Every CLI writer of
   either file takes its lock and compares its own baseline. Otherwise the
   destination keeps the other writer's bytes, and the pending copy stays. A CLI writer that reports success
   has its change in the final bytes. (T16, T17)
@@ -169,10 +178,12 @@ Each one can be checked from outside: requests seen by the mock server, bytes on
   `.gitignore` is created with a no-replace rename, and its content is checked to be exactly `*`.
   `git check-ignore` matches every pending file. A config or secret destination that resolves (through the
   destination pin) to `.taskfast-pending` or `.taskfast-config.lock` in the state root, or below any
-  `.taskfast-pending` directory (this config's or another's), is refused before any request. A config write whose resolved path is below a `.taskfast-pending` directory
-  is refused before it is staged. `.taskfast-pending` must be a real directory that is a direct child of the
-  state root, owner-only, and never reached through a link; the scan removes only empty files named
-  exactly `secret-<32 hex>.json`. The ignore file is synced before any pending secret is written. (T2, T7)
+  `.taskfast-pending` directory (this config's or another's), is refused before any request. A config path
+  whose file name is `.taskfast-pending` or `.taskfast-config.lock` is refused at staging, before any mint. A
+  config write whose resolved path is below a `.taskfast-pending` directory is refused before it is staged.
+  `.taskfast-pending` must be a real directory that is a direct child of the state root, owner-only, and never
+  reached through a link; the scan removes only empty files named exactly `secret-<32 hex>.json`. The ignore
+  file is synced before any pending secret is written. (T2, T7)
 - **I13. Report before the next fallible step.** Once a pending file holds a credential that this run will
   not activate, its path is on stderr before any later request. A failed stderr write never panics and never
   changes the envelope. (T14, T24, T26)
@@ -182,6 +193,11 @@ Each one can be checked from outside: requests seen by the mock server, bytes on
   or an endpoint value. (all rows)
 - **I16. A null secret changes nothing.** `secret: null` leaves an existing secret file byte-identical and
   removes only this attempt's empty files. (T20)
+- **I18. One mint at a time per config.** `init` takes the attempt guard before it loads the config, scans or
+  reserves anything. A second `init` for the same config sends 0 requests and fails. `config set api_key
+  --unset` takes the same guard and is refused while a mint is live, so a clear never reports success
+  while a key is about to be installed. A guard for another config in the same state dir does not block.
+  (T33, T34)
 - **I17. The pending copy outlives the final copy.** A pending file is removed only after the destination's
   rename and an `fsync` of the destination dir and of the parent of every entry the CLI created while
   opening the path (also entries a `..` walk backs out of, and directories this process made earlier) have all
@@ -331,12 +347,13 @@ wherever #272 puts wallet setup.
    existing pattern from `tests/webhook.rs` (`Runs`) and `tests/init.rs` (`SwapsStateDir`): a responder
    that changes the filesystem while the request is in flight. Crash rows (T6, T15, T22–T26) seed the pending
    dir before the run, so no process has to be killed. It uses `tests/common::private_tempdir`.
-3. **Two writers (I7).** `two_writers_never_publish_from_a_stale_copy` in the same file. A `#[cfg(test)]`
-   pause hook stops the first writer (`init`) after its baseline comparison, with the lock held. A second
-   writer (`config set agent_id`) loads the old config and tries to save. After the release, the test asserts
-   that the second writer either saw the first writer's bytes or failed, and that any writer that reported
-   success has its change in the final bytes. Without the lock, the second writer reports success and its
-   change is overwritten, so the test fails.
+3. **Two writers (I7).** `two_config_writers_never_publish_from_a_stale_baseline`, a unit test in the library
+   (`state_store/safe_fs/pending.rs`), because a `#[cfg(test)]` hook is not built into the crate that
+   `tests/` links. The hook pauses the first writer after its baseline comparison, with the lock held. A
+   second writer starts from the same baseline. The test asserts that the second writer is still waiting
+   while the first is paused, then fails with "changed while the command ran" after the release, and that the
+   final bytes are the first writer's. Without the lock the second writer succeeds and the first overwrites
+   it, so the test fails. Command-level filesystem cases stay in `tests/credential_lifecycle.rs`.
 
 **Invariant to rows.** I1: T1, T2, T29. I2: T7, T9, T10. I3: T8–T11, T14, T17, T18, T28–T31. I4: T9, T14,
 T18, T29. I5: T13, T14. I6: T16 plus a second run without `--api-base`; T30 with two mock servers, the mint
