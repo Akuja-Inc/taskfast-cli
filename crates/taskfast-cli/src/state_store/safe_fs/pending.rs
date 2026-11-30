@@ -19,9 +19,9 @@ use rustix::fs::{renameat_with, RenameFlags};
 use rustix::io::Errno;
 
 use super::{
-    dir_flags, file_mode, leaf_of, open_dir, open_dir_pinned, os_err, owned_single_regular,
-    provision_gitignore, recheck_dir, refusal, same_entry, stage_in, sync_plan, trusted_leaf,
-    trusted_state_dir, Staged, SyncDirs, VerifiedDir,
+    dir_flags, file_mode, leaf_of, open_dir, open_dir_pinned, open_dir_pinned_existing, os_err,
+    owned_single_regular, provision_gitignore, recheck_dir, refusal, same_entry, stage_in,
+    sync_plan, trusted_leaf, trusted_state_dir, Staged, SyncDirs, VerifiedDir,
 };
 
 const PENDING_DIR: &str = ".taskfast-pending";
@@ -30,10 +30,9 @@ const CONFIG_LOCK: &str = LOCK_FILE;
 const SECRET_PREFIX: &str = "secret-";
 const KEY_PREFIX: &str = "key-";
 
-#[cfg_attr(not(test), allow(dead_code))]
 mod key;
-#[cfg_attr(not(test), allow(unused_imports))]
 pub(in crate::state_store) use key::{find_key_records, reserve_key, KeyAttempt};
+pub(crate) use key::{FoundKey, Retired};
 const ATTEMPTS_DIR: &str = "attempts";
 const MAX_BASELINE: u64 = 64 * 1024;
 const LOCK_POLL: Duration = Duration::from_millis(20);
@@ -324,20 +323,37 @@ fn ensure_ignore(dir: &VerifiedDir) -> io::Result<()> {
 }
 
 fn open_pending(root: &Path) -> io::Result<Arc<VerifiedDir>> {
-    let mut parent = open_dir_pinned(root)?;
+    let dir = open_pending_dir(root, true)?;
+    ensure_ignore(&dir)?;
+    Ok(Arc::new(dir))
+}
+
+fn open_pending_existing(root: &Path) -> io::Result<Arc<VerifiedDir>> {
+    open_pending_dir(root, false).map(Arc::new)
+}
+
+fn open_pending_dir(root: &Path, create: bool) -> io::Result<VerifiedDir> {
+    let mut parent = if create {
+        open_dir_pinned(root)?
+    } else {
+        open_dir_pinned_existing(root)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "state directory is missing"))?
+    };
     let shown = parent.1.join(PENDING_DIR);
     let mut chain = parent
         .2
         .take()
         .ok_or_else(|| refusal(&parent.1, "state directory is not pinned"))?;
-    match mkdirat(&parent.0, PENDING_DIR, Mode::RWXU) {
-        Ok(()) => chain.created.push(super::register_created(
-            &parent.0,
-            &parent.1,
-            OsStr::new(PENDING_DIR),
-        )?),
-        Err(Errno::EXIST) => {}
-        Err(e) => return Err(os_err(&shown, e)),
+    if create {
+        match mkdirat(&parent.0, PENDING_DIR, Mode::RWXU) {
+            Ok(()) => chain.created.push(super::register_created(
+                &parent.0,
+                &parent.1,
+                OsStr::new(PENDING_DIR),
+            )?),
+            Err(Errno::EXIST) => {}
+            Err(e) => return Err(os_err(&shown, e)),
+        }
     }
     let fd = openat(&parent.0, PENDING_DIR, dir_flags(), Mode::empty()).map_err(|e| match e {
         Errno::LOOP | Errno::NOTDIR => refusal(&shown, "not a directory (a link is not followed)"),
@@ -349,9 +365,7 @@ fn open_pending(root: &Path) -> io::Result<Arc<VerifiedDir>> {
         return Err(refusal(&shown, "the pending directory must be owner-only"));
     }
     chain.held.push((parent.0, parent.1));
-    let dir = VerifiedDir(fd, shown, Some(chain));
-    ensure_ignore(&dir)?;
-    Ok(Arc::new(dir))
+    Ok(VerifiedDir(fd, shown, Some(chain)))
 }
 
 fn read_baseline(dir: &VerifiedDir, leaf: &OsStr) -> io::Result<Option<Vec<u8>>> {
@@ -2050,14 +2064,21 @@ mod tests {
             ),
         );
 
-        assert!(find_key_records(&root, OsStr::new("b.json"))
+        let unreadable = find_key_records(&root, OsStr::new("b.json"))
+            .err()
             .unwrap()
-            .is_empty());
+            .to_string();
+        assert!(
+            unreadable.contains(garbage.to_str().unwrap()),
+            "{unreadable}"
+        );
         let attempt = key_attempt(&root, "b.json");
         assert!(attempt
             .notes()
             .iter()
             .any(|n| n.contains(garbage.to_str().unwrap())));
+        assert!(garbage.exists());
+        fs::remove_file(&garbage).unwrap();
         let err = find_key_records(&root, OsStr::new("a.json"))
             .err()
             .unwrap()
@@ -2065,7 +2086,7 @@ mod tests {
 
         assert!(err.contains(ours.to_str().unwrap()), "{err}");
         assert!(err.contains("malformed"), "{err}");
-        assert!(garbage.exists() && ours.exists());
+        assert!(ours.exists());
     }
 
     #[test]
@@ -2258,5 +2279,90 @@ mod tests {
         let found = find_key_records(&root, OsStr::new("config.json")).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].key.api_key, "minted-key");
+    }
+
+    #[test]
+    fn a_truncated_record_held_by_another_run_is_skipped() {
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        drop(key_attempt(&root, "config.json"));
+        let path = seed_record(&root, &"01".repeat(16), r#"{"kind":"key","api_k"#);
+        let writer = openat(
+            rustix::fs::CWD,
+            &path,
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        flock(&writer, FlockOperation::NonBlockingLockExclusive).unwrap();
+
+        let found = find_key_records(&root, OsStr::new("a.json")).unwrap();
+
+        assert_eq!(found.len(), 0);
+    }
+
+    #[test]
+    fn retiring_after_the_pending_directory_moved_is_refused() {
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        drop(key_attempt(&root, "config.json"));
+        let record = seed_record(&root, &"01".repeat(16), &record_for(b"a.json", ""));
+        let mut found = find_key_records(&root, OsStr::new("a.json")).unwrap();
+        let moved = tmp.path().join("moved");
+        fs::rename(root.join(PENDING_DIR), &moved).unwrap();
+        fs::create_dir(root.join(PENDING_DIR)).unwrap();
+
+        let err = found.remove(0).retire().err().unwrap().to_string();
+
+        assert!(err.contains("moved"), "{err}");
+        assert!(moved.join(record.file_name().unwrap()).exists());
+        assert_eq!(
+            fs::read_dir(&moved)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().as_bytes().starts_with(b"retired-"))
+                .count(),
+            0
+        );
+    }
+    #[test]
+    fn a_retired_record_can_be_restored() {
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        drop(key_attempt(&root, "config.json"));
+        let record = seed_record(&root, &"01".repeat(16), &record_for(b"a.json", ""));
+        let mut found = find_key_records(&root, OsStr::new("a.json")).unwrap();
+
+        let retired = found.remove(0).retire().unwrap();
+        assert!(!record.exists());
+        assert!(Path::new(retired.path()).exists());
+        retired.restore().unwrap();
+
+        assert!(record.exists());
+    }
+
+    #[test]
+    fn a_retire_whose_directory_sync_fails_puts_the_record_back() {
+        let _reset = Reset;
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        drop(key_attempt(&root, "config.json"));
+        let record = seed_record(&root, &"01".repeat(16), &record_for(b"a.json", ""));
+        let mut found = find_key_records(&root, OsStr::new("a.json")).unwrap();
+        fail_next(Some(Point::PendingDirs));
+
+        let err = found.remove(0).retire().err().unwrap().to_string();
+
+        fail_next(None);
+        assert!(err.contains("could not be synced"), "{err}");
+        assert!(record.exists());
+        assert_eq!(
+            fs::read_dir(root.join(PENDING_DIR))
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().as_bytes().starts_with(b"retired-"))
+                .count(),
+            0
+        );
     }
 }

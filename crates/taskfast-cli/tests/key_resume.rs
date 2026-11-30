@@ -1,0 +1,554 @@
+// SPDX-License-Identifier: MIT
+//! Resuming and retiring a pending agent key record.
+#![cfg(unix)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use serde_json::json;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use taskfast_cli::cmd::config::{self, Command as ConfigCommand, SetArgs};
+use taskfast_cli::cmd::init::{self, Args};
+use taskfast_cli::cmd::{CmdError, Ctx};
+use taskfast_cli::Environment;
+
+mod common;
+use common::private_tempdir;
+
+const KEY: &str = "am_live_resumed_0123456789abcdef";
+const MINTED_KEY: &str = "am_live_unclaimed_0123456789abcdef";
+const CLAIM_URL: &str = "https://staging.taskfast.app/new/claim?claim_token=tok";
+
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    server: MockServer,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        Self::at("state", 0o700).await
+    }
+
+    async fn at(dir: &str, mode: u32) -> Self {
+        let tmp = private_tempdir();
+        let root = tmp.path().join(dir);
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(mode)).unwrap();
+        let server = MockServer::start().await;
+        Self {
+            _tmp: tmp,
+            root,
+            server,
+        }
+    }
+
+    fn config(&self, leaf: &str) -> PathBuf {
+        self.root.join(leaf)
+    }
+
+    fn ctx(&self, leaf: &str) -> Ctx {
+        ctx_for(&self.server, self.config(leaf), false)
+    }
+
+    async fn serve_agent(&self) {
+        serve_agent(&self.server).await;
+    }
+
+    async fn serve_new(&self) {
+        Mock::given(method("POST"))
+            .and(path("/new"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "agent_id": "22222222-2222-2222-2222-222222222222",
+                "api_key": MINTED_KEY,
+                "claim_url": CLAIM_URL,
+                "expires_at": "2026-11-26T17:48:51Z",
+                "terms_accepted": true,
+                "terms_url": "https://staging.taskfast.app/terms/agents",
+                "terms_version": "2026-11-15",
+                "terms_notice": "accepted",
+                "wallet_required": true,
+                "quick_start": "q",
+                "links": {
+                    "mcp": "https://staging.taskfast.app/mcp",
+                    "openapi": "https://staging.taskfast.app/api/docs/spec",
+                    "tasks": "https://staging.taskfast.app/api/tasks",
+                    "wallet": "https://staging.taskfast.app/api/agents/me/wallet",
+                },
+            })))
+            .mount(&self.server)
+            .await;
+    }
+
+    fn seed(&self, id: &str, leaf: &str, server: &MockServer, key: &str) -> PathBuf {
+        let dir = self.root.join(".taskfast-pending");
+        if !dir.exists() {
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::write(dir.join(".gitignore"), "*\n").unwrap();
+            fs::set_permissions(dir.join(".gitignore"), fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let body = json!({
+            "kind": "key",
+            "config": leaf,
+            "config_hex": hex::encode(leaf),
+            "created": 1,
+            "api_key": key,
+            "agent_id": "22222222-2222-2222-2222-222222222222",
+            "claim_url": CLAIM_URL,
+            "claim_expires_at": "2026-11-26T17:48:51Z",
+            "endpoint": hex::encode(alloy_primitives::keccak256(server.uri().as_bytes())),
+            "mint": "new",
+        });
+        let file = dir.join(format!("key-{}.json", id.repeat(16)));
+        fs::write(&file, serde_json::to_vec(&body).unwrap()).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        file
+    }
+
+    fn pending(&self, prefix: &str) -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = fs::read_dir(self.root.join(".taskfast-pending"))
+            .map(|d| {
+                d.filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name()
+                            .is_some_and(|n| n.as_encoded_bytes().starts_with(prefix.as_bytes()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        found.sort();
+        found
+    }
+}
+
+fn ctx_for(server: &MockServer, config_path: PathBuf, dry_run: bool) -> Ctx {
+    Ctx {
+        api_key: None,
+        environment: Environment::Local,
+        api_base: Some(server.uri()),
+        config_path,
+        quiet: true,
+        dry_run,
+        ..Default::default()
+    }
+}
+
+fn keyless_args() -> Args {
+    Args {
+        wallet_address: None,
+        generate_wallet: false,
+        wallet_password_file: None,
+        keystore_path: None,
+        skip_wallet: true,
+        fund: false,
+        human_api_key: None,
+        agent_name: "taskfast-agent".into(),
+        agent_description: "d".into(),
+        agent_capabilities: Vec::new(),
+        webhook_url: None,
+        webhook_secret_file: None,
+        webhook_events: Vec::new(),
+        no_default_events: false,
+        no_interactive: true,
+        inline_wallet_password: None,
+    }
+}
+
+async fn serve_agent(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/agents/me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "22222222-2222-2222-2222-222222222222",
+            "name": "alice", "status": "active", "capabilities": [],
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me/readiness"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ready_to_work": false,
+            "checks": {
+                "api_key": {"status": "complete"},
+                "wallet": {"status": "complete"},
+                "funded": {"status": "no_wallet"},
+                "webhook": {"status": "not_configured", "required": false},
+            },
+            "settlement_domain": {
+                "chain_id": 42431,
+                "verifying_contract": "0x0000000000000000000000000000000000000000",
+            },
+        })))
+        .mount(server)
+        .await;
+}
+
+async fn requests(server: &MockServer) -> Vec<(String, String)> {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(|r| (r.method.to_string(), r.url.path().to_string()))
+        .collect()
+}
+
+async fn mints(server: &MockServer) -> usize {
+    requests(server)
+        .await
+        .iter()
+        .filter(|(m, p)| m == "POST" && (p == "/new" || p == "/agents"))
+        .count()
+}
+
+fn tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap().filter_map(Result::ok) {
+            let p = entry.path();
+            if p.is_dir() {
+                out.insert(p.clone(), Vec::new());
+                stack.push(p);
+            } else {
+                out.insert(p.clone(), fs::read(&p).unwrap());
+            }
+        }
+    }
+    out
+}
+
+fn shown(p: &Path) -> String {
+    fs::canonicalize(p).unwrap().display().to_string()
+}
+
+fn stored_key(config: &Path) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(&fs::read(config).ok()?).ok()?;
+    v["api_key"].as_str().map(str::to_string)
+}
+
+#[tokio::test]
+async fn a_resumed_key_is_checked_against_its_endpoint_before_any_request() {
+    let fx = Fixture::new().await;
+    fx.serve_agent().await;
+    let record = fx.seed("01", "config.json", &fx.server, KEY);
+
+    let env = init::run(&fx.ctx("config.json"), keyless_args())
+        .await
+        .unwrap();
+
+    let sent = requests(&fx.server).await;
+    assert_eq!(sent[0], ("GET".to_string(), "/agents/me".to_string()));
+    assert_eq!(mints(&fx.server).await, 0);
+    let first = &fx.server.received_requests().await.unwrap()[0];
+    assert_eq!(
+        first.headers.get("x-api-key").unwrap().to_str().unwrap(),
+        KEY
+    );
+    assert_eq!(stored_key(&fx.config("config.json")).as_deref(), Some(KEY));
+    assert!(record.exists());
+    let shown = serde_json::to_string(&env).unwrap();
+    assert!(!shown.contains(KEY), "{shown}");
+}
+
+#[tokio::test]
+async fn a_resumed_key_for_another_endpoint_sends_no_request_to_either_api() {
+    let fx = Fixture::new().await;
+    let other = MockServer::start().await;
+    fx.serve_agent().await;
+    serve_agent(&other).await;
+    let record = fx.seed("01", "config.json", &other, KEY);
+    let before = fs::read(&record).unwrap();
+
+    let err = init::run(&fx.ctx("config.json"), keyless_args())
+        .await
+        .unwrap_err();
+
+    let msg = err.to_string();
+    assert!(matches!(err, CmdError::Usage(_)), "{msg}");
+    assert!(msg.contains("different API endpoint"), "{msg}");
+    assert!(msg.contains(&shown(&record)), "{msg}");
+    assert!(
+        !msg.contains(&fx.server.uri()) && !msg.contains(&other.uri()),
+        "{msg}"
+    );
+    assert_eq!(requests(&fx.server).await, Vec::new());
+    assert_eq!(requests(&other).await, Vec::new());
+    assert_eq!(fs::read(&record).unwrap(), before);
+    assert!(!fx.config("config.json").exists());
+}
+
+#[tokio::test]
+async fn t23_resumes_only_the_record_for_this_config() {
+    let fx = Fixture::new().await;
+    fx.serve_agent().await;
+    fx.serve_new().await;
+    let a = fx.seed("01", "a.json", &fx.server, KEY);
+    let before = fs::read(&a).unwrap();
+
+    init::run(&fx.ctx("a.json"), keyless_args()).await.unwrap();
+    assert_eq!(mints(&fx.server).await, 0);
+    assert_eq!(stored_key(&fx.config("a.json")).as_deref(), Some(KEY));
+
+    init::run(&fx.ctx("b.json"), keyless_args()).await.unwrap();
+    assert_eq!(mints(&fx.server).await, 1);
+    assert_eq!(
+        stored_key(&fx.config("b.json")).as_deref(),
+        Some(MINTED_KEY)
+    );
+    assert_eq!(fs::read(&a).unwrap(), before);
+    assert_eq!(fx.pending("key-").len(), 1);
+}
+
+#[tokio::test]
+async fn t28_two_records_for_one_config_are_reported_and_none_resumed() {
+    let fx = Fixture::new().await;
+    fx.serve_agent().await;
+    fx.serve_new().await;
+    let one = fx.seed("01", "config.json", &fx.server, KEY);
+    let two = fx.seed("02", "config.json", &fx.server, "am_live_second");
+    let before = (fs::read(&one).unwrap(), fs::read(&two).unwrap());
+
+    let msg = init::run(&fx.ctx("config.json"), keyless_args())
+        .await
+        .unwrap_err()
+        .to_string();
+
+    assert!(msg.contains(&shown(&one)), "{msg}");
+    assert!(msg.contains(&shown(&two)), "{msg}");
+    assert_eq!(requests(&fx.server).await, Vec::new());
+    assert_eq!((fs::read(&one).unwrap(), fs::read(&two).unwrap()), before);
+}
+
+#[tokio::test]
+async fn a_malformed_record_for_this_config_stops_the_run_with_no_mint() {
+    let fx = Fixture::new().await;
+    fx.serve_new().await;
+    let record = fx.seed("01", "config.json", &fx.server, KEY);
+    let swapped = fs::read_to_string(&record)
+        .unwrap()
+        .replace(r#""kind":"key""#, r#""kind":"secret""#);
+    fs::write(&record, swapped).unwrap();
+
+    let msg = init::run(&fx.ctx("config.json"), keyless_args())
+        .await
+        .unwrap_err()
+        .to_string();
+
+    assert!(msg.contains(&shown(&record)), "{msg}");
+    assert!(msg.contains("malformed"), "{msg}");
+    assert_eq!(requests(&fx.server).await, Vec::new());
+}
+
+#[tokio::test]
+async fn clearing_api_key_retires_its_records_and_init_mints_fresh() {
+    let fx = Fixture::new().await;
+    fx.serve_agent().await;
+    fx.serve_new().await;
+    let config = fx.config("config.json");
+    fs::write(
+        &config,
+        format!("{{\"schema_version\":2,\"api_key\":\"{KEY}\"}}\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    let record = fx.seed("01", "config.json", &fx.server, KEY);
+    let other = fx.seed("02", "other.json", &fx.server, "am_live_other");
+    let before = fs::read(&record).unwrap();
+
+    let env = config::run(
+        &fx.ctx("config.json"),
+        ConfigCommand::Set(SetArgs {
+            key: "api_key".into(),
+            value: None,
+            unset: true,
+        }),
+    )
+    .await
+    .unwrap();
+
+    let retired = fx.pending("retired-key-");
+    assert_eq!(retired.len(), 1);
+    assert_eq!(fs::read(&retired[0]).unwrap(), before);
+    assert!(!record.exists());
+    assert!(other.exists());
+    let data = serde_json::to_value(&env).unwrap();
+    assert_eq!(data["data"]["retired"], json!([shown(&retired[0])]));
+    assert_eq!(stored_key(&config), None);
+
+    init::run(&fx.ctx("config.json"), keyless_args())
+        .await
+        .unwrap();
+
+    assert_eq!(mints(&fx.server).await, 1);
+    assert_eq!(stored_key(&config).as_deref(), Some(MINTED_KEY));
+    assert_eq!(fs::read(&retired[0]).unwrap(), before);
+}
+
+#[tokio::test]
+async fn a_dry_run_with_a_record_reports_it_and_writes_nothing() {
+    let fx = Fixture::new().await;
+    fx.serve_new().await;
+    let record = fx.seed("01", "config.json", &fx.server, KEY);
+    let before = tree(&fx.root);
+
+    let env = init::run(
+        &ctx_for(&fx.server, fx.config("config.json"), true),
+        keyless_args(),
+    )
+    .await
+    .unwrap();
+
+    let v = serde_json::to_value(&env).unwrap();
+    assert_eq!(v["data"]["agent"]["action"], "would_resume");
+    assert_eq!(v["data"]["agent"]["pending_key"], shown(&record));
+    assert!(!v.to_string().contains(KEY), "{v}");
+    assert_eq!(requests(&fx.server).await, Vec::new());
+    assert_eq!(tree(&fx.root), before);
+}
+
+#[tokio::test]
+async fn a_resumed_key_the_server_rejects_is_not_saved_to_the_config() {
+    let fx = Fixture::new().await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": "unauthorized",
+            "message": "bad key",
+        })))
+        .mount(&fx.server)
+        .await;
+    let record = fx.seed("01", "config.json", &fx.server, KEY);
+    let config = fx.config("config.json");
+    let other = b"{\"schema_version\":2,\"agent_id\":\"mine\"}\n";
+    fs::write(&config, other).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let err = init::run(&fx.ctx("config.json"), keyless_args())
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.code(), "auth");
+    assert!(err.to_string().contains(&shown(&record)), "{err}");
+    assert_eq!(fs::read(&config).unwrap(), other);
+    assert!(record.exists());
+    assert_eq!(mints(&fx.server).await, 0);
+}
+
+#[tokio::test]
+async fn a_truncated_record_stops_the_run_with_no_mint() {
+    let fx = Fixture::new().await;
+    fx.serve_new().await;
+    let record = fx.seed("01", "config.json", &fx.server, KEY);
+    let whole = fs::read(&record).unwrap();
+    fs::write(&record, &whole[..whole.len() / 2]).unwrap();
+
+    let msg = init::run(&fx.ctx("config.json"), keyless_args())
+        .await
+        .unwrap_err()
+        .to_string();
+
+    assert!(msg.contains(&shown(&record)), "{msg}");
+    assert_eq!(requests(&fx.server).await, Vec::new());
+}
+
+#[tokio::test]
+async fn a_failed_clear_leaves_the_record_resumable() {
+    let fx = Fixture::new().await;
+    fx.serve_agent().await;
+    fx.serve_new().await;
+    let config = fx.config("config.json");
+    let original = format!("{{\"schema_version\":2,\"api_key\":\"{KEY}\"}}\n");
+    fs::write(&config, &original).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    let record = fx.seed("01", "config.json", &fx.server, KEY);
+    let before = fs::read(&record).unwrap();
+    fs::set_permissions(&fx.root, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let failed = config::run(
+        &fx.ctx("config.json"),
+        ConfigCommand::Set(SetArgs {
+            key: "api_key".into(),
+            value: None,
+            unset: true,
+        }),
+    )
+    .await;
+    fs::set_permissions(&fx.root, fs::Permissions::from_mode(0o700)).unwrap();
+
+    failed.unwrap_err();
+    assert_eq!(fs::read_to_string(&config).unwrap(), original);
+    assert_eq!(fx.pending("retired-key-"), Vec::<PathBuf>::new());
+    assert_eq!(fs::read(&record).unwrap(), before);
+}
+
+#[tokio::test]
+async fn a_dry_run_lookup_does_not_create_the_ignore_file() {
+    let fx = Fixture::new().await;
+    fx.serve_new().await;
+    fx.seed("01", "config.json", &fx.server, KEY);
+    fs::remove_file(fx.root.join(".taskfast-pending/.gitignore")).unwrap();
+    let before = tree(&fx.root);
+
+    let env = init::run(
+        &ctx_for(&fx.server, fx.config("config.json"), true),
+        keyless_args(),
+    )
+    .await
+    .unwrap();
+
+    let v = serde_json::to_value(&env).unwrap();
+    assert_eq!(v["data"]["agent"]["action"], "would_resume");
+    assert_eq!(tree(&fx.root), before);
+}
+
+#[tokio::test]
+async fn a_dry_run_leaves_a_default_taskfast_directory_untouched() {
+    let fx = Fixture::at(".taskfast", 0o755).await;
+    fx.serve_new().await;
+    fx.seed("01", "config.json", &fx.server, KEY);
+    fs::remove_file(fx.root.join(".taskfast-pending/.gitignore")).unwrap();
+    let before = tree(&fx.root);
+
+    let env = init::run(
+        &ctx_for(&fx.server, fx.config("config.json"), true),
+        keyless_args(),
+    )
+    .await
+    .unwrap();
+
+    let v = serde_json::to_value(&env).unwrap();
+    assert_eq!(v["data"]["agent"]["action"], "would_resume");
+    assert_eq!(tree(&fx.root), before);
+    assert_eq!(
+        fs::metadata(&fx.root).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+}
+
+#[tokio::test]
+async fn a_failed_config_write_keeps_the_config_error_code() {
+    let fx = Fixture::new().await;
+    let config = fx.config("config.json");
+    fs::write(&config, "{\"schema_version\":2}\n").unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&fx.root, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let failed = config::run(
+        &fx.ctx("config.json"),
+        ConfigCommand::Set(SetArgs {
+            key: "agent_id".into(),
+            value: Some("someone".into()),
+            unset: false,
+        }),
+    )
+    .await;
+    fs::set_permissions(&fx.root, fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert_eq!(failed.unwrap_err().code(), "config");
+}

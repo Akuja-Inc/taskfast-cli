@@ -5,15 +5,19 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::Arc;
 
-use rustix::fs::{fstat, openat, statat, AtFlags, Mode, OFlags};
+use rustix::fs::{
+    flock, fstat, fsync, openat, renameat, statat, AtFlags, FlockOperation, Mode, OFlags,
+};
 use rustix::io::Errno;
 
+use super::PENDING_DIR;
 use super::{
-    create_pending, is_reservation_name, listed, named, open_pending, os_err, publish, refusal,
-    remove_own, same_entry, scan, store, sync_dirs, sync_plan, trusted_leaf, wait_for_lock,
-    Destination, Pending, Point, Staged, Stored, SyncDirs, VerifiedDir, ATTEMPTS_DIR, CONFIG_LOCK,
-    KEY_PREFIX,
+    create_pending, is_reservation_name, listed, named, open_dir, open_pending,
+    open_pending_existing, os_err, publish, refusal, remove_own, same_entry, scan, store,
+    sync_dirs, sync_plan, trusted_leaf, wait_for_lock, Destination, Pending, Point, Staged, Stored,
+    SyncDirs, VerifiedDir, ATTEMPTS_DIR, CONFIG_LOCK, KEY_PREFIX,
 };
 use crate::state_store::KeyFields;
 
@@ -35,10 +39,83 @@ pub(in crate::state_store) struct KeyAttempt {
     notes: Vec<String>,
 }
 
-pub(in crate::state_store) struct FoundKey {
-    pub(in crate::state_store) key: KeyFields,
-    pub(in crate::state_store) path: String,
-    _pending: Pending,
+pub(crate) struct FoundKey {
+    pub(crate) key: KeyFields,
+    pub(crate) path: String,
+    pending: Pending,
+}
+
+fn sync_dir(dir: &VerifiedDir) -> io::Result<()> {
+    #[cfg(test)]
+    super::injected(Point::PendingDirs)?;
+    fsync(&dir.0).map_err(|e| os_err(&dir.1, e))
+}
+
+pub(crate) struct Retired {
+    dir: Arc<VerifiedDir>,
+    from: OsString,
+    to: OsString,
+    shown: String,
+}
+
+impl Retired {
+    pub(crate) fn path(&self) -> &str {
+        &self.shown
+    }
+
+    pub(crate) fn restore(self) -> io::Result<()> {
+        let at = self.dir.1.join(&self.to);
+        renameat(&self.dir.0, &self.to, &self.dir.0, &self.from).map_err(|e| os_err(&at, e))?;
+        sync_dir(&self.dir)
+    }
+}
+
+impl FoundKey {
+    pub(crate) fn retire(self) -> io::Result<Retired> {
+        let dir = self.pending.dir.clone();
+        let from = self.pending.name.clone();
+        let at = dir.1.join(&from);
+        let held = fstat(&dir.0).map_err(|e| os_err(&dir.1, e))?;
+        let current = open_dir(&dir.1, false)
+            .ok()
+            .flatten()
+            .and_then(|d| fstat(&d.0).ok());
+        if !current.is_some_and(|now| same_entry(&now, &held)) {
+            return Err(io::Error::other(format!(
+                "the pending directory {} was moved; the key record {} was not retired",
+                dir.1.display(),
+                self.path
+            )));
+        }
+        let source = statat(&dir.0, &from, AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|now| same_entry(&now, &self.pending.ident));
+        if !source {
+            return Err(io::Error::other(format!(
+                "the key record {} changed; it was not retired",
+                self.path
+            )));
+        }
+        let to = OsString::from(format!("retired-{}", from.to_string_lossy()));
+        renameat(&dir.0, &from, &dir.0, &to).map_err(|e| os_err(&at, e))?;
+        let shown = named(&dir, &to, Some(&self.pending.ident));
+        if let Err(synced) = sync_dir(&dir) {
+            return Err(match renameat(&dir.0, &to, &dir.0, &from) {
+                Ok(()) => io::Error::other(format!(
+                    "the key record {} could not be synced after it was renamed ({synced}); it was put back",
+                    self.path
+                )),
+                Err(back) => io::Error::other(format!(
+                    "the key record was renamed to {shown} but the directory could not be synced ({synced}) and the record could not be put back ({back})"
+                )),
+            });
+        }
+        Ok(Retired {
+            dir,
+            from,
+            to,
+            shown,
+        })
+    }
 }
 
 pub(in crate::state_store) fn reserve_key(
@@ -177,7 +254,12 @@ pub(in crate::state_store) fn find_key_records(
     root: &Path,
     config: &OsStr,
 ) -> io::Result<Vec<FoundKey>> {
-    let dir = open_pending(root)?;
+    match std::fs::symlink_metadata(root.join(PENDING_DIR)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
+    let dir = open_pending_existing(root)?;
     let mut found = Vec::new();
     for name in listed(&dir)? {
         if !is_reservation_name(&name) || !name.as_bytes().starts_with(KEY_PREFIX.as_bytes()) {
@@ -196,14 +278,22 @@ pub(in crate::state_store) fn find_key_records(
         };
         trusted_leaf(&fstat(&fd).map_err(|e| os_err(&shown, e))?, &shown)?;
         let file = File::from(fd);
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&read_whole(&file, &shown)?)
-        else {
-            continue;
-        };
-        let Some(theirs) = value["config_hex"]
-            .as_str()
-            .and_then(|h| hex::decode(h).ok())
-        else {
+        let bytes = read_whole(&file, &shown)?;
+        let record = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|v| v["config_hex"].as_str().and_then(|h| hex::decode(h).ok()));
+        let Some(theirs) = record else {
+            if !bytes.is_empty()
+                && !matches!(
+                    flock(&file, FlockOperation::NonBlockingLockExclusive),
+                    Err(Errno::WOULDBLOCK)
+                )
+            {
+                return Err(io::Error::other(format!(
+                    "the key record {} cannot be read; it is kept",
+                    named(&dir, &name, None)
+                )));
+            }
             continue;
         };
         let path = named(&dir, &name, None);
@@ -249,7 +339,7 @@ pub(in crate::state_store) fn find_key_records(
         found.push(FoundKey {
             key: body.key,
             path,
-            _pending: Pending {
+            pending: Pending {
                 dir: dir.clone(),
                 name,
                 file,

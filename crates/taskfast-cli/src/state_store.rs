@@ -77,7 +77,6 @@ impl SecretWrite {
 
 /// What a minted agent's key record holds beyond the config identity.
 #[derive(serde::Serialize, serde::Deserialize)]
-#[allow(dead_code)]
 pub(crate) struct KeyFields {
     pub(crate) api_key: String,
     pub(crate) agent_id: String,
@@ -88,9 +87,38 @@ pub(crate) struct KeyFields {
 }
 
 /// Binds a key record to the exact base URL the client was built with.
-#[allow(dead_code)]
 pub(crate) fn endpoint_binding(base_url: &str) -> String {
     hex::encode(alloy_primitives::keccak256(base_url.as_bytes()))
+}
+
+#[cfg(unix)]
+pub(crate) use safe_fs::{FoundKey, Retired};
+
+#[cfg(not(unix))]
+pub(crate) struct FoundKey {
+    pub(crate) key: KeyFields,
+    pub(crate) path: String,
+}
+
+#[cfg(not(unix))]
+pub(crate) struct Retired(String);
+
+#[cfg(not(unix))]
+impl Retired {
+    pub(crate) fn path(&self) -> &str {
+        &self.0
+    }
+
+    pub(crate) fn restore(self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(not(unix))]
+impl FoundKey {
+    pub(crate) fn retire(self) -> io::Result<Retired> {
+        Ok(Retired(self.path))
+    }
 }
 
 /// A key record reserved before the mint; without a pending dir it does nothing.
@@ -540,6 +568,15 @@ impl StateStore {
         }
         let _ = config_path;
         Ok(None)
+    }
+
+    pub(crate) fn find_key_records(&self, config_path: &Path) -> io::Result<Vec<FoundKey>> {
+        #[cfg(unix)]
+        if let (Some(root), Some(leaf)) = (self.root_dir(), config_path.file_name()) {
+            return safe_fs::find_key_records(root, leaf);
+        }
+        let _ = config_path;
+        Ok(Vec::new())
     }
 
     pub(crate) fn reserve_secret(&self, dest: Option<&Path>) -> io::Result<SecretAttempt> {

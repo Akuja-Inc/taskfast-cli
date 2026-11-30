@@ -143,18 +143,73 @@ fn set(ctx: &Ctx, args: SetArgs) -> CmdResult {
         ));
     }
 
-    let written = cfg.save_reporting(&ctx.config_path, baseline)?;
-    Ok(Envelope::success(
-        ctx.environment,
-        ctx.dry_run,
-        json!({
-            "key": args.key,
-            "before": before,
-            "after": after,
-            "written": written,
-            "path": ctx.config_path.display().to_string(),
-        }),
-    ))
+    let retired = if clears_key {
+        retire_key_records(&ctx.config_path)?
+    } else {
+        Vec::new()
+    };
+    let paths: Vec<String> = retired.iter().map(|r| r.path().to_string()).collect();
+    let written = match cfg.save_reporting(&ctx.config_path, baseline) {
+        Ok(written) => written,
+        Err(e) => {
+            let left = restore_key_records(retired);
+            if left.is_empty() {
+                return Err(e.into());
+            }
+            return Err(CmdError::Config(crate::config::ConfigError::Io {
+                path: ctx.config_path.clone(),
+                source: std::io::Error::other(format!("{e}{left}")),
+            }));
+        }
+    };
+    let mut data = json!({
+        "key": args.key,
+        "before": before,
+        "after": after,
+        "written": written,
+        "path": ctx.config_path.display().to_string(),
+    });
+    if !paths.is_empty() {
+        data["retired"] = json!(paths);
+    }
+    Ok(Envelope::success(ctx.environment, ctx.dry_run, data))
+}
+
+fn retire_key_records(
+    config_path: &std::path::Path,
+) -> Result<Vec<crate::state_store::Retired>, CmdError> {
+    let found = crate::state_store::StateStore::from_config_path(config_path)
+        .find_key_records(config_path)
+        .map_err(|e| CmdError::Usage(format!("cannot clear api_key: {e}")))?;
+    let mut retired: Vec<crate::state_store::Retired> = Vec::new();
+    for record in found {
+        match record.retire() {
+            Ok(done) => retired.push(done),
+            Err(e) => {
+                let left = restore_key_records(retired);
+                return Err(CmdError::Usage(format!("cannot clear api_key: {e}{left}")));
+            }
+        }
+    }
+    Ok(retired)
+}
+
+fn restore_key_records(retired: Vec<crate::state_store::Retired>) -> String {
+    let stuck: Vec<String> = retired
+        .into_iter()
+        .filter_map(|r| {
+            let at = r.path().to_string();
+            r.restore().err().map(|e| format!("{at} ({e})"))
+        })
+        .collect();
+    if stuck.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; these retired key records could not be restored: {}",
+            stuck.join(", ")
+        )
+    }
 }
 
 /// `config migrate` — strip removed-at-v2 keys (`api_base`, `network`)
