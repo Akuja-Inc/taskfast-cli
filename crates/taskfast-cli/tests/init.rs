@@ -1901,3 +1901,116 @@ async fn a_new_agent_refusal_quoting_the_receipt_text_prints_no_bond_notice() {
     assert!(!stderr.contains("report-only-bond-recovery"), "{stderr}");
     assert!(!stderr.contains("bond post"), "{stderr}");
 }
+
+async fn refused_keystore_path(
+    server: &MockServer,
+    cfg_path: PathBuf,
+    keystore_path: PathBuf,
+    pw_dir: &std::path::Path,
+) -> String {
+    let pw_path = pw_dir.join("pw");
+    fs::write(&pw_path, "s3kret\n").unwrap();
+    let mut args = base_args();
+    args.generate_wallet = true;
+    args.wallet_password_file = Some(pw_path);
+    args.keystore_path = Some(keystore_path);
+    let err = run(&ctx_for(server, Some("test-key"), cfg_path, false), args)
+        .await
+        .expect_err("an unsafe --keystore-path must be refused");
+    assert_eq!(server.received_requests().await.unwrap().len(), 0);
+    match err {
+        CmdError::Usage(msg) => msg,
+        other => panic!("expected Usage error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn keystore_path_equal_to_config_is_refused_before_any_request() {
+    let server = MockServer::start().await;
+    let tmp = private_tempdir();
+    let cfg_path = config_path_in(tmp.path());
+    let msg = refused_keystore_path(&server, cfg_path.clone(), cfg_path.clone(), tmp.path()).await;
+    assert!(msg.contains("config"), "{msg}");
+    assert!(!cfg_path.exists());
+}
+
+#[tokio::test]
+async fn keystore_path_named_config_lock_is_refused_before_any_request() {
+    let server = MockServer::start().await;
+    let tmp = private_tempdir();
+    let lock = tmp.path().join(".taskfast-config.lock");
+    let msg = refused_keystore_path(
+        &server,
+        config_path_in(tmp.path()),
+        lock.clone(),
+        tmp.path(),
+    )
+    .await;
+    assert!(msg.contains("reserved"), "{msg}");
+    assert!(!lock.exists());
+}
+
+#[tokio::test]
+async fn keystore_path_below_pending_dir_is_refused_before_any_request() {
+    let server = MockServer::start().await;
+    let tmp = private_tempdir();
+    let target = tmp.path().join(".taskfast-pending").join("k.json");
+    let msg = refused_keystore_path(
+        &server,
+        config_path_in(tmp.path()),
+        target.clone(),
+        tmp.path(),
+    )
+    .await;
+    assert!(msg.contains("pending"), "{msg}");
+    assert!(!target.exists());
+}
+
+#[tokio::test]
+async fn existing_keystore_is_refused_without_force_before_any_request() {
+    let server = MockServer::start().await;
+    let tmp = private_tempdir();
+    let target = tmp.path().join("k.json");
+    fs::write(&target, "old keystore bytes").unwrap();
+    let msg = refused_keystore_path(
+        &server,
+        config_path_in(tmp.path()),
+        target.clone(),
+        tmp.path(),
+    )
+    .await;
+    assert!(msg.contains("already exists"), "{msg}");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "old keystore bytes");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn keystore_path_through_a_symlinked_pending_dir_is_refused() {
+    let server = MockServer::start().await;
+    let tmp = private_tempdir();
+    let pending = tmp.path().join(".taskfast-pending");
+    fs::create_dir(&pending).unwrap();
+    std::os::unix::fs::symlink(&pending, tmp.path().join("p")).unwrap();
+    let msg = refused_keystore_path(
+        &server,
+        config_path_in(tmp.path()),
+        tmp.path().join("p").join("k.json"),
+        tmp.path(),
+    )
+    .await;
+    assert!(msg.contains("pending"), "{msg}");
+    assert_eq!(fs::read_dir(&pending).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn relative_keystore_path_resolving_to_the_config_is_refused() {
+    let server = MockServer::start().await;
+    let rel_dir = tempfile::tempdir_in(".").unwrap();
+    fs::create_dir(rel_dir.path().join("sub")).unwrap();
+    let name = rel_dir.path().file_name().unwrap();
+    let cfg_path = std::path::absolute(rel_dir.path()).unwrap().join("a.json");
+    let keystore = PathBuf::from(name).join("sub").join("..").join("a.json");
+    let msg = refused_keystore_path(&server, cfg_path.clone(), keystore, rel_dir.path()).await;
+    assert!(msg.contains("config"), "{msg}");
+    assert!(!cfg_path.exists());
+}

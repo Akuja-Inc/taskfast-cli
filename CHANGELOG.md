@@ -15,6 +15,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
+- `init`: `--keystore-path` is now checked before any request. A path that is the config file,
+  `.taskfast-config.lock` or inside a `.taskfast-pending` directory is refused, also through symlinks and
+  relative paths, and an existing file is never overwritten. Before, `init --generate-wallet` could replace
+  those files, and a rerun with the same `--keystore-path` replaced the earlier keystore. (#336)
 - `init`: when the config cannot be saved after the wallet was registered, the error now names the wallet
   address and, for a generated wallet, the keystore path, with the `config set` commands that record them
   (credential lifecycle T27, I14). The keystore file is synced to disk before the wallet is registered.
