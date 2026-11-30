@@ -110,15 +110,15 @@ fn parse_terms(p: &BidEscrowParamsResponse) -> Result<Terms, CmdError> {
     })
 }
 
-pub(super) fn already_funded(ctx: &Ctx, escrow_id: Option<B256>) -> CmdResult {
-    Ok(Envelope::success(
+pub(super) fn already_funded(ctx: &Ctx, escrow_id: Option<B256>) -> Envelope {
+    Envelope::success(
         ctx.environment,
         ctx.dry_run,
         json!({
             "action": "already_funded",
             "escrow_id": escrow_id.map(|id| format!("{id:#x}")),
         }),
-    ))
+    )
 }
 
 async fn holds_expected(session: &TempoSession, t: &Terms) -> Result<bool, CmdError> {
@@ -223,7 +223,7 @@ pub(super) async fn sign_v4(
     }
 
     if holds_expected(&session, &t).await? {
-        return already_funded(ctx, Some(escrow_id));
+        return Ok(already_funded(ctx, Some(escrow_id)));
     }
     require_time(&session, &t).await?;
 
@@ -285,7 +285,7 @@ async fn after_failed_open(
     err: CmdError,
 ) -> CmdResult {
     if holds_expected(session, t).await.unwrap_or(false) {
-        return already_funded(ctx, Some(escrow_id));
+        return Ok(already_funded(ctx, Some(escrow_id)));
     }
     if time_left(session, t).await.is_ok_and(|left| left < 0) {
         return Err(refuse(

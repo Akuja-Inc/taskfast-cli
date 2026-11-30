@@ -1281,6 +1281,14 @@ impl TempoRpcBackend {
 
 // ─── In-memory node for tests ─────────────────────────────────────────────
 
+/// An `eth_call` answer that starts once a trigger tx arrives: `(selector, result)`.
+#[cfg(any(test, feature = "test-support"))]
+type CallChange = ([u8; 4], Vec<u8>);
+
+/// A raw JSON-RPC answer that starts once a trigger tx arrives: `(method, result)`.
+#[cfg(any(test, feature = "test-support"))]
+type RawChange = (String, Value);
+
 /// A scripted `eth_call` answer: `Ok(bytes)` or a revert message.
 #[cfg(any(test, feature = "test-support"))]
 type ScriptedCall = Result<Vec<u8>, String>;
@@ -1329,8 +1337,8 @@ pub struct MockTempoRpc {
     lose_broadcast_ack: std::sync::atomic::AtomicBool,
     /// World changes applied when a tx with the trigger selector reaches the
     /// node: `eth_call` answers by selector, and raw results by method.
-    after_broadcast_calls: Mutex<HashMap<[u8; 4], Vec<([u8; 4], Vec<u8>)>>>,
-    after_broadcast_raw: Mutex<HashMap<[u8; 4], Vec<(String, Value)>>>,
+    after_broadcast_calls: Mutex<HashMap<[u8; 4], Vec<CallChange>>>,
+    after_broadcast_raw: Mutex<HashMap<[u8; 4], Vec<RawChange>>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]

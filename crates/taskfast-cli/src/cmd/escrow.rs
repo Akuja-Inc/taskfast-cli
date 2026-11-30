@@ -176,7 +176,7 @@ async fn sign(ctx: &Ctx, args: SignArgs) -> CmdResult {
     let params = match fetch_params(&client, &bid_id).await {
         Ok(v) => v,
         Err(taskfast_client::Error::Validation { code, .. }) if code == "already_funded" => {
-            return super::escrow_v4::already_funded(ctx, None);
+            return Ok(super::escrow_v4::already_funded(ctx, None));
         }
         Err(mapped) => {
             // Version-skew hint: a server predating the v2 arbitrated-escrow
