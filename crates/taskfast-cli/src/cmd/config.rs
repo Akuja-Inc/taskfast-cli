@@ -143,18 +143,36 @@ fn set(ctx: &Ctx, args: SetArgs) -> CmdResult {
         ));
     }
 
+    let retired = if clears_key {
+        retire_key_records(&ctx.config_path)?
+    } else {
+        Vec::new()
+    };
     let written = cfg.save_reporting(&ctx.config_path, baseline)?;
-    Ok(Envelope::success(
-        ctx.environment,
-        ctx.dry_run,
-        json!({
-            "key": args.key,
-            "before": before,
-            "after": after,
-            "written": written,
-            "path": ctx.config_path.display().to_string(),
-        }),
-    ))
+    let mut data = json!({
+        "key": args.key,
+        "before": before,
+        "after": after,
+        "written": written,
+        "path": ctx.config_path.display().to_string(),
+    });
+    if !retired.is_empty() {
+        data["retired"] = json!(retired);
+    }
+    Ok(Envelope::success(ctx.environment, ctx.dry_run, data))
+}
+
+fn retire_key_records(config_path: &std::path::Path) -> Result<Vec<String>, CmdError> {
+    let found = crate::state_store::StateStore::from_config_path(config_path)
+        .find_key_records(config_path)
+        .map_err(|e| CmdError::Usage(format!("cannot clear api_key: {e}")))?;
+    found
+        .into_iter()
+        .map(|f| {
+            f.retire()
+                .map_err(|e| CmdError::Usage(format!("cannot clear api_key: {e}")))
+        })
+        .collect()
 }
 
 /// `config migrate` — strip removed-at-v2 keys (`api_base`, `network`)

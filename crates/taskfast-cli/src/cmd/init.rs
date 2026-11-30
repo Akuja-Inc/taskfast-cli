@@ -290,15 +290,28 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
     //     while a `POST /new` agent needs a person to open the claim link
     //     within 72 hours. The interactive prompt is TTY-only, so a script
     //     with no key at all goes straight to `POST /new`.
+    let mut resumed = None;
     let (api_key, agent_outcome) = match resolve_api_key(ctx, &cfg) {
         Ok(k) => (k, AgentOutcome::PreExisting),
         Err(CmdError::MissingApiKey) => {
-            let minted = match resolve_pat(ctx, &args, interactive, prompt_blocked, prompter).await
-            {
-                Ok(pat) => mint_agent(ctx, &args, &pat).await?,
-                // No PAT and no prompt possible: last resort, no login.
-                Err(CmdError::MissingApiKey) => create_unclaimed(ctx, &args).await?,
-                Err(e) => return Err(e),
+            resumed = pending_key(ctx, &cfg_path)?;
+            if let (true, Some(found)) = (ctx.dry_run, &resumed) {
+                return Ok(Envelope::success(
+                    ctx.environment,
+                    ctx.dry_run,
+                    build_dry_run_resume_envelope(&cfg_path, found),
+                ));
+            }
+            let minted = match &resumed {
+                Some(found) => resumed_agent(&found.key),
+                None => {
+                    match resolve_pat(ctx, &args, interactive, prompt_blocked, prompter).await {
+                        Ok(pat) => mint_agent(ctx, &args, &pat).await?,
+                        // No PAT and no prompt possible: last resort, no login.
+                        Err(CmdError::MissingApiKey) => create_unclaimed(ctx, &args).await?,
+                        Err(e) => return Err(e),
+                    }
+                }
             };
             match minted {
                 MintedAgent::DryRun { ref intent } => {
@@ -338,7 +351,7 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
     //      needs to claim the agent, and a save can fail (an unwritable
     //      working directory is enough) — the note must not go down with
     //      it.
-    let mut key_on_disk = false;
+    let mut key_on_disk = resumed.is_some();
     if let AgentOutcome::Minted(MintedAgent::Live {
         id,
         unclaimed: Some(unclaimed),
@@ -357,7 +370,11 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
             None => Config::stage(&cfg_path)?.with_baseline(baseline.clone()),
         };
         let early_body = cfg.body(&cfg_path)?;
-        cfg.commit_staged_minted(stage)?;
+        if resumed.is_some() {
+            cfg.commit_staged(stage)?;
+        } else {
+            cfg.commit_staged_minted(stage)?;
+        }
         baseline = Some(early_body);
         key_on_disk = true;
     }
@@ -958,6 +975,68 @@ fn new_agent_refused(outcome: NewAgentOutcome) -> CmdError {
     };
     eprintln!("{}", refusal.note());
     refusal.cmd_error()
+}
+
+fn pending_key(
+    ctx: &Ctx,
+    cfg_path: &Path,
+) -> Result<Option<crate::state_store::FoundKey>, CmdError> {
+    let mut found = crate::state_store::StateStore::from_config_path(cfg_path)
+        .find_key_records(cfg_path)
+        .map_err(|e| CmdError::Usage(e.to_string()))?;
+    match found.len() {
+        0 => Ok(None),
+        1 => {
+            let one = found.remove(0);
+            if one.key.endpoint == crate::state_store::endpoint_binding(ctx.base_url()) {
+                Ok(Some(one))
+            } else {
+                Err(CmdError::Usage(format!(
+                    "the pending agent key at {} was created for a different API endpoint; run `taskfast init` against that endpoint, or remove the record once you have checked the agent",
+                    one.path
+                )))
+            }
+        }
+        _ => Err(CmdError::Usage(format!(
+            "more than one pending agent key names this config: {}; check which agent each belongs to and move all but one out of the pending directory",
+            found
+                .iter()
+                .map(|f| f.path.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+    }
+}
+
+fn resumed_agent(key: &crate::state_store::KeyFields) -> MintedAgent {
+    MintedAgent::Live {
+        api_key: key.api_key.clone(),
+        id: Some(key.agent_id.clone()),
+        name: None,
+        unclaimed: (key.mint == "new").then(|| Unclaimed {
+            claim_url: key.claim_url.clone(),
+            expires_at: key.claim_expires_at.as_deref().and_then(|t| t.parse().ok()),
+            terms_url: None,
+            terms_version: None,
+            terms_notice: None,
+            terms_accepted: None,
+        }),
+    }
+}
+
+fn build_dry_run_resume_envelope(
+    cfg_path: &Path,
+    found: &crate::state_store::FoundKey,
+) -> serde_json::Value {
+    json!({
+        "agent": { "action": "would_resume", "pending_key": found.path },
+        "config_file": {
+            "path": cfg_path.display().to_string(),
+            "written": false,
+            "would_write": true,
+        },
+        "ready_to_work": false,
+    })
 }
 
 fn build_dry_run_mint_envelope(cfg_path: &Path, intent: &MintIntent) -> serde_json::Value {

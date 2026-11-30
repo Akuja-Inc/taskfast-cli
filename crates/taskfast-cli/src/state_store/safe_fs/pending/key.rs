@@ -6,9 +6,10 @@ use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use rustix::fs::{fstat, openat, statat, AtFlags, Mode, OFlags};
+use rustix::fs::{fstat, fsync, openat, renameat, statat, AtFlags, Mode, OFlags};
 use rustix::io::Errno;
 
+use super::PENDING_DIR;
 use super::{
     create_pending, is_reservation_name, listed, named, open_pending, os_err, publish, refusal,
     remove_own, same_entry, scan, store, sync_dirs, sync_plan, trusted_leaf, wait_for_lock,
@@ -35,10 +36,21 @@ pub(in crate::state_store) struct KeyAttempt {
     notes: Vec<String>,
 }
 
-pub(in crate::state_store) struct FoundKey {
-    pub(in crate::state_store) key: KeyFields,
-    pub(in crate::state_store) path: String,
-    _pending: Pending,
+pub(crate) struct FoundKey {
+    pub(crate) key: KeyFields,
+    pub(crate) path: String,
+    pending: Pending,
+}
+
+impl FoundKey {
+    pub(crate) fn retire(self) -> io::Result<String> {
+        let dir = &self.pending.dir;
+        let from = dir.1.join(&self.pending.name);
+        let name = OsString::from(format!("retired-{}", self.pending.name.to_string_lossy()));
+        renameat(&dir.0, &self.pending.name, &dir.0, &name).map_err(|e| os_err(&from, e))?;
+        fsync(&dir.0).map_err(|e| os_err(&dir.1, e))?;
+        Ok(dir.1.join(name).display().to_string())
+    }
 }
 
 pub(in crate::state_store) fn reserve_key(
@@ -177,6 +189,11 @@ pub(in crate::state_store) fn find_key_records(
     root: &Path,
     config: &OsStr,
 ) -> io::Result<Vec<FoundKey>> {
+    match std::fs::symlink_metadata(root.join(PENDING_DIR)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
     let dir = open_pending(root)?;
     let mut found = Vec::new();
     for name in listed(&dir)? {
@@ -249,7 +266,7 @@ pub(in crate::state_store) fn find_key_records(
         found.push(FoundKey {
             key: body.key,
             path,
-            _pending: Pending {
+            pending: Pending {
                 dir: dir.clone(),
                 name,
                 file,

@@ -18,6 +18,9 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 - `taskfast-agent::chain` now holds the review-clock and `openWithReview` calldata
   (`submit_work_calldata`, `review_window_of_calldata`, `submitted_at_of_calldata`, `open_calldata`)
   and the `ESCROW_STATE_OPEN` and `ESCROW_STATE_LEGEND` constants (#273).
+- `init` resumes a pending agent key record for the same config instead of minting a second agent, refuses a
+  record made for another API endpoint, and reports `would_resume` under `--dry-run`. `config set api_key
+  --unset` (or an empty value) retires that config's records to `retired-key-*.json` and prints their paths (#334).
 
 ### Fixed
 

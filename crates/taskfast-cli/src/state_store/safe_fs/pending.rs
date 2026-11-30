@@ -30,9 +30,8 @@ const CONFIG_LOCK: &str = LOCK_FILE;
 const SECRET_PREFIX: &str = "secret-";
 const KEY_PREFIX: &str = "key-";
 
-#[cfg_attr(not(test), allow(dead_code))]
 mod key;
-#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use key::FoundKey;
 pub(in crate::state_store) use key::{find_key_records, reserve_key, KeyAttempt};
 const ATTEMPTS_DIR: &str = "attempts";
 const MAX_BASELINE: u64 = 64 * 1024;
