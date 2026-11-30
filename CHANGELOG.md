@@ -24,6 +24,17 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
+- `init`: `--keystore-path` is now checked before any request, after `init` takes its config lock and
+  creates the pending directory. A path that is the config file, `.taskfast-config.lock` or inside a
+  `.taskfast-pending` directory is refused, also through symlinks and relative paths. A file that is already
+  present when `init` checks the path is refused rather than replaced, also when the path ends in a slash.
+  This does not protect against a concurrent writer: a file created by another process after the last check
+  can still be replaced. The check applies only when `init` is going to generate a wallet; with
+  `--skip-wallet`, or when no wallet is generated, `--keystore-path` is not checked (nor under `--dry-run`).
+  On a first interactive run that gives `--keystore-path`, the wallet-mode question is asked before any
+  request, so a refused path creates no agent; without it the order is unchanged. Before, `init
+  --generate-wallet` could replace those files, and a rerun with the same `--keystore-path` replaced the
+  earlier keystore. (#336)
 - `init`/`config set`: clearing `api_key` never overwrites an existing retired key copy (a collision leaves both files and names them), the recovery hint repeats the failed run's `--config`, and every resume failure before the config is saved names the kept pending key record (#334).
 - `settle` and `escrow sign` refuse a zero escrow contract before signing or sending.
 - `init`: when the config cannot be saved after the wallet was registered, the error now names the wallet
