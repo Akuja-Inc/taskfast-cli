@@ -31,6 +31,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   `--keystore-path` is not checked (nor under `--dry-run`). On a first interactive run the wallet-mode
   question is now asked before any request, so a refused path creates no agent. Before, `init --generate-wallet` could replace those files, and a rerun with
   the same `--keystore-path` replaced the earlier keystore. (#336)
+- `init`/`config set`: clearing `api_key` never overwrites an existing retired key copy (a collision leaves both files and names them), the recovery hint repeats the failed run's `--config`, and every resume failure before the config is saved names the kept pending key record (#334).
 - `settle` and `escrow sign` refuse a zero escrow contract before signing or sending.
 - `init`: when the config cannot be saved after the wallet was registered, the error now names the wallet
   address and, for a generated wallet, the keystore path, with the `config set` commands that record them

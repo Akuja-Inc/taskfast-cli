@@ -251,12 +251,70 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
     run_inner(ctx, args, prompter, interactive, false).await
 }
 
+#[derive(Default)]
+struct Resume {
+    found: Option<crate::state_store::FoundKey>,
+    saved: bool,
+}
+
+fn unset_hint(config: &Path) -> String {
+    let absolute = std::path::absolute(config).unwrap_or_else(|_| config.to_path_buf());
+    match shell_quote(&absolute) {
+        Some(quoted) => format!("`taskfast --config {quoted} config set api_key --unset`"),
+        None => "`taskfast --config <that argument> config set api_key --unset`, reusing the exact `--config` argument from this run".to_string(),
+    }
+}
+
 async fn run_inner<P: crate::cmd::init_tui::Prompter>(
+    ctx: &Ctx,
+    args: Args,
+    prompter: &P,
+    interactive: bool,
+    prompt_blocked: bool,
+) -> CmdResult {
+    let mut resume = Resume::default();
+    let result = run_steps(
+        ctx,
+        args,
+        prompter,
+        interactive,
+        prompt_blocked,
+        &mut resume,
+    )
+    .await;
+    match (result, &resume) {
+        (
+            Err(e),
+            Resume {
+                found: Some(found),
+                saved: false,
+            },
+        ) => {
+            let next = if matches!(e, CmdError::Auth(_)) {
+                format!(
+                    "once you have checked the agent, retire it with {}",
+                    unset_hint(&ctx.config_path)
+                )
+            } else {
+                "a rerun resumes it".to_string()
+            };
+            let note = format!(
+                "the pending key record {} is kept; {next}",
+                found.location()
+            );
+            Err(e.with_note(&note))
+        }
+        (result, _) => result,
+    }
+}
+
+async fn run_steps<P: crate::cmd::init_tui::Prompter>(
     ctx: &Ctx,
     mut args: Args,
     prompter: &P,
     interactive: bool,
     prompt_blocked: bool,
+    resume: &mut Resume,
 ) -> CmdResult {
     let cfg_path = ctx.config_path.clone();
     if !ctx.dry_run {
@@ -293,12 +351,11 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
     //     while a `POST /new` agent needs a person to open the claim link
     //     within 72 hours. The interactive prompt is TTY-only, so a script
     //     with no key at all goes straight to `POST /new`.
-    let mut resumed = None;
     let (api_key, agent_outcome) = match resolve_api_key(ctx, &cfg) {
         Ok(k) => (k, AgentOutcome::PreExisting),
         Err(CmdError::MissingApiKey) => {
-            resumed = pending_key(ctx, &cfg_path)?;
-            if let (true, Some(found)) = (ctx.dry_run, &resumed) {
+            resume.found = pending_key(ctx, &cfg_path)?;
+            if let (true, Some(found)) = (ctx.dry_run, &resume.found) {
                 return Ok(Envelope::success(
                     ctx.environment,
                     ctx.dry_run,
@@ -314,7 +371,7 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
                 apply_wallet_mode_prompt(&mut args, prompter)?;
                 check_generated_keystore(&args, &cfg_path)?;
             }
-            let minted = match &resumed {
+            let minted = match &resume.found {
                 Some(found) => resumed_agent(&found.key),
                 None => {
                     match resolve_pat(ctx, &args, interactive, prompt_blocked, prompter).await {
@@ -363,7 +420,7 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
     //      needs to claim the agent, and a save can fail (an unwritable
     //      working directory is enough) — the note must not go down with
     //      it.
-    let mut key_on_disk = resumed.is_some();
+    let mut key_on_disk = resume.found.is_some();
     if let (
         AgentOutcome::Minted(MintedAgent::Live {
             id,
@@ -371,7 +428,7 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
             ..
         }),
         true,
-    ) = (&agent_outcome, resumed.is_none())
+    ) = (&agent_outcome, resume.found.is_none())
     {
         cfg.environment = Some(ctx.environment);
         cfg.api_key = Some(api_key.clone());
@@ -401,12 +458,6 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
         {
             return Err(CmdError::Auth(stale_key_hint(
                 &msg, &cfg_path, &cfg, ctx, &args,
-            )));
-        }
-        Err(taskfast_client::Error::Auth(msg)) if resumed.is_some() => {
-            let kept = resumed.as_ref().map_or("", |f| f.path.as_str());
-            return Err(CmdError::Auth(format!(
-                "{msg} (the pending key record {kept} is kept; remove it with `config set api_key --unset` once you have checked the agent)"
             )));
         }
         Err(e) => return Err(CmdError::from(e)),
@@ -507,6 +558,7 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
         })();
         saved.map_err(|e| wallet_outcome.report_on(e))?
     };
+    resume.saved = true;
 
     // 4b. Testnet funding. When a wallet was just generated on `--network
     //     testnet`, hit the public Tempo moderato faucet. Fire-and-surface:

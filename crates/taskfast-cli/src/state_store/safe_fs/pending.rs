@@ -2365,4 +2365,50 @@ mod tests {
             0
         );
     }
+
+    #[test]
+    fn retiring_never_replaces_an_existing_retired_copy() {
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        drop(key_attempt(&root, "config.json"));
+        let id = "01".repeat(16);
+        let record = seed_record(&root, &id, &record_for(b"a.json", ""));
+        let before = fs::read(&record).unwrap();
+        let old = root
+            .join(PENDING_DIR)
+            .join(format!("retired-key-{id}.json"));
+        fs::write(&old, "earlier copy").unwrap();
+        let mut found = find_key_records(&root, OsStr::new("a.json")).unwrap();
+
+        let err = found.remove(0).retire().err().unwrap().to_string();
+
+        assert!(err.contains(record.to_str().unwrap()), "{err}");
+        assert!(err.contains(old.to_str().unwrap()), "{err}");
+        assert_eq!(fs::read(&record).unwrap(), before);
+        assert_eq!(fs::read_to_string(&old).unwrap(), "earlier copy");
+    }
+
+    #[test]
+    fn restoring_never_replaces_a_record_that_reappeared() {
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        drop(key_attempt(&root, "config.json"));
+        let record = seed_record(&root, &"01".repeat(16), &record_for(b"a.json", ""));
+        let mut found = find_key_records(&root, OsStr::new("a.json")).unwrap();
+        let retired = found.remove(0).retire().unwrap();
+        fs::write(&record, "restored from backup").unwrap();
+
+        let err = retired.restore().err().unwrap().to_string();
+
+        assert!(err.contains(record.to_str().unwrap()), "{err}");
+        assert_eq!(fs::read_to_string(&record).unwrap(), "restored from backup");
+        assert_eq!(
+            fs::read_dir(root.join(PENDING_DIR))
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().as_bytes().starts_with(b"retired-"))
+                .count(),
+            1
+        );
+    }
 }

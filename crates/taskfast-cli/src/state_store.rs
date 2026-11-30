@@ -101,6 +101,13 @@ pub(crate) struct FoundKey {
 }
 
 #[cfg(not(unix))]
+impl FoundKey {
+    pub(crate) fn location(&self) -> String {
+        self.path.clone()
+    }
+}
+
+#[cfg(not(unix))]
 pub(crate) struct Retired(String);
 
 #[cfg(not(unix))]

@@ -7,17 +7,15 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
 
-use rustix::fs::{
-    flock, fstat, fsync, openat, renameat, statat, AtFlags, FlockOperation, Mode, OFlags,
-};
+use rustix::fs::{flock, fstat, fsync, openat, statat, AtFlags, FlockOperation, Mode, OFlags};
 use rustix::io::Errno;
 
 use super::PENDING_DIR;
 use super::{
     create_pending, is_reservation_name, listed, named, open_dir, open_pending,
-    open_pending_existing, os_err, publish, refusal, remove_own, same_entry, scan, store,
-    sync_dirs, sync_plan, trusted_leaf, wait_for_lock, Destination, Pending, Point, Staged, Stored,
-    SyncDirs, VerifiedDir, ATTEMPTS_DIR, CONFIG_LOCK, KEY_PREFIX,
+    open_pending_existing, os_err, publish, refusal, remove_own, rename_new, same_entry, scan,
+    store, sync_dirs, sync_plan, trusted_leaf, wait_for_lock, Destination, Pending, Point, Staged,
+    Stored, SyncDirs, VerifiedDir, ATTEMPTS_DIR, CONFIG_LOCK, KEY_PREFIX,
 };
 use crate::state_store::KeyFields;
 
@@ -51,6 +49,20 @@ fn sync_dir(dir: &VerifiedDir) -> io::Result<()> {
     fsync(&dir.0).map_err(|e| os_err(&dir.1, e))
 }
 
+fn move_new(dir: &VerifiedDir, from: &OsStr, to: &OsStr) -> io::Result<()> {
+    rename_new(&dir.0, from, to).map_err(|e| {
+        if statat(&dir.0, to, AtFlags::SYMLINK_NOFOLLOW).is_ok() {
+            io::Error::other(format!(
+                "{} already exists, so {} was left in place; both files are kept",
+                dir.1.join(to).display(),
+                dir.1.join(from).display()
+            ))
+        } else {
+            e
+        }
+    })
+}
+
 pub(crate) struct Retired {
     dir: Arc<VerifiedDir>,
     from: OsString,
@@ -64,17 +76,23 @@ impl Retired {
     }
 
     pub(crate) fn restore(self) -> io::Result<()> {
-        let at = self.dir.1.join(&self.to);
-        renameat(&self.dir.0, &self.to, &self.dir.0, &self.from).map_err(|e| os_err(&at, e))?;
+        move_new(&self.dir, &self.to, &self.from)?;
         sync_dir(&self.dir)
     }
 }
 
 impl FoundKey {
+    pub(crate) fn location(&self) -> String {
+        named(
+            &self.pending.dir,
+            &self.pending.name,
+            Some(&self.pending.ident),
+        )
+    }
+
     pub(crate) fn retire(self) -> io::Result<Retired> {
         let dir = self.pending.dir.clone();
         let from = self.pending.name.clone();
-        let at = dir.1.join(&from);
         let held = fstat(&dir.0).map_err(|e| os_err(&dir.1, e))?;
         let current = open_dir(&dir.1, false)
             .ok()
@@ -96,10 +114,10 @@ impl FoundKey {
             )));
         }
         let to = OsString::from(format!("retired-{}", from.to_string_lossy()));
-        renameat(&dir.0, &from, &dir.0, &to).map_err(|e| os_err(&at, e))?;
+        move_new(&dir, &from, &to)?;
         let shown = named(&dir, &to, Some(&self.pending.ident));
         if let Err(synced) = sync_dir(&dir) {
-            return Err(match renameat(&dir.0, &to, &dir.0, &from) {
+            return Err(match move_new(&dir, &to, &from) {
                 Ok(()) => io::Error::other(format!(
                     "the key record {} could not be synced after it was renamed ({synced}); it was put back",
                     self.path
