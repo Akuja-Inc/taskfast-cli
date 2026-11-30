@@ -507,3 +507,101 @@ async fn interactive_fixed_environment_keeps_its_pat_link() {
         vec!["https://taskfast.app/accounts#personal-api-key".to_string()]
     );
 }
+
+#[tokio::test]
+async fn interactive_rerun_with_a_wallet_ignores_a_keystore_path_naming_the_wallet_file() {
+    let server = MockServer::start().await;
+    mount_profile_active(&server).await;
+    mount_readiness(&server, "complete", true).await;
+    let tmp = private_tempdir();
+    let cfg_path = config_path_in(tmp.path());
+    let keystore = tmp.path().join("wallet.json");
+    std::fs::write(&keystore, "existing wallet bytes").unwrap();
+    let ctx = Ctx {
+        api_key: Some(MINTED_KEY.into()),
+        ..ctx_for(&server, cfg_path.clone())
+    };
+    let mut args = base_args();
+    args.keystore_path = Some(keystore.clone());
+    let envelope = run_with_prompter(&ctx, args, &MockPrompter::new(), true)
+        .await
+        .expect("a rerun that writes no wallet must not be refused");
+    assert_eq!(
+        envelope_value(&envelope)["data"]["wallet"]["status"],
+        "already_configured"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&keystore).unwrap(),
+        "existing wallet bytes"
+    );
+}
+
+#[tokio::test]
+async fn interactive_generate_choice_with_an_existing_keystore_is_refused_before_the_next_request()
+{
+    let server = MockServer::start().await;
+    mount_users_me(&server, "Gen", "gen@example.com").await;
+    mount_post_agents(&server).await;
+    let tmp = private_tempdir();
+    let keystore = tmp.path().join("wallet.json");
+    std::fs::write(&keystore, "existing wallet bytes").unwrap();
+    let mut args = base_args();
+    args.keystore_path = Some(keystore.clone());
+    let prompter = MockPrompter::new()
+        .with_pat("tf_user_gen")
+        .with_wallet_mode(WalletMode::Generate)
+        .with_wallet_password("s3kret-prompt");
+    let err = run_with_prompter(
+        &ctx_for(&server, config_path_in(tmp.path())),
+        args,
+        &prompter,
+        true,
+    )
+    .await
+    .expect_err("an existing keystore must be refused after the Generate choice");
+    assert!(matches!(err, CmdError::Usage(_)), "{err:?}");
+    let paths: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.url.path().to_string())
+        .collect();
+    assert!(
+        !paths.iter().any(|p| p.starts_with("/agents/me")),
+        "{paths:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&keystore).unwrap(),
+        "existing wallet bytes"
+    );
+}
+
+#[tokio::test]
+async fn interactive_skip_choice_ignores_a_keystore_path_naming_an_existing_file() {
+    let server = MockServer::start().await;
+    mount_users_me(&server, "Gen", "gen@example.com").await;
+    mount_post_agents(&server).await;
+    mount_profile_active(&server).await;
+    mount_readiness(&server, "missing", false).await;
+    let tmp = private_tempdir();
+    let keystore = tmp.path().join("wallet.json");
+    std::fs::write(&keystore, "existing wallet bytes").unwrap();
+    let mut args = base_args();
+    args.keystore_path = Some(keystore.clone());
+    let prompter = MockPrompter::new()
+        .with_pat("tf_user_gen")
+        .with_wallet_mode(WalletMode::Skip);
+    run_with_prompter(
+        &ctx_for(&server, config_path_in(tmp.path())),
+        args,
+        &prompter,
+        true,
+    )
+    .await
+    .expect("choosing Skip must not be refused by the keystore check");
+    assert_eq!(
+        std::fs::read_to_string(&keystore).unwrap(),
+        "existing wallet bytes"
+    );
+}

@@ -259,11 +259,7 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
     prompt_blocked: bool,
 ) -> CmdResult {
     let cfg_path = ctx.config_path.clone();
-    if args.generate_wallet || (interactive && args.wallet_address.is_none() && !args.skip_wallet) {
-        if let Some(dest) = &args.keystore_path {
-            check_keystore_dest(dest, &cfg_path)?;
-        }
-    }
+    check_generated_keystore(&args, &cfg_path)?;
 
     // 1. Load any existing config so re-running init is idempotent. A
     //    config-supplied api_key is layered under the CLI/env sources
@@ -380,6 +376,7 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
         && !args.skip_wallet
     {
         apply_wallet_mode_prompt(&mut args, prompter)?;
+        check_generated_keystore(&args, &cfg_path)?;
     }
 
     // 2. Validate auth + fetch readiness.
@@ -1273,7 +1270,17 @@ fn resolve_through(path: &Path) -> PathBuf {
     abs
 }
 
+fn check_generated_keystore(args: &Args, cfg_path: &Path) -> Result<(), CmdError> {
+    match &args.keystore_path {
+        Some(dest) if args.generate_wallet && !args.skip_wallet => {
+            check_keystore_dest(dest, cfg_path)
+        }
+        _ => Ok(()),
+    }
+}
+
 fn check_keystore_dest(dest: &Path, cfg_path: &Path) -> Result<(), CmdError> {
+    let dest: &Path = &dest.components().collect::<PathBuf>();
     let shown = dest.display();
     let resolved = match dest.file_name() {
         Some(leaf) => resolve_through(dest.parent().unwrap_or(Path::new(""))).join(leaf),

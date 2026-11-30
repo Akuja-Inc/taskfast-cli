@@ -2014,3 +2014,42 @@ async fn relative_keystore_path_resolving_to_the_config_is_refused() {
     assert!(msg.contains("config"), "{msg}");
     assert!(!cfg_path.exists());
 }
+
+#[tokio::test]
+async fn trailing_slash_keystore_path_does_not_hide_an_existing_file() {
+    let server = MockServer::start().await;
+    let tmp = private_tempdir();
+    let keys = tmp.path().join("keys");
+    fs::create_dir(&keys).unwrap();
+    let target = keys.join("wallet.json");
+    fs::write(&target, "old keystore bytes").unwrap();
+    let given = PathBuf::from(format!("{}/", target.display()));
+    let msg = refused_keystore_path(&server, config_path_in(tmp.path()), given, tmp.path()).await;
+    assert!(msg.contains("already exists"), "{msg}");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "old keystore bytes");
+}
+
+#[tokio::test]
+async fn skip_wallet_wins_over_generate_wallet_and_ignores_the_keystore_path() {
+    let server = MockServer::start().await;
+    mount_profile_active(&server).await;
+    mount_readiness(&server, "missing", false).await;
+    let tmp = private_tempdir();
+    let target = tmp.path().join("k.json");
+    fs::write(&target, "old keystore bytes").unwrap();
+    let mut args = base_args();
+    args.generate_wallet = true;
+    args.skip_wallet = true;
+    args.keystore_path = Some(target.clone());
+    let envelope = run(
+        &ctx_for(&server, Some("test-key"), config_path_in(tmp.path()), false),
+        args,
+    )
+    .await
+    .expect("skip-wallet must not be refused by the keystore check");
+    assert_eq!(
+        envelope_value(&envelope)["data"]["wallet"]["status"],
+        "skipped"
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), "old keystore bytes");
+}
