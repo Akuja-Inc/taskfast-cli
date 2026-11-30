@@ -30,6 +30,11 @@ async fn correlation_is_captured_cleared_and_never_fed_by_third_parties() {
         .mount(&server)
         .await;
     Mock::given(method("GET"))
+        .and(path("/agents/me/readiness"))
+        .respond_with(with_id(401, "gen-401"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
         .and(path("/users/me"))
         .respond_with(with_id(404, "me-404"))
         .mount(&server)
@@ -66,6 +71,13 @@ async fn correlation_is_captured_cleared_and_never_fed_by_third_parties() {
 
     let _ = client.call(|c| c.get_platform_config()).await;
     assert_eq!(take_last_corr().as_deref(), Some("gen-ok"), "generated 2xx");
+
+    assert!(client.call(|c| c.get_agent_readiness()).await.is_err());
+    assert_eq!(
+        take_last_corr().as_deref(),
+        Some("gen-401"),
+        "generated non-2xx"
+    );
 
     assert!(client.get_user_profile().await.unwrap().is_none());
     assert_eq!(
