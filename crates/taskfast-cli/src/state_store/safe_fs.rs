@@ -19,11 +19,11 @@ use rustix::io::Errno;
 
 mod pending;
 
-pub(crate) use pending::FoundKey;
 pub(super) use pending::{
     attempt_guard, find_key_records, reserve as reserve_secret, reserve_key, AttemptGuard,
     KeyAttempt, SecretAttempt,
 };
+pub(crate) use pending::{FoundKey, Retired};
 
 const TASKFAST_DIR: &str = ".taskfast";
 

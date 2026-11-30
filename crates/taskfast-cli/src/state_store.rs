@@ -92,7 +92,7 @@ pub(crate) fn endpoint_binding(base_url: &str) -> String {
 }
 
 #[cfg(unix)]
-pub(crate) use safe_fs::FoundKey;
+pub(crate) use safe_fs::{FoundKey, Retired};
 
 #[cfg(not(unix))]
 pub(crate) struct FoundKey {
@@ -101,9 +101,23 @@ pub(crate) struct FoundKey {
 }
 
 #[cfg(not(unix))]
+pub(crate) struct Retired(String);
+
+#[cfg(not(unix))]
+impl Retired {
+    pub(crate) fn path(&self) -> &str {
+        &self.0
+    }
+
+    pub(crate) fn restore(self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(not(unix))]
 impl FoundKey {
-    pub(crate) fn retire(self) -> io::Result<String> {
-        Ok(self.path)
+    pub(crate) fn retire(self) -> io::Result<Retired> {
+        Ok(Retired(self.path))
     }
 }
 

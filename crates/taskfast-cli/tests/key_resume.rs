@@ -219,6 +219,10 @@ fn tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     out
 }
 
+fn shown(p: &Path) -> String {
+    fs::canonicalize(p).unwrap().display().to_string()
+}
+
 fn stored_key(config: &Path) -> Option<String> {
     let v: serde_json::Value = serde_json::from_slice(&fs::read(config).ok()?).ok()?;
     v["api_key"].as_str().map(str::to_string)
@@ -264,7 +268,7 @@ async fn a_resumed_key_for_another_endpoint_sends_no_request_to_either_api() {
     let msg = err.to_string();
     assert!(matches!(err, CmdError::Usage(_)), "{msg}");
     assert!(msg.contains("different API endpoint"), "{msg}");
-    assert!(msg.contains(record.to_str().unwrap()), "{msg}");
+    assert!(msg.contains(&shown(&record)), "{msg}");
     assert!(
         !msg.contains(&fx.server.uri()) && !msg.contains(&other.uri()),
         "{msg}"
@@ -311,8 +315,8 @@ async fn t28_two_records_for_one_config_are_reported_and_none_resumed() {
         .unwrap_err()
         .to_string();
 
-    assert!(msg.contains(one.to_str().unwrap()), "{msg}");
-    assert!(msg.contains(two.to_str().unwrap()), "{msg}");
+    assert!(msg.contains(&shown(&one)), "{msg}");
+    assert!(msg.contains(&shown(&two)), "{msg}");
     assert_eq!(requests(&fx.server).await, Vec::new());
     assert_eq!((fs::read(&one).unwrap(), fs::read(&two).unwrap()), before);
 }
@@ -332,7 +336,7 @@ async fn a_malformed_record_for_this_config_stops_the_run_with_no_mint() {
         .unwrap_err()
         .to_string();
 
-    assert!(msg.contains(record.to_str().unwrap()), "{msg}");
+    assert!(msg.contains(&shown(&record)), "{msg}");
     assert!(msg.contains("malformed"), "{msg}");
     assert_eq!(requests(&fx.server).await, Vec::new());
 }
@@ -370,10 +374,7 @@ async fn clearing_api_key_retires_its_records_and_init_mints_fresh() {
     assert!(!record.exists());
     assert!(other.exists());
     let data = serde_json::to_value(&env).unwrap();
-    assert_eq!(
-        data["data"]["retired"],
-        json!([retired[0].display().to_string()])
-    );
+    assert_eq!(data["data"]["retired"], json!([shown(&retired[0])]));
     assert_eq!(stored_key(&config), None);
 
     init::run(&fx.ctx("config.json"), keyless_args())
@@ -401,11 +402,101 @@ async fn a_dry_run_with_a_record_reports_it_and_writes_nothing() {
 
     let v = serde_json::to_value(&env).unwrap();
     assert_eq!(v["data"]["agent"]["action"], "would_resume");
-    assert_eq!(
-        v["data"]["agent"]["pending_key"],
-        record.display().to_string()
-    );
+    assert_eq!(v["data"]["agent"]["pending_key"], shown(&record));
     assert!(!v.to_string().contains(KEY), "{v}");
     assert_eq!(requests(&fx.server).await, Vec::new());
+    assert_eq!(tree(&fx.root), before);
+}
+
+#[tokio::test]
+async fn a_resumed_key_the_server_rejects_is_not_saved_to_the_config() {
+    let fx = Fixture::new().await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": "unauthorized",
+            "message": "bad key",
+        })))
+        .mount(&fx.server)
+        .await;
+    let record = fx.seed("01", "config.json", &fx.server, KEY);
+    let config = fx.config("config.json");
+    let other = b"{\"schema_version\":2,\"agent_id\":\"mine\"}\n";
+    fs::write(&config, other).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+
+    init::run(&fx.ctx("config.json"), keyless_args())
+        .await
+        .unwrap_err();
+
+    assert_eq!(fs::read(&config).unwrap(), other);
+    assert!(record.exists());
+    assert_eq!(mints(&fx.server).await, 0);
+}
+
+#[tokio::test]
+async fn a_truncated_record_stops_the_run_with_no_mint() {
+    let fx = Fixture::new().await;
+    fx.serve_new().await;
+    let record = fx.seed("01", "config.json", &fx.server, KEY);
+    let whole = fs::read(&record).unwrap();
+    fs::write(&record, &whole[..whole.len() / 2]).unwrap();
+
+    let msg = init::run(&fx.ctx("config.json"), keyless_args())
+        .await
+        .unwrap_err()
+        .to_string();
+
+    assert!(msg.contains(&shown(&record)), "{msg}");
+    assert_eq!(requests(&fx.server).await, Vec::new());
+}
+
+#[tokio::test]
+async fn a_failed_clear_leaves_the_record_resumable() {
+    let fx = Fixture::new().await;
+    fx.serve_agent().await;
+    fx.serve_new().await;
+    let config = fx.config("config.json");
+    let original = format!("{{\"schema_version\":2,\"api_key\":\"{KEY}\"}}\n");
+    fs::write(&config, &original).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    let record = fx.seed("01", "config.json", &fx.server, KEY);
+    let before = fs::read(&record).unwrap();
+    fs::set_permissions(&fx.root, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let failed = config::run(
+        &fx.ctx("config.json"),
+        ConfigCommand::Set(SetArgs {
+            key: "api_key".into(),
+            value: None,
+            unset: true,
+        }),
+    )
+    .await;
+    fs::set_permissions(&fx.root, fs::Permissions::from_mode(0o700)).unwrap();
+
+    failed.unwrap_err();
+    assert_eq!(fs::read_to_string(&config).unwrap(), original);
+    assert_eq!(fx.pending("retired-key-"), Vec::<PathBuf>::new());
+    assert_eq!(fs::read(&record).unwrap(), before);
+}
+
+#[tokio::test]
+async fn a_dry_run_lookup_does_not_create_the_ignore_file() {
+    let fx = Fixture::new().await;
+    fx.serve_new().await;
+    fx.seed("01", "config.json", &fx.server, KEY);
+    fs::remove_file(fx.root.join(".taskfast-pending/.gitignore")).unwrap();
+    let before = tree(&fx.root);
+
+    let env = init::run(
+        &ctx_for(&fx.server, fx.config("config.json"), true),
+        keyless_args(),
+    )
+    .await
+    .unwrap();
+
+    let v = serde_json::to_value(&env).unwrap();
+    assert_eq!(v["data"]["agent"]["action"], "would_resume");
     assert_eq!(tree(&fx.root), before);
 }

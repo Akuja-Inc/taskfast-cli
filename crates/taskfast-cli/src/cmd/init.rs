@@ -352,11 +352,14 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
     //      working directory is enough) — the note must not go down with
     //      it.
     let mut key_on_disk = resumed.is_some();
-    if let AgentOutcome::Minted(MintedAgent::Live {
-        id,
-        unclaimed: Some(unclaimed),
-        ..
-    }) = &agent_outcome
+    if let (
+        AgentOutcome::Minted(MintedAgent::Live {
+            id,
+            unclaimed: Some(unclaimed),
+            ..
+        }),
+        true,
+    ) = (&agent_outcome, resumed.is_none())
     {
         cfg.environment = Some(ctx.environment);
         cfg.api_key = Some(api_key.clone());
@@ -370,11 +373,7 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
             None => Config::stage(&cfg_path)?.with_baseline(baseline.clone()),
         };
         let early_body = cfg.body(&cfg_path)?;
-        if resumed.is_some() {
-            cfg.commit_staged(stage)?;
-        } else {
-            cfg.commit_staged_minted(stage)?;
-        }
+        cfg.commit_staged_minted(stage)?;
         baseline = Some(early_body);
         key_on_disk = true;
     }
