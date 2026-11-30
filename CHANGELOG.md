@@ -26,6 +26,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   record made for another API endpoint, and reports `would_resume` under `--dry-run`. `config set api_key
   --unset` (or an empty value) retires that config's records to `retired-key-*.json` and prints their paths (#334).
 
+### Changed
+
+- **BREAKING (Rust):** in `taskfast-cli`, `Args::inline_wallet_password` is removed, and `Prompter::pat` and `Prompter::wallet_password` now return `io::Result<Zeroizing<String>>` instead of `io::Result<String>`. A password or PAT typed at the `init` prompt now stays in `Zeroizing` until its last use and cannot appear in `{:?}` output (#272, #267).
+
 ### Fixed
 
 - `init`: a freshly minted agent key (from a PAT or `POST /new`) is written to a private pending record before the next request and published to the config only after the profile, active and network checks pass. A failed check or a changed config keeps the record and names it in the error, and the next `init` resumes it without minting again. The early write of a `POST /new` key to `config.json` is removed (#334, #323).

@@ -162,7 +162,6 @@ fn keyless_args() -> Args {
         webhook_events: Vec::new(),
         no_default_events: false,
         no_interactive: true,
-        inline_wallet_password: None,
     }
 }
 
