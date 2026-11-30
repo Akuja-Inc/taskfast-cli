@@ -1098,6 +1098,11 @@ enum WalletOutcome {
     Skipped,
 }
 
+/// One shell word: single quotes, with any embedded quote closed and escaped.
+fn shell_quote(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
+}
+
 impl WalletOutcome {
     fn address(&self) -> Option<&str> {
         match self {
@@ -1130,19 +1135,25 @@ impl WalletOutcome {
         let crate::config::ConfigError::Io { path, source } = err else {
             return err.into();
         };
+        let config = shell_quote(&std::path::absolute(&path).unwrap_or_else(|_| path.clone()));
         let (kept, record) = match keystore {
             Some(k) => (
                 format!(
-                    "; its keystore is kept at {} (path as written, not verified)",
+                    "; its keystore is kept at {} (absolute, as written, not verified)",
                     k.display()
                 ),
-                format!(" and `taskfast config set keystore_path {}`", k.display()),
+                format!(
+                    " and `taskfast --config {config} config set keystore_path {}`",
+                    shell_quote(k)
+                ),
             ),
             None => (String::new(), String::new()),
         };
         let note = format!(
             "wallet {address} was registered for this agent{kept}. \
-             Record it with `taskfast config set wallet_address {address}`{record}"
+             Before you record it, confirm {config} still belongs to the agent that registered \
+             this wallet. Then run `taskfast --config {config} config set wallet_address \
+             {address}`{record}"
         );
         CmdError::Config(crate::config::ConfigError::Io {
             path,

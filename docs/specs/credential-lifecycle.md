@@ -187,13 +187,18 @@ Each one can be checked from outside: requests seen by the mock server, bytes on
 - **I13. Report before the next fallible step.** Once a pending file holds a credential that this run will
   not activate, its path is on stderr before any later request. A failed stderr write never panics and never
   changes the envelope. (T14, T24, T26)
-- **I14. Keystore reported [D4].** If the config stage or publish fails after this run registered a wallet,
-  the error names the wallet address and, for a generated wallet, the keystore path (absolute, as written;
-  it is not a verified path under I4). It also names the `config set` commands that record them. The keystore
-  file and its directory are synced before the wallet is registered. A keystore is removed only when its own
-  registration was refused. A run that registered no wallet adds nothing. The pending key record kept after
-  this failure, and the PAT-mint row, **wait for S3** (the key pending file). (T27; tests in
-  `keystore_report` in `tests/credential_lifecycle.rs`)
+- **I14. Keystore reported [D4].** If the config stage or publish fails after the server confirmed this run's
+  wallet registration, the keystore file stays, and the error names the wallet address and, for a generated
+  wallet, the keystore path. That path is absolute (a relative `--keystore-path` is resolved from the working
+  directory before the file is saved) and is not a verified path under I4. The error also gives the two
+  `config set` commands that record them, each with `--config <the config path init used>`, each path quoted
+  as one shell word, and tells the caller to confirm that config still belongs to the agent that registered
+  the wallet before running them. Before the wallet is registered, the keystore file and its directory are
+  synced, and so is the parent of every directory the CLI created for it; a failed sync stops the run before
+  the request. A run that registered no wallet adds nothing. This invariant does not cover a registration
+  whose reply was lost: today that path still removes the keystore, and cli#335 owns it. The pending key
+  record kept after this failure, and the PAT-mint row, **wait for S3** (the key pending file). (T27; tests in
+  `keystore_report` in `tests/credential_lifecycle.rs`, and the keystore unit tests)
 - **I15. No secret or endpoint in output.** No message, envelope or trace contains the key or secret bytes,
   or an endpoint value. (all rows)
 - **I16. A null secret changes nothing.** `secret: null` leaves an existing secret file byte-identical and

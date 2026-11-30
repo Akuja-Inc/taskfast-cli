@@ -86,7 +86,15 @@ fn home_fallback() -> Result<PathBuf, KeystoreError> {
         .ok_or(KeystoreError::HomeNotFound)
 }
 
-fn ensure_dir(dir: &Path) -> Result<(), KeystoreError> {
+/// Creates `dir` and returns the directories that did not exist, outermost
+/// first, so the caller can sync the parent of each one.
+fn ensure_dir(dir: &Path) -> Result<Vec<PathBuf>, KeystoreError> {
+    let mut created: Vec<PathBuf> = dir
+        .ancestors()
+        .take_while(|a| !a.as_os_str().is_empty() && !a.exists())
+        .map(Path::to_path_buf)
+        .collect();
+    created.reverse();
     fs::create_dir_all(dir).map_err(|source| KeystoreError::CreateDir {
         path: dir.to_path_buf(),
         source,
@@ -100,7 +108,7 @@ fn ensure_dir(dir: &Path) -> Result<(), KeystoreError> {
         perms.set_mode(0o700);
         fs::set_permissions(dir, perms)?;
     }
-    Ok(())
+    Ok(created)
 }
 
 /// Canonical filename for a wallet keyed by its address: lowercase hex,
@@ -128,10 +136,11 @@ pub fn save_signer(
     path: &Path,
     password: &str,
 ) -> Result<PathBuf, KeystoreError> {
+    let path: &Path = &std::path::absolute(path)?;
     let parent = path
         .parent()
         .ok_or_else(|| KeystoreError::NotFound(path.to_path_buf()))?;
-    ensure_dir(parent)?;
+    let created = ensure_dir(parent)?;
 
     let file_name = path
         .file_name()
@@ -187,23 +196,34 @@ pub fn save_signer(
         perms.set_mode(0o600);
         fs::set_permissions(&written, perms)?;
     }
-    sync_to_disk(&written, parent)?;
+    sync_to_disk(&written, parent, &created)?;
     Ok(written)
 }
 
 /// The caller registers the wallet's address with the server right after
 /// this returns, so the key file and its directory entry must be durable
 /// first: a crash after the registration must not lose the only copy.
-fn sync_to_disk(file: &Path, dir: &Path) -> Result<(), KeystoreError> {
+fn sync_to_disk(file: &Path, dir: &Path, created: &[PathBuf]) -> Result<(), KeystoreError> {
     #[cfg(test)]
     if tests::FAIL_SYNC.with(std::cell::Cell::get) {
         return Err(std::io::Error::other("injected sync failure").into());
     }
+    let sync = |p: &Path| -> Result<(), KeystoreError> {
+        #[cfg(test)]
+        tests::SYNCED.with(|v| v.borrow_mut().push(p.to_path_buf()));
+        #[cfg(unix)]
+        fs::File::open(p)?.sync_all()?;
+        #[cfg(not(unix))]
+        let _ = p;
+        Ok(())
+    };
     fs::File::open(file)?.sync_all()?;
-    #[cfg(unix)]
-    fs::File::open(dir)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = dir;
+    sync(dir)?;
+    for made in created {
+        if let Some(parent) = made.parent() {
+            sync(parent)?;
+        }
+    }
     Ok(())
 }
 
@@ -265,7 +285,32 @@ mod tests {
     use tempfile::TempDir;
 
     thread_local! {
+        pub(super) static SYNCED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
         pub(super) static FAIL_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn the_parent_of_every_created_directory_is_synced_before_save_returns() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("a").join("b").join("k.json");
+        SYNCED.with(|v| v.borrow_mut().clear());
+        save_signer(&PrivateKeySigner::random(), &path, "pw").unwrap();
+        let synced = SYNCED.with(|v| v.borrow().clone());
+        let root = std::path::absolute(tmp.path()).unwrap();
+        for dir in [&root, &root.join("a"), &root.join("a").join("b")] {
+            assert!(synced.contains(dir), "{dir:?} not in {synced:?}");
+        }
+    }
+
+    #[test]
+    fn a_relative_keystore_path_is_saved_and_returned_absolute() {
+        let tmp = TempDir::new_in(".").unwrap();
+        let rel = Path::new(tmp.path().file_name().unwrap()).join("agent keys/k.json");
+        assert!(rel.is_relative());
+        let written = save_signer(&PrivateKeySigner::random(), &rel, "pw").unwrap();
+        assert!(written.is_absolute(), "{written:?}");
+        assert_eq!(written, std::path::absolute(&rel).unwrap());
+        assert!(written.exists());
     }
 
     #[test]

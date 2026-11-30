@@ -886,6 +886,17 @@ mod keystore_report {
         );
         assert!(msg.contains("config set wallet_address"), "{msg}");
         assert!(msg.contains("config set keystore_path"), "{msg}");
+        let config = format!("'{}'", run.fx.root.join("config.json").display());
+        assert_eq!(
+            msg.matches(&format!("--config {config} config set"))
+                .count(),
+            2,
+            "{msg}"
+        );
+        assert!(
+            msg.contains(&format!("confirm {config} still belongs")),
+            "{msg}"
+        );
         assert_eq!(mode(&run.keystore), 0o600);
         assert_eq!(
             fs::read(run.fx.root.join("config.json")).unwrap(),
@@ -894,6 +905,27 @@ mod keystore_report {
         );
         assert!(!msg.contains("test-key"), "{msg}");
         assert!(!msg.contains(&run.fx.server.uri()), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn t27_relative_keystore_path_with_a_space_is_printed_absolute_and_quoted() {
+        let mut run = serve(Fault::ReplaceConfig).await;
+        let rel_dir = tempfile::tempdir_in(".").unwrap();
+        let rel = Path::new(rel_dir.path().file_name().unwrap()).join("agent keys/wallet.json");
+        assert!(rel.is_relative());
+        run.keystore = rel.clone();
+        let err = init::run(&run.fx.ctx(), args(&run))
+            .await
+            .expect_err("changed");
+        let msg = err.to_string();
+
+        let abs = std::path::absolute(&rel).unwrap();
+        assert!(abs.exists(), "keystore saved at the absolute path");
+        assert!(msg.contains(&format!("kept at {}", abs.display())), "{msg}");
+        assert!(
+            msg.contains(&format!("config set keystore_path '{}'", abs.display())),
+            "{msg}"
+        );
     }
 
     const BYOW: &str = "0xdEaDbEeF00000000000000000000000000000001";
