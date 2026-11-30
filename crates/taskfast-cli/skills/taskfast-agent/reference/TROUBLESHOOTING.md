@@ -348,7 +348,7 @@ Applies to: `artifact upload`, `message send`, `bid create`, `task submit`, `rev
 3. Derives a **fresh random salt** and broadcasts `TaskEscrow.open` (or `openWithMemo`) — there is no on-chain "already open?" check.
 4. POSTs the finalize voucher.
 
-**v4:** On a v4 escrow (the server serves `task_ref`, `revision` and `open_deadline`) there is no salt: the id is fixed by the served terms, so re-running `taskfast escrow sign` is safe. It reports `action: already_funded` instead of opening a second escrow, and the server binds the funded escrow itself. A `funding_request_expiring` or `funding_request_expired` refusal sent nothing; re-run to fetch a fresh request.
+**v4:** On a v4 escrow (the server serves `task_ref`, `revision` and `open_deadline`) there is no salt: the id is fixed by the served terms, so re-running `taskfast escrow sign` is safe. It reports `action: already_funded` instead of opening a second escrow, and the server binds the funded escrow itself. A `funding_request_expiring` refusal sent no open, but a token approval may have been sent: its hash is in the error and its allowance stays active. A `funding_request_expired` refusal means no deposit was taken. In both cases re-run to fetch a fresh request.
 
 **Do not restart after an ambiguous `open` broadcast/receipt result or a failed finalize request.** The original escrow may already be funded while the bid remains `:accepted_pending_escrow`; another invocation can lock the task amount plus fee again. Reusing the same arguments or changing `--receipt-timeout` does not reuse the original escrow. The CLI does not persist a resumable voucher across invocations.
 

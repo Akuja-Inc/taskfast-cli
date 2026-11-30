@@ -85,6 +85,14 @@ fn parse_terms(p: &BidEscrowParamsResponse) -> Result<Terms, CmdError> {
         .as_deref()
         .map(|s| B256::from_str(s).map_err(|_| invalid("memo_hash is not 32-byte hex")))
         .transpose()?;
+    let arbitrator = addr("arbitrator_address", &p.arbitrator_address)?;
+    if arbitrator == Address::ZERO {
+        return Err(CmdError::Decode(
+            "server returned a zero arbitrator_address; the escrow open requires a pool \
+             arbitrator and would revert"
+                .to_string(),
+        ));
+    }
     let id = EscrowIdV4Params {
         chain_id: u64::try_from(p.chain_id).map_err(|_| invalid("chain_id is negative"))?,
         contract: parse_escrow_contract("task_escrow_contract", &p.task_escrow_contract)
@@ -98,7 +106,7 @@ fn parse_terms(p: &BidEscrowParamsResponse) -> Result<Terms, CmdError> {
         platform_fee_amount: decimal_to_u256(&p.platform_fee_amount, decimals)
             .map_err(|_| invalid("platform_fee_amount is invalid"))?,
         platform: addr("platform_wallet", &p.platform_wallet)?,
-        arbitrator: addr("arbitrator_address", &p.arbitrator_address)?,
+        arbitrator,
         review_window: window,
     };
     Ok(Terms {
@@ -138,12 +146,21 @@ async fn time_left(session: &TempoSession, t: &Terms) -> Result<i128, CmdError> 
     Ok(i128::from(t.open_deadline) - i128::try_from(now).unwrap_or(i128::MAX))
 }
 
-async fn require_time(session: &TempoSession, t: &Terms) -> Result<(), CmdError> {
+async fn require_time(
+    session: &TempoSession,
+    t: &Terms,
+    approval_tx: Option<&str>,
+) -> Result<(), CmdError> {
     if time_left(session, t).await? < i128::from(MARGIN_SECONDS) {
+        let approval = approval_tx.map_or_else(String::new, |hash| {
+            format!("; the token approval {hash} was already sent and its allowance stays active")
+        });
         return Err(refuse(
             "funding_request_expiring",
-            "the funding request is about to run out of time on chain; nothing was sent. \
-             Re-run `escrow sign` once the server issues a fresh request",
+            format!(
+                "the funding request is about to run out of time on chain; no open was sent{approval}. \
+                 Re-run `escrow sign` once the server issues a fresh request"
+            ),
         ));
     }
     Ok(())
@@ -225,7 +242,7 @@ pub(super) async fn sign_v4(
     if holds_expected(&session, &t).await? {
         return Ok(already_funded(ctx, Some(escrow_id)));
     }
-    require_time(&session, &t).await?;
+    require_time(&session, &t, None).await?;
 
     let balance = session
         .erc20_balance_of(t.id.token, session.address())
@@ -242,8 +259,8 @@ pub(super) async fn sign_v4(
             .ensure_allowance(t.id.token, t.id.contract, t.id.deposit)
             .await?
             .map(|h| format!("{h:#x}"));
-        require_time(&session, &t).await?;
     }
+    require_time(&session, &t, approval_tx.as_deref()).await?;
 
     let voucher = match session
         .send_transaction_and_wait(t.id.contract, calldata, "open", Some(" — finalize aborted"))
@@ -259,9 +276,13 @@ pub(super) async fn sign_v4(
         poster_approval_deadline: None,
         memo_hash: params.memo_hash.clone(),
     };
-    let resp = client
-        .call(|c| c.finalize_bid_escrow(&bid_id, &body))
-        .await?;
+    let resp = match client.call(|c| c.finalize_bid_escrow(&bid_id, &body)).await {
+        Ok(resp) => resp,
+        Err(err) => {
+            return after_failed_finalize(ctx, &session, &t, escrow_id, &voucher, approval_tx, err)
+                .await;
+        }
+    };
     Ok(Envelope::success(
         ctx.environment,
         ctx.dry_run,
@@ -284,14 +305,58 @@ async fn after_failed_open(
     escrow_id: B256,
     err: CmdError,
 ) -> CmdResult {
-    if holds_expected(session, t).await.unwrap_or(false) {
-        return Ok(already_funded(ctx, Some(escrow_id)));
+    let may_have_landed = err.recovery().is_some();
+    match holds_expected(session, t).await {
+        Ok(true) => Ok(already_funded(ctx, Some(escrow_id))),
+        Ok(false)
+            if !may_have_landed && time_left(session, t).await.is_ok_and(|left| left < 0) =>
+        {
+            Err(refuse(
+                "funding_request_expired",
+                format!("{err}; the funding request ran out of time on chain and no deposit was taken. Re-run `escrow sign` to fetch a fresh request"),
+            ))
+        }
+        Ok(false) | Err(_) => Err(err),
     }
-    if time_left(session, t).await.is_ok_and(|left| left < 0) {
-        return Err(refuse(
-            "funding_request_expired",
-            format!("{err}; the funding request ran out of time on chain and nothing was taken. Re-run `escrow sign` to fetch a fresh request"),
+}
+
+async fn after_failed_finalize(
+    ctx: &Ctx,
+    session: &TempoSession,
+    t: &Terms,
+    escrow_id: B256,
+    voucher: &str,
+    approval_tx: Option<String>,
+    err: taskfast_client::Error,
+) -> CmdResult {
+    let already_accepted =
+        matches!(&err, taskfast_client::Error::Validation { code, .. } if code == "invalid_status");
+    if already_accepted && holds_expected(session, t).await.unwrap_or(false) {
+        return Ok(Envelope::success(
+            ctx.environment,
+            ctx.dry_run,
+            json!({
+                "action": "confirmed_by_server",
+                "escrow_id": format!("{escrow_id:#x}"),
+                "voucher_tx_hash": voucher,
+                "approval_tx_hash": approval_tx,
+            }),
         ));
     }
-    Err(err)
+    let note = format!(
+        "the escrow open {voucher} succeeded on chain but the server did not accept the finalize \
+         call. Re-run `escrow sign`: on a v4 escrow it reports `already_funded` and the server \
+         binds the escrow itself. Do not send another open"
+    );
+    Err(CmdError::partial(
+        err.into(),
+        crate::partial::Recovery {
+            summary: format!("escrow open {voucher} succeeded but finalize failed"),
+            operation: "escrow_open".to_string(),
+            state: "confirmed_finalize_failed",
+            signed_tx_hash: voucher.to_string(),
+            draft_id: None,
+            text: note,
+        },
+    ))
 }

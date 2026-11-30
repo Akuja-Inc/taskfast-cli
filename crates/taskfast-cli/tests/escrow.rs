@@ -1140,7 +1140,17 @@ async fn s6_e8_time_that_runs_out_during_approve_stops_the_open() {
         "eth_getBlockByNumber",
         block_json(V4_DEADLINE - 10),
     );
-    assert_eq!(refusal_code(v4_sign(&w).await), "funding_request_expiring");
+    let err = v4_sign(&w).await.expect_err("expiring");
+    let approval = format!("{:#x}", w.node.tx_hashes()[0]);
+    match err {
+        CmdError::Validation { code, message } => {
+            assert_eq!(code, "funding_request_expiring");
+            assert!(message.contains("no open was sent"), "{message}");
+            assert!(!message.contains("nothing was sent"), "{message}");
+            assert!(message.contains(&approval), "{message}");
+        }
+        other => panic!("expected Validation, got {other:?}"),
+    }
     let sent = w.node.sent_transactions();
     assert_eq!(sent.len(), 1, "only the approve");
     assert_eq!(&sent[0].1[..4], sel("approve(address,uint256)"));
@@ -1266,4 +1276,127 @@ async fn s6_e9_twin_a_reverted_open_past_the_deadline_says_the_request_expired()
         block_json(V4_DEADLINE + 1),
     );
     assert_eq!(refusal_code(v4_sign(&w).await), "funding_request_expired");
+}
+
+#[tokio::test]
+async fn s6_r1_an_unverifiable_open_keeps_its_recovery_error_not_expired() {
+    let w = v4_world(|_, _| {}).await;
+    w.node.lose_broadcast_ack();
+    w.node.after_broadcast_set_call(
+        sel(V4_OPEN_SIG),
+        sel("obligationEscrow(address,bytes32)"),
+        vec![1, 2, 3],
+    );
+    w.node.after_broadcast_set_raw(
+        sel(V4_OPEN_SIG),
+        "eth_getBlockByNumber",
+        block_json(V4_DEADLINE + 1),
+    );
+    mount_finalize(&w.api, 0).await;
+    let err = v4_sign(&w).await.expect_err("ambiguous open");
+    let recovery = err
+        .recovery()
+        .unwrap_or_else(|| panic!("recovery lost: {err:?}"));
+    let open_hash = format!("{:#x}", w.node.tx_hashes()[0]);
+    assert_eq!(recovery.signed_tx_hash, open_hash);
+}
+
+#[tokio::test]
+async fn s6_r2_skipping_the_allowance_check_still_checks_the_deadline_before_open() {
+    let w = v4_world(|_, _| {}).await;
+    w.node.after_broadcast_set_raw(
+        sel("balanceOf(address)"),
+        "eth_getBlockByNumber",
+        block_json(V4_DEADLINE - 10),
+    );
+    let mut args = live_args(&w.keys);
+    args.skip_allowance_check = true;
+    let r = run(&ctx_for(&w.api, Some("k")), Command::Sign(args)).await;
+    assert_eq!(refusal_code(r), "funding_request_expiring");
+    assert_eq!(w.node.sent_transactions().len(), 0);
+}
+
+async fn mount_finalize_409(server: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path(format!("/bids/{BID_ID}/escrow/finalize")))
+        .respond_with(ResponseTemplate::new(409).set_body_json(
+            json!({"error": "invalid_status", "message": "Bid is not awaiting escrow signature"}),
+        ))
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn s6_r3_a_finalize_conflict_after_the_server_bound_the_escrow_is_success() {
+    let w = v4_world(|_, _| {}).await;
+    let id: B256 = v4_expected_id(w.keys.address).parse().unwrap();
+    w.node.after_broadcast_set_call(
+        sel(V4_OPEN_SIG),
+        sel("obligationEscrow(address,bytes32)"),
+        id.as_slice().to_vec(),
+    );
+    mount_finalize_409(&w.api).await;
+    let env = v4_sign(&w).await.expect("server already bound it");
+    let v = envelope_value(&env);
+    assert_eq!(v["data"]["action"], "confirmed_by_server");
+    assert_eq!(
+        v["data"]["voucher_tx_hash"],
+        format!("{:#x}", w.node.tx_hashes()[0])
+    );
+}
+
+#[tokio::test]
+async fn s6_r3_twin_an_unverified_finalize_failure_keeps_the_open_hash() {
+    let w = v4_world(|_, _| {}).await;
+    mount_finalize_409(&w.api).await;
+    let err = v4_sign(&w).await.expect_err("cannot verify");
+    let recovery = err
+        .recovery()
+        .unwrap_or_else(|| panic!("hash lost: {err:?}"));
+    assert_eq!(
+        recovery.signed_tx_hash,
+        format!("{:#x}", w.node.tx_hashes()[0])
+    );
+}
+
+#[tokio::test]
+async fn s6_r4_a_zero_arbitrator_refuses_before_any_approval() {
+    let w = v4_world(|p, poster| {
+        p["arbitrator_address"] = json!(ZERO_ADDR);
+        let mut id = v4_id_params(poster);
+        id.arbitrator = Address::ZERO;
+        p["expected_escrow_id"] = json!(format!("{:#x}", compute_escrow_id_v4(&id)));
+    })
+    .await;
+    w.node.set_allowance(
+        TOKEN_ADDR.parse().unwrap(),
+        w.keys.address,
+        TASK_ESCROW.parse().unwrap(),
+        U256::ZERO,
+    );
+    match v4_sign(&w).await.expect_err("zero arbitrator") {
+        CmdError::Decode(m) => assert!(m.contains("arbitrator"), "{m}"),
+        other => panic!("expected Decode, got {other:?}"),
+    }
+    assert_eq!(w.node.sent_transactions().len(), 0);
+}
+
+#[tokio::test]
+async fn s6_r1_twin_an_unconfirmed_open_with_an_empty_key_past_the_deadline_keeps_its_hash() {
+    let w = v4_world(|_, _| {}).await;
+    w.node.lose_broadcast_ack();
+    w.node.after_broadcast_set_raw(
+        sel(V4_OPEN_SIG),
+        "eth_getBlockByNumber",
+        block_json(V4_DEADLINE + 1),
+    );
+    mount_finalize(&w.api, 0).await;
+    let err = v4_sign(&w).await.expect_err("unconfirmed open");
+    let recovery = err
+        .recovery()
+        .unwrap_or_else(|| panic!("recovery lost: {err:?}"));
+    assert_eq!(
+        recovery.signed_tx_hash,
+        format!("{:#x}", w.node.tx_hashes()[0])
+    );
 }

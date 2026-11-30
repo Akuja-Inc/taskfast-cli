@@ -1421,7 +1421,7 @@ impl MockTempoRpc {
             .insert(selector, Err("execution reverted".to_string()));
     }
 
-    /// When a tx starting with `trigger` reaches the node, `eth_call`s starting
+    /// When a tx or `eth_call` starting with `trigger` reaches the node, `eth_call`s starting
     /// with `selector` begin answering `result`.
     pub fn after_broadcast_set_call(&self, trigger: [u8; 4], selector: [u8; 4], result: Vec<u8>) {
         self.after_broadcast_calls
@@ -1432,7 +1432,7 @@ impl MockTempoRpc {
             .push((selector, result));
     }
 
-    /// When a tx starting with `trigger` reaches the node, the raw JSON-RPC
+    /// When a tx or `eth_call` starting with `trigger` reaches the node, the raw JSON-RPC
     /// `method` begins answering `result`.
     pub fn after_broadcast_set_raw(&self, trigger: [u8; 4], method: &str, result: Value) {
         self.after_broadcast_raw
@@ -1498,12 +1498,29 @@ impl MockTempoRpc {
         self.rpc_calls.load(Ordering::SeqCst)
     }
 
+    fn apply_triggers(&self, selector: [u8; 4]) {
+        if let Some(changes) = self.after_broadcast_calls.lock().unwrap().get(&selector) {
+            for (sel, result) in changes {
+                self.calls.lock().unwrap().insert(*sel, Ok(result.clone()));
+            }
+        }
+        if let Some(changes) = self.after_broadcast_raw.lock().unwrap().get(&selector) {
+            for (method, result) in changes {
+                self.raw
+                    .lock()
+                    .unwrap()
+                    .insert(method.clone(), result.clone());
+            }
+        }
+    }
+
     fn touch(&self) {
         self.rpc_calls.fetch_add(1, Ordering::SeqCst);
     }
 
     fn eth_call(&self, to: Address, calldata: &[u8]) -> Result<Vec<u8>, RpcError> {
         self.touch();
+        self.apply_triggers(selector_of(calldata));
         if let Ok(call) = IERC20::balanceOfCall::abi_decode(calldata) {
             let bal = self
                 .balances
@@ -1558,19 +1575,7 @@ impl MockTempoRpc {
         self.touch();
         let from = signer.address();
         let selector = selector_of(&calldata);
-        if let Some(changes) = self.after_broadcast_calls.lock().unwrap().get(&selector) {
-            for (sel, result) in changes {
-                self.calls.lock().unwrap().insert(*sel, Ok(result.clone()));
-            }
-        }
-        if let Some(changes) = self.after_broadcast_raw.lock().unwrap().get(&selector) {
-            for (method, result) in changes {
-                self.raw
-                    .lock()
-                    .unwrap()
-                    .insert(method.clone(), result.clone());
-            }
-        }
+        self.apply_triggers(selector);
         if self.estimate_reverts.lock().unwrap().contains(&selector) {
             return Err(RpcError::Rpc {
                 code: 3,
