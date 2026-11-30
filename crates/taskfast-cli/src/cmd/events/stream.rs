@@ -81,6 +81,8 @@ use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_tungstenite::tungstenite::protocol::Message;
 use tokio_tungstenite::tungstenite::ClientRequestBuilder;
 
+use taskfast_client::retry::Retry;
+
 use super::super::{CmdError, Ctx};
 
 #[derive(Debug, Parser)]
@@ -110,28 +112,32 @@ const TOPIC: &str = "agent:me";
 const JOIN_REF: &str = "1";
 /// Phoenix heartbeat cadence. Matches the server default.
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
-/// Reconnect backoff ceiling.
-const RECONNECT_CAP: Duration = Duration::from_secs(30);
-const RECONNECT_INITIAL: Duration = Duration::from_secs(1);
+/// Reconnect schedule: 1 s doubling to 30 s, reset by a successful join. The
+/// loop owns its sleep (it races shutdown), so only the schedule is shared.
+/// A 429 upgrade uses the same schedule; its `Retry-After` is not read.
+const RECONNECT: Retry = Retry {
+    base: Duration::from_secs(1),
+    cap: Duration::from_secs(30),
+    max_retries: None,
+    max_hint: Duration::from_secs(30),
+};
 
 struct Backoff {
-    current: Duration,
+    retries: u32,
 }
 
 impl Backoff {
     fn new() -> Self {
-        Self {
-            current: RECONNECT_INITIAL,
-        }
+        Self { retries: 0 }
     }
 
     fn reset(&mut self) {
-        self.current = RECONNECT_INITIAL;
+        self.retries = 0;
     }
 
     fn next_wait(&mut self) -> Duration {
-        let wait = self.current;
-        self.current = (self.current * 2).min(RECONNECT_CAP);
+        let wait = RECONNECT.delay(self.retries);
+        self.retries = self.retries.saturating_add(1);
         wait
     }
 }
@@ -2346,6 +2352,7 @@ mod tests {
                 Err::<Response, _>(
                     tokio_tungstenite::tungstenite::http::Response::builder()
                         .status(429)
+                        .header("Retry-After", "3600")
                         .body(None)
                         .unwrap(),
                 )
@@ -2376,7 +2383,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rate_limited_upgrade_reconnects_with_backoff_by_default() {
+    async fn rate_limited_upgrade_reconnects_on_its_own_schedule_ignoring_retry_after() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(rate_limit_every_upgrade(listener));
@@ -2411,7 +2418,7 @@ mod tests {
         let gaps = sentinel_times(&writer.times, "reconnecting");
         assert_eq!(gaps.len(), 2);
         assert!(
-            gaps[1] - gaps[0] >= RECONNECT_INITIAL,
+            gaps[1] - gaps[0] >= RECONNECT.base,
             "{:?}",
             gaps[1] - gaps[0]
         );
