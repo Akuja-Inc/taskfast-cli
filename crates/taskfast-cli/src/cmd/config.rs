@@ -105,7 +105,24 @@ fn set(ctx: &Ctx, args: SetArgs) -> CmdResult {
             .filter(|s| !s.is_empty())
     };
 
-    let mut cfg = Config::load(&ctx.config_path)?;
+    let clears_key = args.key == "api_key" && value.is_none();
+    let _attempt = if clears_key && !ctx.dry_run {
+        crate::state_store::StateStore::from_config_path(&ctx.config_path)
+            .attempt_guard(&ctx.config_path)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::WouldBlock {
+                    CmdError::Usage(
+                        "cannot clear api_key while `taskfast init` is minting for this config; wait for it to finish"
+                            .into(),
+                    )
+                } else {
+                    CmdError::Usage(format!("cannot clear api_key: {e}"))
+                }
+            })?
+    } else {
+        None
+    };
+    let (mut cfg, baseline) = Config::load_baselined(&ctx.config_path)?;
 
     let before = field_summary(&cfg, &args.key);
     apply_set(&mut cfg, &args.key, value.as_deref())?;
@@ -126,7 +143,7 @@ fn set(ctx: &Ctx, args: SetArgs) -> CmdResult {
         ));
     }
 
-    let written = cfg.save_reporting(&ctx.config_path)?;
+    let written = cfg.save_reporting(&ctx.config_path, baseline)?;
     Ok(Envelope::success(
         ctx.environment,
         ctx.dry_run,
@@ -152,9 +169,9 @@ fn migrate(ctx: &Ctx) -> CmdResult {
 
 /// Migrate an already-read config (`None` = no file). `main` passes the input
 /// it parsed at startup so a piped config is read once.
-pub fn migrate_with(ctx: &Ctx, raw: Option<serde_json::Value>) -> CmdResult {
+pub fn migrate_with(ctx: &Ctx, input: Option<crate::config::RawConfig>) -> CmdResult {
     let path = ctx.config_path.as_path();
-    let Some(mut raw) = raw else {
+    let Some((mut raw, bytes)) = input else {
         return Ok(Envelope::success(
             ctx.environment,
             ctx.dry_run,
@@ -177,6 +194,7 @@ pub fn migrate_with(ctx: &Ctx, raw: Option<serde_json::Value>) -> CmdResult {
             crate::config::CURRENT_SCHEMA_VERSION
         )));
     }
+    let baseline = Some(bytes);
     let mut removed: Vec<String> = Vec::new();
     if let Some(obj) = raw.as_object_mut() {
         for k in ["api_base", "network"] {
@@ -197,7 +215,7 @@ pub fn migrate_with(ctx: &Ctx, raw: Option<serde_json::Value>) -> CmdResult {
     let written = if ctx.dry_run {
         false
     } else {
-        cfg.save_reporting(path)?
+        cfg.save_reporting(path, baseline)?
     };
     Ok(Envelope::success(
         ctx.environment,
