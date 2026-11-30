@@ -958,3 +958,26 @@ async fn a_state_dir_renamed_before_the_publish_fails_and_keeps_the_record() {
     assert!(!fx.config("config.json").exists());
     assert_eq!(pending_files(&old, "key-").len(), 1);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_config_that_cannot_be_encoded_reports_the_kept_record() {
+    use std::os::unix::ffi::OsStrExt;
+    let fx = Fixture::new().await;
+    serve_pat_mint(&fx.server).await;
+    fx.serve_agent().await;
+    let mut args = pat_args();
+    args.webhook_secret_file = Some(PathBuf::from(std::ffi::OsStr::from_bytes(
+        b"/tmp/\xff.secret",
+    )));
+
+    let err = init::run(&fx.ctx("config.json"), args)
+        .await
+        .unwrap_err()
+        .to_string();
+
+    let records = pending_files(&fx.root, "key-");
+    assert_eq!(records.len(), 1);
+    assert!(err.contains(&shown(&records[0])), "{err}");
+    assert!(!fx.config("config.json").exists());
+}

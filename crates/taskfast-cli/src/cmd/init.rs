@@ -548,8 +548,11 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
     let config_written = if ctx.dry_run {
         false
     } else {
+        let body = cfg
+            .body(&cfg_path)
+            .map_err(|e| wallet_outcome.report_on(e))?;
         let saved = match resume.attempt.take() {
-            Some(attempt) => cfg.body(&cfg_path).and_then(|body| {
+            Some(attempt) => Ok(()).and_then(|()| {
                 let (persisted, warnings) =
                     attempt
                         .activate(&body)
