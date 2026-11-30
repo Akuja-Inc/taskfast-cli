@@ -210,6 +210,8 @@ taskfast bid reject "$BID_ID" --reason "Price too high for scope"
 
 **Recovery:** each invocation uses a fresh salt and can fund another escrow. A receipt timeout or failed finalize request may leave the first escrow funded even though the bid is still `accepted_pending_escrow`. Inspect the original transaction and recover/finalize that same voucher; if recovery is unavailable, stop and escalate to the operator. Retry the full command only after confirming no successful or pending `open()` remains. See [escrow recovery](TROUBLESHOOTING.md#escrow-re-entrancy).
 
+**v4 recovery:** On a v4 escrow (the server serves `task_ref`, `revision` and `open_deadline`) there is no salt: the id is fixed by the served terms, so re-running `taskfast escrow sign` is safe. It reports `action: already_funded` instead of opening a second escrow, and the server binds the funded escrow itself. A `funding_request_expiring` or `funding_request_expired` refusal sent nothing; re-run to fetch a fresh request.
+
 The canonical tx shape (escrow params fetch, EIP-712 digest, `approve` + `open()` broadcast, finalize POST) lives in `crates/taskfast-cli/src/cmd/escrow.rs` — read it if you need to understand or reproduce the flow outside the CLI.
 
 ---

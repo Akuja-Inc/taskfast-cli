@@ -851,6 +851,19 @@ impl TempoSession {
         decode_u256(&raw).map_err(CmdError::Decode)
     }
 
+    /// Timestamp of the node's latest block, the clock the escrow contracts
+    /// compare against.
+    pub async fn latest_block_timestamp(&self) -> Result<U256, CmdError> {
+        let block = self
+            .raw_call("eth_getBlockByNumber", serde_json::json!(["latest", false]))
+            .await
+            .map_err(|e| chain_read_err("eth_getBlockByNumber", rpc_failure(&e)))?;
+        block["timestamp"]
+            .as_str()
+            .and_then(|t| <U256 as std::str::FromStr>::from_str(t).ok())
+            .ok_or_else(|| CmdError::Decode("latest block has no readable timestamp".into()))
+    }
+
     /// Query ERC-20 allowance for (owner, spender).
     pub async fn erc20_allowance(
         &self,
@@ -1314,6 +1327,10 @@ pub struct MockTempoRpc {
     /// (`None` = pre-EIP-155), aligned with `sent_transactions`.
     signed_chain_ids: Mutex<Vec<Option<u64>>>,
     lose_broadcast_ack: std::sync::atomic::AtomicBool,
+    /// World changes applied when a tx with the trigger selector reaches the
+    /// node: `eth_call` answers by selector, and raw results by method.
+    after_broadcast_calls: Mutex<HashMap<[u8; 4], Vec<([u8; 4], Vec<u8>)>>>,
+    after_broadcast_raw: Mutex<HashMap<[u8; 4], Vec<(String, Value)>>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1339,6 +1356,8 @@ impl Default for MockTempoRpc {
             raw_calls: Mutex::new(Vec::new()),
             lose_broadcast_ack: std::sync::atomic::AtomicBool::new(false),
             signed_chain_ids: Mutex::new(Vec::new()),
+            after_broadcast_calls: Mutex::new(HashMap::new()),
+            after_broadcast_raw: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -1392,6 +1411,28 @@ impl MockTempoRpc {
             .lock()
             .unwrap()
             .insert(selector, Err("execution reverted".to_string()));
+    }
+
+    /// When a tx starting with `trigger` reaches the node, `eth_call`s starting
+    /// with `selector` begin answering `result`.
+    pub fn after_broadcast_set_call(&self, trigger: [u8; 4], selector: [u8; 4], result: Vec<u8>) {
+        self.after_broadcast_calls
+            .lock()
+            .unwrap()
+            .entry(trigger)
+            .or_default()
+            .push((selector, result));
+    }
+
+    /// When a tx starting with `trigger` reaches the node, the raw JSON-RPC
+    /// `method` begins answering `result`.
+    pub fn after_broadcast_set_raw(&self, trigger: [u8; 4], method: &str, result: Value) {
+        self.after_broadcast_raw
+            .lock()
+            .unwrap()
+            .entry(trigger)
+            .or_default()
+            .push((method.to_string(), result));
     }
 
     /// Answer a raw JSON-RPC `method` with `result`.
@@ -1509,6 +1550,19 @@ impl MockTempoRpc {
         self.touch();
         let from = signer.address();
         let selector = selector_of(&calldata);
+        if let Some(changes) = self.after_broadcast_calls.lock().unwrap().get(&selector) {
+            for (sel, result) in changes {
+                self.calls.lock().unwrap().insert(*sel, Ok(result.clone()));
+            }
+        }
+        if let Some(changes) = self.after_broadcast_raw.lock().unwrap().get(&selector) {
+            for (method, result) in changes {
+                self.raw
+                    .lock()
+                    .unwrap()
+                    .insert(method.clone(), result.clone());
+            }
+        }
         if self.estimate_reverts.lock().unwrap().contains(&selector) {
             return Err(RpcError::Rpc {
                 code: 3,
