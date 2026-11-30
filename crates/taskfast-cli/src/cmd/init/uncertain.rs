@@ -24,7 +24,7 @@ impl From<CmdError> for MintError {
 impl MintError {
     pub(super) fn from_client(e: ClientError) -> Self {
         let uncertain = match &e {
-            ClientError::Network(n) => !n.is_connect(),
+            ClientError::Network(n) => !n.is_connect() && !n.is_builder(),
             ClientError::Decode(_) => true,
             _ => false,
         };

@@ -1126,7 +1126,8 @@ async fn a_refused_connection_leaves_no_record() {
     let root = tmp.path().join("state");
     fs::create_dir(&root).unwrap();
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-    let ctx = ctx_at(&common::refused_server(), root.join("config.json"));
+    let (base, _held) = common::refused_server();
+    let ctx = ctx_at(&base, root.join("config.json"));
 
     let err = init::run(&ctx, keyless_args()).await.unwrap_err();
 
@@ -1176,4 +1177,26 @@ async fn t32_retiring_an_uncertain_record_lets_the_next_init_mint_once() {
         stored_key(&fx.config("config.json")).as_deref(),
         Some(MINTED_KEY)
     );
+}
+
+#[tokio::test]
+async fn a_malformed_api_base_leaves_no_record_and_the_corrected_one_mints_once() {
+    let fx = Fixture::new().await;
+    fx.serve_new().await;
+    fx.serve_agent().await;
+    let config = fx.config("config.json");
+
+    let err = init::run(&ctx_at("127.0.0.1:4000", config.clone()), keyless_args())
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, CmdError::Network(_)), "{err:?}");
+    assert_eq!(pending_files(&fx.root, "key-"), Vec::<PathBuf>::new());
+
+    init::run(&fx.ctx("config.json"), keyless_args())
+        .await
+        .unwrap();
+
+    assert_eq!(mints(&fx.server).await, 1);
+    assert_eq!(stored_key(&config).as_deref(), Some(MINTED_KEY));
 }
