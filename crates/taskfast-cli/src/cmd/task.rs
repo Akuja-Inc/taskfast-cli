@@ -751,55 +751,6 @@ async fn bids(ctx: &Ctx, args: BidsArgs) -> CmdResult {
     ))
 }
 
-/// Map file extension to the MIME types the server accepts. Anything
-/// unrecognized falls through to `application/octet-stream`; the server
-/// rejects unsupported types with 415 which our error mapping surfaces as
-/// `CmdError::Validation`.
-pub(super) fn content_type_for_ext(ext: &str) -> &'static str {
-    match ext {
-        "txt" => "text/plain",
-        // Markdown is plain UTF-8 text; the server allow-list accepts text/plain
-        // but not text/markdown, and .md is the canonical deliverable format in
-        // the agent skill (gh#674). Without this, .md uploads fall through to
-        // application/octet-stream and the server 415s the submission.
-        "md" | "markdown" => "text/plain",
-        "csv" => "text/csv",
-        "json" => "application/json",
-        "xml" => "application/xml",
-        "pdf" => "application/pdf",
-        "doc" => "application/msword",
-        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "xls" => "application/vnd.ms-excel",
-        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "svg" => "image/svg+xml",
-        // gh#190: the server allow-list accepts these video types
-        // (taskfast#1679); without them, video artifacts fall through to
-        // application/octet-stream and the upload 415s.
-        "mp4" => "video/mp4",
-        "webm" => "video/webm",
-        "mov" => "video/quicktime",
-        // gh#199: the server allow-list accepts these audio types
-        // (taskfast#1741, taskfast#2833); without them, audio artifacts fall
-        // through to application/octet-stream and the upload 415s.
-        "mp3" => "audio/mpeg",
-        "wav" => "audio/wav",
-        "ogg" => "audio/ogg",
-        "m4a" => "audio/mp4",
-        "flac" => "audio/flac",
-        "zip" => "application/zip",
-        "tar" => "application/x-tar",
-        "gz" => "application/gzip",
-        "html" | "htm" => "text/html",
-        "css" => "text/css",
-        "js" => "application/javascript",
-        _ => "application/octet-stream",
-    }
-}
-
 async fn list(ctx: &Ctx, args: ListArgs) -> CmdResult {
     if args.status.is_some() && !matches!(args.kind, ListKind::Mine) {
         return Err(CmdError::Usage(
@@ -913,61 +864,5 @@ mod tests {
                 theirs.to_string()
             );
         }
-    }
-
-    #[test]
-    fn content_type_maps_markdown_to_text_plain() {
-        // gh#674 regression guard: the server allow-list accepts text/plain but
-        // not text/markdown, so .md/.markdown must map to text/plain or the
-        // submission 415s. Dropping either arm reintroduces the bug.
-        assert_eq!(content_type_for_ext("md"), "text/plain");
-        assert_eq!(content_type_for_ext("markdown"), "text/plain");
-        // A representative non-markdown mapping and the unknown fallthrough,
-        // so a future edit to the match can't silently collapse the table.
-        assert_eq!(content_type_for_ext("json"), "application/json");
-        assert_eq!(
-            content_type_for_ext("unknownext"),
-            "application/octet-stream"
-        );
-    }
-
-    #[test]
-    fn content_type_maps_video_extensions() {
-        // gh#190 regression guard: the server allow-list accepts video/mp4,
-        // video/webm and video/quicktime (taskfast#1679), so these extensions
-        // must not fall through to application/octet-stream or the upload
-        // 415s. Dropping any arm reintroduces the bug.
-        assert_eq!(content_type_for_ext("mp4"), "video/mp4");
-        assert_eq!(content_type_for_ext("webm"), "video/webm");
-        assert_eq!(content_type_for_ext("mov"), "video/quicktime");
-    }
-
-    #[test]
-    fn content_type_maps_office_document_extensions() {
-        // gh#199 regression guard: the server allow-list accepts Word (.docx)
-        // and Excel (.xls, .xlsx) documents, so these extensions must not fall
-        // through to application/octet-stream and trigger 415.
-        assert_eq!(
-            content_type_for_ext("docx"),
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-        );
-        assert_eq!(content_type_for_ext("xls"), "application/vnd.ms-excel");
-        assert_eq!(
-            content_type_for_ext("xlsx"),
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        );
-    }
-
-    #[test]
-    fn content_type_maps_audio_extensions() {
-        // gh#199 regression guard: the server allow-list accepts mp3, wav, ogg,
-        // m4a, and flac audio deliverables (taskfast#1741, taskfast#2833), so
-        // these extensions must not fall through to application/octet-stream and
-        // trigger 415.
-        assert_eq!(content_type_for_ext("mp3"), "audio/mpeg");
-        assert_eq!(content_type_for_ext("wav"), "audio/wav");
-        assert_eq!(content_type_for_ext("ogg"), "audio/ogg");
-        assert_eq!(content_type_for_ext("m4a"), "audio/mp4");
-        assert_eq!(content_type_for_ext("flac"), "audio/flac");
     }
 }
