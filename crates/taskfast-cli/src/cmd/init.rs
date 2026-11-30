@@ -317,10 +317,6 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
     resume: &mut Resume,
 ) -> CmdResult {
     let cfg_path = ctx.config_path.clone();
-    if !ctx.dry_run {
-        check_generated_keystore(&args, &cfg_path)?;
-    }
-
     // 1. Load any existing config so re-running init is idempotent. A
     //    config-supplied api_key is layered under the CLI/env sources
     //    Ctx already resolved (flag > env var > config).
@@ -331,6 +327,9 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
             .attempt_guard(&cfg_path)
             .map_err(|e| CmdError::Usage(e.to_string()))?
     };
+    if !ctx.dry_run {
+        check_generated_keystore(&args, &cfg_path)?;
+    }
     let (mut cfg, mut baseline) = Config::load_baselined(&cfg_path)?;
     // The key as it was on disk when the run started, for step 4's check
     // that a claim link saved earlier still belongs to the key in use.
@@ -364,6 +363,7 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
             }
             if interactive
                 && !ctx.dry_run
+                && args.keystore_path.is_some()
                 && args.wallet_address.is_none()
                 && !args.generate_wallet
                 && !args.skip_wallet
@@ -445,6 +445,15 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
         cfg.commit_staged_minted(stage)?;
         baseline = Some(early_body);
         key_on_disk = true;
+    }
+
+    if interactive
+        && matches!(agent_outcome, AgentOutcome::Minted(_))
+        && args.wallet_address.is_none()
+        && !args.generate_wallet
+        && !args.skip_wallet
+    {
+        apply_wallet_mode_prompt(&mut args, prompter)?;
     }
 
     // 2. Validate auth + fetch readiness.

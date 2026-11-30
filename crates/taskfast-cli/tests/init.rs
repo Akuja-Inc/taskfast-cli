@@ -2011,12 +2011,20 @@ async fn keystore_path_through_a_symlinked_pending_dir_is_refused() {
 #[tokio::test]
 async fn relative_keystore_path_resolving_to_the_config_is_refused() {
     let server = MockServer::start().await;
-    let rel_dir = tempfile::tempdir_in(".").unwrap();
-    fs::create_dir(rel_dir.path().join("sub")).unwrap();
-    let name = rel_dir.path().file_name().unwrap();
-    let cfg_path = std::path::absolute(rel_dir.path()).unwrap().join("a.json");
-    let keystore = PathBuf::from(name).join("sub").join("..").join("a.json");
-    let msg = refused_keystore_path(&server, cfg_path.clone(), keystore, rel_dir.path()).await;
+    let tmp = private_tempdir();
+    fs::create_dir(tmp.path().join("sub")).unwrap();
+    let cfg_path = tmp.path().join("a.json");
+    let cwd = std::env::current_dir().unwrap();
+    let mut keystore = PathBuf::new();
+    for _ in cwd.components().skip(1) {
+        keystore.push("..");
+    }
+    keystore.push(tmp.path().strip_prefix("/").unwrap());
+    keystore.push("sub");
+    keystore.push("..");
+    keystore.push("a.json");
+    assert!(keystore.is_relative());
+    let msg = refused_keystore_path(&server, cfg_path.clone(), keystore, tmp.path()).await;
     assert!(msg.contains("config"), "{msg}");
     assert!(!cfg_path.exists());
 }
@@ -2093,4 +2101,40 @@ async fn a_directory_named_like_the_config_lock_is_an_ordinary_keystore_director
     .await
     .expect("a directory with that name is not the lock file");
     assert!(keystore_path.exists());
+}
+
+#[tokio::test]
+async fn a_keystore_path_that_leaves_the_pending_dir_again_works_on_a_fresh_project() {
+    let server = MockServer::start().await;
+    mount_profile_active(&server).await;
+    mount_readiness(&server, "missing", false).await;
+    Mock::given(method("POST"))
+        .and(path("/agents/me/wallet"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "tempo_wallet_address": "0x0000000000000000000000000000000000000000",
+            "payout_method": "tempo_wallet",
+            "payment_method": "tempo",
+        })))
+        .mount(&server)
+        .await;
+    let tmp = private_tempdir();
+    let pw_path = tmp.path().join("pw");
+    fs::write(&pw_path, "s3kret\n").unwrap();
+    let dot = tmp.path().join(".taskfast");
+    let keystore_path = dot
+        .join(".taskfast-pending")
+        .join("..")
+        .join("wallets")
+        .join("wallet.json");
+    let mut args = base_args();
+    args.generate_wallet = true;
+    args.wallet_password_file = Some(pw_path);
+    args.keystore_path = Some(keystore_path);
+    run(
+        &ctx_for(&server, Some("test-key"), config_path_in(tmp.path()), false),
+        args,
+    )
+    .await
+    .expect("the path resolves outside the pending directory");
+    assert!(dot.join("wallets").join("wallet.json").exists());
 }

@@ -471,7 +471,7 @@ async fn interactive_custom_api_base_prints_no_pat_link() {
         quiet: true,
         ..Default::default()
     };
-    let prompter = MockPrompter::new().with_wallet_mode(WalletMode::Skip);
+    let prompter = MockPrompter::new();
 
     let err = run_with_prompter(&ctx, base_args(), &prompter, true)
         .await
@@ -496,7 +496,7 @@ async fn interactive_fixed_environment_keeps_its_pat_link() {
         quiet: true,
         ..Default::default()
     };
-    let prompter = MockPrompter::new().with_wallet_mode(WalletMode::Skip);
+    let prompter = MockPrompter::new();
 
     run_with_prompter(&ctx, base_args(), &prompter, true)
         .await
