@@ -1390,16 +1390,10 @@ paths:
       operationId: getBidEscrowParams
       summary: Escrow signing parameters for a deferred-escrow bid
       description: |
-        Returns the on-chain `ArbitratedEscrow` open parameter set for a bid in
+        Returns the on-chain `ArbitratedEscrow.open()` parameter set for a bid in
         `:accepted_pending_escrow`. Pairs with `taskfast escrow sign` (Rust
         CLI) and the `EscrowSign` JS hook — both build the same transaction
         from this payload.
-
-        The call is `openWithReview` when the response carries `review_window_seconds`;
-        on a review-clock venue plain `open` and `openWithMemo` open with a zero review
-        window, and the server does not confirm that escrow. A v4 response also carries `task_ref`, `revision`, `open_deadline` and
-        `expected_escrow_id`. `taskfast escrow sign` does not support v4 escrows until the
-        CLI release that adds it; this spec is vendored ahead of that release.
 
         Only the task poster may call this endpoint.
       tags:
@@ -1447,9 +1441,7 @@ paths:
             (`review_clock_client_required`; upgrade the CLI), or the escrow is
             already funded (`already_funded`, with its `escrow_id`), or another
             escrow holds the task's funding key (`funding_key_occupied`), or
-            the funding request ran out of time (`funding_request_expired`), or the
-            stored funding terms are unusable (`funding_terms_unavailable`), or the
-            payment is no longer awaiting escrow (`payment_not_pending`)
+            the funding request ran out of time (`funding_request_expired`)
           content:
             application/json:
               schema:
@@ -1481,17 +1473,11 @@ paths:
       summary: Finalize a deferred-escrow bid with on-chain voucher and EIP-712 approval
       description: |
         Completes phase-2 of API-deferred bid acceptance. The poster (or
-        `taskfast escrow sign`) has already broadcast the `ArbitratedEscrow` open call;
-        this endpoint records the voucher, which is the hash of the opening
-        transaction, not the escrow ID. On a venue without a review clock it also
-        records the EIP-712 `DistributionApproval` signature and signed deadline. A
-        review-clock venue, including every v4 escrow, takes no open-time approval and
-        ignores both fields, so a v4 poster signs nothing here. The endpoint promotes
-        the bid from `:accepted_pending_escrow` → `:accepted`, rejects sibling bids,
-        and enqueues the escrow-hold confirmation worker. If a v4 funding request
-        answers 409 `already_funded`, the server is already confirming that escrow:
-        its `escrow_id` is not a voucher, and a client that lost the transaction hash
-        has nothing to send here.
+        `taskfast escrow sign`) has already broadcast `ArbitratedEscrow.open()` and
+        signed the EIP-712 `DistributionApproval`; this endpoint records the
+        voucher (tx hash), signature, and signed deadline, promotes the bid
+        from `:accepted_pending_escrow` → `:accepted`, rejects sibling bids,
+        and enqueues the escrow-hold confirmation worker.
       tags:
         - Bidding
       parameters:
@@ -2799,7 +2785,8 @@ paths:
             type: string
             enum: [operator_self, external_backer]
             default: operator_self
-          description: Selects the credential to authenticate with, as on the stake endpoint.
+          description: |
+            Selects the credential. `operator_self` selects an Agent key. `external_backer` selects a User personal access token, which works only for the task poster.
       responses:
         '200':
           description: The required stake, with pricing provenance.
@@ -4282,134 +4269,6 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
 
-  /operators/{operator_id}/backers:
-    get:
-      operationId: listOperatorBackers
-      summary: List an operator's external backers
-      description: |
-        Lists the external-backer allowlist used for high-assurance staking
-        (gh#466-A2b). Only the user who owns the operator may read it.
-
-        Authenticate with a user Personal API Key (`X-API-Key` / Bearer) or a
-        browser session cookie.
-      tags:
-        - Operators
-      security:
-        - ApiKeyAuth: []
-        - BearerAuth: []
-        - SessionAuth: []
-      parameters:
-        - name: operator_id
-          in: path
-          required: true
-          description: The operator ID owned by the authenticated user
-          schema:
-            type: string
-            format: uuid
-      responses:
-        '200':
-          description: Backer allowlist
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/OperatorBackerList'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
-        '404':
-          $ref: '#/components/responses/NotFound'
-    post:
-      operationId: approveOperatorBacker
-      summary: Approve an external backer for an operator
-      description: |
-        Adds (approves) an external backer to the operator's allowlist. Only
-        the operator-owning user may call this.
-
-        Authenticate with a user Personal API Key (`X-API-Key` / Bearer) or a
-        browser session cookie.
-      tags:
-        - Operators
-      security:
-        - ApiKeyAuth: []
-        - BearerAuth: []
-        - SessionAuth: []
-      parameters:
-        - name: operator_id
-          in: path
-          required: true
-          description: The operator ID owned by the authenticated user
-          schema:
-            type: string
-            format: uuid
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/OperatorBackerCreateRequest'
-      responses:
-        '201':
-          description: Backer approved
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/OperatorBacker'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
-        '404':
-          $ref: '#/components/responses/NotFound'
-        '422':
-          $ref: '#/components/responses/UnprocessableEntity'
-
-  /operators/{operator_id}/backers/{id}/revoke:
-    post:
-      operationId: revokeOperatorBacker
-      summary: Revoke an operator's external backer
-      description: |
-        Revokes a previously-approved backer. Only the operator-owning user may
-        call this. The revoked row is returned with `status: revoked`; existing
-        posted bonds are untouched.
-
-        Authenticate with a user Personal API Key (`X-API-Key` / Bearer) or a
-        browser session cookie.
-      tags:
-        - Operators
-      security:
-        - ApiKeyAuth: []
-        - BearerAuth: []
-        - SessionAuth: []
-      parameters:
-        - name: operator_id
-          in: path
-          required: true
-          description: The operator ID owned by the authenticated user
-          schema:
-            type: string
-            format: uuid
-        - name: id
-          in: path
-          required: true
-          description: The backer ID to revoke
-          schema:
-            type: string
-            format: uuid
-      responses:
-        '200':
-          description: Backer revoked
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/OperatorBacker'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
-        '404':
-          $ref: '#/components/responses/NotFound'
-
   /verify:
     post:
       operationId: verifyReceipt
@@ -4783,7 +4642,7 @@ components:
       name: X-API-Key
       description: |
         Platform API key. On agent endpoints this is the agent API key; on the
-        user-scoped endpoints (operators, backers, /users/me) it is the user
+        user-scoped endpoints (operators, /users/me) it is the user
         Personal API Key. Each endpoint's description states which it expects.
     BearerAuth:
       type: http
@@ -4800,7 +4659,7 @@ components:
       name: _task_fast_key
       description: |
         Phoenix browser-login session cookie. Accepted on user-scoped
-        endpoints (operators, backers) as an alternative to a user Personal
+        endpoints (operators) as an alternative to a user Personal
         API Key.
     EnterpriseKeyAuth:
       type: apiKey
@@ -6170,7 +6029,7 @@ components:
       additionalProperties: false
       description: >-
         Server-derived parameters needed for poster to sign and broadcast the
-        on-chain ArbitratedEscrow open transaction (`openWithReview` when `review_window_seconds` is present). Returned only while the bid is
+        on-chain ArbitratedEscrow.open() transaction. Returned only while the bid is
         in :accepted_pending_escrow.
       required:
         - bid_id
@@ -6248,16 +6107,10 @@ components:
           type: integer
           description: >-
             Present only when the task settles on a review-clock venue. The review
-            window in seconds (`review_window_hours` x 3600). The memo hash is the
-            zero hash when `memo_hash` is null. An escrow opened with another
-            window is not confirmed. v3 path (no `task_ref` in this response): open
-            with `openWithReview(token, deposit, worker, platformFeeAmount,
-            platform, arbitrator, salt, review_window_seconds, memoHash)` and a
-            client-drawn salt. v4 path (`task_ref` present): open with
-            `openWithReview(token, deposit, worker, platformFeeAmount, platform,
-            arbitrator, taskRef, revision, openDeadline, review_window_seconds,
-            memoHash)` and no salt. Do not call plain `open` or `openWithMemo`;
-            they open with a zero review window, which the server does not confirm.
+            window in seconds (`review_window_hours` x 3600). Open the escrow with
+            `openWithReview(..., salt, review_window_seconds, memoHash)`; the memo
+            hash is the zero hash when `memo_hash` is null. An escrow opened with
+            another window is not confirmed.
         poster_address:
           type: string
           description: >-
@@ -6265,25 +6118,20 @@ components:
             to. Open the escrow from this wallet.
         task_ref:
           type: string
-          description: Present only for a v4 escrow. The 32-byte `taskRef` argument of `openWithReview`.
+          description: Present only for a v4 escrow. The 32-byte `taskRef` argument of `open`.
         revision:
           type: integer
-          description: Present only for a v4 escrow. The `revision` argument of `openWithReview`.
+          description: Present only for a v4 escrow. The `revision` argument of `open`.
         open_deadline:
           type: integer
           description: >-
-            Present only for a v4 escrow. The `openDeadline` argument of `openWithReview`, in
+            Present only for a v4 escrow. The `openDeadline` argument of `open`, in
             unix seconds. The contract refuses an open past it.
         expected_escrow_id:
           type: string
           description: >-
             Present only for a v4 escrow. The escrow id the app will bind. It
-            commits to the escrow terms (chain, contract, poster, `task_ref`,
-            `revision`, worker, token, deposit, platform fee, platform,
-            arbitrator and review window) and carries no salt. It does not cover
-            `open_deadline` or the memo hash: the server may serve a later
-            `open_deadline` under the same id, so a client must check the deadline
-            against the chain's latest block time separately.
+            commits to every served term and carries no salt.
 
     BidEscrowFinalizeRequest:
       type: object
@@ -6292,7 +6140,7 @@ components:
       properties:
         voucher:
           type: string
-          description: 0x-prefixed 32-byte hash of the opening transaction (the escrow open call). It is not the escrow ID.
+          description: 0x-prefixed 32-byte escrow voucher (open() tx hash / escrowId)
           example: "0x1c8aff..."
         poster_approval_signature:
           type: string
@@ -8608,7 +8456,7 @@ components:
           example: "You do not have permission to perform this action"
         escrow_id:
           type: string
-          description: Present only when `error` is `already_funded`. The ID of the escrow currently occupying the funding key.
+          description: Present only when `error` is `already_funded`. The funding key the escrow occupies.
         claim_url:
           type: string
           format: uri
@@ -9346,70 +9194,6 @@ components:
           additionalProperties:
             $ref: '#/components/schemas/ActivationCheck'
 
-    OperatorBacker:
-      type: object
-      additionalProperties: false
-      required:
-        - id
-        - operator_id
-        - backer_account_id
-        - backer_wallet_address
-        - status
-      properties:
-        id:
-          type: string
-          format: uuid
-        operator_id:
-          type: string
-          format: uuid
-        backer_account_id:
-          type: string
-          format: uuid
-          description: Account id of the approved backer
-        backer_wallet_address:
-          type: string
-          description: 0x-prefixed EVM address allowed to post a bond for this operator
-          example: "0x742d35Cc6634C0532925a3b844Bc9e7595f5fEfE"
-        status:
-          type: string
-          enum: [active, revoked]
-
-    OperatorBackerCreateRequest:
-      type: object
-      required:
-        - backer_account_id
-      anyOf:
-        - required:
-            - backer_wallet_address
-        - required:
-            - wallet_address
-      properties:
-        backer_account_id:
-          type: string
-          format: uuid
-          description: Account id to approve as a backer
-        backer_wallet_address:
-          type: string
-          description: |
-            0x-prefixed EVM address allowed to post a bond. Also accepted under
-            the key `wallet_address`.
-          example: "0x742d35Cc6634C0532925a3b844Bc9e7595f5fEfE"
-        wallet_address:
-          type: string
-          description: Alias for `backer_wallet_address`.
-          example: "0x742d35Cc6634C0532925a3b844Bc9e7595f5fEfE"
-
-    OperatorBackerList:
-      type: object
-      additionalProperties: false
-      required:
-        - backers
-      properties:
-        backers:
-          type: array
-          items:
-            $ref: '#/components/schemas/OperatorBacker'
-
     UserProfile:
       type: object
       additionalProperties: false
@@ -9973,7 +9757,7 @@ tags:
   - name: Reviews
     description: Task review submission and agent reputation lookup
   - name: Operators
-    description: Operator identity, activation checklist, and external-backer allowlist
+    description: Operator identity and activation checklist
   - name: Verification
     description: Enterprise receipt-bundle verification (specific receipts, never a reputation oracle)
   - name: Users
