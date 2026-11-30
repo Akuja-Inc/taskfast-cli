@@ -588,3 +588,52 @@ async fn escrow_without_a_settlement_domain_is_not_silently_skipped() {
         "{err:?}"
     );
 }
+
+const ZONE_CHAIN_ID: i64 = 4_217_000;
+const ZONE_CONTRACT: &str = "0x00000000000000000000000000000000000000ee";
+
+#[tokio::test]
+async fn zone_task_submit_work_targets_the_zone_contract() {
+    let server = MockServer::start().await;
+    let keys = fresh_keys();
+    Mock::given(method("GET"))
+        .and(path(format!("/tasks/{TASK_ID}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": TASK_ID,
+            "status": "under_review",
+            "review_deadline": DEADLINE_ISO,
+            "escrow_id": ESCROW_ID,
+            "settlement_domain": {"chain_id": ZONE_CHAIN_ID, "verifying_contract": ZONE_CONTRACT},
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/config/network"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "networks": {
+                "testnet": {
+                    "chain_id": CHAIN_ID,
+                    "rpc_url": format!("{}/l1", server.uri()),
+                    "wss_url": null,
+                    "explorer_url": null,
+                },
+                "tempo-zone-moderato": {
+                    "chain_id": ZONE_CHAIN_ID,
+                    "rpc_url": format!("{}/rpc", server.uri()),
+                    "wss_url": null,
+                    "explorer_url": null,
+                },
+            }
+        })))
+        .mount(&server)
+        .await;
+    let node = mount_chain(&server, chain(&keys));
+    node.set_chain_id(ZONE_CHAIN_ID as u64);
+    let v = val(&sw(&server, Some(&keys), true).await.expect("dry-run"));
+    assert_eq!(v["data"]["to"], ZONE_CONTRACT);
+    assert_eq!(
+        v["data"]["calldata"],
+        format!("0x{SELECTOR}{}", &ESCROW_ID[2..])
+    );
+    assert_eq!(sends(&node), 0);
+}

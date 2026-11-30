@@ -21,9 +21,8 @@
 //! (exit 5) via `SigningError`/`KeystoreError` → `CmdError`.
 
 use std::path::PathBuf;
-use std::str::FromStr;
 
-use alloy_primitives::{Address, B256, U256};
+use alloy_primitives::{B256, U256};
 use clap::Parser;
 use serde_json::json;
 use uuid::Uuid;
@@ -32,6 +31,7 @@ use super::{CmdError, CmdResult, Ctx};
 use crate::envelope::Envelope;
 use crate::tempo_session::{load_wallet, WalletOpts};
 
+use taskfast_agent::chain::{parse_escrow_contract, parse_escrow_id};
 use taskfast_chains::tempo::{sign_distribution, DistributionDomain};
 use taskfast_client::api::types::SettleTaskBody;
 
@@ -155,11 +155,11 @@ pub async fn run(ctx: &Ctx, args: Args) -> CmdResult {
                 (d.chain_id, d.verifying_contract.to_string())
             }
         };
-    let verifying_contract: Address = verifying_contract_str.parse().map_err(|e| {
-        CmdError::Decode(format!(
-            "settlement domain has invalid verifying_contract `{verifying_contract_str}`: {e}"
-        ))
-    })?;
+    let verifying_contract = parse_escrow_contract(
+        "settlement_domain verifying_contract",
+        &verifying_contract_str,
+    )
+    .map_err(CmdError::Decode)?;
     let chain_id: u64 = u64::try_from(raw_chain_id).map_err(|_| {
         CmdError::Decode(format!(
             "settlement domain has negative chain_id: {raw_chain_id}"
@@ -170,11 +170,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> CmdResult {
     // 5. Parse escrow_id. The server's schema already regex-validates the
     //    shape; we re-parse locally to produce a `B256` for signing. A parse
     //    failure here would be a server contract violation.
-    let escrow_id: B256 = B256::from_str(&escrow_id_hex).map_err(|e| {
-        CmdError::Decode(format!(
-            "server returned invalid escrow_id `{escrow_id_hex}`: {e}"
-        ))
-    })?;
+    let escrow_id: B256 = parse_escrow_id(&escrow_id_hex).map_err(CmdError::Decode)?;
     let deadline = U256::from(deadline_unix);
 
     // 6. Load keystore and validate --wallet-address preflight (the same

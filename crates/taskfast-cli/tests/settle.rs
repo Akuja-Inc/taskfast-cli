@@ -637,3 +637,43 @@ async fn settle_409_task_not_eligible_succeeds_when_recheck_shows_settled() {
     assert_eq!(v["data"]["status"], "settled");
     assert_eq!(v["data"]["note"], "already settled");
 }
+
+const ZERO_CONTRACT: &str = "0x0000000000000000000000000000000000000000";
+
+#[tokio::test]
+async fn settle_refuses_zero_per_task_verifying_contract_before_signing() {
+    let server = MockServer::start().await;
+    let keys = fresh_keys();
+    let mut task = task_detail_json();
+    task["settlement_domain"] = json!({
+        "chain_id": CHAIN_ID as i64,
+        "verifying_contract": ZERO_CONTRACT,
+    });
+    mount_task_get(&server, task).await;
+    let mut ctx = ctx_for(&server, Some("test-key"));
+    ctx.dry_run = true;
+    match run(&ctx, base_args(&keys)).await {
+        Err(CmdError::Decode(m)) => assert!(m.contains("zero address"), "{m}"),
+        other => panic!("expected Decode, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn settle_refuses_zero_readiness_verifying_contract() {
+    let server = MockServer::start().await;
+    let keys = fresh_keys();
+    mount_task_get(&server, task_detail_json()).await;
+    let mut readiness = readiness_json();
+    readiness["settlement_domain"]["verifying_contract"] = json!(ZERO_CONTRACT);
+    Mock::given(method("GET"))
+        .and(path("/agents/me/readiness"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(readiness))
+        .mount(&server)
+        .await;
+    let mut ctx = ctx_for(&server, Some("test-key"));
+    ctx.dry_run = true;
+    match run(&ctx, base_args(&keys)).await {
+        Err(CmdError::Decode(m)) => assert!(m.contains("zero address"), "{m}"),
+        other => panic!("expected Decode, got {other:?}"),
+    }
+}
