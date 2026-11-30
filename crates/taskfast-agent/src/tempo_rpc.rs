@@ -1071,60 +1071,98 @@ mod tests {
         server
     }
 
-    /// Virtual time spent on `chain_id` and the result, paused clock.
-    async fn timed(server: &MockServer) -> (Result<u64, RpcError>, std::time::Duration) {
+    /// Result of `chain_id` on a paused clock. Real sockets are in flight while
+    /// the clock advances, so socket tests check results and request counts
+    /// only; exact waits are checked on `RPC_RETRY` without a socket.
+    async fn chain_id_of(server: &MockServer) -> Result<u64, RpcError> {
         let rpc = TempoRpcClient::with_default_client(server.uri());
-        let start = tokio::time::Instant::now();
-        let out = drive(rpc.chain_id()).await;
-        (out, start.elapsed())
+        drive(rpc.chain_id()).await
     }
 
-    /// A real socket is in flight while the clock advances, so the wait can
-    /// overshoot by the network latency: assert it slept at least `expected`
-    /// and not as long as the next candidate behaviour (exact schedules are
-    /// pinned in `taskfast_client::retry`).
-    fn assert_waited(elapsed: std::time::Duration, expected: std::time::Duration) {
-        let slack = std::time::Duration::from_secs(5);
-        assert!(
-            elapsed >= expected && elapsed < expected + slack,
-            "{elapsed:?} vs {expected:?}"
-        );
+    /// Virtual time `RPC_RETRY` spends on `sends` throttled answers carrying
+    /// `hint`, then a success; no socket, so the clock is exact.
+    async fn rpc_policy_wait(sends: u32, hint: Option<std::time::Duration>) -> std::time::Duration {
+        let start = tokio::time::Instant::now();
+        let out: Result<u32, ()> = RPC_RETRY
+            .run(
+                None,
+                || false,
+                |n| async move {
+                    if n < sends {
+                        Step::Retry { err: (), hint }
+                    } else {
+                        Step::Done(Ok(n))
+                    }
+                },
+            )
+            .await;
+        assert_eq!(out, Ok(sends));
+        start.elapsed()
     }
 
     #[tokio::test(start_paused = true)]
     async fn rpc_retries_on_429_then_succeeds() {
         let server = throttled_then_ok(1, None).await;
-        let (out, elapsed) = timed(&server).await;
-        assert_eq!(out.unwrap(), 42_431);
-        assert_waited(elapsed, std::time::Duration::from_millis(250));
+        assert_eq!(chain_id_of(&server).await.unwrap(), 42_431);
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
     }
 
     #[tokio::test(start_paused = true)]
     async fn rpc_gives_up_after_five_retries_with_the_last_429() {
         let server = throttled_then_ok(100, None).await;
-        let (out, elapsed) = timed(&server).await;
+        let out = chain_id_of(&server).await;
         assert!(
             matches!(out, Err(RpcError::Http { status: 429, .. })),
             "{out:?}"
         );
         assert_eq!(server.received_requests().await.unwrap().len(), 6);
-        assert_waited(
-            elapsed,
-            std::time::Duration::from_millis(250 + 500 + 1000 + 2000 + 4000),
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rpc_follows_a_retry_after_hint_over_the_socket() {
+        let server = throttled_then_ok(1, Some("7")).await;
+        assert_eq!(chain_id_of(&server).await.unwrap(), 42_431);
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rpc_policy_waits_follow_the_schedule_exactly() {
+        use std::time::Duration;
+        assert_eq!(rpc_policy_wait(1, None).await, Duration::from_millis(250));
+        assert_eq!(
+            rpc_policy_wait(5, None).await,
+            Duration::from_millis(250 + 500 + 1000 + 2000 + 4000)
         );
     }
 
     #[tokio::test(start_paused = true)]
-    async fn rpc_waits_the_retry_after_hint_capped_at_30s() {
-        let server = throttled_then_ok(1, Some("7")).await;
-        let (out, elapsed) = timed(&server).await;
-        assert_eq!(out.unwrap(), 42_431);
-        assert_waited(elapsed, std::time::Duration::from_secs(7));
+    async fn rpc_policy_hint_is_waited_and_capped_at_30s() {
+        use std::time::Duration;
+        assert_eq!(
+            rpc_policy_wait(1, Some(Duration::from_secs(7))).await,
+            Duration::from_secs(7)
+        );
+        assert_eq!(
+            rpc_policy_wait(1, Some(Duration::from_hours(1))).await,
+            Duration::from_secs(30)
+        );
+    }
 
-        let server = throttled_then_ok(1, Some("3600")).await;
-        let (out, elapsed) = timed(&server).await;
-        assert_eq!(out.unwrap(), 42_431);
-        assert_waited(elapsed, std::time::Duration::from_secs(30));
+    #[tokio::test(start_paused = true)]
+    async fn rpc_policy_gives_up_after_exactly_five_retries() {
+        let mut sends = 0;
+        let out: Result<(), u32> = RPC_RETRY
+            .run(
+                None,
+                || false,
+                |n| {
+                    sends += 1;
+                    async move { Step::Retry { err: n, hint: None } }
+                },
+            )
+            .await;
+        assert_eq!(out, Err(5));
+        assert_eq!(sends, 6);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1134,7 +1172,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(503))
             .mount(&server)
             .await;
-        let (out, _) = timed(&server).await;
+        let out = chain_id_of(&server).await;
         assert!(
             matches!(out, Err(RpcError::Http { status: 503, .. })),
             "{out:?}"

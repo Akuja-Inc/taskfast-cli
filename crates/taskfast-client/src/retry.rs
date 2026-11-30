@@ -42,8 +42,14 @@ pub struct Retry {
 impl Retry {
     /// Wait before retry number `retry` (0-based): `min(base * 2^retry, cap)`.
     pub fn delay(&self, retry: u32) -> Duration {
-        let factor = 1u32.checked_shl(retry).unwrap_or(u32::MAX);
-        self.base.saturating_mul(factor).min(self.cap)
+        let mut delay = self.base;
+        for _ in 0..retry {
+            if delay.is_zero() || delay >= self.cap {
+                break;
+            }
+            delay = delay.saturating_mul(2);
+        }
+        delay.min(self.cap)
     }
 
     /// The server hint, clamped to `max_hint`, else the scheduled delay.
@@ -70,7 +76,10 @@ impl Retry {
         F: FnMut(u32) -> Fut,
         Fut: Future<Output = Step<T, E>>,
     {
-        let past = |at: Instant| deadline.is_some_and(|d| at >= d) || expired();
+        let past = |wait: Duration| {
+            deadline.is_some_and(|d| d.saturating_duration_since(Instant::now()) <= wait)
+                || expired()
+        };
         let mut retry = 0u32;
         loop {
             match op(retry).await {
@@ -80,12 +89,12 @@ impl Retry {
                         return Err(err);
                     }
                     let delay = self.wait(retry, hint);
-                    if past(Instant::now() + delay) {
+                    if past(delay) {
                         return Err(err);
                     }
                     tracing::warn!(?delay, retry, "retrying after transient error");
                     tokio::time::sleep(delay).await;
-                    if past(Instant::now()) {
+                    if past(Duration::ZERO) {
                         return Err(err);
                     }
                     retry += 1;
@@ -383,6 +392,54 @@ mod tests {
                         Step::Retry {
                             err: transient(),
                             hint: None,
+                        }
+                    }
+                },
+            )
+            .await;
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
+        assert_eq!(Instant::now() - start, Duration::ZERO);
+    }
+
+    #[test]
+    fn delay_reaches_the_cap_after_more_than_31_doublings() {
+        let slow = Retry {
+            base: Duration::from_nanos(1),
+            cap: Duration::from_secs(10),
+            max_retries: None,
+            max_hint: Duration::from_secs(10),
+        };
+        assert_eq!(slow.delay(30), Duration::from_nanos(1 << 30));
+        assert_eq!(slow.delay(33), Duration::from_nanos(1 << 33));
+        assert_eq!(slow.delay(34), Duration::from_secs(10));
+        assert_eq!(slow.delay(60), Duration::from_secs(10));
+        assert_eq!(slow.delay(u32::MAX), Duration::from_secs(10));
+        let zero = Retry {
+            base: Duration::ZERO,
+            ..slow
+        };
+        assert_eq!(zero.delay(u32::MAX), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_huge_hint_and_ceiling_return_the_last_error_instead_of_panicking() {
+        let huge = Retry {
+            max_hint: Duration::MAX,
+            ..BOUNDED
+        };
+        let start = Instant::now();
+        let mut calls = 0;
+        let result: crate::Result<()> = huge
+            .run(
+                Some(start + Duration::from_secs(1)),
+                || false,
+                |_| {
+                    calls += 1;
+                    async {
+                        Step::Retry {
+                            err: transient(),
+                            hint: Some(Duration::MAX),
                         }
                     }
                 },
