@@ -19,7 +19,7 @@ use rustix::io::Errno;
 
 mod pending;
 
-pub(super) use pending::{reserve as reserve_secret, SecretAttempt};
+pub(super) use pending::{attempt_guard, reserve as reserve_secret, AttemptGuard, SecretAttempt};
 
 const TASKFAST_DIR: &str = ".taskfast";
 
@@ -77,6 +77,7 @@ pub(super) struct Staged {
     file: Option<File>,
     ident: Stat,
     done: bool,
+    lock: Option<OwnedFd>,
 }
 
 struct Who {
@@ -886,8 +887,17 @@ fn leaf_of(path: &Path) -> io::Result<&OsStr> {
     Ok(OsStr::from_bytes(leaf))
 }
 
+pub(super) fn stage_config(path: &Path) -> io::Result<Staged> {
+    let mut staged = stage(path)?;
+    staged.lock = Some(pending::open_config_lock(&staged.dir)?);
+    Ok(staged)
+}
+
 pub(super) fn stage(path: &Path) -> io::Result<Staged> {
     let leaf = leaf_of(path)?;
+    if pending::is_reserved_name(leaf) {
+        return Err(refusal(path, "that file name is reserved by the CLI"));
+    }
     let dir = open_dir_pinned(path.parent().unwrap_or(Path::new("")))?;
     if pending::is_inside_pending(&dir) {
         return Err(refusal(
@@ -924,10 +934,19 @@ pub(super) fn stage_in(dir: Arc<VerifiedDir>, leaf: &OsStr) -> io::Result<Staged
         file: Some(File::from(fd)),
         ident: staged,
         done: false,
+        lock: None,
     })
 }
 
 impl Staged {
+    pub(super) fn commit_guarded(
+        self,
+        contents: &[u8],
+        baseline: Option<Vec<u8>>,
+    ) -> io::Result<()> {
+        pending::publish_config(self, contents, baseline)
+    }
+
     pub(super) fn commit(mut self, contents: &[u8]) -> io::Result<()> {
         self.write_contents(contents)?;
         self.publish()?;

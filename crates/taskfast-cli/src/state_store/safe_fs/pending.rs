@@ -26,7 +26,9 @@ use super::{
 
 const PENDING_DIR: &str = ".taskfast-pending";
 const LOCK_FILE: &str = ".taskfast-config.lock";
+const CONFIG_LOCK: &str = LOCK_FILE;
 const SECRET_PREFIX: &str = "secret-";
+const ATTEMPTS_DIR: &str = "attempts";
 const MAX_BASELINE: u64 = 64 * 1024;
 const LOCK_POLL: Duration = Duration::from_millis(20);
 
@@ -170,24 +172,29 @@ pub(in crate::state_store) struct Saved {
 
 struct Locked<'a>(&'a OwnedFd);
 
+fn wait_for_lock(fd: &OwnedFd, shown: &Path) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_millis(lock_wait_ms());
+    loop {
+        match flock(fd, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(()),
+            Err(Errno::WOULDBLOCK) if Instant::now() < deadline => {
+                std::thread::sleep(LOCK_POLL);
+            }
+            Err(Errno::WOULDBLOCK) => {
+                return Err(io::Error::other(format!(
+                    "another command holds the lock on {}",
+                    shown.display()
+                )))
+            }
+            Err(e) => return Err(os_err(shown, e)),
+        }
+    }
+}
+
 impl<'a> Locked<'a> {
     fn acquire(fd: &'a OwnedFd, shown: &Path) -> io::Result<Self> {
-        let deadline = Instant::now() + Duration::from_millis(lock_wait_ms());
-        loop {
-            match flock(fd, FlockOperation::NonBlockingLockExclusive) {
-                Ok(()) => return Ok(Self(fd)),
-                Err(Errno::WOULDBLOCK) if Instant::now() < deadline => {
-                    std::thread::sleep(LOCK_POLL);
-                }
-                Err(Errno::WOULDBLOCK) => {
-                    return Err(io::Error::other(format!(
-                        "another command holds the lock on {}",
-                        shown.display()
-                    )))
-                }
-                Err(e) => return Err(os_err(shown, e)),
-            }
-        }
+        wait_for_lock(fd, shown)?;
+        Ok(Self(fd))
     }
 }
 
@@ -195,6 +202,71 @@ impl Drop for Locked<'_> {
     fn drop(&mut self) {
         let _ = flock(self.0, FlockOperation::Unlock);
     }
+}
+
+pub(super) fn open_config_lock(dir: &VerifiedDir) -> io::Result<OwnedFd> {
+    open_lock_fd(dir, OsStr::new(CONFIG_LOCK))
+}
+
+fn open_lock_fd(dir: &VerifiedDir, name: &OsStr) -> io::Result<OwnedFd> {
+    let path = dir.1.join(name);
+    let fd = openat(
+        &dir.0,
+        name,
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        file_mode(),
+    )
+    .map_err(|e| match e {
+        Errno::LOOP => refusal(&path, "not a regular file"),
+        e => os_err(&path, e),
+    })?;
+    owned_single_regular(&fstat(&fd).map_err(|e| os_err(&path, e))?, &path)?;
+    fchmod(&fd, file_mode()).map_err(|e| os_err(&path, e))?;
+    Ok(fd)
+}
+
+fn open_lock_file(dir: &VerifiedDir, name: &OsStr, wait: bool) -> io::Result<OwnedFd> {
+    let path = dir.1.join(name);
+    let fd = open_lock_fd(dir, name)?;
+    if wait {
+        wait_for_lock(&fd, &path)?;
+    } else {
+        flock(&fd, FlockOperation::NonBlockingLockExclusive).map_err(|e| match e {
+            Errno::WOULDBLOCK => io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "another `taskfast` command is already minting for this config; wait for it to finish",
+            ),
+            e => os_err(&path, e),
+        })?;
+    }
+    Ok(fd)
+}
+
+pub(in crate::state_store) struct AttemptGuard {
+    _fd: OwnedFd,
+}
+
+pub(in crate::state_store) fn attempt_guard(
+    root: &Path,
+    config: &OsStr,
+) -> io::Result<AttemptGuard> {
+    if is_reserved_name(config) {
+        return Err(refusal(
+            Path::new(config),
+            "that file name is reserved by the CLI",
+        ));
+    }
+    let pending = open_pending(root)?;
+    let shown = pending.1.join(ATTEMPTS_DIR);
+    match mkdirat(&pending.0, ATTEMPTS_DIR, Mode::RWXU) {
+        Ok(()) | Err(Errno::EXIST) => {}
+        Err(e) => return Err(os_err(&shown, e)),
+    }
+    let fd = openat(&pending.0, ATTEMPTS_DIR, dir_flags(), Mode::empty())
+        .map_err(|e| os_err(&shown, e))?;
+    trusted_state_dir(&fd, &shown)?;
+    let attempts = VerifiedDir(fd, shown, None);
+    open_lock_file(&attempts, config, false).map(|fd| AttemptGuard { _fd: fd })
 }
 
 fn remove_own(dir: &VerifiedDir, name: &OsStr, ident: &Stat) -> io::Result<()> {
@@ -272,6 +344,17 @@ fn open_pending(root: &Path) -> io::Result<Arc<VerifiedDir>> {
 }
 
 fn read_baseline(dir: &VerifiedDir, leaf: &OsStr) -> io::Result<Option<Vec<u8>>> {
+    let body = read_capped(dir, leaf, MAX_BASELINE + 1)?;
+    if body.as_ref().is_some_and(|b| b.len() as u64 > MAX_BASELINE) {
+        return Err(refusal(
+            &dir.1.join(leaf),
+            "file is too large to be a webhook secret",
+        ));
+    }
+    Ok(body)
+}
+
+fn read_capped(dir: &VerifiedDir, leaf: &OsStr, cap: u64) -> io::Result<Option<Vec<u8>>> {
     let path = dir.1.join(leaf);
     let fd = match openat(
         &dir.0,
@@ -286,13 +369,14 @@ fn read_baseline(dir: &VerifiedDir, leaf: &OsStr) -> io::Result<Option<Vec<u8>>>
     };
     trusted_leaf(&fstat(&fd).map_err(|e| os_err(&path, e))?, &path)?;
     let mut body = Vec::new();
-    File::from(fd)
-        .take(MAX_BASELINE + 1)
-        .read_to_end(&mut body)?;
-    if body.len() as u64 > MAX_BASELINE {
-        return Err(refusal(&path, "file is too large to be a webhook secret"));
-    }
+    File::from(fd).take(cap).read_to_end(&mut body)?;
     Ok(Some(body))
+}
+
+pub(super) fn is_reserved_name(leaf: &OsStr) -> bool {
+    [PENDING_DIR, LOCK_FILE]
+        .iter()
+        .any(|n| leaf.as_bytes().eq_ignore_ascii_case(n.as_bytes()))
 }
 
 fn within(dir: &VerifiedDir, other: &Stat) -> bool {
@@ -317,10 +401,8 @@ fn guard_destination(pending: &VerifiedDir, dest: &VerifiedDir, leaf: &OsStr) ->
         .ok_or_else(|| refusal(&pending.1, "state directory is not pinned"))?;
     let root_st = fstat(&root.0).map_err(|e| os_err(&root.1, e))?;
     let dest_st = fstat(&dest.0).map_err(|e| os_err(&dest.1, e))?;
-    let reserved = [PENDING_DIR, LOCK_FILE]
-        .iter()
-        .any(|n| leaf == OsStr::new(n));
-    if reserved && same_entry(&dest_st, &root_st) {
+    let config_lock = leaf.as_bytes().eq_ignore_ascii_case(LOCK_FILE.as_bytes());
+    if config_lock || (is_reserved_name(leaf) && same_entry(&dest_st, &root_st)) {
         return Err(refusal(&shown, "that file name is reserved by the CLI"));
     }
     Ok(())
@@ -509,17 +591,45 @@ fn rename_new(dir: &OwnedFd, from: &OsStr, to: &OsStr) -> io::Result<()> {
     }
 }
 
-fn publish(mut staged: Staged, baseline: Option<Vec<u8>>, contents: &[u8]) -> io::Result<()> {
+pub(in crate::state_store) fn publish_config(
+    staged: Staged,
+    contents: &[u8],
+    baseline: Option<Vec<u8>>,
+) -> io::Result<()> {
+    publish(staged, baseline, contents, Some(CONFIG_LOCK))
+}
+
+fn publish(
+    mut staged: Staged,
+    baseline: Option<Vec<u8>>,
+    contents: &[u8],
+    lock_file: Option<&str>,
+) -> io::Result<()> {
     let dir = staged.dir.clone();
-    let _lock = Locked::acquire(&dir.0, &dir.1)?;
+    let _file_lock = match (lock_file, staged.lock.take()) {
+        (None, _) => None,
+        (Some(_), Some(fd)) => {
+            wait_for_lock(&fd, &dir.1.join(CONFIG_LOCK))?;
+            Some(fd)
+        }
+        (Some(name), None) => Some(open_lock_file(&dir, OsStr::new(name), true)?),
+    };
+    let _dir_lock = match lock_file {
+        Some(_) => None,
+        None => Some(Locked::acquire(&dir.0, &dir.1)?),
+    };
     recheck_dir(&dir)?;
     staged.write_contents(contents)?;
-    if read_baseline(&dir, &staged.dest)? != baseline {
+    #[cfg(test)]
+    run_synced_hook();
+    let cap = baseline.as_ref().map_or(0, Vec::len) as u64 + 1;
+    if read_capped(&dir, &staged.dest, cap)? != baseline {
         return Err(io::Error::other(format!(
             "{} changed while the command ran",
             staged.shown.display()
         )));
     }
+    recheck_dir(&dir)?;
     #[cfg(test)]
     run_checked_hook(&staged.shown);
     match baseline {
@@ -648,7 +758,7 @@ impl SecretAttempt {
             baseline,
             sync,
         } = destination;
-        publish(staged, baseline, secret.as_bytes()).map_err(|e| {
+        publish(staged, baseline, secret.as_bytes(), None).map_err(|e| {
             kept(
                 &self.pending,
                 format!("it could not be moved into place ({e})"),
@@ -697,6 +807,20 @@ thread_local! {
 #[cfg(test)]
 fn run_reserve_hook() {
     RESERVE_HOOK.with(|h| {
+        if let Some(hook) = h.borrow().as_ref() {
+            hook();
+        }
+    });
+}
+
+#[cfg(test)]
+thread_local! {
+    static SYNCED_HOOK: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_synced_hook() {
+    SYNCED_HOOK.with(|h| {
         if let Some(hook) = h.borrow().as_ref() {
             hook();
         }
@@ -1483,6 +1607,182 @@ mod tests {
         fs::set_permissions(&ignore, fs::Permissions::from_mode(0o600)).unwrap();
         let err = reserve(&root, None).err().unwrap().to_string();
         assert!(err.contains("must hold exactly"), "{err}");
+    }
+
+    #[test]
+    fn two_config_writers_never_publish_from_a_stale_baseline() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc::channel;
+        use std::sync::Mutex;
+
+        let tmp = private();
+        let cfg = tmp.path().join("config.json");
+        fs::write(&cfg, "{}").unwrap();
+        fs::set_permissions(&cfg, fs::Permissions::from_mode(0o600)).unwrap();
+        let first = super::super::stage_config(&cfg).unwrap();
+        let second = super::super::stage_config(&cfg).unwrap();
+        let shown = first.shown.clone();
+
+        let (checked_tx, checked_rx) = channel();
+        let (go_tx, go_rx) = channel();
+        let (checked_tx, go_rx) = (Mutex::new(checked_tx), Mutex::new(go_rx));
+        let paused = AtomicBool::new(false);
+        on_checked(
+            shown,
+            Box::new(move || {
+                if !paused.swap(true, Ordering::SeqCst) {
+                    checked_tx.lock().unwrap().send(()).unwrap();
+                    go_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(20))
+                        .unwrap();
+                }
+            }),
+        );
+
+        let a = std::thread::spawn(move || {
+            publish_config(first, b"{\"from\":\"a\"}", Some(b"{}".to_vec()))
+        });
+        checked_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        let probe = File::open(tmp.path().join(LOCK_FILE)).unwrap();
+        assert_eq!(
+            flock(&probe, FlockOperation::NonBlockingLockExclusive).unwrap_err(),
+            Errno::WOULDBLOCK
+        );
+        let b = std::thread::spawn(move || {
+            publish_config(second, b"{\"from\":\"b\"}", Some(b"{}".to_vec()))
+        });
+        go_tx.send(()).unwrap();
+
+        a.join().unwrap().unwrap();
+        let err = b.join().unwrap().unwrap_err().to_string();
+        assert!(err.contains("changed while the command ran"), "{err}");
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), "{\"from\":\"a\"}");
+    }
+
+    #[test]
+    fn a_directory_moved_during_the_temp_file_sync_is_refused_and_nothing_is_written() {
+        let tmp = private();
+        let (a, b) = (root_in(tmp.path(), "a"), root_in(tmp.path(), "b"));
+        let state = root_in(&a, "state");
+        let cfg = state.join("config.json");
+        fs::write(&cfg, "{}").unwrap();
+        fs::set_permissions(&cfg, fs::Permissions::from_mode(0o600)).unwrap();
+        let staged = super::super::stage_config(&cfg).unwrap();
+        let (from, to) = (state.clone(), b.join("state"));
+        SYNCED_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || fs::rename(&from, &to).unwrap()));
+        });
+
+        let err = publish_config(staged, b"{\"x\":1}", Some(b"{}".to_vec()));
+
+        SYNCED_HOOK.with(|h| *h.borrow_mut() = None);
+        let err = err.unwrap_err().to_string();
+        assert!(err.contains("moved"), "{err}");
+        assert_eq!(
+            fs::read_to_string(b.join("state/config.json")).unwrap(),
+            "{}"
+        );
+    }
+
+    #[test]
+    fn a_webhook_destination_named_like_the_config_lock_is_refused_under_any_root() {
+        let tmp = private();
+        let (mine, theirs) = (root_in(tmp.path(), "mine"), root_in(tmp.path(), "theirs"));
+        for name in [LOCK_FILE, ".TASKFAST-CONFIG.LOCK"] {
+            let dest = theirs.join(name);
+            let err = match reserve(&mine, Some(&dest)) {
+                Ok(_) => panic!("{name} was accepted"),
+                Err(e) => e.to_string(),
+            };
+            assert!(err.contains("reserved"), "{name}: {err}");
+            assert!(!dest.exists(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_config_longer_than_a_webhook_secret_can_be_saved_and_a_longer_change_is_seen() {
+        let tmp = private();
+        let cfg = tmp.path().join("config.json");
+        let big = format!("{{\"pad\":\"{}\"}}", "x".repeat(200 * 1024));
+        fs::write(&cfg, &big).unwrap();
+        fs::set_permissions(&cfg, fs::Permissions::from_mode(0o600)).unwrap();
+        let dir = Arc::new(open_dir_pinned(tmp.path()).unwrap());
+
+        publish_config(
+            stage_in(dir.clone(), OsStr::new("config.json")).unwrap(),
+            b"{}",
+            Some(big.clone().into_bytes()),
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), "{}");
+
+        let stale = format!("{big}{big}");
+        fs::write(&cfg, &stale).unwrap();
+        let err = publish_config(
+            stage_in(dir, OsStr::new("config.json")).unwrap(),
+            b"{}",
+            Some(big.into_bytes()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("changed while the command ran"), "{err}");
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), stale);
+    }
+
+    #[test]
+    fn a_config_that_appears_after_the_baseline_was_taken_is_not_replaced() {
+        let tmp = private();
+        let cfg = tmp.path().join("config.json");
+        let dir = Arc::new(open_dir_pinned(tmp.path()).unwrap());
+        let staged = stage_in(dir, OsStr::new("config.json")).unwrap();
+        fs::write(&cfg, "someone else").unwrap();
+        fs::set_permissions(&cfg, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let err = publish_config(staged, b"{}", None).unwrap_err().to_string();
+        assert!(err.contains("changed while the command ran"), "{err}");
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), "someone else");
+    }
+
+    #[test]
+    fn config_staging_refuses_the_reserved_names_before_anything_is_created() {
+        let tmp = private();
+        for name in [LOCK_FILE, PENDING_DIR] {
+            let err = match super::super::stage(&tmp.path().join(name)) {
+                Ok(_) => panic!("{name} was accepted"),
+                Err(e) => e.to_string(),
+            };
+            assert!(err.contains("reserved"), "{err}");
+        }
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn the_config_lock_file_is_private_and_attempt_guards_are_per_config() {
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        let cfg = root.join("config.json");
+        let dir = Arc::new(open_dir_pinned(&root).unwrap());
+        publish_config(
+            stage_in(dir, OsStr::new("config.json")).unwrap(),
+            b"{}",
+            None,
+        )
+        .unwrap();
+        let lock = root.join(LOCK_FILE);
+        assert_eq!(
+            fs::metadata(&lock).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), "{}");
+
+        let held = attempt_guard(&root, OsStr::new("a.json")).unwrap();
+        let busy = attempt_guard(&root, OsStr::new("a.json")).err().unwrap();
+        assert_eq!(busy.kind(), io::ErrorKind::WouldBlock);
+        assert!(attempt_guard(&root, OsStr::new("b.json")).is_ok());
+        drop(held);
+        assert!(attempt_guard(&root, OsStr::new("a.json")).is_ok());
     }
 
     #[test]
