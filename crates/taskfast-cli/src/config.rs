@@ -361,6 +361,25 @@ impl Config {
     }
 
     fn commit_with(&self, stage: ConfigStage, minted: bool) -> Result<bool, ConfigError> {
+        let body = self.body(&stage.path)?;
+        Self::commit_body(stage, &body, minted)
+    }
+
+    /// Save `value` as the file's JSON, keeping fields this CLI does not
+    /// know, through the same guarded write as [`Self::save_reporting`].
+    pub(crate) fn save_value_reporting(
+        value: &serde_json::Value,
+        path: &Path,
+        baseline: ConfigBaseline,
+    ) -> Result<bool, ConfigError> {
+        let body = serde_json::to_vec_pretty(value).map_err(|source| ConfigError::Parse {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::commit_body(Self::stage(path)?.with_baseline(baseline), &body, false)
+    }
+
+    fn commit_body(stage: ConfigStage, body: &[u8], minted: bool) -> Result<bool, ConfigError> {
         let ConfigStage {
             path,
             staged,
@@ -369,7 +388,6 @@ impl Config {
         if crate::state_store::StateStore::from_config_path(&path).is_ephemeral() {
             return Ok(false);
         }
-        let body = self.body(&path)?;
         let io = |source: std::io::Error| ConfigError::Io {
             path: path.clone(),
             source: if minted {
@@ -386,8 +404,8 @@ impl Config {
         };
         match staged {
             Some(staged) => match baseline {
-                Some(baseline) => staged.commit_guarded(&body, baseline),
-                None => staged.commit(&body),
+                Some(baseline) => staged.commit_guarded(body, baseline),
+                None => staged.commit(body),
             }
             .map(|()| true)
             .map_err(io),

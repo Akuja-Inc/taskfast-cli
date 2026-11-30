@@ -210,12 +210,12 @@ pub fn migrate_with(ctx: &Ctx, input: Option<crate::config::RawConfig>) -> CmdRe
     // Round-trip through `Config` so any unrecognized-but-typed field that
     // would have failed strict deserialization surfaces here, not on the
     // next load.
-    let cfg: Config = serde_json::from_value(raw)
+    serde_json::from_value::<Config>(raw.clone())
         .map_err(|e| CmdError::Usage(format!("re-parse migrated config: {e}")))?;
     let written = if ctx.dry_run {
         false
     } else {
-        cfg.save_reporting(path, baseline)?
+        Config::save_value_reporting(&raw, path, baseline)?
     };
     Ok(Envelope::success(
         ctx.environment,

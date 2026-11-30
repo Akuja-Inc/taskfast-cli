@@ -121,8 +121,7 @@ fn write_config(tmp: &std::path::Path, body: &str) -> std::path::PathBuf {
     path
 }
 
-const V1: &str =
-    r#"{"schema_version":1,"api_base":"https://x","network":"testnet","wallet_address":"0xfeed"}"#;
+const V1: &str = r#"{"schema_version":1,"api_base":"https://x","network":"testnet","wallet_address":"0xfeed","worker_label":"nightly"}"#;
 
 #[cfg(unix)]
 #[test]
@@ -149,6 +148,7 @@ fn config_migrate_through_binary_rewrites_a_v1_config() {
     assert!(on_disk.get("api_base").is_none() && on_disk.get("network").is_none());
     assert_eq!(on_disk["schema_version"], 2);
     assert_eq!(on_disk["wallet_address"], "0xfeed");
+    assert_eq!(on_disk["worker_label"], "nightly", "unknown fields survive");
     assert_eq!(
         std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o600
