@@ -311,13 +311,14 @@ fn apply_set(cfg: &mut Config, key: &str, value: Option<&str>) -> Result<(), Cmd
                 None => None,
                 Some(v) => Some(parse_environment(v)?),
             };
-            if cfg.api_key.is_some() {
+            if cfg.api_key.as_deref().is_some_and(|k| !k.is_empty()) {
                 let from = cfg.environment.unwrap_or(super::DEFAULT_ENVIRONMENT);
                 let to = next.unwrap_or(super::DEFAULT_ENVIRONMENT);
                 if from != to {
                     return Err(CmdError::Usage(format!(
-                        "cannot change environment while an api_key is saved: the key is bound to the {} endpoint. Run `taskfast config set api_key --unset` first, then mint a key for {} with `taskfast init`",
+                        "cannot change environment while an api_key is saved: the key is bound to the {} endpoint. Pass the same --config to every step: run `taskfast config set api_key --unset`, retry `taskfast config set environment {}`, then run `taskfast init` to mint a key for {}",
                         from.as_str(),
+                        to.as_str(),
                         to.as_str()
                     )));
                 }
@@ -859,6 +860,11 @@ mod tests {
         match err {
             CmdError::Usage(msg) => {
                 assert!(msg.contains("config set api_key --unset"), "{msg}");
+                assert!(msg.contains("same --config"), "{msg}");
+                let unset = msg.find("api_key --unset").unwrap();
+                let retry = msg.find("set environment staging").unwrap();
+                let init = msg.find("taskfast init").unwrap();
+                assert!(unset < retry && retry < init, "{msg}");
                 assert!(msg.contains("prod") && msg.contains("staging"), "{msg}");
             }
             other => panic!("expected Usage, got {other:?}"),
@@ -912,5 +918,57 @@ mod tests {
         let loaded = Config::load(&path).unwrap();
         assert_eq!(loaded.environment, Some(Environment::Prod));
         assert_eq!(loaded.api_key.as_deref(), Some("am_live_secret0123"));
+    }
+
+    #[tokio::test]
+    async fn set_environment_allows_change_with_empty_api_key() {
+        let tmp = crate::state_store::private_tempdir();
+        let path = tmp.path().join("config.json");
+        Config {
+            api_key: Some(String::new()),
+            ..Config::default()
+        }
+        .save(&path)
+        .unwrap();
+
+        set_environment(&path, "staging").await.unwrap();
+        assert_eq!(
+            Config::load(&path).unwrap().environment,
+            Some(Environment::Staging)
+        );
+    }
+
+    #[tokio::test]
+    async fn set_environment_unset_refuses_from_staging_while_api_key_saved() {
+        let tmp = crate::state_store::private_tempdir();
+        let path = tmp.path().join("elsewhere").join("staging.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::set_permissions(
+            path.parent().unwrap(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        Config {
+            environment: Some(Environment::Staging),
+            api_key: Some("am_live_secret0123".into()),
+            ..Config::default()
+        }
+        .save(&path)
+        .unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let err = run(
+            &ctx_with(path.clone(), false),
+            Command::Set(SetArgs {
+                key: "environment".into(),
+                value: None,
+                unset: true,
+            }),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, CmdError::Usage(_)), "{err:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }
