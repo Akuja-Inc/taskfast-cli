@@ -145,7 +145,7 @@ Each one can be checked from outside: requests seen by the mock server, bytes on
 - **I7. No lost update [D2].** Activation publishes only if its own destination still equals its baseline:
   `config.json` for a key, the secret file for a secret. For a key, the check and the rename run under the
   state-root lock. For a secret, they run under a lock on the destination's directory, taken through the
-  pinned directory handle, so two state roots that write one secret file share the lock. Every CLI writer of
+  pinned directory handle, so two state roots that write one secret file share the lock. The lock is taken before any secret byte is written to the staging file. Every CLI writer of
   either file takes its lock and compares its own baseline. Otherwise the
   destination keeps the other writer's bytes, and the pending copy stays. A CLI writer that reports success
   has its change in the final bytes. (T16, T17)
@@ -169,7 +169,10 @@ Each one can be checked from outside: requests seen by the mock server, bytes on
   `.gitignore` is created with a no-replace rename, and its content is checked to be exactly `*`.
   `git check-ignore` matches every pending file. A config or secret destination that resolves (through the
   destination pin) to `.taskfast-pending` or `.taskfast-config.lock` in the state root, or below any
-  `.taskfast-pending` directory (this config's or another's), is refused before any request. (T2, T7)
+  `.taskfast-pending` directory (this config's or another's), is refused before any request. A config write whose resolved path is below a `.taskfast-pending` directory
+  is refused before it is staged. `.taskfast-pending` must be a real directory that is a direct child of the
+  state root, owner-only, and never reached through a link; the scan removes only empty files named
+  exactly `secret-<32 hex>.json`. The ignore file is synced before any pending secret is written. (T2, T7)
 - **I13. Report before the next fallible step.** Once a pending file holds a credential that this run will
   not activate, its path is on stderr before any later request. A failed stderr write never panics and never
   changes the envelope. (T14, T24, T26)
@@ -180,8 +183,10 @@ Each one can be checked from outside: requests seen by the mock server, bytes on
 - **I16. A null secret changes nothing.** `secret: null` leaves an existing secret file byte-identical and
   removes only this attempt's empty files. (T20)
 - **I17. The pending copy outlives the final copy.** A pending file is removed only after the destination's
-  rename and an `fsync` of the destination dir and of every directory on its resolved path have all
-  succeeded, including directories made earlier in the run or by another command. If any of them fails, the pending copy stays and its path is printed. (T19, T31)
+  rename and an `fsync` of the destination dir and of the parent of every entry the CLI created while
+  opening the path (also entries a `..` walk backs out of, and directories this process made earlier) have all
+  succeeded. Those directories are opened for sync before the request, so a permission failure stops the run
+  before the server mints a secret. If any of them fails, the pending copy stays and its path is printed. (T19, T31)
 
 ### Stated limits
 

@@ -17,7 +17,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 - `webhook register` and `init --webhook-url` keep a returned webhook secret in a private
   pending file (`<state dir>/.taskfast-pending/secret-<id>.json`, mode `0600`, ignored by git) until it is in
-  its final file and synced to disk, including every directory on the path to it. A failed move, a destination
+  its final file and synced to disk, including the parent of every directory the CLI created for the path. A failed move, a destination
   that changed during the request, a busy lock or a failed sync keeps the pending copy and prints its verified
   path instead of losing the secret. A secret file is replaced only if it is unchanged since before the
   request, and a file that appeared meanwhile is never replaced. The publish takes a lock on the destination

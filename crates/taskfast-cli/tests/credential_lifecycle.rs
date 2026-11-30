@@ -376,3 +376,53 @@ async fn init_prints_where_the_secret_is_kept_before_a_later_readiness_failure()
         .unwrap()
         .contains("whsec_one_time"));
 }
+
+#[tokio::test]
+async fn a_destination_directory_that_cannot_be_opened_for_sync_sends_no_request() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let fx = Fixture::new().await;
+    fx.serve(json!("whsec_one_time")).await;
+    let shared = fx.tmp.path().join("write-and-search-only");
+    fs::create_dir(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o300)).unwrap();
+
+    let result = fx.register(Some(&shared.join("child/hook.secret"))).await;
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert!(result.is_err());
+    assert_eq!(fx.puts().await, 0);
+}
+
+#[tokio::test]
+async fn a_config_command_cannot_write_over_a_pending_secret() {
+    use taskfast_cli::cmd::config::{self, Command as ConfigCommand, SetArgs};
+
+    let fx = Fixture::new().await;
+    fx.serve(json!("whsec_one_time")).await;
+    fx.register(None).await.unwrap();
+    let kept = fx.pending();
+    assert_eq!(kept.len(), 1);
+    let before = fs::read(&kept[0]).unwrap();
+    let ctx = Ctx {
+        config_path: kept[0].clone(),
+        ..fx.ctx()
+    };
+
+    let err = config::run(
+        &ctx,
+        ConfigCommand::Set(SetArgs {
+            key: "agent_id".into(),
+            value: Some("someone".into()),
+            unset: false,
+        }),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+
+    assert!(err.contains("inside a pending directory"), "{err}");
+    assert_eq!(fs::read(&kept[0]).unwrap(), before);
+    assert!(String::from_utf8_lossy(&before).contains("whsec_one_time"));
+}
