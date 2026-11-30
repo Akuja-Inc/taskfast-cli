@@ -101,13 +101,6 @@ pub(crate) struct FoundKey {
 }
 
 #[cfg(not(unix))]
-impl FoundKey {
-    pub(crate) fn location(&self) -> String {
-        self.path.clone()
-    }
-}
-
-#[cfg(not(unix))]
 pub(crate) struct Retired(String);
 
 #[cfg(not(unix))]
@@ -129,10 +122,8 @@ impl FoundKey {
 }
 
 /// A key record reserved before the mint; without a pending dir it does nothing.
-#[allow(dead_code)]
 pub(crate) struct KeyAttempt(#[cfg(unix)] Option<Box<safe_fs::KeyAttempt>>);
 
-#[allow(dead_code)]
 impl KeyAttempt {
     pub(crate) fn notes(&self) -> &[String] {
         #[cfg(unix)]
@@ -140,6 +131,23 @@ impl KeyAttempt {
             return attempt.notes();
         }
         &[]
+    }
+
+    pub(crate) fn adopt(&mut self, found: FoundKey) {
+        #[cfg(unix)]
+        if let Some(attempt) = &mut self.0 {
+            attempt.adopt(found);
+        }
+        #[cfg(not(unix))]
+        let _ = found;
+    }
+
+    pub(crate) fn location(&self) -> Option<String> {
+        #[cfg(unix)]
+        if let Some(attempt) = &self.0 {
+            return attempt.location();
+        }
+        None
     }
 
     pub(crate) fn store(&mut self, key: KeyFields) -> io::Result<()> {
@@ -600,7 +608,6 @@ impl StateStore {
         }))
     }
 
-    #[allow(dead_code)]
     pub(crate) fn reserve_key(
         &self,
         staged: Option<StagedWrite>,

@@ -24,6 +24,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
+- `init`: a freshly minted agent key (from a PAT or `POST /new`) is written to a private pending record before the next request and published to the config only after the profile, active and network checks pass. A failed check or a changed config keeps the record and names it in the error, and the next `init` resumes it without minting again. The early write of a `POST /new` key to `config.json` is removed (#334, #323).
 - `init`/`config set`: clearing `api_key` never overwrites an existing retired key copy (a collision leaves both files and names them), the recovery hint repeats the failed run's `--config`, and every resume failure before the config is saved names the kept pending key record (#334).
 - `settle` and `escrow sign` refuse a zero escrow contract before signing or sending.
 - `init`: when the config cannot be saved after the wallet was registered, the error now names the wallet

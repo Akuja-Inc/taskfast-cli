@@ -108,10 +108,10 @@ Each row is one test row (section 5). "Key" is `init`; "Secret" is the webhook s
 | T24 | I (next run, secret) | Non-empty, unlocked secret pending found | I | kept | path printed before the PUT |
 | T25 | I (next run) | Locked pending found (another run is live) | I | untouched | none |
 | T26 | I (next run) | Unreadable or malformed pending | I | kept, never deleted | path printed |
-| T27 | after step 3 (any key source; V for a pending key once S3 lands) | This run registered a wallet (generated or `--wallet-address`), then the config stage or publish fails (T17 or T18) | Kept | keystore kept, `config.json` untouched; a pending key record kept (**waits for S3**) | the config error, plus the wallet address, the keystore path for a generated wallet, and the `config set` commands that record them (I14) |
+| T27 | after step 3 (any key source; V for a pending key) | This run registered a wallet (generated or `--wallet-address`), then the config stage or publish fails (T17 or T18) | Kept | keystore kept, `config.json` untouched; a pending key record kept and named in the error | the config error, plus the wallet address, the keystore path for a generated wallet, and the `config set` commands that record them (I14) |
 | T28 | I (next run, key) | As T23, but more than one record names this config path | I | all kept | every matching path; none is resumed, no mint |
 | T29 | M (secret) | Secret returned and no secret-file flag | Kept | pending holds the secret | verified path |
-| T30 | P (resumed key) | The record's endpoint differs from the effective endpoint, also with `--allow-custom-endpoints` | Kept | pending kept | usage error with `<redacted endpoint>`; no request to either API |
+| T30 | P (resumed key) | The record's endpoint differs from the effective endpoint, also with `--allow-custom-endpoints` | Kept | pending kept | usage error saying the record was created for a different API endpoint and naming the record; neither endpoint is printed; no request to either API |
 | T31 | A | Destination dir `fsync` fails | Kept | destination and pending kept | pending path plus "final copy may not be durable" |
 | T33 | I | `init` finds the attempt guard for this config held by another run | Refused | unchanged | "already minting for this config"; 0 requests |
 | T34 | I (`config set api_key --unset`, or an empty value) | The attempt guard for this config is held | Refused | unchanged | "cannot clear api_key while `taskfast init` is minting" |
@@ -119,8 +119,8 @@ Each row is one test row (section 5). "Key" is `init`; "Secret" is the webhook s
 
 The dry run never leaves I and writes nothing (PR 307 behaviour, unchanged).
 
-**Behaviour change (gh#238).** Today step 1a' in `cmd/init.rs` publishes a `POST /new` key to `config.json`
-before validation, as a deliberate exception. This spec removes that exception. The key, agent id,
+**Behaviour change (gh#238).** Step 1a' in `cmd/init.rs` used to publish a `POST /new` key to `config.json`
+before validation, as a deliberate exception. That exception is removed. The key, agent id,
 claim link and expiry live in the pending file until T16. A re-run finds the pending file (T23) and does not
 mint again, which is what 1a' was for. The PAT path gets the same protection (r2 F2).
 
@@ -202,9 +202,9 @@ Each one can be checked from outside: requests seen by the mock server, bytes on
   synced, and so is the parent of every directory the CLI created for it, the default directories included (resolving the
   default path creates nothing); a failed sync stops the run before
   the request. A run that registered no wallet adds nothing. This invariant does not cover a registration
-  whose reply was lost: today that path still removes the keystore, and cli#335 owns it. The pending key
-  record kept after this failure, and the PAT-mint row, **wait for S3** (the key pending file). (T27; tests in
-  `keystore_report` in `tests/credential_lifecycle.rs`, and the keystore unit tests)
+  whose reply was lost: today that path still removes the keystore, and cli#335 owns it. After the failure the pending key record is kept and its path is in the error, for a PAT mint, a `POST /new`
+  mint and a resumed key. (T27; tests in `keystore_report` in `tests/credential_lifecycle.rs`, and the keystore
+  unit tests)
 - **I15. No secret or endpoint in output.** No message, envelope or trace contains the key or secret bytes,
   or an endpoint value. (all rows)
 - **I16. A null secret changes nothing.** `secret: null` leaves an existing secret file byte-identical and
@@ -379,7 +379,7 @@ block the publish), the two-writer test. I8: T16, T17 with the destination absen
 T11, T18 (destination parent swapped, pending dir untouched). I10: T4, T19, T21, T25. I11: T32 then `init` (1 mint request, retired file unchanged), T23 (two rows:
 `team/a.json` resumes its own record; a keyless `team/b.json` in the same dir mints fresh and leaves the
 `a` record untouched), T28. I12: T2 (one row each for `.taskfast-pending` and `.taskfast-config.lock`), T7. I3 also covers T22 (one
-row per prefix). I13: T14, T24, T26. I14: T27 (generated, `POST /new`, BYOW and no-wallet control rows; the PAT row and the pending-kept check come with S3). I15: every row greps the output for
+row per prefix). I13: T14, T24, T26. I14: T27 (generated, `POST /new`, PAT, BYOW and no-wallet control rows; the PAT and `POST /new` rows also check the kept record). I15: every row greps the output for
 the key, the secret and the mock URL. I16: T20. I17: T19, T31 (fault hook on the directory `fsync`).
 
 **CI.** Both layers run in the existing `cargo test --workspace --locked` job on `ubuntu-22.04` and

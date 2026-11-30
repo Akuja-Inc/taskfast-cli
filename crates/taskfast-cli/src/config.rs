@@ -97,6 +97,10 @@ pub(crate) struct ConfigStage {
 }
 
 impl ConfigStage {
+    pub(crate) fn into_parts(self) -> (Option<crate::state_store::StagedWrite>, ConfigBaseline) {
+        (self.staged, self.baseline.flatten())
+    }
+
     pub(crate) fn with_baseline(mut self, baseline: ConfigBaseline) -> Self {
         self.baseline = Some(baseline);
         self
@@ -353,16 +357,12 @@ impl Config {
     }
 
     pub(crate) fn commit_staged(&self, stage: ConfigStage) -> Result<bool, ConfigError> {
-        self.commit_with(stage, false)
+        self.commit_with(stage)
     }
 
-    pub(crate) fn commit_staged_minted(&self, stage: ConfigStage) -> Result<bool, ConfigError> {
-        self.commit_with(stage, true)
-    }
-
-    fn commit_with(&self, stage: ConfigStage, minted: bool) -> Result<bool, ConfigError> {
+    fn commit_with(&self, stage: ConfigStage) -> Result<bool, ConfigError> {
         let body = self.body(&stage.path)?;
-        Self::commit_body(stage, &body, minted)
+        Self::commit_body(stage, &body)
     }
 
     /// Save `body` as the file's exact JSON text through the same guarded
@@ -372,10 +372,10 @@ impl Config {
         path: &Path,
         baseline: ConfigBaseline,
     ) -> Result<bool, ConfigError> {
-        Self::commit_body(Self::stage(path)?.with_baseline(baseline), body, false)
+        Self::commit_body(Self::stage(path)?.with_baseline(baseline), body)
     }
 
-    fn commit_body(stage: ConfigStage, body: &[u8], minted: bool) -> Result<bool, ConfigError> {
+    fn commit_body(stage: ConfigStage, body: &[u8]) -> Result<bool, ConfigError> {
         let ConfigStage {
             path,
             staged,
@@ -386,17 +386,7 @@ impl Config {
         }
         let io = |source: std::io::Error| ConfigError::Io {
             path: path.clone(),
-            source: if minted {
-                std::io::Error::new(
-                    source.kind(),
-                    format!(
-                        "the new agent's key was lost and could not be saved to {}: {source}",
-                        path.display()
-                    ),
-                )
-            } else {
-                source
-            },
+            source,
         };
         match staged {
             Some(staged) => match baseline {
@@ -698,29 +688,6 @@ mod tests {
             Config::load(&path).unwrap().agent_id.as_deref(),
             Some("two")
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn only_a_minted_commit_says_the_key_was_lost() {
-        let tmp = crate::state_store::private_tempdir();
-        let path = tmp.path().join("config.json");
-        let blocked = |minted: bool| {
-            let stage = Config::stage(&path).unwrap();
-            fs::create_dir(&path).unwrap();
-            let res = if minted {
-                sample().commit_staged_minted(stage)
-            } else {
-                sample().commit_staged(stage)
-            };
-            fs::remove_dir(&path).unwrap();
-            res.unwrap_err().to_string()
-        };
-        let lost = blocked(true);
-        assert!(lost.contains("was lost and could not be saved"), "{lost}");
-        assert!(lost.contains("config.json"), "{lost}");
-        let plain = blocked(false);
-        assert!(!plain.contains("was lost"), "{plain}");
     }
 
     #[cfg(target_os = "linux")]

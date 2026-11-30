@@ -82,14 +82,6 @@ impl Retired {
 }
 
 impl FoundKey {
-    pub(crate) fn location(&self) -> String {
-        named(
-            &self.pending.dir,
-            &self.pending.name,
-            Some(&self.pending.ident),
-        )
-    }
-
     pub(crate) fn retire(self) -> io::Result<Retired> {
         let dir = self.pending.dir.clone();
         let from = self.pending.name.clone();
@@ -202,6 +194,20 @@ fn kept(pending: &Pending, reason: &str) -> io::Error {
 }
 
 impl KeyAttempt {
+    pub(in crate::state_store) fn adopt(&mut self, found: FoundKey) {
+        self.pending = found.pending;
+    }
+
+    pub(in crate::state_store) fn location(&self) -> Option<String> {
+        self.pending.holds.then(|| {
+            named(
+                &self.pending.dir,
+                &self.pending.name,
+                Some(&self.pending.ident),
+            )
+        })
+    }
+
     pub(in crate::state_store) fn notes(&self) -> &[String] {
         &self.notes
     }
