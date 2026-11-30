@@ -15,6 +15,9 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
+- `init`: when the config cannot be saved after the wallet was registered, the error now names the wallet
+  address and, for a generated wallet, the keystore path, with the `config set` commands that record them
+  (credential lifecycle T27, I14). The keystore file is synced to disk before the wallet is registered.
 - `taskfast config migrate` now runs on a legacy v1 config that carries `api_base` or
   `network`, instead of failing at startup with the error that tells you to run it. Every
   other command still refuses a legacy config, and malformed JSON still fails. (#269)

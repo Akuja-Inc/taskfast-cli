@@ -475,15 +475,18 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
     let config_written = if ctx.dry_run {
         false
     } else {
-        let stage = match staged.take() {
-            Some(stage) => stage,
-            None => Config::stage(&cfg_path)?.with_baseline(baseline.clone()),
-        };
-        if matches!(agent_outcome, AgentOutcome::Minted(_)) && !key_on_disk {
-            cfg.commit_staged_minted(stage)?
-        } else {
-            cfg.commit_staged(stage)?
-        }
+        let saved = (|| {
+            let stage = match staged.take() {
+                Some(stage) => stage,
+                None => Config::stage(&cfg_path)?.with_baseline(baseline.clone()),
+            };
+            if matches!(agent_outcome, AgentOutcome::Minted(_)) && !key_on_disk {
+                cfg.commit_staged_minted(stage)
+            } else {
+                cfg.commit_staged(stage)
+            }
+        })();
+        saved.map_err(|e| wallet_outcome.report_on(e))?
     };
 
     // 4b. Testnet funding. When a wallet was just generated on `--network
@@ -1095,6 +1098,13 @@ enum WalletOutcome {
     Skipped,
 }
 
+/// One shell word: single quotes, with any embedded quote closed and escaped.
+/// `None` when the path is not valid UTF-8, because printing it would change it.
+fn shell_quote(path: &Path) -> Option<String> {
+    path.to_str()
+        .map(|s| format!("'{}'", s.replace('\'', r"'\''")))
+}
+
 impl WalletOutcome {
     fn address(&self) -> Option<&str> {
         match self {
@@ -1110,6 +1120,64 @@ impl WalletOutcome {
             Self::Generated { keystore_path, .. } => Some(keystore_path),
             _ => None,
         }
+    }
+
+    /// I14: a failed config save after this run registered a wallet must
+    /// still say which wallet and where its keystore is, because the config
+    /// that would have recorded them was not written.
+    fn report_on(&self, err: crate::config::ConfigError) -> CmdError {
+        let (address, keystore) = match self {
+            Self::Generated {
+                address,
+                keystore_path,
+            } => (address, Some(keystore_path)),
+            Self::ByoRegistered { address } => (address, None),
+            _ => return err.into(),
+        };
+        let crate::config::ConfigError::Io { path, source } = err else {
+            return err.into();
+        };
+        let absolute = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+        let kept = match keystore.map(|k| (absolute(k), k)) {
+            Some((abs, _)) => match abs.to_str() {
+                Some(shown) => {
+                    format!(
+                        "; its keystore is kept at {shown} (absolute, as written, not verified)"
+                    )
+                }
+                None => "; its keystore path is not valid UTF-8, so it is not printed: use the \
+                         exact `--keystore-path` argument from the original run"
+                    .to_string(),
+            },
+            None => String::new(),
+        };
+        let keystore_quoted = keystore.and_then(|k| shell_quote(&absolute(k)));
+        let note = match shell_quote(&absolute(&path)) {
+            Some(config) => {
+                let record = keystore_quoted
+                    .map(|k| {
+                        format!(" and `taskfast --config {config} config set keystore_path {k}`")
+                    })
+                    .unwrap_or_default();
+                format!(
+                    "wallet {address} was registered for this agent{kept}. \
+                     Before you record it, confirm {config} still belongs to the agent that \
+                     registered this wallet. Then run `taskfast --config {config} config set \
+                     wallet_address {address}`{record}"
+                )
+            }
+            None => format!(
+                "wallet {address} was registered for this agent{kept}. The config path is not \
+                 valid UTF-8, so no command is printed: reuse the exact `--config` argument from \
+                 the original run, confirm that config still belongs to the agent that \
+                 registered this wallet, then run `taskfast --config <that argument> config set \
+                 wallet_address {address}`"
+            ),
+        };
+        CmdError::Config(crate::config::ConfigError::Io {
+            path,
+            source: std::io::Error::new(source.kind(), format!("{source}; {note}")),
+        })
     }
 
     fn tag(&self) -> &'static str {
@@ -1196,7 +1264,9 @@ fn persist_keystore(
         Some(p) => p.clone(),
         None => keystore::default_keyfile_path(signer.address()).map_err(CmdError::from)?,
     };
-    keystore::save_signer(signer, &path, password).map_err(CmdError::from)
+    let path: PathBuf = path.components().collect();
+    keystore::save_signer(signer, &path, password).map_err(CmdError::from)?;
+    Ok(path)
 }
 
 /// Envelope-friendly description of the faucet step. `Skipped` covers the
@@ -1635,6 +1705,26 @@ fn unclaimed_announcement(agent: &AgentOutcome) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_path_that_is_not_utf8_gets_the_reuse_message_and_no_lossy_path() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/te\xffam/alice.json"));
+        let outcome = WalletOutcome::ByoRegistered {
+            address: "0xabc".into(),
+        };
+        let err = outcome.report_on(crate::config::ConfigError::Io {
+            path,
+            source: std::io::Error::other("changed while the command ran"),
+        });
+        let msg = err.to_string();
+        assert!(msg.contains("reuse the exact `--config` argument"), "{msg}");
+        let recovery = msg.split("was registered for this agent").nth(1).unwrap();
+        assert!(!recovery.contains('\u{FFFD}'), "{recovery}");
+        assert!(!recovery.contains("--config '"), "{recovery}");
+        assert!(msg.contains("config set wallet_address 0xabc"), "{msg}");
+    }
     use crate::Environment;
 
     fn base_args() -> Args {
