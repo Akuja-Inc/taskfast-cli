@@ -92,3 +92,245 @@ async fn path_before_and_after_creation() {
     assert_eq!(v["data"]["exists"], true);
     assert_eq!(v["data"]["path"], path.display().to_string());
 }
+
+/// Runs the real binary with `TASKFAST_*` cleared so the host env cannot leak in.
+fn taskfast(tmp: &std::path::Path, args: &[&str]) -> std::process::Output {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"));
+    for (k, _) in std::env::vars() {
+        if k.starts_with("TASKFAST_") {
+            cmd.env_remove(k);
+        }
+    }
+    cmd.current_dir(tmp)
+        .arg("--no-trace")
+        .arg("--config")
+        .arg(tmp.join(".taskfast/config.json"))
+        .args(args)
+        .output()
+        .expect("run taskfast")
+}
+
+fn write_config(tmp: &std::path::Path, body: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tmp.join(".taskfast");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.join("config.json");
+    std::fs::write(&path, body).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    path
+}
+
+const V1: &str = r#"{"schema_version":1,"api_base":"https://x","network":"testnet","wallet_address":"0xfeed","worker_label":"nightly"}"#;
+
+#[cfg(unix)]
+#[test]
+fn config_migrate_through_binary_rewrites_a_v1_config() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = private_tempdir();
+    let path = write_config(tmp.path(), V1);
+
+    let out = taskfast(tmp.path(), &["config", "migrate"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let env: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(env["ok"], true);
+    assert_eq!(
+        env["data"]["removed"],
+        serde_json::json!(["api_base", "network"])
+    );
+
+    let on_disk: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert!(on_disk.get("api_base").is_none() && on_disk.get("network").is_none());
+    assert_eq!(on_disk["schema_version"], 2);
+    assert_eq!(on_disk["wallet_address"], "0xfeed");
+    assert_eq!(on_disk["worker_label"], "nightly", "unknown fields survive");
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let show = taskfast(tmp.path(), &["config", "show"]);
+    assert!(
+        show.status.success(),
+        "{}",
+        String::from_utf8_lossy(&show.stdout)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_config_still_blocks_every_other_command_through_binary() {
+    let tmp = private_tempdir();
+    let path = write_config(tmp.path(), V1);
+
+    let out = taskfast(tmp.path(), &["config", "show"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("taskfast config migrate"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), V1);
+}
+
+#[cfg(unix)]
+#[test]
+fn config_migrate_through_binary_rejects_malformed_json() {
+    let tmp = private_tempdir();
+    let path = write_config(tmp.path(), "{ not json");
+
+    let out = taskfast(tmp.path(), &["config", "migrate"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+}
+
+#[cfg(unix)]
+#[test]
+fn config_migrate_refuses_a_config_from_a_newer_schema_and_leaves_it_alone() {
+    let tmp = private_tempdir();
+    let newer = r#"{"schema_version":3,"network":"testnet","v3_only":"keep"}"#;
+    let path = write_config(tmp.path(), newer);
+
+    let out = taskfast(tmp.path(), &["config", "migrate"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("schema_version 3"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+}
+
+#[cfg(unix)]
+#[test]
+fn config_migrate_reads_a_piped_config_once() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let tmp = private_tempdir();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"));
+    for (k, _) in std::env::vars() {
+        if k.starts_with("TASKFAST_") {
+            cmd.env_remove(k);
+        }
+    }
+    let mut child = cmd
+        .current_dir(tmp.path())
+        .args([
+            "--no-trace",
+            "--config",
+            "/dev/stdin",
+            "--dry-run",
+            "config",
+            "migrate",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(V1.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let env: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        env["data"]["removed"],
+        serde_json::json!(["api_base", "network"])
+    );
+    assert_eq!(env["data"]["written"], false);
+}
+
+#[cfg(unix)]
+#[test]
+fn config_migrate_reports_the_environment_of_the_file_being_migrated() {
+    let tmp = private_tempdir();
+    write_config(
+        tmp.path(),
+        r#"{"schema_version":1,"network":"testnet","environment":"staging"}"#,
+    );
+
+    let out = taskfast(tmp.path(), &["--dry-run", "config", "migrate"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let env: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(env["environment"], "staging");
+
+    let out = taskfast(
+        tmp.path(),
+        &["--env", "local", "--dry-run", "config", "migrate"],
+    );
+    let env: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(env["environment"], "local", "--env still wins");
+}
+
+#[cfg(unix)]
+#[test]
+fn config_migrate_keeps_unknown_numbers_byte_exact() {
+    let tmp = private_tempdir();
+    let path = write_config(
+        tmp.path(),
+        r#"{"schema_version":1,"network":"testnet","future_id":18446744073709551617}"#,
+    );
+
+    let out = taskfast(tmp.path(), &["config", "migrate"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("18446744073709551617"), "{text}");
+    assert!(!text.contains("network"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn config_migrate_writes_an_array_config_as_a_version_2_object() {
+    let tmp = private_tempdir();
+    let path = write_config(tmp.path(), "[1]");
+
+    let out = taskfast(tmp.path(), &["config", "migrate"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let on_disk: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(on_disk["schema_version"], 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn config_migrate_refuses_a_newer_array_config() {
+    let tmp = private_tempdir();
+    let path = write_config(tmp.path(), "[3]");
+
+    let out = taskfast(tmp.path(), &["config", "migrate"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "[3]");
+}
+
+#[cfg(unix)]
+#[test]
+fn config_migrate_refuses_to_replace_a_config_that_changed_after_it_was_read() {
+    use taskfast_cli::cmd::config::migrate_with;
+    use taskfast_cli::config::Config;
+    let tmp = private_tempdir();
+    let path = write_config(tmp.path(), V1);
+    let (_, input) = Config::load_for_migrate(&path).unwrap();
+
+    let newer = r#"{"schema_version":2,"wallet_address":"0xnew"}"#;
+    std::fs::write(&path, newer).unwrap();
+
+    assert!(migrate_with(&ctx_for(path.clone()), input).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+}

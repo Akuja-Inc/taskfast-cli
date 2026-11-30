@@ -7,9 +7,11 @@ use serde_json::json;
 use taskfast_cli::cmd::CmdResult;
 use taskfast_cli::{trace, Envelope, Environment};
 
+static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn emit_appends_redaction_safe_jsonl_lines() {
-    // This is the only test in this binary, so touching process env is safe.
+    let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
     std::env::remove_var("TASKFAST_TRACE_DIR");
     std::env::remove_var("TASKFAST_TRACE");
     std::env::remove_var("TASKFAST_AGENT");
@@ -67,6 +69,38 @@ fn emit_appends_redaction_safe_jsonl_lines() {
     assert!(!body.contains("leak-me"), "leaked a secret value");
     assert!(!body.contains("api_key"), "leaked api_key");
     assert!(body.ends_with('\n'), "lines are newline-terminated");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let traces = tmp.path().join("traces");
+        assert_eq!(mode(&traces), 0o700);
+        for entry in std::fs::read_dir(&traces).unwrap() {
+            assert_eq!(mode(&entry.unwrap().path()), 0o600);
+        }
+    }
+}
+
+#[test]
+fn trace_dir_override_still_writes_under_a_dev_null_config() {
+    let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_tempdir();
+    let dir = tmp.path().join("custom");
+    std::env::set_var("TASKFAST_TRACE_DIR", &dir);
+    std::env::remove_var("TASKFAST_TRACE");
+    std::env::remove_var("TASKFAST_AGENT");
+
+    let ok: CmdResult = Ok(Envelope::success(Environment::Staging, false, json!({})));
+    trace::emit(
+        std::path::Path::new("/dev/null"),
+        Some("a"),
+        "post",
+        &ok,
+        None,
+    );
+    std::env::remove_var("TASKFAST_TRACE_DIR");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
 }
 
 fn private_tempdir() -> tempfile::TempDir {

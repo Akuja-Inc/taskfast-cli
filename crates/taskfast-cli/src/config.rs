@@ -87,6 +87,9 @@ pub enum ConfigError {
 
 pub(crate) type ConfigBaseline = Option<Vec<u8>>;
 
+/// A config file as parsed JSON plus the exact bytes it was read from.
+pub type RawConfig = (serde_json::Value, Vec<u8>);
+
 pub(crate) struct ConfigStage {
     path: PathBuf,
     staged: Option<crate::state_store::StagedWrite>,
@@ -221,26 +224,9 @@ impl Config {
     }
 
     pub(crate) fn load_baselined(path: &Path) -> Result<(Self, ConfigBaseline), ConfigError> {
-        let src = match read_config_text(path) {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok((Self::default(), None));
-            }
-            Err(source) => {
-                return Err(ConfigError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                });
-            }
+        let Some((raw, src)) = Self::load_raw(path)? else {
+            return Ok((Self::default(), None));
         };
-        // Peek raw JSON before strict deserialization so the migration error
-        // wins over a generic parse error and so removed-key detection does
-        // not depend on `Config` carrying the field.
-        let raw: serde_json::Value =
-            serde_json::from_str(&src).map_err(|source| ConfigError::Parse {
-                path: path.to_path_buf(),
-                source,
-            })?;
         if let Some(obj) = raw.as_object() {
             let legacy: Vec<String> = LEGACY_REMOVED_KEYS
                 .iter()
@@ -266,7 +252,48 @@ impl Config {
                 "config schema_version is newer than this CLI — loading recognised fields only"
             );
         }
-        Ok((cfg, Some(src.into_bytes())))
+        Ok((cfg, Some(src)))
+    }
+
+    /// Read and parse the config file once, without any schema checks, and
+    /// return the bytes read as the baseline for a later save. `None` when the
+    /// file does not exist.
+    pub fn load_raw(path: &Path) -> Result<Option<RawConfig>, ConfigError> {
+        let src = match read_config_text(path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(ConfigError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        };
+        let raw = serde_json::from_str(&src).map_err(|source| ConfigError::Parse {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Ok(Some((raw, src.into_bytes())))
+    }
+
+    /// Like [`Self::load`] for `config migrate`: the removed keys are dropped
+    /// from the in-memory copy instead of refused, and the parsed file is
+    /// returned so the migration does not read the path a second time.
+    pub fn load_for_migrate(path: &Path) -> Result<(Self, Option<RawConfig>), ConfigError> {
+        let Some((raw, bytes)) = Self::load_raw(path)? else {
+            return Ok((Self::default(), None));
+        };
+        let mut stripped = raw.clone();
+        if let Some(obj) = stripped.as_object_mut() {
+            for k in LEGACY_REMOVED_KEYS {
+                obj.remove(*k);
+            }
+        }
+        let cfg = serde_json::from_value(stripped).map_err(|source| ConfigError::Parse {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Ok((cfg, Some((raw, bytes))))
     }
 
     /// Atomic write: JSON-serialize into a private temp file, then rename it into place.
@@ -334,6 +361,21 @@ impl Config {
     }
 
     fn commit_with(&self, stage: ConfigStage, minted: bool) -> Result<bool, ConfigError> {
+        let body = self.body(&stage.path)?;
+        Self::commit_body(stage, &body, minted)
+    }
+
+    /// Save `body` as the file's exact JSON text through the same guarded
+    /// write as [`Self::save_reporting`].
+    pub(crate) fn save_body_reporting(
+        body: &[u8],
+        path: &Path,
+        baseline: ConfigBaseline,
+    ) -> Result<bool, ConfigError> {
+        Self::commit_body(Self::stage(path)?.with_baseline(baseline), body, false)
+    }
+
+    fn commit_body(stage: ConfigStage, body: &[u8], minted: bool) -> Result<bool, ConfigError> {
         let ConfigStage {
             path,
             staged,
@@ -342,7 +384,6 @@ impl Config {
         if crate::state_store::StateStore::from_config_path(&path).is_ephemeral() {
             return Ok(false);
         }
-        let body = self.body(&path)?;
         let io = |source: std::io::Error| ConfigError::Io {
             path: path.clone(),
             source: if minted {
@@ -359,8 +400,8 @@ impl Config {
         };
         match staged {
             Some(staged) => match baseline {
-                Some(baseline) => staged.commit_guarded(&body, baseline),
-                None => staged.commit(&body),
+                Some(baseline) => staged.commit_guarded(body, baseline),
+                None => staged.commit(body),
             }
             .map(|()| true)
             .map_err(io),

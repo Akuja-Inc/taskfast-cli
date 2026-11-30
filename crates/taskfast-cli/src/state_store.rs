@@ -819,6 +819,26 @@ mod tests {
     }
 
     #[test]
+    fn ephemeral_stores_persist_nothing_for_any_asset() {
+        let task = uuid::Uuid::nil();
+        for path in ["/dev/null", "/dev/stdin", "/dev/fd/3"] {
+            let store = StateStore::from_config_path(Path::new(path));
+            assert!(store.is_ephemeral(), "{path}");
+            store.append_seen_line("e1").unwrap();
+            store
+                .rewrite_seen_lines(&VecDeque::from(["e2".to_string()]))
+                .unwrap();
+            assert_eq!(store.load_seen_lines().unwrap(), Vec::<String>::new());
+            store.record_pending_fee_retry(&task, "0xabc").unwrap();
+            assert_eq!(store.get_pending_fee_retry(&task), None);
+            store.clear_pending_fee_retry(&task).unwrap();
+            store.append_trace_line("t.jsonl", "{}").unwrap();
+            store.ensure_dir().unwrap();
+            assert!(store.pin().unwrap().is_none(), "{path}");
+        }
+    }
+
+    #[test]
     fn disk_mode_creates_0700_dir_and_gitignore() {
         let tmp = private_tempdir();
         let config_path = tmp.path().join(".taskfast").join("config.json");
@@ -987,6 +1007,8 @@ mod tests {
             WriteCursor,
             AppendSeen,
             RewriteSeen,
+            RecordFeeRetry,
+            AppendTrace,
         }
 
         impl Op {
@@ -994,6 +1016,8 @@ mod tests {
                 match self {
                     Op::WriteCursor => "events.cursor",
                     Op::AppendSeen | Op::RewriteSeen => "events.seen",
+                    Op::RecordFeeRetry => "fee_retries.json",
+                    Op::AppendTrace => "traces/t.jsonl",
                 }
             }
 
@@ -1004,6 +1028,10 @@ mod tests {
                     Op::RewriteSeen => {
                         store.rewrite_seen_lines(&VecDeque::from(["e1".to_string()]))
                     }
+                    Op::RecordFeeRetry => {
+                        store.record_pending_fee_retry(&uuid::Uuid::nil(), "0xabc")
+                    }
+                    Op::AppendTrace => store.append_trace_line("t.jsonl", "{}"),
                 }
             }
         }
@@ -1035,7 +1063,13 @@ mod tests {
                 State::RegularFile,
                 State::Fifo,
             ];
-            let ops = [Op::WriteCursor, Op::AppendSeen, Op::RewriteSeen];
+            let ops = [
+                Op::WriteCursor,
+                Op::AppendSeen,
+                Op::RewriteSeen,
+                Op::RecordFeeRetry,
+                Op::AppendTrace,
+            ];
             for root in roots {
                 let taskfast_at: Vec<usize> = root
                     .iter()
@@ -1094,6 +1128,9 @@ mod tests {
                                     }
                                 }
                                 assert_eq!(mode_of(&leaf_dir.join(op.file())), 0o600, "{label}");
+                                if matches!(op, Op::AppendTrace) {
+                                    assert_eq!(mode_of(&leaf_dir.join("traces")), 0o700, "{label}");
+                                }
                             } else {
                                 assert!(res.is_err(), "{label}: expected refusal");
                                 assert_eq!(mode_of(&outside), 0o755, "{label}");
