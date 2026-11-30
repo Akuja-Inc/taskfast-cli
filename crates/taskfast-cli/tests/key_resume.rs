@@ -981,3 +981,199 @@ async fn a_config_that_cannot_be_encoded_reports_the_kept_record() {
     assert!(err.contains(&shown(&records[0])), "{err}");
     assert!(!fx.config("config.json").exists());
 }
+
+fn uncertain_records(root: &Path) -> Vec<PathBuf> {
+    pending_files(root, "key-")
+        .into_iter()
+        .filter(|p| fs::read_to_string(p).is_ok_and(|b| b.contains(r#""kind":"uncertain""#)))
+        .collect()
+}
+
+fn ctx_at(base: &str, config_path: PathBuf) -> Ctx {
+    Ctx {
+        api_key: None,
+        environment: Environment::Local,
+        api_base: Some(base.to_string()),
+        config_path,
+        quiet: true,
+        ..Default::default()
+    }
+}
+
+async fn unset_api_key(ctx: &Ctx) {
+    config::run(
+        ctx,
+        ConfigCommand::Set(SetArgs {
+            key: "api_key".into(),
+            value: None,
+            unset: true,
+        }),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn t5_a_dropped_connection_keeps_an_uncertain_record_and_a_rerun_does_not_mint() {
+    let tmp = private_tempdir();
+    let root = tmp.path().join("state");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let (base, seen) = common::dropping_server();
+    let ctx = ctx_at(&base, root.join("config.json"));
+
+    let first = init::run(&ctx, keyless_args()).await.unwrap_err();
+
+    assert!(matches!(first, CmdError::Network(_)), "{first:?}");
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+    let records = uncertain_records(&root);
+    assert_eq!(records.len(), 1);
+    assert!(first.to_string().contains(&shown(&records[0])), "{first}");
+    let body = fs::read_to_string(&records[0]).unwrap();
+    assert!(!body.contains("am_live"), "{body}");
+    assert!(!root.join("config.json").exists());
+
+    let second = init::run(&ctx, keyless_args()).await.unwrap_err();
+
+    let msg = second.to_string();
+    assert!(matches!(second, CmdError::Usage(_)), "{msg}");
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+    assert!(msg.contains(&shown(&records[0])), "{msg}");
+    assert!(msg.contains("config set api_key --unset"), "{msg}");
+    assert!(!msg.contains(&base), "{msg}");
+    assert_eq!(uncertain_records(&root), records);
+}
+
+#[tokio::test]
+async fn t5_a_201_with_an_unreadable_body_keeps_an_uncertain_record() {
+    let fx = Fixture::new().await;
+    Mock::given(method("POST"))
+        .and(path("/new"))
+        .respond_with(ResponseTemplate::new(201).set_body_string("{"))
+        .mount(&fx.server)
+        .await;
+
+    init::run(&fx.ctx("config.json"), keyless_args())
+        .await
+        .unwrap_err();
+    let again = init::run(&fx.ctx("config.json"), keyless_args())
+        .await
+        .unwrap_err();
+
+    assert_eq!(mints(&fx.server).await, 1);
+    assert_eq!(uncertain_records(&fx.root).len(), 1);
+    assert!(matches!(again, CmdError::Usage(_)), "{again:?}");
+}
+
+#[tokio::test]
+async fn t5_a_pat_mint_201_with_no_key_keeps_an_uncertain_record() {
+    let fx = Fixture::new().await;
+    Mock::given(method("POST"))
+        .and(path("/agents"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": "22222222-2222-2222-2222-222222222222",
+            "name": "taskfast-agent",
+        })))
+        .mount(&fx.server)
+        .await;
+
+    init::run(&fx.ctx("config.json"), pat_args())
+        .await
+        .unwrap_err();
+    let again = init::run(&fx.ctx("config.json"), pat_args())
+        .await
+        .unwrap_err();
+
+    assert_eq!(mints(&fx.server).await, 1);
+    assert_eq!(uncertain_records(&fx.root).len(), 1);
+    assert!(matches!(again, CmdError::Usage(_)), "{again:?}");
+}
+
+#[tokio::test]
+async fn t4_a_known_refusal_leaves_no_record_and_a_rerun_mints() {
+    let fx = Fixture::new().await;
+    Mock::given(method("POST"))
+        .and(path("/new"))
+        .respond_with(ResponseTemplate::new(422).set_body_json(json!({
+            "error": "validation_error",
+            "message": "bad",
+        })))
+        .up_to_n_times(1)
+        .mount(&fx.server)
+        .await;
+    fx.serve_new().await;
+    fx.serve_agent().await;
+
+    init::run(&fx.ctx("config.json"), keyless_args())
+        .await
+        .unwrap_err();
+    assert_eq!(fx.pending("key-"), Vec::<PathBuf>::new());
+
+    init::run(&fx.ctx("config.json"), keyless_args())
+        .await
+        .unwrap();
+
+    assert_eq!(mints(&fx.server).await, 2);
+    assert_eq!(
+        stored_key(&fx.config("config.json")).as_deref(),
+        Some(MINTED_KEY)
+    );
+}
+
+#[tokio::test]
+async fn a_refused_connection_leaves_no_record() {
+    let tmp = private_tempdir();
+    let root = tmp.path().join("state");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let ctx = ctx_at(&common::refused_server(), root.join("config.json"));
+
+    let err = init::run(&ctx, keyless_args()).await.unwrap_err();
+
+    assert!(matches!(err, CmdError::Network(_)), "{err:?}");
+    assert_eq!(pending_files(&root, "key-"), Vec::<PathBuf>::new());
+}
+
+#[tokio::test]
+async fn t32_retiring_an_uncertain_record_lets_the_next_init_mint_once() {
+    let fx = Fixture::new().await;
+    fx.serve_new().await;
+    fx.serve_agent().await;
+    let pending = fx.root.join(".taskfast-pending");
+    fx.seed("01", "other.json", &fx.server, KEY);
+    let record = pending.join(format!("key-{}.json", "02".repeat(16)));
+    let body = json!({
+        "kind": "uncertain",
+        "config": "config.json",
+        "config_hex": hex::encode("config.json"),
+        "created": 1,
+        "api_key": "",
+        "agent_id": "",
+        "claim_url": null,
+        "claim_expires_at": null,
+        "endpoint": hex::encode(alloy_primitives::keccak256(fx.server.uri().as_bytes())),
+        "mint": "new",
+    });
+    fs::write(&record, serde_json::to_vec(&body).unwrap()).unwrap();
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let blocked = init::run(&fx.ctx("config.json"), keyless_args())
+        .await
+        .unwrap_err();
+    assert!(matches!(blocked, CmdError::Usage(_)), "{blocked:?}");
+    assert_eq!(mints(&fx.server).await, 0);
+
+    unset_api_key(&fx.ctx("config.json")).await;
+    assert!(!record.exists());
+    assert_eq!(fx.pending("retired-key-").len(), 1);
+
+    init::run(&fx.ctx("config.json"), keyless_args())
+        .await
+        .unwrap();
+
+    assert_eq!(mints(&fx.server).await, 1);
+    assert_eq!(
+        stored_key(&fx.config("config.json")).as_deref(),
+        Some(MINTED_KEY)
+    );
+}

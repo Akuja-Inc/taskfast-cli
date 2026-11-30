@@ -66,7 +66,7 @@ reached the server.
 | Kept | Stopped after P. The pending file stays. Its verified path is printed | pending file |
 | Unverified | Stopped after P. The file may exist, but its path cannot be verified. The message says so and names the file | pending file, path unknown |
 | Lost | Stopped after M with no copy. The message says "lost" | nowhere |
-| Uncertain | The request may have reached the server, but no response arrived | unknown (server side) |
+| Uncertain | The request may have reached the server, but no usable answer arrived | unknown (server side); a key run keeps an uncertain marker in the pending file |
 
 The webhook secret skips V: no request can check it, and there is no endpoint to bind it to. Its A is the
 move into the secret file. A null secret ends at C with nothing written (T20).
@@ -86,7 +86,7 @@ Each row is one test row (section 5). "Key" is `init`; "Secret" is the webhook s
 | T2 | I | Reserve refused: bad path, unusable pending dir, or a destination that resolves to a reserved name in the state root (`.taskfast-pending`, `.taskfast-config.lock`) | Refused | unchanged | refusal; 0 requests |
 | T3 | R | Mint or PUT returns 2xx with a credential | M | as R | none |
 | T4 | R | Server refuses (4xx known refusal) | Refused | own empty files removed | the server's error |
-| T5 | R | Transport error after the request was sent | Uncertain | own empty files removed | "the server may have created it; no key or secret was received" |
+| T5 | R | Key: the request was sent and a transport error followed (a connect failure sent nothing, and is T4), or the answer was a 2xx with an unreadable body or no key. Secret: a transport error after the request was sent | Uncertain | Key: the pending file is kept as an uncertain marker (`kind` `uncertain`, no key, same config and endpoint fields as a key record) and the stage is removed. Secret: own empty files removed | "the server may have created it; no key or secret was received". Key: plus the marker path and the retire command |
 | T6 | R | Crash | (next run) | empty, unlocked pending | next run: T22 |
 | T7 | M | Pending write, file `fsync`, then `fsync` of the pending dir and of any parent it created, all succeed | P | pending holds the credential | none |
 | T8 | M | Write fails (ENOSPC, EIO) | Lost | partial file removed | "lost and could not be saved"; claim link already printed |
@@ -115,7 +115,8 @@ Each row is one test row (section 5). "Key" is `init`; "Secret" is the webhook s
 | T31 | A | Destination dir `fsync` fails | Kept | destination and pending kept | pending path plus "final copy may not be durable" |
 | T33 | I | `init` finds the attempt guard for this config held by another run | Refused | unchanged | "already minting for this config"; 0 requests |
 | T34 | I (`config set api_key --unset`, or an empty value) | The attempt guard for this config is held | Refused | unchanged | "cannot clear api_key while `taskfast init` is minting" |
-| T32 | I (`config set api_key --unset`, or an empty value) | Key records name this config path | I | each renamed in place to `retired-key-<uuid>.json`, contents kept | each retired path, "kept for manual recovery; `init` will not resume it" |
+| T35 | I (next run, key) | Normal key resolution finds no key, and an uncertain marker names this exact config path | Refused | marker kept | the marker path and "retire it with `taskfast --config <path> config set api_key --unset`"; 0 requests to `POST /new` and `POST /agents` |
+| T32 | I (`config set api_key --unset`, or an empty value) | Key records or uncertain markers name this config path | I | each renamed in place to `retired-key-<uuid>.json`, contents kept | each retired path, "kept for manual recovery; `init` will not resume it". After a retired marker, `init` may mint (T4 and a committed mint are the only other ways a run clears its own marker) |
 
 The dry run never leaves I and writes nothing (PR 307 behaviour, unchanged).
 
@@ -173,7 +174,7 @@ Each one can be checked from outside: requests seen by the mock server, bytes on
   every path and resumes none. A record for another config in the same dir is never used. The run counts as
   a fresh mint for the wallet prompt. A dry run never prompts and writes nothing. Clearing `api_key` with
   `config set` retires the key records for that config: they are kept for manual recovery, and `init` never
-  resumes them. (T23, T28, T32)
+  resumes them. An uncertain marker for the config blocks any mint until it is retired the same way; it is never resumed, never removed by a scan, and a refusal (T4) or a committed mint removes only the marker that attempt made itself. (T23, T28, T32, T35)
 - **I12. Pending files are ignored and never take a requested name [D3].** The pending dir is 0700. Its
   `.gitignore` is created with a no-replace rename, and its content is checked to be exactly `*`.
   `git check-ignore` matches every pending file. A config or secret destination that resolves (through the
@@ -376,7 +377,7 @@ T18, T29. I5: T13, T14. I6: T16 plus a second run without `--api-base`; T30 with
 one and the default one, each asserting 0 requests. I7: T16, T17 (final bytes equal the other writer's
 bytes, and the pending file still holds the minted key; for a secret, a `config set` during the PUT does not
 block the publish), the two-writer test. I8: T16, T17 with the destination absent. I9: T10,
-T11, T18 (destination parent swapped, pending dir untouched). I10: T4, T19, T21, T25. I11: T32 then `init` (1 mint request, retired file unchanged), T23 (two rows:
+T11, T18 (destination parent swapped, pending dir untouched). I10: T4, T19, T21, T25. I11: T32 then `init` (1 mint request, retired file unchanged), T5 and T35 (a dropped connection, a 201 with an unreadable body and a PAT 201 with no key, each rerun sends 0 mint requests; a refused connection leaves no marker), T4 (no marker, a rerun mints), T23 (two rows:
 `team/a.json` resumes its own record; a keyless `team/b.json` in the same dir mints fresh and leaves the
 `a` record untouched), T28. I12: T2 (one row each for `.taskfast-pending` and `.taskfast-config.lock`), T7. I3 also covers T22 (one
 row per prefix). I13: T14, T24, T26. I14: T27 (generated, `POST /new`, PAT, BYOW and no-wallet control rows; the PAT and `POST /new` rows also check the kept record). I15: every row greps the output for

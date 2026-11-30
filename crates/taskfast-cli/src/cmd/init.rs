@@ -80,12 +80,14 @@ use std::str::FromStr;
 use clap::Parser;
 use serde_json::json;
 
+mod uncertain;
+
+use self::uncertain::MintError;
 use super::{CmdError, CmdResult, Ctx};
 use crate::config::Config;
 use crate::envelope::Envelope;
 
 use alloy_signer_local::PrivateKeySigner;
-use taskfast_agent::bootstrap::create_agent_headless;
 use taskfast_agent::faucet::{request_testnet_funds_from, FaucetDrop, TEMPO_TESTNET_FAUCET_URL};
 use taskfast_agent::keystore;
 use taskfast_agent::wallet;
@@ -386,12 +388,28 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
                         Ok(pat) => {
                             resume.attempt =
                                 Some(reserve_key_attempt(&cfg_path, &mut staged, None)?);
-                            mint_agent(ctx, &args, &pat).await?
+                            mint_agent(ctx, &args, &pat).await.map_err(|f| {
+                                uncertain::settle(
+                                    resume.attempt.take(),
+                                    ctx.base_url(),
+                                    &cfg_path,
+                                    "pat",
+                                    f,
+                                )
+                            })?
                         }
                         Err(CmdError::MissingApiKey) => {
                             resume.attempt =
                                 Some(reserve_key_attempt(&cfg_path, &mut staged, None)?);
-                            create_unclaimed(ctx, &args).await?
+                            create_unclaimed(ctx, &args).await.map_err(|f| {
+                                uncertain::settle(
+                                    resume.attempt.take(),
+                                    ctx.base_url(),
+                                    &cfg_path,
+                                    "new",
+                                    f,
+                                )
+                            })?
                         }
                         Err(e) => return Err(e),
                     }
@@ -795,9 +813,9 @@ fn apply_wallet_mode_prompt<P: crate::cmd::init_tui::Prompter>(
     Ok(())
 }
 
-async fn mint_agent(ctx: &Ctx, args: &Args, pat: &str) -> Result<MintedAgent, CmdError> {
+async fn mint_agent(ctx: &Ctx, args: &Args, pat: &str) -> Result<MintedAgent, MintError> {
     if pat.is_empty() {
-        return Err(CmdError::Usage("PAT is empty".into()));
+        return Err(CmdError::Usage("PAT is empty".into()).into());
     }
 
     let capabilities = if args.agent_capabilities.is_empty() {
@@ -830,13 +848,15 @@ async fn mint_agent(ctx: &Ctx, args: &Args, pat: &str) -> Result<MintedAgent, Cm
         payment_method: None,
         tempo_wallet_address: None,
     };
-    let resp = create_agent_headless(&pat_client, &body)
+    let resp = pat_client
+        .call(|c| c.register_agent(&body))
         .await
-        .map_err(CmdError::from)?;
+        .map_err(MintError::from_client)?;
     let api_key = resp
         .api_key
         .clone()
-        .ok_or_else(|| CmdError::Server("POST /agents returned no api_key despite 201".into()))?;
+        .filter(|k| !k.is_empty())
+        .ok_or_else(|| MintError::no_key("POST /agents returned no api_key despite 201"))?;
     Ok(MintedAgent::Live {
         api_key,
         id: resp.id.map(|u| u.to_string()),
@@ -859,18 +879,16 @@ async fn mint_agent(ctx: &Ctx, args: &Args, pat: &str) -> Result<MintedAgent, Cm
 /// abandons: the name and description against the spec's own length
 /// limits (the generated types carry them), and the wallet step's two
 /// requirements (see [`preflight_wallet_args`]).
-async fn create_unclaimed(ctx: &Ctx, args: &Args) -> Result<MintedAgent, CmdError> {
+async fn create_unclaimed(ctx: &Ctx, args: &Args) -> Result<MintedAgent, MintError> {
     // The generated types carry the spec's length limits; the server also
     // rejects a value that is blank after trimming, and only after its
     // rate limiter has counted the request — so that rule is mirrored here
     // too, next to the length checks (gh#238 review).
     if args.agent_name.trim().is_empty() {
-        return Err(CmdError::Usage("--agent-name: must not be blank".into()));
+        return Err(CmdError::Usage("--agent-name: must not be blank".into()).into());
     }
     if args.agent_description.trim().is_empty() {
-        return Err(CmdError::Usage(
-            "--agent-description: must not be blank".into(),
-        ));
+        return Err(CmdError::Usage("--agent-description: must not be blank".into()).into());
     }
     let name = NewAgentRequestName::from_str(&args.agent_name)
         .map_err(|e| CmdError::Usage(format!("--agent-name: {e}")))?;
@@ -903,15 +921,15 @@ async fn create_unclaimed(ctx: &Ctx, args: &Args) -> Result<MintedAgent, CmdErro
     // error with its usual mapping.
     let resp = match client.create_unclaimed_agent(&body).await {
         Ok(NewAgentOutcome::Created(resp)) => *resp,
-        Ok(refused) => return Err(new_agent_refused(refused)),
-        Err(e) => return Err(CmdError::from(e)),
+        Ok(refused) => return Err(new_agent_refused(refused).into()),
+        Err(e) => return Err(MintError::from_client(e)),
     };
 
     let api_key = resp
         .api_key
         .clone()
         .filter(|k| !k.is_empty())
-        .ok_or_else(|| CmdError::Server("POST /new returned no api_key despite 201".into()))?;
+        .ok_or_else(|| MintError::no_key("POST /new returned no api_key despite 201"))?;
     Ok(MintedAgent::Live {
         api_key,
         id: resp.agent_id.map(|u| u.to_string()),
@@ -1080,6 +1098,9 @@ fn pending_key(
     let mut found = crate::state_store::StateStore::from_config_path(cfg_path)
         .find_key_records(cfg_path)
         .map_err(|e| CmdError::Usage(e.to_string()))?;
+    if let Some(blocked) = uncertain::refusal(&found, cfg_path) {
+        return Err(blocked);
+    }
     match found.len() {
         0 => Ok(None),
         1 => {
@@ -2411,7 +2432,8 @@ mod tests {
         args.agent_name = "   ".into();
         let err = create_unclaimed(&ctx_with_key(None), &args)
             .await
-            .expect_err("blank name");
+            .expect_err("blank name")
+            .err;
         assert!(
             matches!(err, CmdError::Usage(ref m) if m.contains("--agent-name")),
             "{err:?}"
@@ -2420,7 +2442,8 @@ mod tests {
         args.agent_description = "\t\n".into();
         let err = create_unclaimed(&ctx_with_key(None), &args)
             .await
-            .expect_err("blank description");
+            .expect_err("blank description")
+            .err;
         assert!(
             matches!(err, CmdError::Usage(ref m) if m.contains("--agent-description")),
             "{err:?}"

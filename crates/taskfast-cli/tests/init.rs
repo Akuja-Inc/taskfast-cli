@@ -1227,7 +1227,14 @@ async fn created_201_without_an_api_key_is_a_server_error_and_saves_nothing() {
         .expect_err("201 without a usable key");
         match err {
             CmdError::Server(msg) => {
-                assert_eq!(msg, "POST /new returned no api_key despite 201")
+                assert!(
+                    msg.starts_with("POST /new returned no api_key despite 201 ("),
+                    "{msg}"
+                );
+                assert!(
+                    msg.contains("the server may have created an agent"),
+                    "{msg}"
+                );
             }
             other => panic!("expected Server, got {other:?}"),
         }

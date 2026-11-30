@@ -28,6 +28,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
+- `init` no longer mints a second agent after a mint request whose answer was lost: a transport error after the request was sent, a `201` with an unreadable body or a `201` with no key keeps an uncertain marker in `.taskfast-pending/`, and a rerun for that config stops with its path until `taskfast config set api_key --unset` retires it (gh#314, part of #267).
 - `init`: a freshly minted agent key (from a PAT or `POST /new`) is written to a private pending record before the next request and published to the config only after the profile, active and network checks pass. A failed check or a changed config keeps the record and names it in the error, and the next `init` resumes it without minting again. The early write of a `POST /new` key to `config.json` is removed (#334, #323).
 - `init`: `--keystore-path` is now checked before any request, after `init` takes its config lock and
   creates the pending directory. A path that is the config file, `.taskfast-config.lock` or inside a
