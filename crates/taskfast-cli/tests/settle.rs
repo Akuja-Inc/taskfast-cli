@@ -652,7 +652,9 @@ async fn settle_refuses_zero_per_task_verifying_contract_before_signing() {
     mount_task_get(&server, task).await;
     let mut ctx = ctx_for(&server, Some("test-key"));
     ctx.dry_run = true;
-    match run(&ctx, base_args(&keys)).await {
+    let mut args = base_args(&keys);
+    args.keystore = Some("/nonexistent/wallet.json".into());
+    match run(&ctx, args).await {
         Err(CmdError::Decode(m)) => assert!(m.contains("zero address"), "{m}"),
         other => panic!("expected Decode, got {other:?}"),
     }
@@ -672,7 +674,9 @@ async fn settle_refuses_zero_readiness_verifying_contract() {
         .await;
     let mut ctx = ctx_for(&server, Some("test-key"));
     ctx.dry_run = true;
-    match run(&ctx, base_args(&keys)).await {
+    let mut args = base_args(&keys);
+    args.keystore = Some("/nonexistent/wallet.json".into());
+    match run(&ctx, args).await {
         Err(CmdError::Decode(m)) => assert!(m.contains("zero address"), "{m}"),
         other => panic!("expected Decode, got {other:?}"),
     }

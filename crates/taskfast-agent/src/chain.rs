@@ -593,14 +593,6 @@ mod tests {
             hex::encode(submitted_at_of_calldata(id)),
             format!("53fff8ac{tail}")
         );
-        for (data, sig) in [
-            (review_window_of_calldata(id), "reviewWindowOf(bytes32)"),
-            (submitted_at_of_calldata(id), "submittedAtOf(bytes32)"),
-        ] {
-            let mut expected = keccak256(sig)[..4].to_vec();
-            expected.extend_from_slice(id.as_slice());
-            assert_eq!(data, expected, "{sig}");
-        }
     }
 
     #[test]

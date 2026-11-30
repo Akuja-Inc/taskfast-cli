@@ -828,10 +828,24 @@ async fn timeout_resolve_on_a_zone_task_reads_and_sends_to_the_zone_contract() {
             block_ts: ELIGIBLE,
         },
     );
-    let v = envelope_value(&tr(&server, &keys, true).await.expect("dry-run"));
+    let l1 = Arc::new(MockTempoRpc::new());
+    l1.set_chain_id(CHAIN_ID as u64);
+    register_mock_rpc(&format!("{}/rpc/testnet", server.uri()), l1.clone());
+    let mut ctx = ctx_for(&server);
+    ctx.dry_run = false;
+    let mut args = tr_args(&keys, &server);
+    args.rpc_url = None;
+    let v = envelope_value(
+        &run(&ctx, Command::TimeoutResolve(args))
+            .await
+            .expect("live send"),
+    );
     assert_eq!(v["data"]["to"], ZONE_CONTRACT);
     assert_eq!(v["data"]["chain_id"], ZONE_CHAIN_ID);
-    assert_nothing_sent(&node);
+    let sent = node.sent_transactions();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, ZONE_CONTRACT.parse::<Address>().unwrap());
+    assert_eq!(l1.sent_transactions(), Vec::new());
 }
 
 #[tokio::test]
