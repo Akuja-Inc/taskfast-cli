@@ -436,10 +436,17 @@ async fn complete_does_not_retry_429_or_wait_for_retry_after() {
         .mount(&server)
         .await;
     let started = std::time::Instant::now();
-    let err = client(&server)
-        .complete_artifact_upload(&task_id(), &UPLOAD.parse().unwrap(), far_future())
-        .await
-        .expect_err("429");
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        client(&server).complete_artifact_upload(
+            &task_id(),
+            &UPLOAD.parse().unwrap(),
+            far_future(),
+        ),
+    )
+    .await
+    .expect("a 429 must return at once, not retry until the ticket expires")
+    .expect_err("429");
     assert!(matches!(err, Error::RateLimited { retry_after } if retry_after.as_secs() == 30));
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
