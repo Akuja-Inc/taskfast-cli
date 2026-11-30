@@ -51,7 +51,6 @@ fn base_args() -> Args {
         webhook_events: Vec::new(),
         no_default_events: false,
         no_interactive: true,
-        inline_wallet_password: None,
     }
 }
 
@@ -660,7 +659,6 @@ async fn dry_run_human_api_key_reports_would_mint_and_skips_post() {
     let mut args = base_args();
     args.human_api_key = Some("tf_user_test".into());
     args.generate_wallet = true;
-    args.inline_wallet_password = Some("s3kret".into());
     args.keystore_path = Some(existing.clone());
 
     let envelope = run(&ctx_for(&server, None, cfg_path.clone(), true), args)
