@@ -183,18 +183,7 @@ pub fn migrate_with(ctx: &Ctx, input: Option<crate::config::RawConfig>) -> CmdRe
             }),
         ));
     };
-    let found = raw
-        .get("schema_version")
-        .and_then(serde_json::Value::as_u64);
-    if found.is_some_and(|v| v > u64::from(crate::config::CURRENT_SCHEMA_VERSION)) {
-        return Err(CmdError::Usage(format!(
-            "config {} has schema_version {} but this CLI supports up to {}; upgrade taskfast instead of migrating",
-            path.display(),
-            found.unwrap_or_default(),
-            crate::config::CURRENT_SCHEMA_VERSION
-        )));
-    }
-    let baseline = Some(bytes);
+    let baseline = Some(bytes.clone());
     let mut removed: Vec<String> = Vec::new();
     if let Some(obj) = raw.as_object_mut() {
         for k in ["api_base", "network"] {
@@ -202,20 +191,38 @@ pub fn migrate_with(ctx: &Ctx, input: Option<crate::config::RawConfig>) -> CmdRe
                 removed.push(k.to_string());
             }
         }
-        obj.insert(
-            "schema_version".to_string(),
-            serde_json::Value::from(crate::config::CURRENT_SCHEMA_VERSION),
-        );
     }
-    // Round-trip through `Config` so any unrecognized-but-typed field that
-    // would have failed strict deserialization surfaces here, not on the
-    // next load.
-    serde_json::from_value::<Config>(raw.clone())
+    let mut cfg: Config = serde_json::from_value(raw)
         .map_err(|e| CmdError::Usage(format!("re-parse migrated config: {e}")))?;
+    if cfg.schema_version > crate::config::CURRENT_SCHEMA_VERSION {
+        return Err(CmdError::Usage(format!(
+            "config {} has schema_version {} but this CLI supports up to {}; upgrade taskfast instead of migrating",
+            path.display(),
+            cfg.schema_version,
+            crate::config::CURRENT_SCHEMA_VERSION
+        )));
+    }
     let written = if ctx.dry_run {
         false
+    } else if let Ok(mut fields) = serde_json::from_slice::<
+        std::collections::BTreeMap<String, Box<serde_json::value::RawValue>>,
+    >(&bytes)
+    {
+        fields.remove("api_base");
+        fields.remove("network");
+        fields.insert(
+            "schema_version".to_string(),
+            serde_json::value::RawValue::from_string(
+                crate::config::CURRENT_SCHEMA_VERSION.to_string(),
+            )
+            .map_err(|e| CmdError::Usage(format!("migrated config: {e}")))?,
+        );
+        let body = serde_json::to_vec_pretty(&fields)
+            .map_err(|e| CmdError::Usage(format!("migrated config: {e}")))?;
+        Config::save_body_reporting(&body, path, baseline)?
     } else {
-        Config::save_value_reporting(&raw, path, baseline)?
+        cfg.schema_version = crate::config::CURRENT_SCHEMA_VERSION;
+        cfg.save_reporting(path, baseline)?
     };
     Ok(Envelope::success(
         ctx.environment,

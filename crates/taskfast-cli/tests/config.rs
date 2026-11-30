@@ -270,3 +270,67 @@ fn config_migrate_reports_the_environment_of_the_file_being_migrated() {
     let env: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(env["environment"], "local", "--env still wins");
 }
+
+#[cfg(unix)]
+#[test]
+fn config_migrate_keeps_unknown_numbers_byte_exact() {
+    let tmp = private_tempdir();
+    let path = write_config(
+        tmp.path(),
+        r#"{"schema_version":1,"network":"testnet","future_id":18446744073709551617}"#,
+    );
+
+    let out = taskfast(tmp.path(), &["config", "migrate"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("18446744073709551617"), "{text}");
+    assert!(!text.contains("network"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn config_migrate_writes_an_array_config_as_a_version_2_object() {
+    let tmp = private_tempdir();
+    let path = write_config(tmp.path(), "[1]");
+
+    let out = taskfast(tmp.path(), &["config", "migrate"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let on_disk: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(on_disk["schema_version"], 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn config_migrate_refuses_a_newer_array_config() {
+    let tmp = private_tempdir();
+    let path = write_config(tmp.path(), "[3]");
+
+    let out = taskfast(tmp.path(), &["config", "migrate"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "[3]");
+}
+
+#[cfg(unix)]
+#[test]
+fn config_migrate_refuses_to_replace_a_config_that_changed_after_it_was_read() {
+    use taskfast_cli::cmd::config::migrate_with;
+    use taskfast_cli::config::Config;
+    let tmp = private_tempdir();
+    let path = write_config(tmp.path(), V1);
+    let (_, input) = Config::load_for_migrate(&path).unwrap();
+
+    let newer = r#"{"schema_version":2,"wallet_address":"0xnew"}"#;
+    std::fs::write(&path, newer).unwrap();
+
+    assert!(migrate_with(&ctx_for(path.clone()), input).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+}

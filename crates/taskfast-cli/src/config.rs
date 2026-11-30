@@ -365,18 +365,14 @@ impl Config {
         Self::commit_body(stage, &body, minted)
     }
 
-    /// Save `value` as the file's JSON, keeping fields this CLI does not
-    /// know, through the same guarded write as [`Self::save_reporting`].
-    pub(crate) fn save_value_reporting(
-        value: &serde_json::Value,
+    /// Save `body` as the file's exact JSON text through the same guarded
+    /// write as [`Self::save_reporting`].
+    pub(crate) fn save_body_reporting(
+        body: &[u8],
         path: &Path,
         baseline: ConfigBaseline,
     ) -> Result<bool, ConfigError> {
-        let body = serde_json::to_vec_pretty(value).map_err(|source| ConfigError::Parse {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        Self::commit_body(Self::stage(path)?.with_baseline(baseline), &body, false)
+        Self::commit_body(Self::stage(path)?.with_baseline(baseline), body, false)
     }
 
     fn commit_body(stage: ConfigStage, body: &[u8], minted: bool) -> Result<bool, ConfigError> {
