@@ -1930,7 +1930,8 @@ mod tests {
 
         let (persisted, warnings) = attempt.activate(b"{\"k\":1}").unwrap();
 
-        assert!(persisted && warnings.is_empty());
+        assert!(persisted);
+        assert_eq!(warnings, Vec::<String>::new());
         assert_eq!(
             fs::read_to_string(root.join("config.json")).unwrap(),
             "{\"k\":1}"

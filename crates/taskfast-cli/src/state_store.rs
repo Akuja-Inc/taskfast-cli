@@ -899,7 +899,7 @@ mod tests {
         let staged = StateStore::stage_config(&config).unwrap();
         let mut attempt = store.reserve_key(Some(staged), None).unwrap();
         attempt.store(key()).unwrap();
-        assert!(attempt.notes().is_empty());
+        assert_eq!(attempt.notes(), &[] as &[String]);
         assert_eq!(attempt.activate(b"{}").unwrap(), (true, Vec::new()));
         assert_eq!(fs::read(&config).unwrap(), b"{}");
     }
