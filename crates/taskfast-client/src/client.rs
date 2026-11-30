@@ -271,9 +271,17 @@ impl TaskFastClient {
             .unsigned_abs();
         let deadline = tokio::time::Instant::now() + remaining;
         COMPLETE_RETRY
-            .run(
+            .run_noting(
                 Some(deadline),
                 || jiff::Timestamp::now() >= expires_at,
+                |err: &Error, retry, delay| {
+                    tracing::warn!(
+                        ?delay,
+                        retry,
+                        error = err.kind(),
+                        "retrying after transient error"
+                    );
+                },
                 |_| async {
                     let sent = self
                         .send(

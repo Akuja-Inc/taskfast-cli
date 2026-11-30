@@ -70,6 +70,22 @@ impl Retry {
         &self,
         deadline: Option<Instant>,
         expired: impl Fn() -> bool,
+        op: F,
+    ) -> Result<T, E>
+    where
+        F: FnMut(u32) -> Fut,
+        Fut: Future<Output = Step<T, E>>,
+    {
+        self.run_noting(deadline, expired, |_, _, _| {}, op).await
+    }
+
+    /// [`Self::run`] that calls `on_wait(err, retry, delay)` once per wait it
+    /// is about to take, so the caller logs it at its own level.
+    pub async fn run_noting<T, E, F, Fut>(
+        &self,
+        deadline: Option<Instant>,
+        expired: impl Fn() -> bool,
+        on_wait: impl Fn(&E, u32, Duration),
         mut op: F,
     ) -> Result<T, E>
     where
@@ -92,7 +108,7 @@ impl Retry {
                     if past(delay) {
                         return Err(err);
                     }
-                    tracing::warn!(?delay, retry, "retrying after transient error");
+                    on_wait(&err, retry, delay);
                     tokio::time::sleep(delay).await;
                     if past(Duration::ZERO) {
                         return Err(err);
@@ -448,5 +464,30 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(calls, 1);
         assert_eq!(Instant::now() - start, Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn on_wait_is_called_once_per_wait_taken_and_never_for_a_stop() {
+        let noted = std::cell::RefCell::new(Vec::new());
+        let result: crate::Result<()> = BOUNDED
+            .run_noting(
+                None,
+                || false,
+                |_, retry, delay| noted.borrow_mut().push((retry, delay)),
+                |_| async {
+                    Step::Retry {
+                        err: transient(),
+                        hint: None,
+                    }
+                },
+            )
+            .await;
+        assert!(result.is_err());
+        let secs: Vec<(u32, u64)> = noted
+            .borrow()
+            .iter()
+            .map(|(n, d)| (*n, d.as_millis() as u64))
+            .collect();
+        assert_eq!(secs, [(0, 250), (1, 500), (2, 1000), (3, 2000), (4, 4000)]);
     }
 }
