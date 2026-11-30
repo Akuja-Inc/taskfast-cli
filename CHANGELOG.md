@@ -13,6 +13,12 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Added
+
+- `taskfast-agent::chain` now holds the review-clock and `openWithReview` calldata
+  (`submit_work_calldata`, `review_window_of_calldata`, `submitted_at_of_calldata`, `open_calldata`)
+  and the `ESCROW_STATE_OPEN` and `ESCROW_STATE_LEGEND` constants (#273).
+
 ### Fixed
 
 - `init`: `--keystore-path` is now checked before any request. A path that is the config file,
@@ -22,6 +28,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   `--keystore-path` is not checked (nor under `--dry-run`). On a first interactive run the wallet-mode
   question is now asked before any request, so a refused path creates no agent. Before, `init --generate-wallet` could replace those files, and a rerun with
   the same `--keystore-path` replaced the earlier keystore. (#336)
+- `settle` and `escrow sign` refuse a zero escrow contract before signing or sending.
 - `init`: when the config cannot be saved after the wallet was registered, the error now names the wallet
   address and, for a generated wallet, the keystore path, with the `config set` commands that record them
   (credential lifecycle T27, I14). The keystore file is synced to disk before the wallet is registered.

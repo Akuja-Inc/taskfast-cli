@@ -45,18 +45,21 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
-use alloy_primitives::{Address, Bytes, B256};
+use alloy_primitives::{Address, Bytes};
 use clap::Parser;
 use serde_json::json;
 use uuid::Uuid;
 
 use super::{parse_duration, CmdError, CmdResult, Ctx};
 use crate::envelope::{Envelope, SecurityWarning};
-use crate::tempo_session::{rpc_failure, ChainConnection, ChainTarget, WalletOpts};
+use crate::tempo_session::{
+    chain_read_err, chain_target, rpc_failure, ChainConnection, ChainTarget, WalletOpts,
+};
 
 use taskfast_agent::chain::{
     decode_escrow_state, decode_u256, dispute_calldata, dispute_timeout_calldata,
-    disputed_at_calldata, get_escrow_calldata, timeout_resolve_calldata, ESCROW_STATE_DISPUTED,
+    disputed_at_calldata, get_escrow_calldata, parse_escrow_contract, parse_escrow_id,
+    timeout_resolve_calldata, ESCROW_STATE_DISPUTED, ESCROW_STATE_LEGEND,
 };
 
 #[derive(Debug, clap::Subcommand)]
@@ -234,21 +237,9 @@ async fn sign(ctx: &Ctx, args: SignArgs) -> CmdResult {
         .ok_or_else(|| missing("escrow_id"))?;
 
     // Guard 3: well-formed target; the zero address is never a real escrow.
-    let contract: Address = raw_contract.parse().map_err(|e| {
-        CmdError::Decode(format!(
-            "server task_escrow_contract `{raw_contract}` not a valid EVM address: {e}"
-        ))
-    })?;
-    if contract == Address::ZERO {
-        return Err(CmdError::Decode(
-            "server returned the zero address as task_escrow_contract; refusing to sign".into(),
-        ));
-    }
-    let escrow_id = B256::from_str(raw_escrow_id).map_err(|e| {
-        CmdError::Decode(format!(
-            "server escrow_id `{raw_escrow_id}` not a 0x-prefixed 32-byte hex: {e}"
-        ))
-    })?;
+    let contract =
+        parse_escrow_contract("task_escrow_contract", raw_contract).map_err(CmdError::Decode)?;
+    let escrow_id = parse_escrow_id(raw_escrow_id).map_err(CmdError::Decode)?;
 
     // 2. Guard 2 + endpoint: the deployment must advertise the server-issued
     //    chain (L1 or a Tempo Zone venue), the proxy must be same-host, and —
@@ -346,68 +337,6 @@ async fn sign(ctx: &Ctx, args: SignArgs) -> CmdResult {
     Ok(Envelope::success(ctx.environment, ctx.dry_run, data).with_warnings(warnings))
 }
 
-/// Chain coordinates of a task's escrow, validated against the server's
-/// `settlement_domain` (venue-scoped, so a zone escrow is addressed correctly, gh#111).
-pub(super) struct EscrowTarget {
-    pub contract: Address,
-    pub escrow_id: B256,
-    pub chain_id: i64,
-}
-
-/// `what_next` finishes the `escrow_not_initialized` message ("nothing to resolve").
-pub(super) fn chain_target(
-    task: &taskfast_client::api::types::TaskDetail,
-    what_next: &str,
-) -> Result<EscrowTarget, CmdError> {
-    let raw_escrow_id = task
-        .escrow_id
-        .as_ref()
-        .map(|e| e.to_string())
-        .ok_or_else(|| CmdError::Validation {
-            code: "escrow_not_initialized".into(),
-            message: format!(
-                "task has no escrow_id (escrow not initialized, or you are not a party \
-                 to this task); {what_next}"
-            ),
-        })?;
-    // No readiness fallback: the global domain is the L1 venue, wrong for a zone task.
-    let domain = task
-        .settlement_domain
-        .as_ref()
-        .ok_or_else(|| CmdError::Validation {
-            code: "settlement_domain_unavailable".into(),
-            message: "task has no settlement_domain (venue unresolvable or suspended); \
-                      refusing to guess the escrow contract"
-                .into(),
-        })?;
-    let chain_id = domain.chain_id;
-    let raw_contract = domain.verifying_contract.to_string();
-    let contract: Address = raw_contract.parse().map_err(|e| {
-        CmdError::Decode(format!(
-            "settlement_domain verifying_contract `{raw_contract}` not a valid EVM address: {e}"
-        ))
-    })?;
-    if contract == Address::ZERO {
-        return Err(CmdError::Decode(
-            "server returned the zero address as verifying_contract; refusing to send".into(),
-        ));
-    }
-    let escrow_id = B256::from_str(&raw_escrow_id).map_err(|e| {
-        CmdError::Decode(format!(
-            "server escrow_id `{raw_escrow_id}` not a 0x-prefixed 32-byte hex: {e}"
-        ))
-    })?;
-    Ok(EscrowTarget {
-        contract,
-        escrow_id,
-        chain_id,
-    })
-}
-
-pub(super) fn chain_read_err(what: &str, e: impl std::fmt::Display) -> CmdError {
-    CmdError::Server(format!("chain read `{what}` failed: {e}"))
-}
-
 async fn timeout_resolve(ctx: &Ctx, args: TimeoutResolveArgs) -> CmdResult {
     let task_id = parse_task_id(&args.task_id)?;
     let client = ctx.client()?;
@@ -449,8 +378,8 @@ async fn timeout_resolve(ctx: &Ctx, args: TimeoutResolveArgs) -> CmdResult {
         return Err(CmdError::Validation {
             code: "escrow_not_disputed".into(),
             message: format!(
-                "escrow state on chain is {state} (Open=1, PendingRefund=2, Completed=3, \
-                 Refunded=4, Disputed=5); only a Disputed escrow can time out"
+                "escrow state on chain is {state} ({ESCROW_STATE_LEGEND}); only a Disputed \
+                 escrow can time out"
             ),
         });
     }

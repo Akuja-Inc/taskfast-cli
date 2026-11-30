@@ -121,6 +121,105 @@ mod timeout_abi {
 /// `EscrowState::Disputed` in `ArbitratedEscrow.sol`.
 pub const ESCROW_STATE_DISPUTED: u8 = 5;
 
+/// Private for the same reason as `dispute_abi`: the review-clock functions and
+/// `openWithReview` must not become variants of the public `TaskEscrowCalls`.
+mod review_abi {
+    alloy_sol_types::sol! {
+        function submitWork(bytes32 escrowId) external;
+        function reviewWindowOf(bytes32 escrowId) external view returns (uint256);
+        function submittedAtOf(bytes32 escrowId) external view returns (uint256);
+        function openWithReview(
+            address token,
+            uint256 deposit,
+            address worker,
+            uint256 platformFeeAmount,
+            address platform,
+            address arbitrator,
+            bytes32 salt,
+            uint256 reviewWindow,
+            bytes32 memoHash
+        ) external returns (bytes32);
+    }
+}
+
+/// `EscrowState::Open` in `ArbitratedEscrow.sol`.
+pub const ESCROW_STATE_OPEN: u8 = 1;
+
+/// Names of the on-chain `EscrowState` values, for refusal messages.
+pub const ESCROW_STATE_LEGEND: &str =
+    "Open=1, PendingRefund=2, Completed=3, Refunded=4, Disputed=5";
+
+/// Calldata for `ArbitratedEscrow.submitWork(escrowId)` (worker starts the review clock).
+pub fn submit_work_calldata(escrow_id: B256) -> Vec<u8> {
+    alloy_sol_types::SolCall::abi_encode(&review_abi::submitWorkCall {
+        escrowId: escrow_id,
+    })
+}
+
+/// Calldata for the view `reviewWindowOf(escrowId)`; decode with [`decode_u256`].
+pub fn review_window_of_calldata(escrow_id: B256) -> Vec<u8> {
+    alloy_sol_types::SolCall::abi_encode(&review_abi::reviewWindowOfCall {
+        escrowId: escrow_id,
+    })
+}
+
+/// Calldata for the view `submittedAtOf(escrowId)`; decode with [`decode_u256`].
+pub fn submitted_at_of_calldata(escrow_id: B256) -> Vec<u8> {
+    alloy_sol_types::SolCall::abi_encode(&review_abi::submittedAtOfCall {
+        escrowId: escrow_id,
+    })
+}
+
+/// Open calldata for the escrow described by `p`: `openWithReview` when a review
+/// window is issued (memo word is `bytes32(0)` when there is no memo, as in the
+/// browser), else `openWithMemo` / `open`. `p.poster` is `msg.sender` on chain
+/// and is not part of the calldata; taking the same [`EscrowIdParams`] as
+/// [`compute_escrow_id`] keeps the predicted id and the `open` arguments in step.
+pub fn open_calldata(
+    p: &EscrowIdParams,
+    memo: Option<B256>,
+    review_window: Option<U256>,
+) -> Vec<u8> {
+    use alloy_sol_types::SolCall;
+    if let Some(window) = review_window {
+        return review_abi::openWithReviewCall {
+            token: p.token,
+            deposit: p.deposit,
+            worker: p.worker,
+            platformFeeAmount: p.platform_fee_amount,
+            platform: p.platform,
+            arbitrator: p.arbitrator,
+            salt: p.salt,
+            reviewWindow: window,
+            memoHash: memo.unwrap_or_default(),
+        }
+        .abi_encode();
+    }
+    match memo {
+        Some(memo_hash) => TaskEscrow::openWithMemoCall {
+            token: p.token,
+            deposit: p.deposit,
+            worker: p.worker,
+            platformFeeAmount: p.platform_fee_amount,
+            platform: p.platform,
+            arbitrator: p.arbitrator,
+            salt: p.salt,
+            memoHash: memo_hash,
+        }
+        .abi_encode(),
+        None => TaskEscrow::openCall {
+            token: p.token,
+            deposit: p.deposit,
+            worker: p.worker,
+            platformFeeAmount: p.platform_fee_amount,
+            platform: p.platform,
+            arbitrator: p.arbitrator,
+            salt: p.salt,
+        }
+        .abi_encode(),
+    }
+}
+
 /// Calldata for `ArbitratedEscrow.timeoutResolveDispute(escrowId)`. Anyone may
 /// send it once `disputedAt + DISPUTE_TIMEOUT` has passed on a `Disputed` escrow.
 pub fn timeout_resolve_calldata(escrow_id: B256) -> Vec<u8> {
@@ -166,6 +265,26 @@ pub fn decode_escrow_worker(data: &[u8]) -> Result<Address, String> {
     let e = <timeout_abi::Escrow as alloy_sol_types::SolType>::abi_decode(data)
         .map_err(|e| format!("not an Escrow struct: {e}"))?;
     Ok(e.worker)
+}
+
+/// Parse a server-issued escrow contract address. The zero address is never a
+/// real escrow, so it is refused here for every caller.
+pub fn parse_escrow_contract(field: &str, raw: &str) -> Result<Address, String> {
+    let contract: Address = raw
+        .parse()
+        .map_err(|e| format!("server {field} `{raw}` not a valid EVM address: {e}"))?;
+    if contract == Address::ZERO {
+        return Err(format!(
+            "server returned the zero address as {field}; refusing to proceed"
+        ));
+    }
+    Ok(contract)
+}
+
+/// Parse a server-issued `bytes32` escrow id (0x-prefixed hex).
+pub fn parse_escrow_id(raw: &str) -> Result<B256, String> {
+    raw.parse()
+        .map_err(|e| format!("server escrow_id `{raw}` not a 0x-prefixed 32-byte hex: {e}"))
 }
 
 /// Derive the `bytes32 taskRef` that `TaskBond.post` binds for a given task.
@@ -413,5 +532,166 @@ mod tests {
         let expected =
             &keccak256("open(address,uint256,address,uint256,address,address,bytes32)")[..4];
         assert_eq!(&data[0..4], expected);
+    }
+
+    #[test]
+    fn new_escrow_codecs_stay_out_of_the_public_calls_enum() {
+        use alloy_sol_types::SolInterface;
+        assert_eq!(<TaskEscrow::TaskEscrowCalls as SolInterface>::COUNT, 2);
+        assert_eq!(<IERC20::IERC20Calls as SolInterface>::COUNT, 3);
+        assert_eq!(<TaskBond::TaskBondCalls as SolInterface>::COUNT, 1);
+        let id = B256::repeat_byte(1);
+        let params = EscrowIdParams {
+            poster: Address::ZERO,
+            worker: Address::ZERO,
+            token: Address::ZERO,
+            deposit: U256::from(1u64),
+            platform_fee_amount: U256::ZERO,
+            platform: Address::ZERO,
+            arbitrator: Address::ZERO,
+            salt: B256::ZERO,
+        };
+        for data in [
+            submit_work_calldata(id),
+            review_window_of_calldata(id),
+            submitted_at_of_calldata(id),
+            open_calldata(&params, None, Some(U256::from(1u64))),
+        ] {
+            let sel: [u8; 4] = data[..4].try_into().unwrap();
+            assert!(!TaskEscrow::TaskEscrowCalls::valid_selector(sel));
+        }
+    }
+
+    fn escrow_params() -> EscrowIdParams {
+        EscrowIdParams {
+            poster: Address::repeat_byte(9),
+            worker: Address::repeat_byte(3),
+            token: Address::repeat_byte(1),
+            deposit: U256::from(75_000_000u64),
+            platform_fee_amount: U256::from(3_750_000u64),
+            platform: Address::repeat_byte(4),
+            arbitrator: Address::repeat_byte(5),
+            salt: B256::repeat_byte(9),
+        }
+    }
+
+    #[test]
+    fn submit_work_and_review_view_calldata_are_pinned() {
+        // Golden: `cast sig "submitWork(bytes32)"` = 0x3a9cfef2.
+        let id = B256::repeat_byte(0xab);
+        let cd = submit_work_calldata(id);
+        assert_eq!(
+            hex::encode(&cd),
+            "3a9cfef2abababababababababababababababababababababababababababababababab"
+        );
+        let tail = "abababababababababababababababababababababababababababababababab";
+        assert_eq!(
+            hex::encode(review_window_of_calldata(id)),
+            format!("ec853c7d{tail}")
+        );
+        assert_eq!(
+            hex::encode(submitted_at_of_calldata(id)),
+            format!("53fff8ac{tail}")
+        );
+    }
+
+    #[test]
+    fn open_with_review_selector_is_pinned() {
+        let sig = "openWithReview(address,uint256,address,uint256,address,address,bytes32,uint256,bytes32)";
+        assert_eq!(
+            review_abi::openWithReviewCall::SELECTOR,
+            keccak256(sig)[..4]
+        );
+        assert_eq!(
+            review_abi::openWithReviewCall::SELECTOR,
+            [0xf1, 0xe3, 0x2b, 0xb8]
+        );
+    }
+
+    #[test]
+    fn open_calldata_without_window_is_open_or_open_with_memo() {
+        let p = escrow_params();
+        let memo = B256::repeat_byte(0x11);
+        let open = TaskEscrow::openCall {
+            token: p.token,
+            deposit: p.deposit,
+            worker: p.worker,
+            platformFeeAmount: p.platform_fee_amount,
+            platform: p.platform,
+            arbitrator: p.arbitrator,
+            salt: p.salt,
+        }
+        .abi_encode();
+        let with_memo = TaskEscrow::openWithMemoCall {
+            token: p.token,
+            deposit: p.deposit,
+            worker: p.worker,
+            platformFeeAmount: p.platform_fee_amount,
+            platform: p.platform,
+            arbitrator: p.arbitrator,
+            salt: p.salt,
+            memoHash: memo,
+        }
+        .abi_encode();
+        assert_eq!(open_calldata(&p, None, None), open);
+        assert_eq!(open_calldata(&p, Some(memo), None), with_memo);
+    }
+
+    #[test]
+    fn open_with_review_calldata_matches_a_hand_assembled_vector() {
+        let p = escrow_params();
+        let pad = |b: &[u8]| {
+            let mut w = [0u8; 32];
+            w[32 - b.len()..].copy_from_slice(b);
+            w.to_vec()
+        };
+        let mut expected = vec![0xf1, 0xe3, 0x2b, 0xb8];
+        expected.extend(pad(&[1; 20])); // token
+        expected.extend(pad(&75_000_000u64.to_be_bytes())); // deposit
+        expected.extend(pad(&[3; 20])); // worker
+        expected.extend(pad(&3_750_000u64.to_be_bytes())); // platformFeeAmount
+        expected.extend(pad(&[4; 20])); // platform
+        expected.extend(pad(&[5; 20])); // arbitrator
+        expected.extend([9u8; 32]); // salt
+        expected.extend(pad(&86_400u64.to_be_bytes())); // reviewWindow
+        expected.extend([0x11u8; 32]); // memoHash
+        let memo = Some(B256::repeat_byte(0x11));
+        assert_eq!(
+            open_calldata(&p, memo, Some(U256::from(86_400u64))),
+            expected
+        );
+        // No memo: the memo word is bytes32(0), as in the browser.
+        let no_memo = open_calldata(&p, None, Some(U256::from(86_400u64)));
+        assert_eq!(no_memo.len(), 4 + 32 * 9);
+        assert_eq!(&no_memo[4 + 32 * 8..], B256::ZERO.as_slice());
+    }
+
+    #[test]
+    fn escrow_state_legend_names_the_constants() {
+        assert_eq!(ESCROW_STATE_OPEN, 1);
+        assert!(ESCROW_STATE_LEGEND.contains(&format!("Open={ESCROW_STATE_OPEN}")));
+        assert!(ESCROW_STATE_LEGEND.contains(&format!("Disputed={ESCROW_STATE_DISPUTED}")));
+    }
+
+    #[test]
+    fn parse_escrow_contract_refuses_zero_and_malformed() {
+        let zero = "0x0000000000000000000000000000000000000000";
+        let err = parse_escrow_contract("verifying_contract", zero).unwrap_err();
+        assert!(
+            err.contains("zero address") && err.contains("verifying_contract"),
+            "{err}"
+        );
+        assert!(parse_escrow_contract("task_escrow_contract", "0x123").is_err());
+        let ok = parse_escrow_contract("x", "0x0000000000000000000000000000000000000001");
+        assert_eq!(ok.unwrap(), Address::with_last_byte(1));
+    }
+
+    #[test]
+    fn parse_escrow_id_accepts_only_32_bytes() {
+        let full = format!("0x{}", "ab".repeat(32));
+        assert_eq!(parse_escrow_id(&full).unwrap(), B256::repeat_byte(0xab));
+        assert!(parse_escrow_id(&format!("0x{}", "ab".repeat(31))).is_err());
+        assert!(parse_escrow_id(&format!("0x{}", "ab".repeat(20))).is_err());
+        assert!(parse_escrow_id("0xnothex").is_err());
     }
 }

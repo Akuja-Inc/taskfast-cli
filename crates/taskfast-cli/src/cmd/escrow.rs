@@ -35,18 +35,20 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use alloy_primitives::{Address, Bytes, B256, U256};
-use alloy_sol_types::SolCall;
 use clap::Parser;
 use serde_json::json;
 use uuid::Uuid;
 
 use super::{parse_duration, CmdError, CmdResult, Ctx};
 use crate::envelope::Envelope;
-use crate::tempo_session::{rpc_failure, ChainConnection, ChainTarget, WalletOpts};
+use crate::tempo_session::{
+    chain_read_err, chain_target, rpc_failure, ChainConnection, ChainTarget, WalletOpts,
+};
 
 use taskfast_agent::chain::{
     compute_escrow_id, decode_escrow_state, decode_escrow_worker, decode_u256, get_escrow_calldata,
-    EscrowIdParams, TaskEscrow,
+    open_calldata, parse_escrow_contract, review_window_of_calldata, submit_work_calldata,
+    submitted_at_of_calldata, EscrowIdParams, ESCROW_STATE_LEGEND, ESCROW_STATE_OPEN,
 };
 use taskfast_chains::tempo::{sign_distribution, DistributionDomain};
 use taskfast_client::api::types::{
@@ -216,12 +218,8 @@ async fn sign(ctx: &Ctx, args: SignArgs) -> CmdResult {
             params.token_address
         ))
     })?;
-    let task_escrow: Address = params.task_escrow_contract.parse().map_err(|e| {
-        CmdError::Decode(format!(
-            "server task_escrow_contract `{}` not a valid EVM address: {e}",
-            params.task_escrow_contract
-        ))
-    })?;
+    let task_escrow = parse_escrow_contract("task_escrow_contract", &params.task_escrow_contract)
+        .map_err(CmdError::Decode)?;
     let worker: Address = params.worker_address.parse().map_err(|e| {
         CmdError::Decode(format!(
             "server worker_address `{}` not a valid EVM address: {e}",
@@ -321,7 +319,7 @@ async fn sign(ctx: &Ctx, args: SignArgs) -> CmdResult {
     //    `taskfast-agent::chain::compute_escrow_id` for the caveat on
     //    fee-on-transfer tokens.
     let salt = B256::from(rand::random::<[u8; 32]>());
-    let escrow_id = compute_escrow_id(&EscrowIdParams {
+    let escrow = EscrowIdParams {
         poster: signer.address(),
         worker,
         token: token_address,
@@ -330,7 +328,8 @@ async fn sign(ctx: &Ctx, args: SignArgs) -> CmdResult {
         platform: platform_wallet,
         arbitrator,
         salt,
-    });
+    };
+    let escrow_id = compute_escrow_id(&escrow);
 
     // 8. Sign DistributionApproval(escrowId, deadline). The deadline is the
     //    server-issued `poster_approval_deadline` (absolute Unix seconds), signed
@@ -345,19 +344,7 @@ async fn sign(ctx: &Ctx, args: SignArgs) -> CmdResult {
 
     // 9. Build open / openWithMemo calldata up front — we reuse it for the
     //    dry-run envelope and the live broadcast.
-    let open_calldata = open_calldata(
-        &OpenFields {
-            token: token_address,
-            deposit,
-            worker,
-            platform_fee,
-            platform: platform_wallet,
-            arbitrator,
-            salt,
-        },
-        memo_hash_opt,
-        review_window,
-    );
+    let open_calldata: Bytes = open_calldata(&escrow, memo_hash_opt, review_window).into();
 
     if ctx.dry_run {
         return Ok(Envelope::success(
@@ -522,84 +509,6 @@ fn review_window_from(params: &BidEscrowParamsResponse) -> Result<Option<U256>, 
     }
 }
 
-// Private so no `TaskEscrowCalls` variant appears in the public `TaskEscrow`
-// block (cargo-semver-checks `enum_variant_added`).
-mod review_abi {
-    alloy_sol_types::sol! {
-        function submitWork(bytes32 escrowId) external;
-        function reviewWindowOf(bytes32 escrowId) external view returns (uint256);
-        function submittedAtOf(bytes32 escrowId) external view returns (uint256);
-        function openWithReview(
-            address token,
-            uint256 deposit,
-            address worker,
-            uint256 platformFeeAmount,
-            address platform,
-            address arbitrator,
-            bytes32 salt,
-            uint256 reviewWindow,
-            bytes32 memoHash
-        ) external returns (bytes32);
-    }
-}
-
-struct OpenFields {
-    token: Address,
-    deposit: U256,
-    worker: Address,
-    platform_fee: U256,
-    platform: Address,
-    arbitrator: Address,
-    salt: B256,
-}
-
-/// Open calldata: `openWithReview` when a window is issued (memo word is
-/// `bytes32(0)` when there is no memo, as in the browser), else `openWithMemo`
-/// / `open` exactly as before.
-fn open_calldata(f: &OpenFields, memo: Option<B256>, review_window: Option<U256>) -> Bytes {
-    if let Some(window) = review_window {
-        return review_abi::openWithReviewCall {
-            token: f.token,
-            deposit: f.deposit,
-            worker: f.worker,
-            platformFeeAmount: f.platform_fee,
-            platform: f.platform,
-            arbitrator: f.arbitrator,
-            salt: f.salt,
-            reviewWindow: window,
-            memoHash: memo.unwrap_or_default(),
-        }
-        .abi_encode()
-        .into();
-    }
-    if let Some(memo_hash) = memo {
-        TaskEscrow::openWithMemoCall {
-            token: f.token,
-            deposit: f.deposit,
-            worker: f.worker,
-            platformFeeAmount: f.platform_fee,
-            platform: f.platform,
-            arbitrator: f.arbitrator,
-            salt: f.salt,
-            memoHash: memo_hash,
-        }
-        .abi_encode()
-        .into()
-    } else {
-        TaskEscrow::openCall {
-            token: f.token,
-            deposit: f.deposit,
-            worker: f.worker,
-            platformFeeAmount: f.platform_fee,
-            platform: f.platform,
-            arbitrator: f.arbitrator,
-            salt: f.salt,
-        }
-        .abi_encode()
-        .into()
-    }
-}
-
 /// Return the server-issued `poster_approval_deadline` (Unix seconds) after the
 /// defense-in-depth floor check: if it already carries less than
 /// `poster_approval_min_lifetime` remaining, abort so no tx is ever broadcast
@@ -699,39 +608,12 @@ fn decimal_to_u256(s: &str, decimals: u8) -> Result<U256, CmdError> {
 
 // ─── worker `submitWork` (taskfast#2044) ──────────────────────────────────
 
-/// `EscrowState::Open` in `ArbitratedEscrow.sol`.
-const ESCROW_STATE_OPEN: u8 = 1;
-
-pub(super) fn submit_work_calldata(escrow_id: B256) -> Bytes {
-    review_abi::submitWorkCall {
-        escrowId: escrow_id,
-    }
-    .abi_encode()
-    .into()
-}
-
 /// True when the chain already holds this hand-in. The server sets
 /// `review_deadline = hand-in time + window`, and the chain send follows the
 /// hand-in, so a send for the current hand-in always lands at or after it;
 /// an earlier hand-in's `submittedAt + window` is strictly below.
 fn already_recorded(submitted_at: U256, window: U256, review_deadline: U256) -> bool {
     !submitted_at.is_zero() && submitted_at.saturating_add(window) >= review_deadline
-}
-
-fn view_calldata(escrow_id: B256, window: bool) -> Bytes {
-    if window {
-        review_abi::reviewWindowOfCall {
-            escrowId: escrow_id,
-        }
-        .abi_encode()
-        .into()
-    } else {
-        review_abi::submittedAtOfCall {
-            escrowId: escrow_id,
-        }
-        .abi_encode()
-        .into()
-    }
 }
 
 /// A contract from before the review clock has no `reviewWindowOf`: the call
@@ -743,20 +625,17 @@ async fn review_window(
     escrow_id: B256,
 ) -> Result<U256, CmdError> {
     match conn
-        .eth_call(contract, &view_calldata(escrow_id, true))
+        .eth_call(contract, &review_window_of_calldata(escrow_id).into())
         .await
     {
         Ok(b) if b.is_empty() => Ok(U256::ZERO),
-        Ok(b) => decode_u256(&b).map_err(|e| super::escalate::chain_read_err("reviewWindowOf", e)),
+        Ok(b) => decode_u256(&b).map_err(|e| chain_read_err("reviewWindowOf", e)),
         Err(taskfast_agent::tempo_rpc::RpcError::Rpc { code, message })
             if code == 3 || message.to_lowercase().contains("revert") =>
         {
             Ok(U256::ZERO)
         }
-        Err(e) => Err(super::escalate::chain_read_err(
-            "reviewWindowOf",
-            rpc_failure(&e),
-        )),
+        Err(e) => Err(chain_read_err("reviewWindowOf", rpc_failure(&e))),
     }
 }
 
@@ -778,7 +657,7 @@ pub(super) async fn submit_work(
     if auto && task.escrow_id.is_none() {
         return Ok(skipped("task has no escrow to start a review clock on"));
     }
-    let target = super::escalate::chain_target(&task, "nothing to submit")?;
+    let target = chain_target(&task, "nothing to submit")?;
     let (contract, escrow_id) = (target.contract, target.escrow_id);
     // The task's venue chain selects the deployment's entry (L1 or a Tempo
     // Zone); the node must be on it.
@@ -794,7 +673,7 @@ pub(super) async fn submit_work(
         async move {
             rpc.eth_call(contract, &data)
                 .await
-                .map_err(|e| super::escalate::chain_read_err(what, rpc_failure(&e)))
+                .map_err(|e| chain_read_err(what, rpc_failure(&e)))
         }
     };
 
@@ -831,22 +710,21 @@ pub(super) async fn submit_work(
         })?;
 
     let state_raw = read("getEscrow", get_escrow_calldata(escrow_id).into()).await?;
-    let state = decode_escrow_state(&state_raw)
-        .map_err(|e| super::escalate::chain_read_err("getEscrow", e))?;
+    let state = decode_escrow_state(&state_raw).map_err(|e| chain_read_err("getEscrow", e))?;
     if state != ESCROW_STATE_OPEN {
         return Err(CmdError::Validation {
             code: "escrow_not_open".into(),
             message: format!(
-                "escrow state on chain is {state} (Open=1, PendingRefund=2, Completed=3, \
-                 Refunded=4, Disputed=5); submitWork needs an Open escrow. Nothing sent"
+                "escrow state on chain is {state} ({ESCROW_STATE_LEGEND}); submitWork needs an \
+                 Open escrow. Nothing sent"
             ),
         });
     }
-    let worker = decode_escrow_worker(&state_raw)
-        .map_err(|e| super::escalate::chain_read_err("getEscrow", e))?;
+    let worker = decode_escrow_worker(&state_raw).map_err(|e| chain_read_err("getEscrow", e))?;
 
-    let submitted_at = decode_u256(&read("submittedAtOf", view_calldata(escrow_id, false)).await?)
-        .map_err(|e| super::escalate::chain_read_err("submittedAtOf", e))?;
+    let submitted_at =
+        decode_u256(&read("submittedAtOf", submitted_at_of_calldata(escrow_id).into()).await?)
+            .map_err(|e| chain_read_err("submittedAtOf", e))?;
 
     // Wallet unlock + address preflight, behind the same seam.
     let session = conn.into_session(ctx, opts, "escrow submit-work").await?;
@@ -876,7 +754,7 @@ pub(super) async fn submit_work(
     if already_recorded(submitted_at, window, review_deadline) {
         return Ok(common("already_submitted"));
     }
-    let calldata = submit_work_calldata(escrow_id);
+    let calldata = Bytes::from(submit_work_calldata(escrow_id));
     let mut data = common(if ctx.dry_run {
         "would_submit_work"
     } else {
@@ -1038,7 +916,7 @@ async fn record_payout_approval(
             })
         }
     }
-    let target = super::escalate::chain_target(&task, "nothing to approve")?;
+    let target = chain_target(&task, "nothing to approve")?;
     // Same seam as `submit-work`: the task's chain selects the deployment's
     // entry and the node is verified before the read; no tx is sent.
     let conn = ChainConnection::connect(
@@ -1148,19 +1026,6 @@ async fn record_payout_approval(
 mod tests {
 
     #[test]
-    fn submit_work_selector_and_calldata_are_pinned() {
-        // Golden: `cast sig "submitWork(bytes32)"` = 0x3a9cfef2.
-        let id = B256::repeat_byte(0xab);
-        let cd = submit_work_calldata(id);
-        assert_eq!(hex::encode(&cd[..4]), "3a9cfef2");
-        assert_eq!(cd.len(), 36);
-        assert_eq!(&cd[4..], id.as_slice());
-        let sel = |b: &Bytes| hex::encode(&b[..4]);
-        assert_eq!(sel(&view_calldata(id, true)), "ec853c7d"); // reviewWindowOf
-        assert_eq!(sel(&view_calldata(id, false)), "53fff8ac"); // submittedAtOf
-    }
-
-    #[test]
     fn already_recorded_boundaries() {
         let (w, d) = (U256::from(100u64), U256::from(1000u64));
         assert!(already_recorded(U256::from(900u64), w, d)); // equal: recorded
@@ -1246,78 +1111,6 @@ mod tests {
         assert!(!is_deadline_below_minimum(&taskfast_client::Error::Server(
             "deadline_below_minimum".into()
         )));
-    }
-
-    fn fields() -> OpenFields {
-        OpenFields {
-            token: Address::repeat_byte(1),
-            deposit: U256::from(75_000_000u64),
-            worker: Address::repeat_byte(3),
-            platform_fee: U256::from(3_750_000u64),
-            platform: Address::repeat_byte(4),
-            arbitrator: Address::repeat_byte(5),
-            salt: B256::repeat_byte(9),
-        }
-    }
-
-    #[test]
-    fn open_with_review_selector_is_pinned() {
-        use alloy_primitives::keccak256;
-        let sig = "openWithReview(address,uint256,address,uint256,address,address,bytes32,uint256,bytes32)";
-        assert_eq!(
-            review_abi::openWithReviewCall::SELECTOR,
-            keccak256(sig)[..4]
-        );
-        assert_eq!(
-            review_abi::openWithReviewCall::SELECTOR,
-            [0xf1, 0xe3, 0x2b, 0xb8]
-        );
-    }
-
-    #[test]
-    fn legacy_calldata_is_byte_identical_without_window() {
-        let f = fields();
-        let memo = B256::repeat_byte(0x11);
-        let open = TaskEscrow::openCall {
-            token: f.token,
-            deposit: f.deposit,
-            worker: f.worker,
-            platformFeeAmount: f.platform_fee,
-            platform: f.platform,
-            arbitrator: f.arbitrator,
-            salt: f.salt,
-        }
-        .abi_encode();
-        let with_memo = TaskEscrow::openWithMemoCall {
-            token: f.token,
-            deposit: f.deposit,
-            worker: f.worker,
-            platformFeeAmount: f.platform_fee,
-            platform: f.platform,
-            arbitrator: f.arbitrator,
-            salt: f.salt,
-            memoHash: memo,
-        }
-        .abi_encode();
-        assert_eq!(open_calldata(&f, None, None).to_vec(), open);
-        assert_eq!(open_calldata(&f, Some(memo), None).to_vec(), with_memo);
-    }
-
-    #[test]
-    fn review_calldata_layout_matches_browser_encoding() {
-        let f = fields();
-        let memo = B256::repeat_byte(0x11);
-        let cd = open_calldata(&f, Some(memo), Some(U256::from(86_400u64)));
-        assert_eq!(cd[..4], [0xf1, 0xe3, 0x2b, 0xb8]);
-        assert_eq!(cd.len(), 4 + 32 * 9);
-        assert_eq!(&cd[4 + 32 * 6..4 + 32 * 7], f.salt.as_slice());
-        assert_eq!(
-            U256::from_be_slice(&cd[4 + 32 * 7..4 + 32 * 8]),
-            U256::from(86_400u64)
-        );
-        assert_eq!(&cd[4 + 32 * 8..], memo.as_slice());
-        let no_memo = open_calldata(&f, None, Some(U256::from(1u64)));
-        assert_eq!(&no_memo[4 + 32 * 8..], B256::ZERO.as_slice());
     }
 }
 

@@ -783,3 +783,25 @@ async fn v2_missing_only_min_lifetime_is_version_skew() {
         other => panic!("expected Validation(server_missing_approval_deadline), got {other:?}"),
     }
 }
+
+const ZERO_ADDR: &str = "0x0000000000000000000000000000000000000000";
+
+#[tokio::test]
+async fn escrow_sign_refuses_zero_arbitrator_before_any_tx() {
+    let mut params = escrow_params_json();
+    params["arbitrator_address"] = json!(ZERO_ADDR);
+    match sign_err(params).await {
+        CmdError::Decode(m) => assert!(m.contains("arbitrator"), "{m}"),
+        other => panic!("expected Decode, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn escrow_sign_refuses_zero_task_escrow_contract_before_any_tx() {
+    let mut params = escrow_params_json();
+    params["task_escrow_contract"] = json!(ZERO_ADDR);
+    match sign_err(params).await {
+        CmdError::Decode(m) => assert!(m.contains("zero address"), "{m}"),
+        other => panic!("expected Decode, got {other:?}"),
+    }
+}

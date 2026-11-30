@@ -25,12 +25,12 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::{Arc, Mutex, OnceLock};
 
-use alloy_primitives::{Address, Bytes, TxHash, U256};
+use alloy_primitives::{Address, Bytes, TxHash, B256, U256};
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::SolCall;
 use serde_json::Value;
 
-use taskfast_agent::chain::{decode_u256, IERC20};
+use taskfast_agent::chain::{decode_u256, parse_escrow_contract, parse_escrow_id, IERC20};
 #[cfg(any(test, feature = "test-support"))]
 use taskfast_agent::tempo_rpc::{sign_legacy_tx, signed_tx_chain_id};
 use taskfast_agent::tempo_rpc::{
@@ -255,6 +255,58 @@ fn chain_id_mismatch(message: impl Into<String>) -> CmdError {
         code: "chain_id_mismatch".into(),
         message: message.into(),
     }
+}
+
+/// Chain coordinates of a task's escrow, validated against the server's
+/// `settlement_domain` (venue-scoped, so a zone escrow is addressed correctly, gh#111).
+pub(crate) struct EscrowTarget {
+    pub contract: Address,
+    pub escrow_id: B256,
+    pub chain_id: i64,
+}
+
+/// `what_next` finishes the `escrow_not_initialized` message ("nothing to resolve").
+pub(crate) fn chain_target(
+    task: &taskfast_client::api::types::TaskDetail,
+    what_next: &str,
+) -> Result<EscrowTarget, CmdError> {
+    let raw_escrow_id = task
+        .escrow_id
+        .as_ref()
+        .map(|e| e.to_string())
+        .ok_or_else(|| CmdError::Validation {
+            code: "escrow_not_initialized".into(),
+            message: format!(
+                "task has no escrow_id (escrow not initialized, or you are not a party \
+                 to this task); {what_next}"
+            ),
+        })?;
+    // No readiness fallback: the global domain is the L1 venue, wrong for a zone task.
+    let domain = task
+        .settlement_domain
+        .as_ref()
+        .ok_or_else(|| CmdError::Validation {
+            code: "settlement_domain_unavailable".into(),
+            message: "task has no settlement_domain (venue unresolvable or suspended); \
+                      refusing to guess the escrow contract"
+                .into(),
+        })?;
+    let chain_id = domain.chain_id;
+    let contract = parse_escrow_contract(
+        "settlement_domain verifying_contract",
+        &domain.verifying_contract.to_string(),
+    )
+    .map_err(CmdError::Decode)?;
+    let escrow_id = parse_escrow_id(&raw_escrow_id).map_err(CmdError::Decode)?;
+    Ok(EscrowTarget {
+        contract,
+        escrow_id,
+        chain_id,
+    })
+}
+
+pub(crate) fn chain_read_err(what: &str, e: impl std::fmt::Display) -> CmdError {
+    CmdError::Server(format!("chain read `{what}` failed: {e}"))
 }
 
 pub(crate) fn chain_id_u64(chain_id: i64, what: &str) -> Result<u64, CmdError> {
