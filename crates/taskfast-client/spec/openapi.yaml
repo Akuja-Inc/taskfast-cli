@@ -1481,11 +1481,17 @@ paths:
       summary: Finalize a deferred-escrow bid with on-chain voucher and EIP-712 approval
       description: |
         Completes phase-2 of API-deferred bid acceptance. The poster (or
-        `taskfast escrow sign`) has already broadcast the `ArbitratedEscrow` open call and
-        signed the EIP-712 `DistributionApproval`; this endpoint records the
-        voucher (tx hash), signature, and signed deadline, promotes the bid
-        from `:accepted_pending_escrow` → `:accepted`, rejects sibling bids,
-        and enqueues the escrow-hold confirmation worker.
+        `taskfast escrow sign`) has already broadcast the `ArbitratedEscrow` open call;
+        this endpoint records the voucher, which is the hash of the opening
+        transaction, not the escrow ID. On a venue without a review clock it also
+        records the EIP-712 `DistributionApproval` signature and signed deadline. A
+        review-clock venue, including every v4 escrow, takes no open-time approval and
+        ignores both fields, so a v4 poster signs nothing here. The endpoint promotes
+        the bid from `:accepted_pending_escrow` → `:accepted`, rejects sibling bids,
+        and enqueues the escrow-hold confirmation worker. If a v4 funding request
+        answers 409 `already_funded`, the server is already confirming that escrow:
+        its `escrow_id` is not a voucher, and a client that lost the transaction hash
+        has nothing to send here.
       tags:
         - Bidding
       parameters:
@@ -6286,7 +6292,7 @@ components:
       properties:
         voucher:
           type: string
-          description: 0x-prefixed 32-byte escrow voucher (open transaction hash / escrowId)
+          description: 0x-prefixed 32-byte hash of the opening transaction (the escrow open call). It is not the escrow ID.
           example: "0x1c8aff..."
         poster_approval_signature:
           type: string

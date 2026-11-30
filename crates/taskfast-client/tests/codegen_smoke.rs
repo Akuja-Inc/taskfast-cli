@@ -148,3 +148,27 @@ async fn escrow_params_review_clock_3_decodes_the_five_v4_fields() {
         Some("0x00000000000000000000000000000000000000aa")
     );
 }
+
+#[tokio::test]
+async fn escrow_params_409_already_funded_body_decodes_escrow_id() {
+    let server = MockServer::start().await;
+    let bid_id = uuid::Uuid::from_u128(0xbb);
+    let escrow_id = "0x".to_string() + &"ab".repeat(32);
+    Mock::given(method("GET"))
+        .and(path(format!("/bids/{bid_id}/escrow/params")))
+        .respond_with(ResponseTemplate::new(409).set_body_json(serde_json::json!({
+            "error": "already_funded",
+            "message": "This escrow is already funded and is being confirmed",
+            "escrow_id": escrow_id,
+        })))
+        .mount(&server)
+        .await;
+
+    let resp = reqwest::get(format!("{}/bids/{bid_id}/escrow/params", server.uri()))
+        .await
+        .expect("request");
+    assert_eq!(resp.status().as_u16(), 409);
+    let body: taskfast_client::api::types::Error = resp.json().await.expect("Error body decodes");
+    assert_eq!(body.error, "already_funded");
+    assert_eq!(body.escrow_id.as_deref(), Some(escrow_id.as_str()));
+}
