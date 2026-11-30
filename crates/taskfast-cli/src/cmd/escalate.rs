@@ -57,6 +57,7 @@ use crate::tempo_session::{rpc_failure, ChainConnection, ChainTarget, WalletOpts
 use taskfast_agent::chain::{
     decode_escrow_state, decode_u256, dispute_calldata, dispute_timeout_calldata,
     disputed_at_calldata, get_escrow_calldata, timeout_resolve_calldata, ESCROW_STATE_DISPUTED,
+    ESCROW_STATE_LEGEND,
 };
 
 #[derive(Debug, clap::Subcommand)]
@@ -449,8 +450,8 @@ async fn timeout_resolve(ctx: &Ctx, args: TimeoutResolveArgs) -> CmdResult {
         return Err(CmdError::Validation {
             code: "escrow_not_disputed".into(),
             message: format!(
-                "escrow state on chain is {state} (Open=1, PendingRefund=2, Completed=3, \
-                 Refunded=4, Disputed=5); only a Disputed escrow can time out"
+                "escrow state on chain is {state} ({ESCROW_STATE_LEGEND}); only a Disputed \
+                 escrow can time out"
             ),
         });
     }

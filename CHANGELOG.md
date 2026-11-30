@@ -13,6 +13,12 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Added
+
+- `taskfast-agent::chain` now holds the review-clock and `openWithReview` calldata
+  (`submit_work_calldata`, `review_window_of_calldata`, `submitted_at_of_calldata`, `open_calldata`)
+  and the `ESCROW_STATE_OPEN` and `ESCROW_STATE_LEGEND` constants (#273).
+
 ### Fixed
 
 - `init`: when the config cannot be saved after the wallet was registered, the error now names the wallet
