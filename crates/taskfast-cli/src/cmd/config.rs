@@ -105,7 +105,24 @@ fn set(ctx: &Ctx, args: SetArgs) -> CmdResult {
             .filter(|s| !s.is_empty())
     };
 
-    let mut cfg = Config::load(&ctx.config_path)?;
+    let clears_key = args.key == "api_key" && value.is_none();
+    let _attempt = if clears_key && !ctx.dry_run {
+        crate::state_store::StateStore::from_config_path(&ctx.config_path)
+            .attempt_guard(&ctx.config_path)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::WouldBlock {
+                    CmdError::Usage(
+                        "cannot clear api_key while `taskfast init` is minting for this config; wait for it to finish"
+                            .into(),
+                    )
+                } else {
+                    CmdError::Usage(format!("cannot clear api_key: {e}"))
+                }
+            })?
+    } else {
+        None
+    };
+    let (mut cfg, baseline) = Config::load_baselined(&ctx.config_path)?;
 
     let before = field_summary(&cfg, &args.key);
     apply_set(&mut cfg, &args.key, value.as_deref())?;
@@ -126,7 +143,7 @@ fn set(ctx: &Ctx, args: SetArgs) -> CmdResult {
         ));
     }
 
-    let written = cfg.save_reporting(&ctx.config_path)?;
+    let written = cfg.save_reporting(&ctx.config_path, baseline)?;
     Ok(Envelope::success(
         ctx.environment,
         ctx.dry_run,
@@ -167,6 +184,7 @@ fn migrate(ctx: &Ctx) -> CmdResult {
             )));
         }
     };
+    let baseline = Some(src.clone().into_bytes());
     let mut raw: serde_json::Value = serde_json::from_str(&src)
         .map_err(|e| CmdError::Usage(format!("parse config {}: {e}", path.display())))?;
     let mut removed: Vec<String> = Vec::new();
@@ -189,7 +207,7 @@ fn migrate(ctx: &Ctx) -> CmdResult {
     let written = if ctx.dry_run {
         false
     } else {
-        cfg.save_reporting(path)?
+        cfg.save_reporting(path, baseline)?
     };
     Ok(Envelope::success(
         ctx.environment,

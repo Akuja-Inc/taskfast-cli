@@ -17,6 +17,10 @@ use rustix::fs::{
 use rustix::fs::{renameat_with, RenameFlags};
 use rustix::io::Errno;
 
+mod pending;
+
+pub(super) use pending::{attempt_guard, reserve as reserve_secret, AttemptGuard, SecretAttempt};
+
 const TASKFAST_DIR: &str = ".taskfast";
 
 fn is_taskfast(seg: &OsStr) -> bool {
@@ -31,6 +35,38 @@ struct Chain {
     held: Vec<(OwnedFd, PathBuf)>,
     state: Vec<usize>,
     first_state: Option<usize>,
+    created: Vec<Created>,
+}
+
+struct Created {
+    parent: OwnedFd,
+    shown: PathBuf,
+}
+
+struct Registered {
+    ident: Stat,
+    parent: OwnedFd,
+    shown: PathBuf,
+}
+
+static CREATED_DIRS: std::sync::Mutex<Vec<Registered>> = std::sync::Mutex::new(Vec::new());
+
+fn register_created(parent: &OwnedFd, shown: &Path, child: &OsStr) -> io::Result<Created> {
+    let ident = statat(parent, child, AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|e| os_err(&shown.join(child), e))?;
+    let dup = || parent.try_clone();
+    CREATED_DIRS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(Registered {
+            ident,
+            parent: dup()?,
+            shown: shown.to_path_buf(),
+        });
+    Ok(Created {
+        parent: dup()?,
+        shown: shown.to_path_buf(),
+    })
 }
 
 pub(super) struct Staged {
@@ -41,6 +77,7 @@ pub(super) struct Staged {
     file: Option<File>,
     ident: Stat,
     done: bool,
+    lock: Option<OwnedFd>,
 }
 
 struct Who {
@@ -443,6 +480,7 @@ fn walk_dir(
         search_only: true,
     }];
     let mut state_at: Vec<usize> = Vec::new();
+    let mut created_at: Vec<Created> = Vec::new();
     let mut first_state_at: Option<usize> = None;
     let mut first_state = true;
     let mut queue: VecDeque<Item> = items.into();
@@ -518,7 +556,10 @@ fn walk_dir(
                         check_edge(parent, me.euid, dir, &seg)?;
                     }
                     match mkdirat(&parent.fd, &seg, Mode::RWXU) {
-                        Ok(()) | Err(Errno::EXIST) => {}
+                        Ok(()) => {
+                            created_at.push(register_created(&parent.fd, &parent.shown, &seg)?)
+                        }
+                        Err(Errno::EXIST) => {}
                         Err(e) => return Err(os_err(dir, e)),
                     }
                     openat(&parent.fd, &seg, dir_flags(), Mode::empty())
@@ -569,7 +610,8 @@ fn walk_dir(
                     Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH
                 };
                 match mkdirat(&parent.fd, &seg, mode) {
-                    Ok(()) | Err(Errno::EXIST) => {}
+                    Ok(()) => created_at.push(register_created(&parent.fd, &parent.shown, &seg)?),
+                    Err(Errno::EXIST) => {}
                     Err(e) => return Err(os_err(dir, e)),
                 }
                 statat(&parent.fd, &seg, AtFlags::SYMLINK_NOFOLLOW)
@@ -638,6 +680,7 @@ fn walk_dir(
         held: stack.into_iter().map(|h| (h.fd, h.shown)).collect(),
         state: state_at,
         first_state: first_state_at,
+        created: created_at,
     });
     Ok(Some(VerifiedDir(top.fd, top.shown, chain)))
 }
@@ -748,6 +791,55 @@ pub(super) fn check_leaf_in(dir_fd: &VerifiedDir, leaf: &str) -> io::Result<()> 
     }
 }
 
+pub(super) struct SyncDirs(Vec<(OwnedFd, PathBuf)>);
+
+impl SyncDirs {
+    pub(super) fn run(&self, each: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
+        for (fd, shown) in &self.0 {
+            each(shown)?;
+            rustix::fs::fsync(fd).map_err(|e| os_err(shown, e))?;
+        }
+        Ok(())
+    }
+}
+
+fn add_sync(out: &mut Vec<(OwnedFd, PathBuf, Stat)>, fd: &OwnedFd, shown: &Path) -> io::Result<()> {
+    let readable = openat(fd, ".", dir_flags(), Mode::empty()).map_err(|e| os_err(shown, e))?;
+    let st = fstat(&readable).map_err(|e| os_err(shown, e))?;
+    if !out.iter().any(|(_, _, seen)| same_entry(seen, &st)) {
+        out.push((readable, shown.to_path_buf(), st));
+    }
+    Ok(())
+}
+
+pub(super) fn sync_plan(dir: &VerifiedDir) -> io::Result<SyncDirs> {
+    let mut out = Vec::new();
+    if let Some(chain) = &dir.2 {
+        for made in &chain.created {
+            add_sync(&mut out, &made.parent, &made.shown)?;
+        }
+        let registry = CREATED_DIRS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ancestors = chain
+            .held
+            .iter()
+            .map(|(fd, _)| fd)
+            .chain(std::iter::once(&dir.0));
+        for fd in ancestors {
+            if let Ok(st) = fstat(fd) {
+                for known in registry.iter().filter(|r| same_entry(&r.ident, &st)) {
+                    add_sync(&mut out, &known.parent, &known.shown)?;
+                }
+            }
+        }
+    }
+    add_sync(&mut out, &dir.0, &dir.1)?;
+    Ok(SyncDirs(
+        out.into_iter().map(|(fd, shown, _)| (fd, shown)).collect(),
+    ))
+}
+
 pub(super) fn shown_in(dir_fd: &VerifiedDir) -> &Path {
     &dir_fd.1
 }
@@ -795,9 +887,24 @@ fn leaf_of(path: &Path) -> io::Result<&OsStr> {
     Ok(OsStr::from_bytes(leaf))
 }
 
+pub(super) fn stage_config(path: &Path) -> io::Result<Staged> {
+    let mut staged = stage(path)?;
+    staged.lock = Some(pending::open_config_lock(&staged.dir)?);
+    Ok(staged)
+}
+
 pub(super) fn stage(path: &Path) -> io::Result<Staged> {
     let leaf = leaf_of(path)?;
+    if pending::is_reserved_name(leaf) {
+        return Err(refusal(path, "that file name is reserved by the CLI"));
+    }
     let dir = open_dir_pinned(path.parent().unwrap_or(Path::new("")))?;
+    if pending::is_inside_pending(&dir) {
+        return Err(refusal(
+            path,
+            "that path is inside a pending directory, which holds one-time credentials",
+        ));
+    }
     stage_in(Arc::new(dir), leaf)
 }
 
@@ -827,10 +934,19 @@ pub(super) fn stage_in(dir: Arc<VerifiedDir>, leaf: &OsStr) -> io::Result<Staged
         file: Some(File::from(fd)),
         ident: staged,
         done: false,
+        lock: None,
     })
 }
 
 impl Staged {
+    pub(super) fn commit_guarded(
+        self,
+        contents: &[u8],
+        baseline: Option<Vec<u8>>,
+    ) -> io::Result<()> {
+        pending::publish_config(self, contents, baseline)
+    }
+
     pub(super) fn commit(mut self, contents: &[u8]) -> io::Result<()> {
         self.write_contents(contents)?;
         self.publish()?;
