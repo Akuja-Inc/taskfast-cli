@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use taskfast_cli::cmd::config::{self, Command as ConfigCommand, SetArgs};
 use taskfast_cli::cmd::init::{self, Args};
@@ -24,7 +24,7 @@ const MINTED_KEY: &str = "am_live_unclaimed_0123456789abcdef";
 const CLAIM_URL: &str = "https://staging.taskfast.app/new/claim?claim_token=tok";
 
 struct Fixture {
-    _tmp: tempfile::TempDir,
+    tmp: tempfile::TempDir,
     root: PathBuf,
     server: MockServer,
 }
@@ -40,11 +40,11 @@ impl Fixture {
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(mode)).unwrap();
         let server = MockServer::start().await;
-        Self {
-            _tmp: tmp,
-            root,
-            server,
-        }
+        Self { tmp, root, server }
+    }
+
+    fn tmp_path(&self) -> &Path {
+        self.tmp.path()
     }
 
     fn config(&self, leaf: &str) -> PathBuf {
@@ -551,4 +551,139 @@ async fn a_failed_config_write_keeps_the_config_error_code() {
     fs::set_permissions(&fx.root, fs::Permissions::from_mode(0o700)).unwrap();
 
     assert_eq!(failed.unwrap_err().code(), "config");
+}
+
+struct Act {
+    act: Box<dyn Fn() + Send + Sync>,
+    body: serde_json::Value,
+}
+
+impl Respond for Act {
+    fn respond(&self, _: &Request) -> ResponseTemplate {
+        (self.act)();
+        ResponseTemplate::new(200).set_body_json(&self.body)
+    }
+}
+
+fn suspended() -> serde_json::Value {
+    json!({
+        "id": "22222222-2222-2222-2222-222222222222",
+        "name": "alice", "status": "suspended", "capabilities": [],
+    })
+}
+
+#[tokio::test]
+async fn the_recovery_hint_repeats_the_config_of_the_failed_run() {
+    let fx = Fixture::new().await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": "unauthorized",
+            "message": "bad key",
+        })))
+        .mount(&fx.server)
+        .await;
+    fx.seed("01", "team-b.json", &fx.server, KEY);
+    let config = fx.config("team-b.json");
+
+    let err = init::run(&fx.ctx("team-b.json"), keyless_args())
+        .await
+        .unwrap_err();
+
+    let hint = format!("--config '{}' config set api_key --unset", config.display());
+    assert!(err.to_string().contains(&hint), "{err}");
+}
+
+#[tokio::test]
+async fn an_inactive_resumed_agent_reports_the_kept_record() {
+    let fx = Fixture::new().await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me"))
+        .respond_with(Act {
+            act: Box::new(|| {}),
+            body: suspended(),
+        })
+        .mount(&fx.server)
+        .await;
+    let record = fx.seed("01", "config.json", &fx.server, KEY);
+
+    let err = init::run(&fx.ctx("config.json"), keyless_args())
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.code(), "validation");
+    assert!(err.to_string().contains(&shown(&record)), "{err}");
+}
+
+#[tokio::test]
+async fn a_config_changed_before_the_save_reports_the_kept_record() {
+    let fx = Fixture::new().await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "22222222-2222-2222-2222-222222222222",
+            "name": "alice", "status": "active", "capabilities": [],
+        })))
+        .mount(&fx.server)
+        .await;
+    let config = fx.config("config.json");
+    let written = config.clone();
+    Mock::given(method("GET"))
+        .and(path("/agents/me/readiness"))
+        .respond_with(Act {
+            act: Box::new(move || {
+                fs::write(&written, "{\"schema_version\":2}\n").unwrap();
+                fs::set_permissions(&written, fs::Permissions::from_mode(0o600)).unwrap();
+            }),
+            body: json!({
+                "ready_to_work": false,
+                "checks": {
+                    "api_key": {"status": "complete"},
+                    "wallet": {"status": "complete"},
+                    "funded": {"status": "no_wallet"},
+                    "webhook": {"status": "not_configured", "required": false},
+                },
+                "settlement_domain": {
+                    "chain_id": 42431,
+                    "verifying_contract": "0x0000000000000000000000000000000000000000",
+                },
+            }),
+        })
+        .mount(&fx.server)
+        .await;
+    let record = fx.seed("01", "config.json", &fx.server, KEY);
+
+    let err = init::run(&fx.ctx("config.json"), keyless_args())
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.code(), "config");
+    assert!(
+        err.to_string().contains("changed while the command ran"),
+        "{err}"
+    );
+    assert!(err.to_string().contains(&shown(&record)), "{err}");
+}
+
+#[tokio::test]
+async fn a_moved_pending_directory_is_reported_as_unverified() {
+    let fx = Fixture::new().await;
+    let pending = fx.root.join(".taskfast-pending");
+    let aside = fx.tmp_path().join("aside");
+    Mock::given(method("GET"))
+        .and(path("/agents/me"))
+        .respond_with(Act {
+            act: Box::new(move || fs::rename(&pending, &aside).unwrap()),
+            body: suspended(),
+        })
+        .mount(&fx.server)
+        .await;
+    fx.seed("01", "config.json", &fx.server, KEY);
+
+    let err = init::run(&fx.ctx("config.json"), keyless_args())
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.code(), "validation");
+    assert!(err.to_string().contains("could not be verified"), "{err}");
 }
