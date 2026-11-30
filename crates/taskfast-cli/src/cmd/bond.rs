@@ -446,20 +446,18 @@ async fn poll_until_posted(
     loop {
         let quote = tokio::time::timeout_at(
             deadline,
-            client
-                .inner()
-                .get_stake_quote(task_id, Some(source.to_quote())),
+            client.call_ok(|c| c.get_stake_quote(task_id, Some(source.to_quote()))),
         )
         .await;
         match quote {
             Err(_) => return last,
-            Ok(Ok(v)) => {
-                last = v.into_inner().bond_status;
+            Ok(Some(v)) => {
+                last = v.bond_status;
                 if last.as_deref() == Some("posted") {
                     return last;
                 }
             }
-            Ok(Err(_)) => {}
+            Ok(None) => {}
         }
         if tokio::time::Instant::now() + VERIFY_POLL_INTERVAL >= deadline {
             return last;

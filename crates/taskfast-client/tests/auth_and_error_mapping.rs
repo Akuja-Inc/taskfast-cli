@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use taskfast_client::{map_api_error, Error, TaskFastClient};
+use taskfast_client::{Error, TaskFastClient};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
@@ -35,8 +35,7 @@ async fn x_api_key_header_is_injected() {
 
     let client = fixture_client(&server.uri());
     client
-        .inner()
-        .get_platform_config()
+        .call(|c| c.get_platform_config())
         .await
         .expect("header matcher satisfied");
 }
@@ -54,8 +53,8 @@ async fn status_401_maps_to_auth_error() {
         .await;
 
     let client = fixture_client(&server.uri());
-    let err = client.inner().get_platform_config().await.unwrap_err();
-    match map_api_error(err).await {
+    let err = client.call(|c| c.get_platform_config()).await.unwrap_err();
+    match err {
         Error::Auth(msg) => assert_eq!(msg, "HTTP 401: API key is not recognized"),
         other => panic!("expected Auth, got {other:?}"),
     }
@@ -74,8 +73,8 @@ async fn status_422_maps_to_validation_error() {
         .await;
 
     let client = fixture_client(&server.uri());
-    let err = client.inner().get_platform_config().await.unwrap_err();
-    match map_api_error(err).await {
+    let err = client.call(|c| c.get_platform_config()).await.unwrap_err();
+    match err {
         Error::Validation { code, message } => {
             assert_eq!(code, "missing_field");
             assert_eq!(message, "name is required");
@@ -100,8 +99,8 @@ async fn status_429_maps_to_rate_limited_with_retry_after() {
         .await;
 
     let client = fixture_client(&server.uri());
-    let err = client.inner().get_platform_config().await.unwrap_err();
-    match map_api_error(err).await {
+    let err = client.call(|c| c.get_platform_config()).await.unwrap_err();
+    match err {
         Error::RateLimited { retry_after } => {
             assert_eq!(retry_after, Duration::from_secs(7));
         }
@@ -119,8 +118,8 @@ async fn status_429_without_retry_after_defaults_to_one_second() {
         .await;
 
     let client = fixture_client(&server.uri());
-    let err = client.inner().get_platform_config().await.unwrap_err();
-    match map_api_error(err).await {
+    let err = client.call(|c| c.get_platform_config()).await.unwrap_err();
+    match err {
         Error::RateLimited { retry_after } => {
             assert_eq!(retry_after, Duration::from_secs(1));
         }
@@ -154,8 +153,7 @@ async fn redirect_is_not_followed_so_api_key_cannot_leak_cross_host() {
 
     let client = fixture_client(&target.uri());
     let err = client
-        .inner()
-        .get_platform_config()
+        .call(|c| c.get_platform_config())
         .await
         .expect_err("3xx must surface as an error, not a silent follow");
     // Any error shape is fine — what matters is that we didn't traverse

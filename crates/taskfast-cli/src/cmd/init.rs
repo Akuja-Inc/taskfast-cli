@@ -1310,9 +1310,9 @@ async fn warn_if_unfunded(
         FaucetOutcome::Failed { error } => Some(error.as_str()),
         _ => None,
     };
-    let balance_wei = match client.inner().get_wallet_balance().await {
-        Ok(resp) => parse_wei_hex(resp.into_inner().available_balance.as_deref()),
-        Err(_) => {
+    let balance_wei = match client.call_ok(|c| c.get_wallet_balance()).await {
+        Some(resp) => parse_wei_hex(resp.available_balance.as_deref()),
+        None => {
             tracing::warn!("init: balance check unavailable; skipping zero-balance warning");
             None
         }

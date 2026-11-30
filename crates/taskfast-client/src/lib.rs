@@ -5,14 +5,14 @@
 //! [`api`] from `spec/openapi.yaml` without changing the spec on disk.
 //!
 //! [`TaskFastClient`] wraps [`api::Client`] with authentication, typed errors and correlation capture.
-//! [`map_api_error`] converts generated client errors into [`Error`].
+//! [`TaskFastClient::call`] converts generated client errors into [`Error`].
 
 pub mod client;
 pub mod corr;
 pub mod errors;
 
 pub use client::{
-    keyless_http_client, map_api_error, put_presigned_upload, ArtifactUpload, NetworkConfigEntry,
+    keyless_http_client, put_presigned_upload, ArtifactUpload, NetworkConfigEntry,
     NetworkConfigResponse, NewAgentOutcome, TaskFastClient, UserProfile,
 };
 // `record_corr` is the generated client's post-hook body (via the

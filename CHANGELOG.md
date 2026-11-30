@@ -432,6 +432,15 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Removed
 
+- **BREAKING (Rust):** removed `taskfast_client::TaskFastClient::inner()` and the public
+  `taskfast_client::map_api_error` (also `taskfast_client::client::map_api_error`). Call a
+  generated endpoint with `client.call(|c| c.get_task(&id)).await`, which unwraps the body and
+  maps the error as before. For a read whose error you ignore, use `client.call_ok(..)`: it
+  returns `Option`, sends once, and does not wait for an error body. `client.base_url()`
+  replaces `inner().baseurl()`, and `client.probe_profile()` is `GET /agents/me` returning
+  `Ok(None)` on a 404. Nothing replaces raw `ResponseValue` access (the status and headers of
+  a success); open an issue if you need it. `TaskFastClient::http_client()` stays, for the
+  deployment's own `/rpc/{network}` URL only. CLI commands are unchanged. (#270)
 - **BREAKING (Rust):** `taskfast_cli::cmd::events::IntakeMetrics`, `EventIntake::metrics()` and `EventIntake::record_unparseable()` are removed. The counters were never read or printed; the `taskfast::events` `tracing` warnings still report schema drift.
 - **BREAKING (Rust):** Removed the unused retry driver from `taskfast-client`: the
   `retry` module, `RetryPolicy`, `with_backoff`, `TaskFastClient::{call_with_retry,

@@ -202,7 +202,7 @@ async fn settle_403_not_poster_maps_to_auth() {
 
 #[tokio::test]
 async fn settle_409_without_status_advancement_maps_to_validation() {
-    // Per `map_api_error`, 409 routes to Validation across the CLI — matches
+    // Per `TaskFastClient::call`, 409 routes to Validation across the CLI — matches
     // the existing approve/dispute/cancel contract (tests in task.rs). The
     // gh#143 idempotent re-check only rewrites the error when the task has
     // actually reached (or passed) the settle target; here the re-check GET
