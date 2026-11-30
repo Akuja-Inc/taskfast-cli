@@ -31,7 +31,7 @@ const SECRET_PREFIX: &str = "secret-";
 const KEY_PREFIX: &str = "key-";
 
 mod key;
-pub(in crate::state_store) use key::{find_key_records, reserve_key, KeyAttempt};
+pub(in crate::state_store) use key::{find_key_records, reserve_key, resume_key, KeyAttempt};
 pub(crate) use key::{FoundKey, Retired};
 const ATTEMPTS_DIR: &str = "attempts";
 const MAX_BASELINE: u64 = 64 * 1024;
@@ -2409,6 +2409,57 @@ mod tests {
                 .filter(|e| e.file_name().as_bytes().starts_with(b"retired-"))
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn resuming_a_record_reserves_no_new_file() {
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        let reserved = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counter = reserved.clone();
+        RESERVE_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || counter.set(counter.get() + 1)));
+        });
+        drop(key_attempt(&root, "config.json"));
+        let after_reserve = reserved.get();
+        seed_record(&root, &"01".repeat(16), &record_for(b"a.json", ""));
+        let mut found = find_key_records(&root, OsStr::new("a.json")).unwrap();
+
+        let attempt = resume_key(
+            &root,
+            config_stage(&root, OsStr::new("a.json")),
+            None,
+            found.remove(0),
+        )
+        .unwrap();
+
+        RESERVE_HOOK.with(|h| *h.borrow_mut() = None);
+        assert_eq!(after_reserve, 1);
+        assert_eq!(reserved.get(), after_reserve);
+        assert!(attempt.location().is_some());
+    }
+
+    #[test]
+    fn a_resume_whose_setup_fails_names_the_existing_record() {
+        let tmp = private();
+        let root = root_in(tmp.path(), "work");
+        drop(key_attempt(&root, "config.json"));
+        let record = seed_record(&root, &"01".repeat(16), &record_for(b"a.json", ""));
+        let mut found = find_key_records(&root, OsStr::new("a.json")).unwrap();
+        let staged = config_stage(&root, OsStr::new("a.json"));
+        fs::rename(&root, tmp.path().join("archive")).unwrap();
+        let root = root_in(tmp.path(), "work");
+
+        let err = resume_key(&root, staged, None, found.remove(0))
+            .err()
+            .unwrap()
+            .to_string();
+
+        assert!(err.contains("is kept at"), "{err}");
+        assert!(
+            err.contains(record.file_name().unwrap().to_str().unwrap()),
+            "{err}"
         );
     }
 }

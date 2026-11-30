@@ -446,6 +446,10 @@ impl CmdError {
                 path,
                 source: std::io::Error::new(source.kind(), add(source.to_string())),
             }),
+            Self::Config(ConfigError::Parse { path, source }) => Self::Config(ConfigError::Io {
+                path,
+                source: std::io::Error::other(add(format!("parse: {source}"))),
+            }),
             other => {
                 let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{note}\n"));
                 other
