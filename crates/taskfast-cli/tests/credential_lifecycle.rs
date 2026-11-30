@@ -524,6 +524,31 @@ mod mint {
             })
             .mount(&server)
             .await;
+        Mock::given(method("GET"))
+            .and(path("/agents/me"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "11111111-1111-1111-1111-111111111111",
+                "name": "alice", "status": "active", "capabilities": [],
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/agents/me/readiness"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "ready_to_work": false,
+                "checks": {
+                    "api_key": {"status": "complete"},
+                    "wallet": {"status": "complete"},
+                    "funded": {"status": "no_wallet"},
+                    "webhook": {"status": "not_configured", "required": false},
+                },
+                "settlement_domain": {
+                    "chain_id": 42431,
+                    "verifying_contract": "0x0000000000000000000000000000000000000000",
+                },
+            })))
+            .mount(&server)
+            .await;
         let first_ctx = ctx(&server, cfg_path.clone());
         let first = tokio::spawn(async move { init::run(&first_ctx, keyless_args()).await });
         tokio::task::spawn_blocking(move || paused_rx.recv_timeout(Duration::from_secs(20)))
@@ -547,6 +572,7 @@ mod mint {
         let err = first.await.unwrap().unwrap_err().to_string();
 
         assert!(err.contains("changed while the command ran"), "{err}");
+        assert!(err.contains(".taskfast-pending/key-"), "{err}");
         assert_eq!(fs::read(&cfg_path).unwrap(), theirs);
     }
 
@@ -1078,5 +1104,69 @@ mod keystore_report {
         assert!(run.keystore.exists());
         assert_eq!(fs::read(run.fx.root.join("config.json")).unwrap(), OTHER);
         assert!(!msg.contains("am_live_unclaimed_placeholder"), "{msg}");
+        let records = key_records(&run.fx.root);
+        assert_eq!(records.len(), 1);
+        assert!(fs::read_to_string(&records[0])
+            .unwrap()
+            .contains("am_live_unclaimed_placeholder"));
+        assert!(!msg.contains("was lost"), "{msg}");
+    }
+
+    fn key_records(root: &Path) -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = fs::read_dir(root.join(".taskfast-pending"))
+            .map(|d| {
+                d.filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name()
+                            .is_some_and(|n| n.as_encoded_bytes().starts_with(b"key-"))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        found.sort();
+        found
+    }
+
+    #[tokio::test]
+    async fn t27_pat_key_then_wallet_then_changed_config_names_wallet_keystore_and_record() {
+        let run = serve(Fault::ReplaceConfig).await;
+        Mock::given(method("POST"))
+            .and(path("/agents"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": "22222222-2222-2222-2222-222222222222",
+                "api_key": "am_live_pat_placeholder",
+                "name": "taskfast-agent",
+                "status": "active",
+                "capabilities": ["general"],
+            })))
+            .mount(&run.fx.server)
+            .await;
+        let ctx = Ctx {
+            api_key: None,
+            ..run.fx.ctx()
+        };
+        let mut a = args(&run);
+        a.human_api_key = Some("tf_user_pat".into());
+
+        let err = init::run(&ctx, a).await.expect_err("changed");
+
+        let msg = err.to_string();
+        let address = registered_address(&run).await;
+        assert!(msg.contains("changed while the command ran"), "{msg}");
+        assert!(msg.contains(&address), "{msg}");
+        assert!(msg.contains(&run.keystore.display().to_string()), "{msg}");
+        assert!(msg.contains("config set wallet_address"), "{msg}");
+        assert!(msg.contains(".taskfast-pending/key-"), "{msg}");
+        assert!(!msg.contains("was lost"), "{msg}");
+        assert!(!msg.contains("am_live_pat_placeholder"), "{msg}");
+        let records = key_records(&run.fx.root);
+        assert_eq!(records.len(), 1);
+        assert!(fs::read_to_string(&records[0])
+            .unwrap()
+            .contains("am_live_pat_placeholder"));
+        assert_eq!(mode(&run.keystore), 0o600);
+        assert!(taskfast_agent::keystore::load_signer(&run.keystore, "s3kret").is_ok());
+        assert_eq!(fs::read(run.fx.root.join("config.json")).unwrap(), OTHER);
     }
 }

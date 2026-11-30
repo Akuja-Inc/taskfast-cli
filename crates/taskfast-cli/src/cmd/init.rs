@@ -253,7 +253,7 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
 
 #[derive(Default)]
 struct Resume {
-    found: Option<crate::state_store::FoundKey>,
+    attempt: Option<crate::state_store::KeyAttempt>,
     saved: bool,
 }
 
@@ -282,14 +282,13 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
         &mut resume,
     )
     .await;
-    match (result, &resume) {
-        (
-            Err(e),
-            Resume {
-                found: Some(found),
-                saved: false,
-            },
-        ) => {
+    let kept = resume
+        .attempt
+        .as_ref()
+        .filter(|_| !resume.saved)
+        .and_then(|attempt| attempt.location());
+    match (result, kept) {
+        (Err(e), Some(location)) => {
             let next = if matches!(e, CmdError::Auth(_)) {
                 format!(
                     "once you have checked the agent, retire it with {}",
@@ -298,11 +297,9 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
             } else {
                 "a rerun resumes it".to_string()
             };
-            let note = format!(
-                "the pending key record {} is kept; {next}",
-                found.location()
-            );
-            Err(e.with_note(&note))
+            Err(e.with_note(&format!(
+                "the pending key record {location} is kept; {next}"
+            )))
         }
         (result, _) => result,
     }
@@ -330,7 +327,7 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
     if !ctx.dry_run {
         check_generated_keystore(&args, &cfg_path)?;
     }
-    let (mut cfg, mut baseline) = Config::load_baselined(&cfg_path)?;
+    let (mut cfg, baseline) = Config::load_baselined(&cfg_path)?;
     // The key as it was on disk when the run started, for step 4's check
     // that a claim link saved earlier still belongs to the key in use.
     let config_api_key_on_start = cfg.api_key.clone();
@@ -350,17 +347,28 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
     //     while a `POST /new` agent needs a person to open the claim link
     //     within 72 hours. The interactive prompt is TTY-only, so a script
     //     with no key at all goes straight to `POST /new`.
+    let mut resumed = false;
     let (api_key, agent_outcome) = match resolve_api_key(ctx, &cfg) {
         Ok(k) => (k, AgentOutcome::PreExisting),
         Err(CmdError::MissingApiKey) => {
-            resume.found = pending_key(ctx, &cfg_path)?;
-            if let (true, Some(found)) = (ctx.dry_run, &resume.found) {
+            let found = pending_key(ctx, &cfg_path)?;
+            if let (true, Some(found)) = (ctx.dry_run, &found) {
                 return Ok(Envelope::success(
                     ctx.environment,
                     ctx.dry_run,
                     build_dry_run_resume_envelope(&cfg_path, found),
                 ));
             }
+            let resumed_agent = match found {
+                Some(found) => {
+                    let agent = resumed_agent(&found.key);
+                    resume.attempt =
+                        Some(reserve_key_attempt(&cfg_path, &mut staged, Some(found))?);
+                    resumed = true;
+                    Some(agent)
+                }
+                None => None,
+            };
             if interactive
                 && !ctx.dry_run
                 && args.keystore_path.is_some()
@@ -371,13 +379,20 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
                 apply_wallet_mode_prompt(&mut args, prompter)?;
                 check_generated_keystore(&args, &cfg_path)?;
             }
-            let minted = match &resume.found {
-                Some(found) => resumed_agent(&found.key),
+            let minted = match resumed_agent {
+                Some(agent) => agent,
                 None => {
                     match resolve_pat(ctx, &args, interactive, prompt_blocked, prompter).await {
-                        Ok(pat) => mint_agent(ctx, &args, &pat).await?,
-                        // No PAT and no prompt possible: last resort, no login.
-                        Err(CmdError::MissingApiKey) => create_unclaimed(ctx, &args).await?,
+                        Ok(pat) => {
+                            resume.attempt =
+                                Some(reserve_key_attempt(&cfg_path, &mut staged, None)?);
+                            mint_agent(ctx, &args, &pat).await?
+                        }
+                        Err(CmdError::MissingApiKey) => {
+                            resume.attempt =
+                                Some(reserve_key_attempt(&cfg_path, &mut staged, None)?);
+                            create_unclaimed(ctx, &args).await?
+                        }
                         Err(e) => return Err(e),
                     }
                 }
@@ -407,44 +422,27 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
     };
     let client = effective_ctx.client()?;
 
-    // 1a'. An unclaimed agent exists the moment `POST /new` answered 201,
-    //      and its key and claim link exist nowhere else. Save both before
-    //      anything else can fail and tell the human now (gh#238 review,
-    //      P1): a later error — a 5xx on /agents/me, a refused wallet
-    //      registration — then leaves a usable config behind, and a re-run
-    //      finds the key there and continues instead of minting another
-    //      agent against the same daily quota. Refusals of `POST /new`
-    //      itself never reach this point, so they still write nothing.
-    //
-    //      Said before it is saved: the link is the one thing a person
-    //      needs to claim the agent, and a save can fail (an unwritable
-    //      working directory is enough) — the note must not go down with
-    //      it.
-    let mut key_on_disk = resume.found.is_some();
-    if let (
-        AgentOutcome::Minted(MintedAgent::Live {
-            id,
-            unclaimed: Some(unclaimed),
-            ..
-        }),
-        true,
-    ) = (&agent_outcome, resume.found.is_none())
+    if let (AgentOutcome::Minted(MintedAgent::Live { id, unclaimed, .. }), Some(attempt), false) =
+        (&agent_outcome, resume.attempt.as_mut(), resumed)
     {
-        cfg.environment = Some(ctx.environment);
-        cfg.api_key = Some(api_key.clone());
-        if let Some(id) = id {
-            cfg.agent_id = Some(id.clone());
-        }
-        cfg.claim_url = unclaimed.claim_url.clone();
-        cfg.claim_expires_at = unclaimed.expires_at.map(|t| t.to_string());
-        let stage = match staged.take() {
-            Some(stage) => stage,
-            None => Config::stage(&cfg_path)?.with_baseline(baseline.clone()),
-        };
-        let early_body = cfg.body(&cfg_path)?;
-        cfg.commit_staged_minted(stage)?;
-        baseline = Some(early_body);
-        key_on_disk = true;
+        attempt
+            .store(crate::state_store::KeyFields {
+                api_key: api_key.clone(),
+                agent_id: id.clone().unwrap_or_default(),
+                claim_url: unclaimed.as_ref().and_then(|u| u.claim_url.clone()),
+                claim_expires_at: unclaimed
+                    .as_ref()
+                    .and_then(|u| u.expires_at)
+                    .map(|t| t.to_string()),
+                endpoint: crate::state_store::endpoint_binding(ctx.base_url()),
+                mint: if unclaimed.is_some() { "new" } else { "pat" }.into(),
+            })
+            .map_err(|source| {
+                CmdError::Config(crate::config::ConfigError::Io {
+                    path: cfg_path.clone(),
+                    source,
+                })
+            })?;
     }
 
     if interactive
@@ -515,8 +513,8 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
     if let Some(path) = wallet_outcome.keystore_path() {
         cfg.keystore_path = Some(path.to_path_buf());
     }
-    if let AgentOutcome::Minted(MintedAgent::Live { id: Some(id), .. }) = &agent_outcome {
-        cfg.agent_id = Some(id.clone());
+    if let AgentOutcome::Minted(MintedAgent::Live { id, .. }) = &agent_outcome {
+        cfg.agent_id.clone_from(id);
     }
     match &agent_outcome {
         // gh#238: the claim link is the only way a person can take the
@@ -554,17 +552,37 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
     let config_written = if ctx.dry_run {
         false
     } else {
-        let saved = (|| {
-            let stage = match staged.take() {
-                Some(stage) => stage,
-                None => Config::stage(&cfg_path)?.with_baseline(baseline.clone()),
-            };
-            if matches!(agent_outcome, AgentOutcome::Minted(_)) && !key_on_disk {
-                cfg.commit_staged_minted(stage)
-            } else {
+        let body = cfg
+            .body(&cfg_path)
+            .map_err(|e| wallet_outcome.report_on(e))?;
+        let saved = match resume.attempt.take() {
+            Some(attempt) => Ok(()).and_then(|()| {
+                let (persisted, warnings) =
+                    attempt
+                        .activate(&body)
+                        .map_err(|source| crate::config::ConfigError::Io {
+                            path: cfg_path.clone(),
+                            source,
+                        })?;
+                for warning in warnings {
+                    let _ = writeln!(std::io::stderr(), "{warning}");
+                }
+                if persisted
+                    || crate::state_store::StateStore::from_config_path(&cfg_path).is_ephemeral()
+                {
+                    Ok(persisted)
+                } else {
+                    cfg.commit_staged(Config::stage(&cfg_path)?.with_baseline(baseline.clone()))
+                }
+            }),
+            None => {
+                let stage = match staged.take() {
+                    Some(stage) => stage,
+                    None => Config::stage(&cfg_path)?.with_baseline(baseline.clone()),
+                };
                 cfg.commit_staged(stage)
             }
-        })();
+        };
         saved.map_err(|e| wallet_outcome.report_on(e))?
     };
     resume.saved = true;
@@ -1040,6 +1058,21 @@ fn new_agent_refused(outcome: NewAgentOutcome) -> CmdError {
     refusal.cmd_error()
 }
 
+fn reserve_key_attempt(
+    cfg_path: &Path,
+    staged: &mut Option<crate::config::ConfigStage>,
+    found: Option<crate::state_store::FoundKey>,
+) -> Result<crate::state_store::KeyAttempt, CmdError> {
+    let (disk, baseline) = staged.take().map_or((None, None), |s| s.into_parts());
+    let attempt = crate::state_store::StateStore::from_config_path(cfg_path)
+        .reserve_key(disk, baseline, found)
+        .map_err(|e| CmdError::Usage(e.to_string()))?;
+    for note in attempt.notes() {
+        let _ = writeln!(std::io::stderr(), "{note}");
+    }
+    Ok(attempt)
+}
+
 fn pending_key(
     ctx: &Ctx,
     cfg_path: &Path,
@@ -1074,7 +1107,7 @@ fn pending_key(
 fn resumed_agent(key: &crate::state_store::KeyFields) -> MintedAgent {
     MintedAgent::Live {
         api_key: key.api_key.clone(),
-        id: Some(key.agent_id.clone()),
+        id: Some(key.agent_id.clone()).filter(|id| !id.is_empty()),
         name: None,
         unclaimed: (key.mint == "new").then(|| Unclaimed {
             claim_url: key.claim_url.clone(),

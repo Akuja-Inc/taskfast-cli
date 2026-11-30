@@ -594,3 +594,51 @@ async fn interactive_skip_choice_ignores_a_keystore_path_naming_an_existing_file
         "existing wallet bytes"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interactive_retry_with_a_keystore_path_naming_the_config_still_names_the_kept_record() {
+    use std::os::unix::fs::PermissionsExt;
+    let server = MockServer::start().await;
+    let tmp = private_tempdir();
+    let config = config_path_in(tmp.path());
+    let state = config.parent().unwrap().to_path_buf();
+    let pending = state.join(".taskfast-pending");
+    std::fs::create_dir_all(&pending).unwrap();
+    for dir in [&state, &pending] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::write(pending.join(".gitignore"), "*\n").unwrap();
+    std::fs::set_permissions(
+        pending.join(".gitignore"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let record = pending.join(format!("key-{}.json", "01".repeat(16)));
+    let body = json!({
+        "kind": "key", "config": "config.json", "config_hex": hex::encode("config.json"),
+        "created": 1, "api_key": MINTED_KEY, "agent_id": MINTED_AGENT_ID,
+        "claim_url": null, "claim_expires_at": null,
+        "endpoint": hex::encode(alloy_primitives::keccak256(server.uri().as_bytes())),
+        "mint": "pat",
+    });
+    std::fs::write(&record, serde_json::to_vec(&body).unwrap()).unwrap();
+    std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut args = base_args();
+    args.keystore_path = Some(config.clone());
+    let prompter = MockPrompter::new()
+        .with_wallet_mode(WalletMode::Generate)
+        .with_wallet_password("s3kret-prompt");
+
+    let err = run_with_prompter(&ctx_for(&server, config), args, &prompter, true)
+        .await
+        .expect_err("a keystore path naming the config is refused");
+
+    let shown = std::fs::canonicalize(&record)
+        .unwrap()
+        .display()
+        .to_string();
+    assert!(err.to_string().contains(&shown), "{err}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 0);
+    assert!(record.exists());
+}
