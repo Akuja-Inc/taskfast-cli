@@ -41,12 +41,14 @@ use uuid::Uuid;
 
 use super::{parse_duration, CmdError, CmdResult, Ctx};
 use crate::envelope::Envelope;
-use crate::tempo_session::{rpc_failure, ChainConnection, ChainTarget, WalletOpts};
+use crate::tempo_session::{
+    chain_read_err, chain_target, rpc_failure, ChainConnection, ChainTarget, WalletOpts,
+};
 
 use taskfast_agent::chain::{
     compute_escrow_id, decode_escrow_state, decode_escrow_worker, decode_u256, get_escrow_calldata,
-    open_calldata, review_window_of_calldata, submit_work_calldata, submitted_at_of_calldata,
-    EscrowIdParams, ESCROW_STATE_LEGEND, ESCROW_STATE_OPEN,
+    open_calldata, parse_escrow_contract, review_window_of_calldata, submit_work_calldata,
+    submitted_at_of_calldata, EscrowIdParams, ESCROW_STATE_LEGEND, ESCROW_STATE_OPEN,
 };
 use taskfast_chains::tempo::{sign_distribution, DistributionDomain};
 use taskfast_client::api::types::{
@@ -216,12 +218,8 @@ async fn sign(ctx: &Ctx, args: SignArgs) -> CmdResult {
             params.token_address
         ))
     })?;
-    let task_escrow: Address = params.task_escrow_contract.parse().map_err(|e| {
-        CmdError::Decode(format!(
-            "server task_escrow_contract `{}` not a valid EVM address: {e}",
-            params.task_escrow_contract
-        ))
-    })?;
+    let task_escrow = parse_escrow_contract("task_escrow_contract", &params.task_escrow_contract)
+        .map_err(CmdError::Decode)?;
     let worker: Address = params.worker_address.parse().map_err(|e| {
         CmdError::Decode(format!(
             "server worker_address `{}` not a valid EVM address: {e}",
@@ -631,16 +629,13 @@ async fn review_window(
         .await
     {
         Ok(b) if b.is_empty() => Ok(U256::ZERO),
-        Ok(b) => decode_u256(&b).map_err(|e| super::escalate::chain_read_err("reviewWindowOf", e)),
+        Ok(b) => decode_u256(&b).map_err(|e| chain_read_err("reviewWindowOf", e)),
         Err(taskfast_agent::tempo_rpc::RpcError::Rpc { code, message })
             if code == 3 || message.to_lowercase().contains("revert") =>
         {
             Ok(U256::ZERO)
         }
-        Err(e) => Err(super::escalate::chain_read_err(
-            "reviewWindowOf",
-            rpc_failure(&e),
-        )),
+        Err(e) => Err(chain_read_err("reviewWindowOf", rpc_failure(&e))),
     }
 }
 
@@ -662,7 +657,7 @@ pub(super) async fn submit_work(
     if auto && task.escrow_id.is_none() {
         return Ok(skipped("task has no escrow to start a review clock on"));
     }
-    let target = super::escalate::chain_target(&task, "nothing to submit")?;
+    let target = chain_target(&task, "nothing to submit")?;
     let (contract, escrow_id) = (target.contract, target.escrow_id);
     // The task's venue chain selects the deployment's entry (L1 or a Tempo
     // Zone); the node must be on it.
@@ -678,7 +673,7 @@ pub(super) async fn submit_work(
         async move {
             rpc.eth_call(contract, &data)
                 .await
-                .map_err(|e| super::escalate::chain_read_err(what, rpc_failure(&e)))
+                .map_err(|e| chain_read_err(what, rpc_failure(&e)))
         }
     };
 
@@ -715,8 +710,7 @@ pub(super) async fn submit_work(
         })?;
 
     let state_raw = read("getEscrow", get_escrow_calldata(escrow_id).into()).await?;
-    let state = decode_escrow_state(&state_raw)
-        .map_err(|e| super::escalate::chain_read_err("getEscrow", e))?;
+    let state = decode_escrow_state(&state_raw).map_err(|e| chain_read_err("getEscrow", e))?;
     if state != ESCROW_STATE_OPEN {
         return Err(CmdError::Validation {
             code: "escrow_not_open".into(),
@@ -726,12 +720,11 @@ pub(super) async fn submit_work(
             ),
         });
     }
-    let worker = decode_escrow_worker(&state_raw)
-        .map_err(|e| super::escalate::chain_read_err("getEscrow", e))?;
+    let worker = decode_escrow_worker(&state_raw).map_err(|e| chain_read_err("getEscrow", e))?;
 
     let submitted_at =
         decode_u256(&read("submittedAtOf", submitted_at_of_calldata(escrow_id).into()).await?)
-            .map_err(|e| super::escalate::chain_read_err("submittedAtOf", e))?;
+            .map_err(|e| chain_read_err("submittedAtOf", e))?;
 
     // Wallet unlock + address preflight, behind the same seam.
     let session = conn.into_session(ctx, opts, "escrow submit-work").await?;
@@ -923,7 +916,7 @@ async fn record_payout_approval(
             })
         }
     }
-    let target = super::escalate::chain_target(&task, "nothing to approve")?;
+    let target = chain_target(&task, "nothing to approve")?;
     // Same seam as `submit-work`: the task's chain selects the deployment's
     // entry and the node is verified before the read; no tx is sent.
     let conn = ChainConnection::connect(
