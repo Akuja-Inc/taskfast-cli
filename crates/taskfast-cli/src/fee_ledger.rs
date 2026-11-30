@@ -32,6 +32,12 @@ impl FromStr for FeeVoucher {
     }
 }
 
+impl FeeVoucher {
+    fn names(&self, saved: &FeeVoucher) -> bool {
+        self == saved || alloy_primitives::keccak256(&self.0).as_slice() == saved.0.as_ref()
+    }
+}
+
 impl fmt::Display for FeeVoucher {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "0x{}", hex::encode(&self.0))
@@ -147,7 +153,11 @@ impl Journal {
         let mut outcome = Cleared::Absent;
         self.update(None, |map| match map.get(&key) {
             None => false,
-            Some(saved) if saved.parse::<FeeVoucher>().ok().as_ref() == Some(submitted) => {
+            Some(saved)
+                if saved
+                    .parse::<FeeVoucher>()
+                    .is_ok_and(|s| submitted.names(&s)) =>
+            {
                 map.remove(&key);
                 outcome = Cleared::Removed;
                 true
@@ -160,13 +170,25 @@ impl Journal {
         Ok(outcome)
     }
 
-    fn confirm(&self, persist: &Persist) -> Persist {
-        match persist {
-            Persist::Saved => match self.dir.still_named() {
-                Ok(()) => Persist::Saved,
-                Err(e) => Persist::NotSaved(e.to_string()),
+    fn confirm(&self, persist: &Persist, task: Uuid, voucher: &FeeVoucher) -> Persist {
+        let Persist::Saved = persist else {
+            return persist.clone();
+        };
+        if let Err(e) = self.dir.still_named() {
+            return Persist::NotSaved(e.to_string());
+        }
+        match self.read() {
+            Ok(map) => match map.get(&task.to_string()) {
+                Some(saved) if saved.parse::<FeeVoucher>().is_ok_and(|s| s == *voucher) => {
+                    Persist::Saved
+                }
+                _ => Persist::NotSaved(
+                    "the saved voucher for this task was removed or replaced while the request \
+                     was in flight"
+                        .into(),
+                ),
             },
-            other => other.clone(),
+            Err(e) => Persist::NotSaved(e.to_string()),
         }
     }
 
@@ -272,7 +294,7 @@ impl Lease {
             true
         });
         match result {
-            Ok(()) => self.journal.confirm(&Persist::Saved),
+            Ok(()) => self.journal.confirm(&Persist::Saved, self.task, voucher),
             Err(e) => Persist::NotSaved(e.to_string()),
         }
     }
@@ -328,7 +350,7 @@ impl Lease {
             CmdError::Validation { code, .. } => code.as_str(),
             _ => "",
         };
-        let persist = &self.journal.confirm(persist);
+        let persist = &self.journal.confirm(persist, task, submitted);
         let (summary, text) = if code == SERVER_REFUSED_HASH {
             let text = match self.journal.clear_matching(task, submitted) {
                 Ok(Cleared::Removed) => format!(
@@ -726,6 +748,44 @@ mod tests {
             "{notice}"
         );
         assert!(notice.contains("fresh payment parameters"), "{notice}");
+    }
+
+    #[test]
+    fn signed_bytes_name_the_saved_hash_they_hash_to() {
+        let raw: FeeVoucher = format!("0x02f8{}", "ab".repeat(100)).parse().unwrap();
+        let hash = FeeVoucher::from(alloy_primitives::keccak256(&raw.0));
+        let other: FeeVoucher = format!("0x{}", "cd".repeat(32)).parse().unwrap();
+        assert!(raw.names(&hash));
+        assert!(raw.names(&raw));
+        assert!(hash.names(&hash));
+        assert!(!raw.names(&other));
+        assert!(!hash.names(&other));
+    }
+
+    #[test]
+    fn a_hash_that_left_the_journal_is_not_reported_as_saved() {
+        for replace_with in [None, Some(format!("0x{}", "bb".repeat(32)))] {
+            let dir = crate::state_store::private_tempdir();
+            let store = store_in(dir.path());
+            let task = Uuid::new_v4();
+            let a: FeeVoucher = format!("0x{}", "aa".repeat(32)).parse().unwrap();
+            let mut lease = fresh_lease(&store, task);
+            assert!(matches!(lease.record(&a), Persist::Saved));
+            store.clear_pending_fee_retry(&task).unwrap();
+            if let Some(other) = &replace_with {
+                store.record_pending_fee_retry(&task, other).unwrap();
+            }
+
+            let failed = Err::<(), _>(CmdError::Server("HTTP 500".into()));
+            let error = lease.finish(&a, &Persist::Saved, failed).unwrap_err();
+            let notice = error.recovery().unwrap().notice();
+            assert!(notice.contains("NOT saved"), "{notice}");
+            assert!(
+                notice.contains(&format!("--submission-fee-voucher {a}")),
+                "{notice}"
+            );
+            assert!(!notice.contains("is saved"), "{notice}");
+        }
     }
 
     #[test]

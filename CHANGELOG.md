@@ -329,7 +329,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   hash was written to (a rename or a switched symlink mid-retry gives the
   explicit-voucher recovery), and after `submission_fee_hash_reused` the advice to
   retry for fresh details is given only when the refused hash was really cleared or
-  absent; a different saved hash is reported as kept and about to be submitted. The
+  absent; a different saved hash is reported as kept and about to be submitted. Submitting the signed bytes of a transfer clears the saved hash they hash to, and a hash that left the journal while the request ran is reported as NOT saved. `error.message` says whether the hash was saved and `error.partial.signed_tx_hash` holds it. The
   recovery docs say the same.
 
 - The stale-key hint printed by `taskfast init` now names `--env prod` (it printed `--env production`, which clap rejects). It no longer tells you to delete the whole config: it says to mint a replacement into a fresh `--config` path, keep the original environment, `--api-base` and `--allow-custom-endpoints`, and pass the PAT through `TASKFAST_HUMAN_API_KEY`. When the rejected key came from `--api-key` or `TASKFAST_API_KEY` and differs from the stored one, it says to replace that override with a valid key for the intended agent and deployment.

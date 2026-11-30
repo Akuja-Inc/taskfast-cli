@@ -1658,6 +1658,96 @@ async fn a_symlink_switched_during_the_retry_is_not_reported_as_saved() {
 }
 
 #[tokio::test]
+async fn explicit_signed_bytes_clear_the_saved_hash_they_hash_to_and_only_that() {
+    let raw = format!("0x02f8{}", "ab".repeat(100));
+    let hashed = format!(
+        "{:#x}",
+        alloy_primitives::keccak256(alloy_primitives::hex::decode(&raw).unwrap())
+    );
+
+    let rig = Rig::new().await;
+    write_private(
+        &rig.state.path().join("fee_retries.json"),
+        &json!({ TASK_ID: hashed, OTHER_TASK: hash_of(0x22) }).to_string(),
+    );
+    rig.post_ok().await;
+    run(&rig.ctx(), retry_with_voucher(&raw))
+        .await
+        .expect("explicit retry");
+    let saved = rig.journal();
+    assert_eq!(saved.get(TASK_ID), None, "the matching hash is cleared");
+    assert!(saved.contains_key(OTHER_TASK));
+
+    let rig = Rig::new().await;
+    write_private(
+        &rig.state.path().join("fee_retries.json"),
+        &json!({ TASK_ID: hash_of(0x99) }).to_string(),
+    );
+    rig.post_ok().await;
+    run(&rig.ctx(), retry_with_voucher(&raw))
+        .await
+        .expect("explicit retry");
+    assert_eq!(
+        rig.journal().get(TASK_ID).and_then(Value::as_str),
+        Some(hash_of(0x99).as_str()),
+        "a different hash survives"
+    );
+}
+
+#[tokio::test]
+async fn a_hash_removed_or_replaced_while_the_request_is_in_flight_is_not_reported_as_saved() {
+    use taskfast_cli::state_store::StateStore;
+    for replacement in [None, Some(hash_of(0x99))] {
+        let rig = Rig::bare().await;
+        mock_payment_data(&rig.api, TOKEN_ADDR).await;
+        let task = uuid::Uuid::parse_str(TASK_ID).unwrap();
+        let store = StateStore::from_config_path(&rig.state.path().join("config.json"));
+        let hook = Hook {
+            act: Box::new({
+                let replacement = replacement.clone();
+                move || {
+                    store.clear_pending_fee_retry(&task).unwrap();
+                    if let Some(other) = &replacement {
+                        store.record_pending_fee_retry(&task, other).unwrap();
+                    }
+                }
+            }),
+            template: ResponseTemplate::new(500).set_body_json(json!({
+                "error": "internal_server_error",
+                "message": "database exploded",
+            })),
+        };
+        Mock::given(method("POST"))
+            .and(path(format!("/tasks/{TASK_ID}/retry-fee")))
+            .respond_with(hook)
+            .mount(&rig.api)
+            .await;
+
+        let err = run(&rig.ctx(), rig.cmd()).await.expect_err("500");
+        let (_, recovery) = partial_parts(err);
+        let hash = recovery.signed_tx_hash.clone();
+        let case = format!("replacement={replacement:?}");
+        assert!(
+            recovery.text.contains("NOT saved"),
+            "{case}: {}",
+            recovery.text
+        );
+        assert!(
+            !recovery.text.contains("is saved"),
+            "{case}: {}",
+            recovery.text
+        );
+        assert!(
+            recovery
+                .text
+                .contains(&format!("--submission-fee-voucher {hash}")),
+            "{case}: {}",
+            recovery.text
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_explicit_raw_transfer_voucher_is_posted_unchanged() {
     let server = MockServer::start().await;
     let raw = format!("0x02f8{}", "AB".repeat(120));
