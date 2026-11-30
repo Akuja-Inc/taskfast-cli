@@ -292,10 +292,11 @@ async fn fee_retry_sends_nothing_when_server_reports_retry_not_needed() {
         Some(rpc_url),
     );
     let mut ctx = ctx_for(&api_server);
-    let _state = state_dir(&mut ctx);
+    let state = state_dir(&mut ctx);
     ctx.allow_custom_endpoints = true;
 
     let err = run(&ctx, cmd).await.expect_err("should refuse");
+    assert!(journal_in(state.path()).is_empty());
     match err {
         CmdError::Validation { code, message } => {
             assert_eq!(code, "retry_not_needed");
@@ -1138,6 +1139,28 @@ async fn invalid_journal_blocks_the_broadcast_and_is_left_untouched() {
                 )
             }),
         ),
+        (
+            "unreadable",
+            Box::new(|d| {
+                use std::os::unix::fs::PermissionsExt;
+                let p = d.join("fee_retries.json");
+                write_private(&p, "{}");
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+            }),
+        ),
+        (
+            "a symlink",
+            Box::new(|d| {
+                std::os::unix::fs::symlink("/dev/null", d.join("fee_retries.json")).unwrap()
+            }),
+        ),
+        (
+            "an unwritable state directory",
+            Box::new(|d| {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o500)).unwrap();
+            }),
+        ),
     ];
     for (name, plant) in cases {
         let rig = Rig::new().await;
@@ -1155,6 +1178,11 @@ async fn invalid_journal_blocks_the_broadcast_and_is_left_untouched() {
             before,
             "{name}"
         );
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(rig.state.path(), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
     }
 }
 
@@ -1232,15 +1260,11 @@ async fn an_unusable_lock_file_blocks_the_broadcast() {
         ),
         (
             "task lock is a directory",
-            Box::new(|d| {
-                std::fs::create_dir(d.join(format!("fee_retries.{TASK_ID}.lock"))).unwrap()
-            }),
+            Box::new(|d| std::fs::create_dir(d.join("fee_retries.run.lock")).unwrap()),
         ),
         (
             "task lock is a symlink",
-            Box::new(|d| {
-                symlink("/dev/null", d.join(format!("fee_retries.{TASK_ID}.lock"))).unwrap()
-            }),
+            Box::new(|d| symlink("/dev/null", d.join("fee_retries.run.lock")).unwrap()),
         ),
         (
             "ledger lock is a symlink",
@@ -1259,29 +1283,24 @@ async fn an_unusable_lock_file_blocks_the_broadcast() {
 }
 
 #[tokio::test]
-async fn a_failed_save_after_the_broadcast_says_not_saved() {
+async fn a_failed_signed_write_sends_nothing() {
     let rig = Rig::bare().await;
     Mock::given(method("GET"))
         .and(path(format!("/tasks/{TASK_ID}/retry-fee")))
         .respond_with(DirOnGet(rig.state.path().join("fee_retries.json")))
         .mount(&rig.api)
         .await;
-    rig.post_error(500, "internal_server_error", "database exploded")
-        .await;
+    rig.post_ok().await;
 
-    let err = run(&rig.ctx(), rig.cmd()).await.expect_err("500");
-    assert_eq!(rig.broadcasts(), 1);
-    let (_, recovery) = partial_parts(err);
-    let hash = recovery.signed_tx_hash.clone();
-    assert!(recovery.text.contains("NOT saved"), "{}", recovery.text);
-    assert!(
-        recovery
-            .text
-            .contains(&format!("--submission-fee-voucher {hash}")),
-        "{}",
-        recovery.text
-    );
-    assert!(!recovery.text.contains("is saved"), "{}", recovery.text);
+    let err = run(&rig.ctx(), rig.cmd()).await.expect_err("write fails");
+    match err {
+        CmdError::Usage(message) => {
+            assert!(message.contains("nothing was sent"), "{message}");
+        }
+        other => panic!("expected Usage, got {other:?}"),
+    }
+    assert_eq!(rig.broadcasts(), 0);
+    assert_eq!(rig.requests("POST").await, 0);
 }
 
 #[tokio::test]
@@ -1403,12 +1422,11 @@ async fn an_unconfirmed_broadcast_hash_is_saved_and_reused() {
     assert_eq!(recovery.state, "broadcast_unconfirmed");
     let hash = recovery.signed_tx_hash.clone();
     let notice = recovery.notice();
-    assert!(notice.contains("again. If it succeeded"), "{notice}");
     assert!(
-        notice.contains(". The hash is saved in this state"),
+        notice.contains("again. The hash is saved in this state"),
         "{notice}"
     );
-    assert!(!notice.contains("again The"), "{notice}");
+    assert!(!notice.contains("--submission-fee-voucher"), "{notice}");
     assert_eq!(
         rig.journal().get(TASK_ID).and_then(Value::as_str),
         Some(hash.as_str())
@@ -1602,8 +1620,18 @@ async fn assert_not_saved_when_the_state_path_moves(move_state: MoveState) {
         ctx.config_path = config;
 
         let err = run(&ctx, rig.cmd()).await.expect_err("500");
-        let (_, recovery) = partial_parts(err);
         let case = format!("on_get={on_get}");
+        if on_get {
+            match err {
+                CmdError::Usage(message) => {
+                    assert!(message.contains("nothing was sent"), "{case}: {message}");
+                }
+                other => panic!("{case}: expected Usage, got {other:?}"),
+            }
+            assert_eq!(rig.broadcasts(), 0, "{case}");
+            continue;
+        }
+        let (_, recovery) = partial_parts(err);
         let hash = recovery.signed_tx_hash.clone();
         assert!(
             recovery.text.contains("NOT saved"),
@@ -1775,4 +1803,158 @@ fn the_published_fee_journal_api_is_unchanged() {
     let _: Option<String> = store.get_pending_fee_retry(&task);
     let _: std::io::Result<()> = store.record_pending_fee_retry(&task, "0xaa");
     let _: std::io::Result<()> = store.clear_pending_fee_retry(&task);
+}
+
+fn hold_run_lock(dir: &Path) -> std::fs::File {
+    use fs4::FileExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(dir.join("fee_retries.run.lock"))
+        .unwrap();
+    FileExt::lock(&file).unwrap();
+    file
+}
+
+fn assert_in_progress(err: CmdError, what: &str) {
+    match err {
+        CmdError::Validation { code, message } => {
+            assert_eq!(code, "retry_in_progress", "{what}");
+            assert!(message.contains("state directory"), "{what}: {message}");
+        }
+        other => panic!("{what}: expected retry_in_progress, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_explicit_voucher_is_refused_while_a_retry_runs() {
+    let rig = Rig::new().await;
+    rig.post_ok().await;
+    let _held = hold_run_lock(rig.state.path());
+
+    let err = run(&rig.ctx(), retry_with_voucher(VOUCHER))
+        .await
+        .expect_err("a retry holds the state directory");
+    assert_in_progress(err, "explicit voucher");
+    assert_eq!(rig.requests("POST").await, 0);
+}
+
+#[tokio::test]
+async fn a_discard_is_refused_while_a_retry_runs() {
+    let rig = Rig::new().await;
+    let saved = hash_of(0xaa);
+    let body = json!({ TASK_ID: saved }).to_string();
+    write_private(&rig.state.path().join("fee_retries.json"), &body);
+    let _held = hold_run_lock(rig.state.path());
+
+    let err = run(&rig.ctx(), discard_cmd(&saved))
+        .await
+        .expect_err("a retry holds the state directory");
+    assert_in_progress(err, "discard");
+    assert_eq!(
+        std::fs::read_to_string(rig.state.path().join("fee_retries.json")).unwrap(),
+        body
+    );
+}
+
+#[tokio::test]
+async fn a_retry_is_refused_while_a_retry_for_another_task_runs() {
+    let rig = Rig::new().await;
+    rig.post_ok().await;
+    let _held = hold_run_lock(rig.state.path());
+
+    let err = run(&rig.ctx(), rig.cmd())
+        .await
+        .expect_err("another retry holds the state directory");
+    assert_in_progress(err, "auto send");
+    assert_eq!(rig.requests("GET").await, 0);
+    assert_eq!(rig.broadcasts(), 0);
+}
+
+#[tokio::test]
+async fn a_dry_run_previews_while_a_retry_runs() {
+    let rig = Rig::new().await;
+    let saved = hash_of(0xaa);
+    let body = json!({ TASK_ID: saved }).to_string();
+    write_private(&rig.state.path().join("fee_retries.json"), &body);
+    let _held = hold_run_lock(rig.state.path());
+
+    let mut ctx = rig.ctx();
+    ctx.dry_run = true;
+    let env = run(&ctx, rig.cmd()).await.expect("a dry run takes no lock");
+    assert_eq!(
+        envelope_value(&env)["data"]["submission_fee_voucher"],
+        saved
+    );
+    assert_eq!(rig.requests("POST").await, 0);
+    assert_eq!(
+        std::fs::read_to_string(rig.state.path().join("fee_retries.json")).unwrap(),
+        body
+    );
+}
+
+fn other_task_cmd(rig: &Rig) -> Command {
+    match rig.cmd() {
+        Command::Retry(mut args) => {
+            args.task_id = OTHER_TASK.into();
+            Command::Retry(args)
+        }
+    }
+}
+
+fn joined_on_one_thread(second_task_is_other: bool) {
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let outcome = runtime.block_on(async {
+            let rig = Rig::new().await;
+            rig.post_ok().await;
+            for (verb, body) in [
+                ("GET", payment_json(TOKEN_ADDR)),
+                (
+                    "POST",
+                    json!({ "task_id": OTHER_TASK, "status": "pending_evaluation", "message": "ok" }),
+                ),
+            ] {
+                Mock::given(method(verb))
+                    .and(path(format!("/tasks/{OTHER_TASK}/retry-fee")))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                    .mount(&rig.api)
+                    .await;
+            }
+            rig.node.set_broadcast_delay(Duration::from_millis(300));
+            let second = if second_task_is_other {
+                other_task_cmd(&rig)
+            } else {
+                rig.cmd()
+            };
+            let (first_ctx, second_ctx) = (rig.ctx(), rig.ctx());
+            let (a, b) = tokio::join!(run(&first_ctx, rig.cmd()), run(&second_ctx, second));
+            (a.is_ok(), b, rig.broadcasts())
+        });
+        let _ = done.send(outcome);
+    });
+    let (first_ok, second, broadcasts) = finished
+        .recv_timeout(Duration::from_secs(20))
+        .expect("two retries joined on one thread must not hang");
+    assert!(first_ok);
+    assert_in_progress(second.expect_err("the loser is refused"), "join");
+    assert_eq!(broadcasts, 1);
+}
+
+#[test]
+fn a_single_thread_join_of_two_retries_for_one_task_sends_once() {
+    joined_on_one_thread(false);
+}
+
+#[test]
+fn a_single_thread_join_of_two_tasks_sends_once_and_does_not_hang() {
+    joined_on_one_thread(true);
 }

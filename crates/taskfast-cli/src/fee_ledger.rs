@@ -12,6 +12,7 @@ use crate::partial::Recovery;
 use crate::state_store::{LockGuard, PinnedDir, StagedWrite, StateAsset, StateStore};
 
 const LEDGER_LOCK: &str = "fee_retries.lock";
+const RUN_LOCK: &str = "fee_retries.run.lock";
 const SERVER_REFUSED_HASH: &str = "submission_fee_hash_reused";
 const LANDED_CODES: [&str; 2] = ["retry_not_needed", "fee_executed_unmatched"];
 
@@ -66,7 +67,7 @@ pub(crate) struct Lease {
     journal: Journal,
     task: Uuid,
     stage: Option<StagedWrite>,
-    _task_lock: LockGuard,
+    _run_lock: LockGuard,
 }
 
 enum Cleared {
@@ -99,18 +100,15 @@ fn journal_err(dir: &PinnedDir, e: io::Error) -> CmdError {
     ))
 }
 
-fn task_lock_name(task: Uuid) -> String {
-    format!("fee_retries.{task}.lock")
-}
-
-fn task_lock(dir: &PinnedDir, task: Uuid) -> Result<LockGuard, CmdError> {
-    dir.lock(&task_lock_name(task), false).map_err(|e| {
+fn run_lock(dir: &PinnedDir) -> Result<LockGuard, CmdError> {
+    dir.lock(RUN_LOCK, false).map_err(|e| {
         if e.kind() == io::ErrorKind::WouldBlock {
             CmdError::Validation {
                 code: "retry_in_progress".into(),
                 message: format!(
-                    "another fee retry for task {task} is running against this state directory; \
-                     wait for it to finish, then check `taskfast task get {task}`"
+                    "another fee retry is running against the state directory {}; wait for it to \
+                     finish, then check `taskfast task get <task_id>`",
+                    dir.path_of("").display()
                 ),
             }
         } else {
@@ -221,7 +219,7 @@ pub(crate) fn begin_auto(
                     .into(),
             )
         })?;
-    let task_lock = task_lock(&dir, task)?;
+    let run_lock = run_lock(&dir)?;
     let journal = Journal { dir };
     let saved = {
         let _guard = journal
@@ -238,7 +236,7 @@ pub(crate) fn begin_auto(
                     journal,
                     task,
                     stage: None,
-                    _task_lock: task_lock,
+                    _run_lock: run_lock,
                 },
                 voucher,
             })
@@ -252,7 +250,7 @@ pub(crate) fn begin_auto(
                 journal,
                 task,
                 stage: Some(stage),
-                _task_lock: task_lock,
+                _run_lock: run_lock,
             })))
         }
     }
@@ -299,6 +297,20 @@ impl Lease {
         }
     }
 
+    pub(crate) fn record_signed(&mut self, voucher: &FeeVoucher) -> Result<(), CmdError> {
+        match self.record(voucher) {
+            Persist::Saved => Ok(()),
+            Persist::NotSaved(why) => Err(CmdError::Usage(format!(
+                "the fee hash could not be saved before the broadcast ({why}); nothing was sent. \
+                 Use a --config whose state directory only you can write"
+            ))),
+        }
+    }
+
+    pub(crate) fn confirmed(&self, voucher: &FeeVoucher) -> Persist {
+        self.journal.confirm(&Persist::Saved, self.task, voucher)
+    }
+
     pub(crate) fn record_unconfirmed(&mut self, error: CmdError) -> CmdError {
         let voucher = match error.recovery() {
             Some(r) if r.state == "broadcast_unconfirmed" => r.signed_tx_hash.parse::<FeeVoucher>(),
@@ -308,7 +320,7 @@ impl Lease {
             return error;
         };
         let task = self.task;
-        let note = match self.record(&voucher) {
+        let note = match self.confirmed(&voucher) {
             Persist::Saved => format!(
                 ". The hash is saved in this state directory. After checking the transaction, \
                  repeat `taskfast fee retry {task}` (same --config) to submit it; if it is \
@@ -322,6 +334,8 @@ impl Lease {
         };
         match error {
             CmdError::Partial(mut partial) => {
+                let kept = partial.recovery.text.trim_end().trim_end_matches('.').len();
+                partial.recovery.text.truncate(kept);
                 partial.recovery.text.push_str(&note);
                 CmdError::Partial(partial)
             }
@@ -433,6 +447,17 @@ fn saved_clause(persist: &Persist, submitted: &FeeVoucher) -> String {
     }
 }
 
+pub(crate) fn hold_for_explicit(store: &StateStore) -> Result<Option<LockGuard>, CmdError> {
+    let Ok(Some(dir)) = store.pin_existing() else {
+        return Ok(None);
+    };
+    match run_lock(&dir) {
+        Ok(guard) => Ok(Some(guard)),
+        Err(e @ CmdError::Validation { .. }) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
 pub(crate) fn finish_explicit<T>(
     store: &StateStore,
     task: Uuid,
@@ -492,7 +517,7 @@ pub(crate) fn discard(
             None => Ok(None),
         };
     }
-    let _task_lock = task_lock(&dir, task)?;
+    let _run_lock = run_lock(&dir)?;
     let journal = Journal { dir };
     let mut removed = None;
     let mut found = None;
@@ -807,19 +832,20 @@ mod tests {
     }
 
     #[test]
-    fn a_second_lease_for_the_same_task_is_refused_and_another_task_is_not() {
+    fn a_second_lease_on_the_state_directory_is_refused_for_any_task() {
         let dir = crate::state_store::private_tempdir();
         let store = store_in(dir.path());
         let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
         let first = fresh_lease(&store, a);
-        match begin_auto(&store, a, false) {
-            Err(CmdError::Validation { code, .. }) => assert_eq!(code, "retry_in_progress"),
-            Err(other) => panic!("{other:?}"),
-            Ok(_) => panic!("the same task must be refused"),
+        for task in [a, b] {
+            match begin_auto(&store, task, false) {
+                Err(CmdError::Validation { code, .. }) => assert_eq!(code, "retry_in_progress"),
+                Err(other) => panic!("{other:?}"),
+                Ok(_) => panic!("a second run on the state directory must be refused"),
+            }
         }
-        let _other = fresh_lease(&store, b);
         drop(first);
-        let _again = fresh_lease(&store, a);
+        let _again = fresh_lease(&store, b);
     }
 
     #[test]

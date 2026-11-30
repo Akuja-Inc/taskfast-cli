@@ -28,6 +28,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
+- `fee retry` writes the fee hash to `.taskfast/fee_retries.json` after signing and before the transaction is broadcast, and sends nothing when that write fails, so a process killed during the send is resumed from the saved hash instead of paying twice. One nonblocking lock per state directory (`fee_retries.run.lock`, error `retry_in_progress`) now covers the automatic send, `--submission-fee-voucher` and `--discard-saved-voucher`; a dry run still takes none. A lost broadcast acknowledgement with a saved hash gives one instruction (repeat the command), not two (#310).
 - `init`: a freshly minted agent key (from a PAT or `POST /new`) is written to a private pending record before the next request and published to the config only after the profile, active and network checks pass. A failed check or a changed config keeps the record and names it in the error, and the next `init` resumes it without minting again. The early write of a `POST /new` key to `config.json` is removed (#334, #323).
 - `bond post`: when reporting a confirmed `TaskBond.post` is refused for access (401/403, for example
   `backer_auth_required`), the recovery text now says to fix the credential or escalate before reporting
