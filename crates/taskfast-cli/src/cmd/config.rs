@@ -316,8 +316,9 @@ fn apply_set(cfg: &mut Config, key: &str, value: Option<&str>) -> Result<(), Cmd
                 let to = next.unwrap_or(super::DEFAULT_ENVIRONMENT);
                 if from != to {
                     return Err(CmdError::Usage(format!(
-                        "cannot change environment while an api_key is saved: the key is bound to the {} endpoint. Pass the same --config to every step: run `taskfast config set api_key --unset`, retry `taskfast config set environment {}`, then run `taskfast init` to mint a key for {}",
+                        "cannot change environment while an api_key is saved: the key is bound to the {} endpoint, and the server shows a minted key only once. To use {}, run `taskfast init` with a new config in its own directory (`--config <other-dir>/config.json`), after you unset TASKFAST_API_KEY, omit --api-key, and check that TASKFAST_ENV and TASKFAST_API point at {}. Only to discard the old key: pass the same --config to every step, run `taskfast config set api_key --unset`, retry `taskfast config set environment {}`, then run `taskfast init` with the same checks",
                         from.as_str(),
+                        to.as_str(),
                         to.as_str(),
                         to.as_str()
                     )));
@@ -861,10 +862,14 @@ mod tests {
             CmdError::Usage(msg) => {
                 assert!(msg.contains("config set api_key --unset"), "{msg}");
                 assert!(msg.contains("same --config"), "{msg}");
+                assert!(msg.contains("only once"), "{msg}");
+                for var in ["TASKFAST_API_KEY", "TASKFAST_ENV", "TASKFAST_API"] {
+                    assert!(msg.contains(var), "{msg}");
+                }
+                let fresh = msg.find("<other-dir>/config.json").unwrap();
                 let unset = msg.find("api_key --unset").unwrap();
                 let retry = msg.find("set environment staging").unwrap();
-                let init = msg.find("taskfast init").unwrap();
-                assert!(unset < retry && retry < init, "{msg}");
+                assert!(fresh < unset && unset < retry, "{msg}");
                 assert!(msg.contains("prod") && msg.contains("staging"), "{msg}");
             }
             other => panic!("expected Usage, got {other:?}"),

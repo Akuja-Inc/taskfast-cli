@@ -313,6 +313,20 @@ async fn t23_resumes_only_the_record_for_this_config() {
     );
     assert_eq!(fs::read(&a).unwrap(), before);
 
+    let minted = fs::read(fx.config("b.json")).unwrap();
+    let err = config::run(
+        &fx.ctx("b.json"),
+        ConfigCommand::Set(SetArgs {
+            key: "environment".into(),
+            value: Some("prod".into()),
+            unset: false,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, CmdError::Usage(_)), "{err:?}");
+    assert_eq!(fs::read(fx.config("b.json")).unwrap(), minted);
+
     init::run(&fx.ctx("a.json"), keyless_args()).await.unwrap();
     assert_eq!(mints(&fx.server).await, 1);
     assert_eq!(stored_key(&fx.config("a.json")).as_deref(), Some(KEY));
