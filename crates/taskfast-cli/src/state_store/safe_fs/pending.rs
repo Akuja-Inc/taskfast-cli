@@ -28,6 +28,12 @@ const PENDING_DIR: &str = ".taskfast-pending";
 const LOCK_FILE: &str = ".taskfast-config.lock";
 const CONFIG_LOCK: &str = LOCK_FILE;
 const SECRET_PREFIX: &str = "secret-";
+const KEY_PREFIX: &str = "key-";
+
+#[cfg_attr(not(test), allow(dead_code))]
+mod key;
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(in crate::state_store) use key::{find_key_records, reserve_key, KeyAttempt};
 const ATTEMPTS_DIR: &str = "attempts";
 const MAX_BASELINE: u64 = 64 * 1024;
 const LOCK_POLL: Duration = Duration::from_millis(20);
@@ -51,6 +57,7 @@ fn lock_wait_ms() -> u64 {
 thread_local! {
     static FAIL_AT: std::cell::Cell<Option<Point>> = const { std::cell::Cell::new(None) };
     static FAIL_DIR: std::cell::RefCell<Option<OsString>> = const { std::cell::RefCell::new(None) };
+    static FAIL_LIST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -125,7 +132,10 @@ pub(super) fn is_inside_pending(dir: &VerifiedDir) -> bool {
 
 fn is_reservation_name(name: &OsStr) -> bool {
     let bytes = name.as_bytes();
-    let Some(rest) = bytes.strip_prefix(SECRET_PREFIX.as_bytes()) else {
+    let Some(rest) = [SECRET_PREFIX, KEY_PREFIX]
+        .iter()
+        .find_map(|p| bytes.strip_prefix(p.as_bytes()))
+    else {
         return false;
     };
     let Some(id) = rest.strip_suffix(b".json") else {
@@ -140,6 +150,7 @@ struct Pending {
     file: File,
     ident: Stat,
     holds: bool,
+    prefix: &'static str,
 }
 
 impl Drop for Pending {
@@ -408,7 +419,7 @@ fn guard_destination(pending: &VerifiedDir, dest: &VerifiedDir, leaf: &OsStr) ->
     Ok(())
 }
 
-fn create_pending(dir: &Arc<VerifiedDir>, prefix: &str) -> io::Result<Pending> {
+fn create_pending(dir: &Arc<VerifiedDir>, prefix: &'static str) -> io::Result<Pending> {
     for _ in 0..4 {
         let id = uuid::Uuid::new_v4().simple();
         let name = OsString::from(format!("{prefix}{id}.json"));
@@ -439,6 +450,7 @@ fn create_pending(dir: &Arc<VerifiedDir>, prefix: &str) -> io::Result<Pending> {
                 file: File::from(fd),
                 ident,
                 holds: false,
+                prefix,
             });
         }
     }
@@ -486,11 +498,16 @@ fn inspect(dir: &VerifiedDir, name: &OsStr) -> Option<String> {
     let Ok(st) = fstat(&fd) else {
         return Some(unreadable(dir, name));
     };
+    let key = name.as_bytes().starts_with(KEY_PREFIX.as_bytes());
     if st.st_size == 0 {
         let _ = remove_own(dir, name, &st);
         return Some(
-            "an earlier registration may have created a webhook whose secret was lost; run `taskfast webhook delete`, then register again to get a new secret"
-                .to_string(),
+            if key {
+                "an earlier `init` may have created an agent whose key was lost; check your agents and remove any you do not recognise"
+            } else {
+                "an earlier registration may have created a webhook whose secret was lost; run `taskfast webhook delete`, then register again to get a new secret"
+            }
+            .to_string(),
         );
     }
     let mut body = Vec::new();
@@ -502,10 +519,20 @@ fn inspect(dir: &VerifiedDir, name: &OsStr) -> Option<String> {
         return Some(unreadable(dir, name));
     }
     let record: Option<serde_json::Value> = serde_json::from_slice(&body).ok();
-    let is_secret = record
+    let (kind, field) = if key {
+        ("key", "api_key")
+    } else {
+        ("secret", "secret")
+    };
+    let valid = record
         .as_ref()
-        .is_some_and(|v| v["kind"] == "secret" && v["secret"].is_string());
-    if is_secret {
+        .is_some_and(|v| v["kind"] == kind && v[field].is_string());
+    if valid && key {
+        Some(format!(
+            "a new agent's key from an earlier run is kept at {}",
+            named(dir, name, Some(&st))
+        ))
+    } else if valid {
         Some(format!(
             "a webhook secret from an earlier run is kept at {}; its `secret` field is the value for your secret file, or run `taskfast webhook delete` and register again",
             named(dir, name, Some(&st))
@@ -515,19 +542,37 @@ fn inspect(dir: &VerifiedDir, name: &OsStr) -> Option<String> {
     }
 }
 
+fn listed(dir: &VerifiedDir) -> io::Result<Vec<OsString>> {
+    let mut names = Vec::new();
+    for entry in Dir::read_from(&dir.0)? {
+        #[cfg(test)]
+        let entry = if FAIL_LIST.with(std::cell::Cell::get) && !names.is_empty() {
+            Err(Errno::IO)
+        } else {
+            entry
+        };
+        names.push(OsStr::from_bytes(entry?.file_name().to_bytes()).to_os_string());
+    }
+    Ok(names)
+}
+
 fn scan(dir: &VerifiedDir, own: &OsStr) -> Vec<String> {
-    let Ok(entries) = Dir::read_from(&dir.0) else {
+    let Ok(names) = listed(dir) else {
         return vec![format!(
             "could not list the pending directory {}",
             dir.1.display()
         )];
     };
-    let names: Vec<OsString> = entries
-        .filter_map(Result::ok)
-        .map(|e| OsStr::from_bytes(e.file_name().to_bytes()).to_os_string())
-        .filter(|n| n != own && n.as_bytes().starts_with(SECRET_PREFIX.as_bytes()))
-        .collect();
-    names.iter().filter_map(|n| inspect(dir, n)).collect()
+    names
+        .iter()
+        .filter(|n| {
+            *n != own
+                && [SECRET_PREFIX, KEY_PREFIX]
+                    .iter()
+                    .any(|p| n.as_bytes().starts_with(p.as_bytes()))
+        })
+        .filter_map(|n| inspect(dir, n))
+        .collect()
 }
 
 pub(in crate::state_store) fn reserve(
@@ -666,7 +711,7 @@ fn store(pending: &mut Pending, plan: &SyncDirs, body: &[u8]) -> Result<(), Stor
             .is_ok_and(|now| same_entry(&now, &pending.ident));
         if !named_now || !still_private_and_empty(&pending.file) {
             let dir = pending.dir.clone();
-            *pending = create_pending(&dir, SECRET_PREFIX)
+            *pending = create_pending(&dir, pending.prefix)
                 .map_err(|e| Stored::Lost(format!("no pending file could be reserved ({e})")))?;
         }
         pending
@@ -801,6 +846,20 @@ fn run_scan_hook() {
 
 #[cfg(test)]
 thread_local! {
+    static FOUND_HOOK: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_found_hook() {
+    FOUND_HOOK.with(|h| {
+        if let Some(hook) = h.borrow().as_ref() {
+            hook();
+        }
+    });
+}
+
+#[cfg(test)]
+thread_local! {
     static RESERVE_HOOK: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -853,6 +912,11 @@ pub(super) fn fail_next(at: Option<Point>) {
 }
 
 #[cfg(test)]
+fn fail_list(on: bool) {
+    FAIL_LIST.with(|f| f.set(on));
+}
+
+#[cfg(test)]
 pub(super) fn fail_dir(name: Option<&OsStr>) {
     FAIL_DIR.with(|f| *f.borrow_mut() = name.map(OsStr::to_os_string));
 }
@@ -865,7 +929,7 @@ pub(super) fn set_lock_wait_ms(ms: u64) {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     use super::super::dir_flags;
     use super::*;
@@ -1791,5 +1855,408 @@ mod tests {
         let root = root_in(tmp.path(), "root");
         fs::write(root.join(PENDING_DIR), "in the way").unwrap();
         assert!(reserve(&root, None).is_err());
+    }
+
+    fn key_files(root: &Path) -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = fs::read_dir(root.join(PENDING_DIR))
+            .map(|d| {
+                d.filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name()
+                            .is_some_and(|n| n.as_bytes().starts_with(b"key-"))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        found.sort();
+        found
+    }
+
+    fn fields(key: &str) -> crate::state_store::KeyFields {
+        crate::state_store::KeyFields {
+            api_key: key.into(),
+            agent_id: "agent-1".into(),
+            claim_url: Some("https://example.test/claim".into()),
+            claim_expires_at: None,
+            endpoint: "bound".into(),
+            mint: "pat".into(),
+        }
+    }
+
+    fn config_stage(root: &Path, leaf: &OsStr) -> Staged {
+        stage_in(Arc::new(open_dir_pinned(root).unwrap()), leaf).unwrap()
+    }
+
+    fn key_attempt(root: &Path, leaf: &str) -> KeyAttempt {
+        reserve_key(root, config_stage(root, OsStr::new(leaf)), None).unwrap()
+    }
+
+    fn seed_record(root: &Path, id: &str, body: &str) -> PathBuf {
+        let path = root.join(PENDING_DIR).join(format!("key-{id}.json"));
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    }
+
+    fn record_for(leaf: &[u8], extra: &str) -> String {
+        format!(
+            r#"{{"kind":"key","api_key":"k","agent_id":"a","claim_url":null,"claim_expires_at":null,"config":"x","config_hex":"{}","endpoint":"e","mint":"pat","created":1{extra}}}"#,
+            hex::encode(leaf)
+        )
+    }
+
+    #[test]
+    fn key_store_faults_report_lost_or_kept() {
+        let _reset = Reset;
+        for point in [Point::PendingFile, Point::PendingDirs] {
+            let tmp = private();
+            let root = root_in(tmp.path(), "root");
+            let mut attempt = key_attempt(&root, "config.json");
+            fail_next(Some(point));
+            let err = attempt.store(fields("minted-key")).unwrap_err().to_string();
+            assert!(err.contains("written but not synced"), "{point:?}: {err}");
+            assert!(err.contains("is kept at"), "{point:?}: {err}");
+            assert!(!err.contains("minted-key"), "{err}");
+            let kept = key_files(&root);
+            assert_eq!(kept.len(), 1, "{point:?}");
+            assert!(fs::read_to_string(&kept[0]).unwrap().contains("minted-key"));
+        }
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        let mut attempt = key_attempt(&root, "config.json");
+        fail_next(Some(Point::IgnoreFile));
+        let err = attempt.store(fields("minted-key")).unwrap_err().to_string();
+        drop(attempt);
+        assert!(err.contains("was lost"), "{err}");
+        assert_eq!(key_files(&root), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_failed_config_dir_sync_keeps_the_key_record() {
+        let _reset = Reset;
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        let mut attempt = key_attempt(&root, "config.json");
+        attempt.store(fields("minted-key")).unwrap();
+        fail_next(Some(Point::DestinationDirs));
+
+        let err = attempt.activate(b"{}").unwrap_err().to_string();
+
+        assert!(err.contains("final copy may not be durable"), "{err}");
+        assert_eq!(fs::read_to_string(root.join("config.json")).unwrap(), "{}");
+        assert_eq!(key_files(&root).len(), 1);
+    }
+
+    #[test]
+    fn a_validated_key_is_published_and_its_record_removed() {
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        let mut attempt = key_attempt(&root, "config.json");
+        attempt.store(fields("minted-key")).unwrap();
+
+        let (persisted, warnings) = attempt.activate(b"{\"k\":1}").unwrap();
+
+        assert!(persisted);
+        assert_eq!(warnings, Vec::<String>::new());
+        assert_eq!(
+            fs::read_to_string(root.join("config.json")).unwrap(),
+            "{\"k\":1}"
+        );
+        assert_eq!(key_files(&root), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn an_empty_key_reservation_is_removed_and_reported() {
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        drop(key_attempt(&root, "config.json"));
+        let empty = seed_record(&root, &"ab".repeat(16), "");
+
+        let attempt = key_attempt(&root, "config.json");
+
+        assert!(!empty.exists());
+        assert!(attempt
+            .notes()
+            .iter()
+            .any(|n| n.contains("may have created an agent whose key was lost")));
+    }
+
+    #[test]
+    fn a_record_is_matched_by_config_name_bytes() {
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        drop(key_attempt(&root, "config.json"));
+        assert_eq!(
+            leaf_of(&root.join("./a.json")).unwrap(),
+            leaf_of(&root.join("a.json")).unwrap()
+        );
+        let odd = OsStr::from_bytes(b"\xffodd.json");
+        for (name, id) in [("a.json", "01"), ("a.json ", "02")] {
+            let leaf = OsStr::new(name);
+            seed_record(&root, &id.repeat(16), &record_for(leaf.as_bytes(), ""));
+        }
+        seed_record(&root, &"03".repeat(16), &record_for(odd.as_bytes(), ""));
+
+        let found = find_key_records(&root, OsStr::new("a.json")).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].key.api_key, "k");
+        assert!(found[0].path.contains("key-"));
+        drop(found);
+        assert_eq!(find_key_records(&root, odd).unwrap().len(), 1);
+        assert!(find_key_records(&root, OsStr::new("b.json"))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn a_record_locked_by_another_scan_stops_the_run_with_no_mint() {
+        let _reset = Reset;
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        drop(key_attempt(&root, "config.json"));
+        let path = seed_record(&root, &"01".repeat(16), &record_for(b"a.json", ""));
+        let scanner = openat(
+            rustix::fs::CWD,
+            &path,
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        flock(&scanner, FlockOperation::NonBlockingLockExclusive).unwrap();
+        set_lock_wait_ms(40);
+
+        let err = find_key_records(&root, OsStr::new("a.json"))
+            .err()
+            .unwrap()
+            .to_string();
+
+        assert!(err.contains("holds the lock"), "{err}");
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn a_malformed_key_record_is_kept_and_printed() {
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        drop(key_attempt(&root, "config.json"));
+        let garbage = seed_record(&root, &"01".repeat(16), "not json");
+        let ours = seed_record(
+            &root,
+            &"02".repeat(16),
+            &format!(
+                r#"{{"kind":"key","config_hex":"{}"}}"#,
+                hex::encode(b"a.json")
+            ),
+        );
+
+        assert!(find_key_records(&root, OsStr::new("b.json"))
+            .unwrap()
+            .is_empty());
+        let attempt = key_attempt(&root, "b.json");
+        assert!(attempt
+            .notes()
+            .iter()
+            .any(|n| n.contains(garbage.to_str().unwrap())));
+        let err = find_key_records(&root, OsStr::new("a.json"))
+            .err()
+            .unwrap()
+            .to_string();
+
+        assert!(err.contains(ours.to_str().unwrap()), "{err}");
+        assert!(err.contains("malformed"), "{err}");
+        assert!(garbage.exists() && ours.exists());
+    }
+
+    #[test]
+    fn a_reservation_refuses_when_the_state_root_was_replaced_after_staging() {
+        let tmp = private();
+        let root = root_in(tmp.path(), "work");
+        let staged = config_stage(&root, OsStr::new("config.json"));
+        fs::rename(&root, tmp.path().join("archive")).unwrap();
+        let root = root_in(tmp.path(), "work");
+
+        let err = reserve_key(&root, staged, None).err().unwrap().to_string();
+
+        assert!(err.contains("moved or replaced"), "{err}");
+        assert_eq!(key_files(&root), Vec::<PathBuf>::new());
+        assert_eq!(
+            key_files(&tmp.path().join("archive")),
+            Vec::<PathBuf>::new()
+        );
+    }
+
+    #[test]
+    fn a_failed_directory_scan_is_an_error_not_no_match() {
+        let _reset = Reset;
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        drop(key_attempt(&root, "config.json"));
+        seed_record(&root, &"01".repeat(16), &record_for(b"a.json", ""));
+        fail_list(true);
+
+        let err = find_key_records(&root, OsStr::new("a.json")).err();
+
+        fail_list(false);
+        assert!(err.is_some_and(|e| e.to_string().contains("Input/output")));
+    }
+
+    fn assert_merged_lock_names_are_refused(a: &str, b: &str) {
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        drop(key_attempt(&root, "config.json"));
+        seed_record(&root, &"01".repeat(16), &record_for(a.as_bytes(), ""));
+        seed_record(&root, &"02".repeat(16), &record_for(b.as_bytes(), ""));
+        drop(attempt_guard(&root, OsStr::new(a)).unwrap());
+        drop(attempt_guard(&root, OsStr::new(b)).unwrap());
+        let locks = root.join(PENDING_DIR).join(ATTEMPTS_DIR);
+        let ino = |n: &str| fs::metadata(locks.join(n)).unwrap().ino();
+
+        if ino(a) != ino(b) {
+            assert_eq!(find_key_records(&root, OsStr::new(b)).unwrap().len(), 1);
+            assert_eq!(find_key_records(&root, OsStr::new(a)).unwrap().len(), 1);
+            fs::remove_file(locks.join(b)).unwrap();
+            fs::hard_link(locks.join(a), locks.join(b)).unwrap();
+        }
+
+        assert_eq!(ino(a), ino(b));
+        let err = find_key_records(&root, OsStr::new(b))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("another spelling"), "{err}");
+    }
+
+    #[test]
+    fn a_case_only_name_is_refused_when_the_attempt_locks_are_one_file() {
+        assert_merged_lock_names_are_refused("a.json", "A.json");
+    }
+
+    #[test]
+    fn a_unicode_equivalent_name_is_refused_when_the_attempt_locks_are_one_file() {
+        assert_merged_lock_names_are_refused("\u{e9}.json", "e\u{301}.json");
+    }
+
+    #[test]
+    fn a_key_record_that_cannot_be_read_is_an_error_naming_its_path() {
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        drop(key_attempt(&root, "config.json"));
+        let unreadable = root
+            .join(PENDING_DIR)
+            .join(format!("key-{}.json", "01".repeat(16)));
+        fs::create_dir(&unreadable).unwrap();
+
+        let err = find_key_records(&root, OsStr::new("a.json"))
+            .err()
+            .unwrap()
+            .to_string();
+
+        assert!(err.contains(unreadable.to_str().unwrap()), "{err}");
+    }
+
+    fn swap_between_read_and_lock(in_place: bool) -> io::Result<Vec<key::FoundKey>> {
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        drop(key_attempt(&root, "config.json"));
+        let record = |key: &str| {
+            record_for(b"a.json", "").replace(r#""api_key":"k""#, &format!(r#""api_key":"{key}""#))
+        };
+        let seeded = seed_record(&root, &"01".repeat(16), &record("old"));
+        let target = seeded.clone();
+        FOUND_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                if in_place {
+                    fs::write(&target, record("new")).unwrap();
+                } else {
+                    fs::remove_file(&target).unwrap();
+                    fs::write(&target, record("new")).unwrap();
+                    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+                }
+            }));
+        });
+        let found = find_key_records(&root, OsStr::new("a.json"));
+        FOUND_HOOK.with(|h| *h.borrow_mut() = None);
+        found
+    }
+
+    #[test]
+    fn a_record_replaced_between_read_and_lock_is_never_returned_from_the_old_file() {
+        let err = swap_between_read_and_lock(false).err().unwrap().to_string();
+
+        assert!(err.contains("changed while it was being locked"), "{err}");
+    }
+
+    #[test]
+    fn a_record_rewritten_between_read_and_lock_is_read_again_from_the_locked_file() {
+        let found = swap_between_read_and_lock(true).unwrap();
+
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].key.api_key, "new");
+    }
+
+    #[test]
+    fn a_key_record_over_the_webhook_size_limit_is_saved_and_recovered() {
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        let mut attempt = key_attempt(&root, "config.json");
+        let mut key = fields("minted-key");
+        key.claim_url = Some(format!("https://example.test/{}", "x".repeat(70 * 1024)));
+        attempt.store(key).unwrap();
+        drop(attempt);
+
+        let found = find_key_records(&root, OsStr::new("config.json")).unwrap();
+
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].key.api_key, "minted-key");
+        assert_eq!(
+            found[0].key.claim_url.as_ref().unwrap().len(),
+            70 * 1024 + 21
+        );
+    }
+
+    #[test]
+    fn a_matching_record_of_the_wrong_kind_is_malformed() {
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        drop(key_attempt(&root, "config.json"));
+        let path = seed_record(
+            &root,
+            &"01".repeat(16),
+            &record_for(b"a.json", "").replace(r#""kind":"key""#, r#""kind":"secret""#),
+        );
+
+        let err = find_key_records(&root, OsStr::new("a.json"))
+            .err()
+            .unwrap()
+            .to_string();
+
+        assert!(err.contains("malformed"), "{err}");
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn a_config_changed_after_reservation_is_refused_and_the_key_stays_recoverable() {
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        let config = root.join("config.json");
+        fs::write(&config, "{\"mine\":1}").unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut attempt = reserve_key(
+            &root,
+            config_stage(&root, OsStr::new("config.json")),
+            Some(b"{\"mine\":1}".to_vec()),
+        )
+        .unwrap();
+        attempt.store(fields("minted-key")).unwrap();
+        fs::write(&config, "{\"theirs\":2}").unwrap();
+
+        let err = attempt.activate(b"{\"mine\":3}").unwrap_err().to_string();
+
+        assert!(err.contains("is kept at"), "{err}");
+        assert_eq!(fs::read_to_string(&config).unwrap(), "{\"theirs\":2}");
+        let found = find_key_records(&root, OsStr::new("config.json")).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].key.api_key, "minted-key");
     }
 }

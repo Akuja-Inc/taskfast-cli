@@ -75,6 +75,58 @@ impl SecretWrite {
     }
 }
 
+/// What a minted agent's key record holds beyond the config identity.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[allow(dead_code)]
+pub(crate) struct KeyFields {
+    pub(crate) api_key: String,
+    pub(crate) agent_id: String,
+    pub(crate) claim_url: Option<String>,
+    pub(crate) claim_expires_at: Option<String>,
+    pub(crate) endpoint: String,
+    pub(crate) mint: String,
+}
+
+/// Binds a key record to the exact base URL the client was built with.
+#[allow(dead_code)]
+pub(crate) fn endpoint_binding(base_url: &str) -> String {
+    hex::encode(alloy_primitives::keccak256(base_url.as_bytes()))
+}
+
+/// A key record reserved before the mint; without a pending dir it does nothing.
+#[allow(dead_code)]
+pub(crate) struct KeyAttempt(#[cfg(unix)] Option<Box<safe_fs::KeyAttempt>>);
+
+#[allow(dead_code)]
+impl KeyAttempt {
+    pub(crate) fn notes(&self) -> &[String] {
+        #[cfg(unix)]
+        if let Some(attempt) = &self.0 {
+            return attempt.notes();
+        }
+        &[]
+    }
+
+    pub(crate) fn store(&mut self, key: KeyFields) -> io::Result<()> {
+        #[cfg(unix)]
+        if let Some(attempt) = &mut self.0 {
+            return attempt.store(key);
+        }
+        let _ = key;
+        Ok(())
+    }
+
+    /// Publishes `body` to the config; `false` means nothing was written here.
+    pub(crate) fn activate(self, body: &[u8]) -> io::Result<(bool, Vec<String>)> {
+        #[cfg(unix)]
+        if let Some(attempt) = self.0 {
+            return attempt.activate(body);
+        }
+        let _ = body;
+        Ok((false, Vec::new()))
+    }
+}
+
 pub(crate) struct SecretAttempt(AttemptKind);
 
 enum AttemptKind {
@@ -504,6 +556,26 @@ impl StateStore {
         }))
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn reserve_key(
+        &self,
+        staged: Option<StagedWrite>,
+        baseline: Option<Vec<u8>>,
+    ) -> io::Result<KeyAttempt> {
+        #[cfg(unix)]
+        if let (Some(root), Some(staged)) = (self.root_dir(), staged) {
+            return safe_fs::reserve_key(root, staged.disk, baseline)
+                .map(|a| KeyAttempt(Some(Box::new(a))));
+        }
+        #[cfg(unix)]
+        return Ok(KeyAttempt(None));
+        #[cfg(not(unix))]
+        {
+            let _ = (staged, baseline);
+            Ok(KeyAttempt)
+        }
+    }
+
     fn stage_secret(path: &Path) -> io::Result<SecretWrite> {
         #[cfg(unix)]
         return Self::stage_path(path);
@@ -806,6 +878,47 @@ pub(crate) fn private_tempdir() -> tempfile::TempDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn key() -> KeyFields {
+        KeyFields {
+            api_key: "k".into(),
+            agent_id: "a".into(),
+            claim_url: None,
+            claim_expires_at: None,
+            endpoint: "e".into(),
+            mint: "new".into(),
+        }
+    }
+
+    #[test]
+    fn an_ephemeral_key_attempt_writes_nothing() {
+        let mut none = StateStore::ephemeral().reserve_key(None, None).unwrap();
+        none.store(key()).unwrap();
+        assert_eq!(none.activate(b"{}").unwrap(), (false, Vec::new()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_key_attempt_through_the_store_writes_and_publishes() {
+        let tmp = private_tempdir();
+        let config = tmp.path().join("config.json");
+        let store = StateStore::from_config_path(&config);
+        let staged = StateStore::stage_config(&config).unwrap();
+        let mut attempt = store.reserve_key(Some(staged), None).unwrap();
+        attempt.store(key()).unwrap();
+        assert_eq!(attempt.notes(), &[] as &[String]);
+        assert_eq!(attempt.activate(b"{}").unwrap(), (true, Vec::new()));
+        assert_eq!(fs::read(&config).unwrap(), b"{}");
+    }
+
+    #[test]
+    fn endpoint_binding_is_the_keccak256_of_the_exact_string() {
+        assert_eq!(
+            endpoint_binding(""),
+            "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+        );
+        assert_ne!(endpoint_binding("http://a"), endpoint_binding("http://a/"));
+    }
 
     #[test]
     fn ephemeral_mode_skips_disk() {

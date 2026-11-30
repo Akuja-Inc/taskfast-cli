@@ -19,7 +19,9 @@ use rustix::io::Errno;
 
 mod pending;
 
-pub(super) use pending::{attempt_guard, reserve as reserve_secret, AttemptGuard, SecretAttempt};
+pub(super) use pending::{
+    attempt_guard, reserve as reserve_secret, reserve_key, AttemptGuard, KeyAttempt, SecretAttempt,
+};
 
 const TASKFAST_DIR: &str = ".taskfast";
 
