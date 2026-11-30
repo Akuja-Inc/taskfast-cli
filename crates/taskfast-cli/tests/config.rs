@@ -184,3 +184,89 @@ fn config_migrate_through_binary_rejects_malformed_json() {
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
 }
+
+#[cfg(unix)]
+#[test]
+fn config_migrate_refuses_a_config_from_a_newer_schema_and_leaves_it_alone() {
+    let tmp = private_tempdir();
+    let newer = r#"{"schema_version":3,"network":"testnet","v3_only":"keep"}"#;
+    let path = write_config(tmp.path(), newer);
+
+    let out = taskfast(tmp.path(), &["config", "migrate"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("schema_version 3"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+}
+
+#[cfg(unix)]
+#[test]
+fn config_migrate_reads_a_piped_config_once() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let tmp = private_tempdir();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"));
+    for (k, _) in std::env::vars() {
+        if k.starts_with("TASKFAST_") {
+            cmd.env_remove(k);
+        }
+    }
+    let mut child = cmd
+        .current_dir(tmp.path())
+        .args([
+            "--no-trace",
+            "--config",
+            "/dev/stdin",
+            "--dry-run",
+            "config",
+            "migrate",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(V1.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let env: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        env["data"]["removed"],
+        serde_json::json!(["api_base", "network"])
+    );
+    assert_eq!(env["data"]["written"], false);
+}
+
+#[cfg(unix)]
+#[test]
+fn config_migrate_reports_the_environment_of_the_file_being_migrated() {
+    let tmp = private_tempdir();
+    write_config(
+        tmp.path(),
+        r#"{"schema_version":1,"network":"testnet","environment":"staging"}"#,
+    );
+
+    let out = taskfast(tmp.path(), &["--dry-run", "config", "migrate"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let env: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(env["environment"], "staging");
+
+    let out = taskfast(
+        tmp.path(),
+        &["--env", "local", "--dry-run", "config", "migrate"],
+    );
+    let env: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(env["environment"], "local", "--env still wins");
+}

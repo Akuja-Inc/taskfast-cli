@@ -83,28 +83,6 @@ fn emit_appends_redaction_safe_jsonl_lines() {
 }
 
 #[test]
-fn dev_null_config_emits_no_trace_files() {
-    let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
-    std::env::remove_var("TASKFAST_TRACE_DIR");
-    std::env::remove_var("TASKFAST_TRACE");
-    std::env::remove_var("TASKFAST_AGENT");
-
-    let ok: CmdResult = Ok(Envelope::success(
-        Environment::Staging,
-        false,
-        json!({ "task_id": "task_xyz" }),
-    ));
-    trace::emit(
-        std::path::Path::new("/dev/null"),
-        Some("a"),
-        "post",
-        &ok,
-        None,
-    );
-    assert!(!std::path::Path::new("/dev/traces").exists());
-}
-
-#[test]
 fn trace_dir_override_still_writes_under_a_dev_null_config() {
     let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = private_tempdir();

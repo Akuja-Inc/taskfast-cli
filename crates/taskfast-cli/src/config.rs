@@ -207,24 +207,9 @@ impl Config {
     /// (currently `api_base` and `network`). Stale values would otherwise
     /// silently outrank the `Environment`-derived defaults.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let src = match read_config_text(path) {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(source) => {
-                return Err(ConfigError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                });
-            }
+        let Some(raw) = Self::load_raw(path)? else {
+            return Ok(Self::default());
         };
-        // Peek raw JSON before strict deserialization so the migration error
-        // wins over a generic parse error and so removed-key detection does
-        // not depend on `Config` carrying the field.
-        let raw: serde_json::Value =
-            serde_json::from_str(&src).map_err(|source| ConfigError::Parse {
-                path: path.to_path_buf(),
-                source,
-            })?;
         if let Some(obj) = raw.as_object() {
             let legacy: Vec<String> = LEGACY_REMOVED_KEYS
                 .iter()
@@ -251,6 +236,47 @@ impl Config {
             );
         }
         Ok(cfg)
+    }
+
+    /// Read and parse the config file once, without any schema checks.
+    /// `None` when the file does not exist.
+    pub fn load_raw(path: &Path) -> Result<Option<serde_json::Value>, ConfigError> {
+        let src = match read_config_text(path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(ConfigError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        };
+        serde_json::from_str(&src)
+            .map(Some)
+            .map_err(|source| ConfigError::Parse {
+                path: path.to_path_buf(),
+                source,
+            })
+    }
+
+    /// Like [`Self::load`] for `config migrate`: the removed keys are dropped
+    /// from the in-memory copy instead of refused, and the parsed file is
+    /// returned so the migration does not read the path a second time.
+    pub fn load_for_migrate(path: &Path) -> Result<(Self, Option<serde_json::Value>), ConfigError> {
+        let Some(raw) = Self::load_raw(path)? else {
+            return Ok((Self::default(), None));
+        };
+        let mut stripped = raw.clone();
+        if let Some(obj) = stripped.as_object_mut() {
+            for k in LEGACY_REMOVED_KEYS {
+                obj.remove(*k);
+            }
+        }
+        let cfg = serde_json::from_value(stripped).map_err(|source| ConfigError::Parse {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Ok((cfg, Some(raw)))
     }
 
     /// Atomic write: JSON-serialize into a private temp file, then rename it into place.

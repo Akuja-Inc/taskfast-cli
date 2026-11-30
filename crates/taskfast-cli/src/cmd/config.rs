@@ -145,30 +145,38 @@ fn set(ctx: &Ctx, args: SetArgs) -> CmdResult {
 /// the `Config::load` legacy-fields hard error, which is the whole point
 /// of this command. Idempotent.
 fn migrate(ctx: &Ctx) -> CmdResult {
+    let raw =
+        Config::load_raw(&ctx.config_path).map_err(|e| CmdError::Usage(format!("config: {e}")))?;
+    migrate_with(ctx, raw)
+}
+
+/// Migrate an already-read config (`None` = no file). `main` passes the input
+/// it parsed at startup so a piped config is read once.
+pub fn migrate_with(ctx: &Ctx, raw: Option<serde_json::Value>) -> CmdResult {
     let path = ctx.config_path.as_path();
-    let src = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Envelope::success(
-                ctx.environment,
-                ctx.dry_run,
-                json!({
-                    "path": path.display().to_string(),
-                    "removed": Vec::<String>::new(),
-                    "written": false,
-                    "reason": "no_config_file",
-                }),
-            ));
-        }
-        Err(e) => {
-            return Err(CmdError::Usage(format!(
-                "read config {}: {e}",
-                path.display()
-            )));
-        }
+    let Some(mut raw) = raw else {
+        return Ok(Envelope::success(
+            ctx.environment,
+            ctx.dry_run,
+            json!({
+                "path": path.display().to_string(),
+                "removed": Vec::<String>::new(),
+                "written": false,
+                "reason": "no_config_file",
+            }),
+        ));
     };
-    let mut raw: serde_json::Value = serde_json::from_str(&src)
-        .map_err(|e| CmdError::Usage(format!("parse config {}: {e}", path.display())))?;
+    let found = raw
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64);
+    if found.is_some_and(|v| v > u64::from(crate::config::CURRENT_SCHEMA_VERSION)) {
+        return Err(CmdError::Usage(format!(
+            "config {} has schema_version {} but this CLI supports up to {}; upgrade taskfast instead of migrating",
+            path.display(),
+            found.unwrap_or_default(),
+            crate::config::CURRENT_SCHEMA_VERSION
+        )));
+    }
     let mut removed: Vec<String> = Vec::new();
     if let Some(obj) = raw.as_object_mut() {
         for k in ["api_base", "network"] {

@@ -12,11 +12,7 @@ use std::path::PathBuf;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
-use taskfast_cli::{
-    cmd,
-    config::{Config, ConfigError},
-    exit, trace, Envelope, Environment,
-};
+use taskfast_cli::{cmd, config::Config, exit, trace, Envelope, Environment};
 
 /// `--log-format` selector. `Text` is the human-friendly default for
 /// interactive use; `Json` emits `tracing_subscriber::fmt::json()` lines
@@ -200,13 +196,17 @@ async fn main() -> std::process::ExitCode {
     let no_trace = cli.no_trace;
 
     let cfg_path = cli.config.clone().unwrap_or_else(Config::default_path);
-    let cfg = match Config::load(&cfg_path) {
+    let mut migrate_input = None;
+    let loaded = if matches!(cli.command, Command::Config(cmd::config::Command::Migrate)) {
+        Config::load_for_migrate(&cfg_path).map(|(cfg, raw)| {
+            migrate_input = Some(raw);
+            cfg
+        })
+    } else {
+        Config::load(&cfg_path)
+    };
+    let cfg = match loaded {
         Ok(c) => c,
-        Err(ConfigError::LegacyFields { .. })
-            if matches!(cli.command, Command::Config(cmd::config::Command::Migrate)) =>
-        {
-            Config::default()
-        }
         Err(e) => {
             // Config load failure is fatal and happens before we have a Ctx.
             // Still emit a trace line — this is an invocation that failed — and
@@ -308,6 +308,9 @@ async fn main() -> std::process::ExitCode {
         Command::Agent(c) => cmd::agent::run(&ctx, c).await,
         Command::Platform(c) => cmd::platform::run(&ctx, c).await,
         Command::Wallet(c) => cmd::wallet::run(&ctx, c).await,
+        Command::Config(cmd::config::Command::Migrate) => {
+            cmd::config::migrate_with(&ctx, migrate_input.take().flatten())
+        }
         Command::Config(c) => cmd::config::run(&ctx, c).await,
         Command::Skills(a) => cmd::skills::run(&ctx, a).await,
     };
