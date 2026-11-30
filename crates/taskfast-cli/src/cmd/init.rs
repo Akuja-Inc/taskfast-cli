@@ -259,7 +259,9 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
     prompt_blocked: bool,
 ) -> CmdResult {
     let cfg_path = ctx.config_path.clone();
-    check_generated_keystore(&args, &cfg_path)?;
+    if !ctx.dry_run {
+        check_generated_keystore(&args, &cfg_path)?;
+    }
 
     // 1. Load any existing config so re-running init is idempotent. A
     //    config-supplied api_key is layered under the CLI/env sources
@@ -294,6 +296,15 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
     let (api_key, agent_outcome) = match resolve_api_key(ctx, &cfg) {
         Ok(k) => (k, AgentOutcome::PreExisting),
         Err(CmdError::MissingApiKey) => {
+            if interactive
+                && !ctx.dry_run
+                && args.wallet_address.is_none()
+                && !args.generate_wallet
+                && !args.skip_wallet
+            {
+                apply_wallet_mode_prompt(&mut args, prompter)?;
+                check_generated_keystore(&args, &cfg_path)?;
+            }
             let minted = match resolve_pat(ctx, &args, interactive, prompt_blocked, prompter).await
             {
                 Ok(pat) => mint_agent(ctx, &args, &pat).await?,
@@ -361,22 +372,6 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
         cfg.commit_staged_minted(stage)?;
         baseline = Some(early_body);
         key_on_disk = true;
-    }
-
-    // 1b. Interactive wallet-mode prompt. Only fires when this run just
-    //     minted a fresh agent AND the human gave us zero wallet signal
-    //     on the command line. Re-init against an existing agent key is
-    //     treated as silent (preserves `init_idempotent_on_reinit`) so
-    //     humans re-running `taskfast init` to refresh state don't get
-    //     re-prompted about wallet setup they already completed.
-    if interactive
-        && matches!(agent_outcome, AgentOutcome::Minted(_))
-        && args.wallet_address.is_none()
-        && !args.generate_wallet
-        && !args.skip_wallet
-    {
-        apply_wallet_mode_prompt(&mut args, prompter)?;
-        check_generated_keystore(&args, &cfg_path)?;
     }
 
     // 2. Validate auth + fetch readiness.
@@ -1291,8 +1286,13 @@ fn check_keystore_dest(dest: &Path, cfg_path: &Path) -> Result<(), CmdError> {
             .components()
             .any(|c| c.as_os_str().eq_ignore_ascii_case(name))
     };
+    let leaf_is = |name: &str| {
+        resolved
+            .file_name()
+            .is_some_and(|l| l.eq_ignore_ascii_case(name))
+    };
     let refuse = |why: &str| Err(CmdError::Usage(format!("--keystore-path {shown}: {why}")));
-    if named(".taskfast-config.lock") {
+    if leaf_is(".taskfast-config.lock") {
         return refuse("that file name is reserved by the CLI");
     }
     if named(".taskfast-pending") {

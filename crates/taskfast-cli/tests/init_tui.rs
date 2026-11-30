@@ -471,7 +471,7 @@ async fn interactive_custom_api_base_prints_no_pat_link() {
         quiet: true,
         ..Default::default()
     };
-    let prompter = MockPrompter::new();
+    let prompter = MockPrompter::new().with_wallet_mode(WalletMode::Skip);
 
     let err = run_with_prompter(&ctx, base_args(), &prompter, true)
         .await
@@ -496,7 +496,7 @@ async fn interactive_fixed_environment_keeps_its_pat_link() {
         quiet: true,
         ..Default::default()
     };
-    let prompter = MockPrompter::new();
+    let prompter = MockPrompter::new().with_wallet_mode(WalletMode::Skip);
 
     run_with_prompter(&ctx, base_args(), &prompter, true)
         .await
@@ -537,8 +537,7 @@ async fn interactive_rerun_with_a_wallet_ignores_a_keystore_path_naming_the_wall
 }
 
 #[tokio::test]
-async fn interactive_generate_choice_with_an_existing_keystore_is_refused_before_the_next_request()
-{
+async fn interactive_generate_choice_with_an_existing_keystore_is_refused_before_any_request() {
     let server = MockServer::start().await;
     mount_users_me(&server, "Gen", "gen@example.com").await;
     mount_post_agents(&server).await;
@@ -560,17 +559,7 @@ async fn interactive_generate_choice_with_an_existing_keystore_is_refused_before
     .await
     .expect_err("an existing keystore must be refused after the Generate choice");
     assert!(matches!(err, CmdError::Usage(_)), "{err:?}");
-    let paths: Vec<String> = server
-        .received_requests()
-        .await
-        .unwrap()
-        .iter()
-        .map(|r| r.url.path().to_string())
-        .collect();
-    assert!(
-        !paths.iter().any(|p| p.starts_with("/agents/me")),
-        "{paths:?}"
-    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 0);
     assert_eq!(
         std::fs::read_to_string(&keystore).unwrap(),
         "existing wallet bytes"

@@ -655,12 +655,18 @@ async fn dry_run_human_api_key_reports_would_mint_and_skips_post() {
     // Any HTTP hit would 404 and the envelope would be an error, not ok.
     let tmp = private_tempdir();
     let cfg_path = config_path_in(tmp.path());
+    let existing = tmp.path().join("existing-keystore.json");
+    fs::write(&existing, "old keystore bytes").unwrap();
     let mut args = base_args();
     args.human_api_key = Some("tf_user_test".into());
+    args.generate_wallet = true;
+    args.inline_wallet_password = Some("s3kret".into());
+    args.keystore_path = Some(existing.clone());
 
     let envelope = run(&ctx_for(&server, None, cfg_path.clone(), true), args)
         .await
         .expect("dry-run mint should succeed without HTTP");
+    assert_eq!(fs::read_to_string(&existing).unwrap(), "old keystore bytes");
 
     let v = envelope_value(&envelope);
     assert_eq!(v["dry_run"], true);
@@ -2052,4 +2058,39 @@ async fn skip_wallet_wins_over_generate_wallet_and_ignores_the_keystore_path() {
         "skipped"
     );
     assert_eq!(fs::read_to_string(&target).unwrap(), "old keystore bytes");
+}
+
+#[tokio::test]
+async fn a_directory_named_like_the_config_lock_is_an_ordinary_keystore_directory() {
+    let server = MockServer::start().await;
+    mount_profile_active(&server).await;
+    mount_readiness(&server, "missing", false).await;
+    Mock::given(method("POST"))
+        .and(path("/agents/me/wallet"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "tempo_wallet_address": "0x0000000000000000000000000000000000000000",
+            "payout_method": "tempo_wallet",
+            "payment_method": "tempo",
+        })))
+        .mount(&server)
+        .await;
+    let tmp = private_tempdir();
+    let pw_path = tmp.path().join("pw");
+    fs::write(&pw_path, "s3kret\n").unwrap();
+    let keystore_path = tmp
+        .path()
+        .join("wallets")
+        .join(".taskfast-config.lock")
+        .join("agent.json");
+    let mut args = base_args();
+    args.generate_wallet = true;
+    args.wallet_password_file = Some(pw_path);
+    args.keystore_path = Some(keystore_path.clone());
+    run(
+        &ctx_for(&server, Some("test-key"), config_path_in(tmp.path()), false),
+        args,
+    )
+    .await
+    .expect("a directory with that name is not the lock file");
+    assert!(keystore_path.exists());
 }
