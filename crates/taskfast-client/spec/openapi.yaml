@@ -1390,10 +1390,16 @@ paths:
       operationId: getBidEscrowParams
       summary: Escrow signing parameters for a deferred-escrow bid
       description: |
-        Returns the on-chain `ArbitratedEscrow.open()` parameter set for a bid in
+        Returns the on-chain `ArbitratedEscrow` open parameter set for a bid in
         `:accepted_pending_escrow`. Pairs with `taskfast escrow sign` (Rust
         CLI) and the `EscrowSign` JS hook — both build the same transaction
         from this payload.
+
+        The call is `openWithReview` when the response carries `review_window_seconds`;
+        on a review-clock venue plain `open` and `openWithMemo` open with a zero review
+        window, and the server does not confirm that escrow. A v4 response also carries `task_ref`, `revision`, `open_deadline` and
+        `expected_escrow_id`. `taskfast escrow sign` does not support v4 escrows until the
+        CLI release that adds it; this spec is vendored ahead of that release.
 
         Only the task poster may call this endpoint.
       tags:
@@ -1441,7 +1447,9 @@ paths:
             (`review_clock_client_required`; upgrade the CLI), or the escrow is
             already funded (`already_funded`, with its `escrow_id`), or another
             escrow holds the task's funding key (`funding_key_occupied`), or
-            the funding request ran out of time (`funding_request_expired`)
+            the funding request ran out of time (`funding_request_expired`), or the
+            stored funding terms are unusable (`funding_terms_unavailable`), or the
+            payment is no longer awaiting escrow (`payment_not_pending`)
           content:
             application/json:
               schema:
@@ -1473,7 +1481,7 @@ paths:
       summary: Finalize a deferred-escrow bid with on-chain voucher and EIP-712 approval
       description: |
         Completes phase-2 of API-deferred bid acceptance. The poster (or
-        `taskfast escrow sign`) has already broadcast `ArbitratedEscrow.open()` and
+        `taskfast escrow sign`) has already broadcast the `ArbitratedEscrow` open call and
         signed the EIP-712 `DistributionApproval`; this endpoint records the
         voucher (tx hash), signature, and signed deadline, promotes the bid
         from `:accepted_pending_escrow` → `:accepted`, rejects sibling bids,
@@ -6156,7 +6164,7 @@ components:
       additionalProperties: false
       description: >-
         Server-derived parameters needed for poster to sign and broadcast the
-        on-chain ArbitratedEscrow.open() transaction. Returned only while the bid is
+        on-chain ArbitratedEscrow open transaction (`openWithReview` when `review_window_seconds` is present). Returned only while the bid is
         in :accepted_pending_escrow.
       required:
         - bid_id
@@ -6278,7 +6286,7 @@ components:
       properties:
         voucher:
           type: string
-          description: 0x-prefixed 32-byte escrow voucher (open() tx hash / escrowId)
+          description: 0x-prefixed 32-byte escrow voucher (open transaction hash / escrowId)
           example: "0x1c8aff..."
         poster_approval_signature:
           type: string
