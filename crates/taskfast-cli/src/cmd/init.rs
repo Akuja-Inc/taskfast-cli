@@ -1135,16 +1135,17 @@ impl WalletOutcome {
         let crate::config::ConfigError::Io { path, source } = err else {
             return err.into();
         };
-        let config = shell_quote(&std::path::absolute(&path).unwrap_or_else(|_| path.clone()));
+        let absolute = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+        let config = shell_quote(&absolute(&path));
         let (kept, record) = match keystore {
             Some(k) => (
                 format!(
                     "; its keystore is kept at {} (absolute, as written, not verified)",
-                    k.display()
+                    absolute(k).display()
                 ),
                 format!(
                     " and `taskfast --config {config} config set keystore_path {}`",
-                    shell_quote(k)
+                    shell_quote(&absolute(k))
                 ),
             ),
             None => (String::new(), String::new()),
@@ -1245,7 +1246,8 @@ fn persist_keystore(
         Some(p) => p.clone(),
         None => keystore::default_keyfile_path(signer.address()).map_err(CmdError::from)?,
     };
-    keystore::save_signer(signer, &path, password).map_err(CmdError::from)
+    keystore::save_signer(signer, &path, password).map_err(CmdError::from)?;
+    Ok(path)
 }
 
 /// Envelope-friendly description of the faucet step. `Skipped` covers the

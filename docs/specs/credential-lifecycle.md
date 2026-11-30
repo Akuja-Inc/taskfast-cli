@@ -189,12 +189,14 @@ Each one can be checked from outside: requests seen by the mock server, bytes on
   changes the envelope. (T14, T24, T26)
 - **I14. Keystore reported [D4].** If the config stage or publish fails after the server confirmed this run's
   wallet registration, the keystore file stays, and the error names the wallet address and, for a generated
-  wallet, the keystore path. That path is absolute (a relative `--keystore-path` is resolved from the working
-  directory before the file is saved) and is not a verified path under I4. The error also gives the two
+  wallet, the keystore path. That path is absolute and is not a verified path under I4. A relative `--keystore-path` is resolved
+  from the working directory for the file write and the report only; the config keeps the path as the
+  caller gave it. A path with no file name (`.`, `..`) is refused before any directory or permission changes. The error also gives the two
   `config set` commands that record them, each with `--config <the config path init used>`, each path quoted
   as one shell word, and tells the caller to confirm that config still belongs to the agent that registered
   the wallet before running them. Before the wallet is registered, the keystore file and its directory are
-  synced, and so is the parent of every directory the CLI created for it; a failed sync stops the run before
+  synced, and so is the parent of every directory the CLI created for it, the default directories included (resolving the
+  default path creates nothing); a failed sync stops the run before
   the request. A run that registered no wallet adds nothing. This invariant does not cover a registration
   whose reply was lost: today that path still removes the keystore, and cli#335 owns it. The pending key
   record kept after this failure, and the PAT-mint row, **wait for S3** (the key pending file). (T27; tests in

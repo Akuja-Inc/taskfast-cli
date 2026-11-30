@@ -758,6 +758,7 @@ mod keystore_report {
 
     #[derive(Clone, Copy)]
     enum Fault {
+        Untouched,
         ReplaceConfig,
         LoosenStateDir,
     }
@@ -770,6 +771,7 @@ mod keystore_report {
     impl Respond for RegistersWallet {
         fn respond(&self, req: &Request) -> ResponseTemplate {
             match self.fault {
+                Fault::Untouched => {}
                 Fault::ReplaceConfig => {
                     let cfg = self.state.join("config.json");
                     fs::write(&cfg, OTHER).unwrap();
@@ -926,6 +928,19 @@ mod keystore_report {
             msg.contains(&format!("config set keystore_path '{}'", abs.display())),
             "{msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_relative_keystore_path_is_saved_to_the_config_as_the_caller_gave_it() {
+        let mut run = serve(Fault::Untouched).await;
+        let rel_dir = tempfile::tempdir_in(".").unwrap();
+        let rel = Path::new(rel_dir.path().file_name().unwrap()).join("wallet.json");
+        run.keystore = rel.clone();
+        init::run(&run.fx.ctx(), args(&run)).await.expect("saved");
+
+        let saved = taskfast_cli::config::Config::load(&run.fx.root.join("config.json")).unwrap();
+        assert_eq!(saved.keystore_path.as_deref(), Some(rel.as_path()));
+        assert!(std::path::absolute(&rel).unwrap().exists());
     }
 
     const BYOW: &str = "0xdEaDbEeF00000000000000000000000000000001";

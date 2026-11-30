@@ -64,17 +64,15 @@ pub enum KeystoreError {
 /// Returns `$XDG_DATA_HOME/taskfast/wallets`, falling back to
 /// `$HOME/.local/share/taskfast/wallets` when XDG is unset.
 ///
-/// Creates the directory if it doesn't exist and tightens perms to `0700`
-/// on unix. Keystore files are written `0600` after the fact by
-/// [`save_signer`].
+/// Creates nothing: [`save_signer`] creates the directories, syncs their
+/// parents, and tightens perms to `0700` on unix. Keystore files are written
+/// `0600` by [`save_signer`].
 pub fn default_keystore_dir() -> Result<PathBuf, KeystoreError> {
     let base = match std::env::var("XDG_DATA_HOME") {
         Ok(xdg) if !xdg.is_empty() => PathBuf::from(xdg),
         _ => home_fallback()?,
     };
-    let dir = base.join("taskfast").join("wallets");
-    ensure_dir(&dir)?;
-    Ok(dir)
+    Ok(base.join("taskfast").join("wallets"))
 }
 
 fn home_fallback() -> Result<PathBuf, KeystoreError> {
@@ -136,16 +134,15 @@ pub fn save_signer(
     path: &Path,
     password: &str,
 ) -> Result<PathBuf, KeystoreError> {
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| KeystoreError::NotFound(path.to_path_buf()))?;
     let path: &Path = &std::path::absolute(path)?;
     let parent = path
         .parent()
         .ok_or_else(|| KeystoreError::NotFound(path.to_path_buf()))?;
     let created = ensure_dir(parent)?;
-
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| KeystoreError::NotFound(path.to_path_buf()))?;
 
     let written = parent.join(file_name);
 
@@ -311,6 +308,44 @@ mod tests {
         assert!(written.is_absolute(), "{written:?}");
         assert_eq!(written, std::path::absolute(&rel).unwrap());
         assert!(written.exists());
+    }
+
+    #[test]
+    fn the_default_path_is_created_by_the_save_and_every_new_parent_is_synced() {
+        let data = TempDir::new().unwrap();
+        std::env::set_var("XDG_DATA_HOME", data.path());
+        let signer = PrivateKeySigner::random();
+        let path = default_keyfile_path(signer.address()).unwrap();
+        assert!(
+            !data.path().join("taskfast").exists(),
+            "resolving creates nothing"
+        );
+        SYNCED.with(|v| v.borrow_mut().clear());
+        save_signer(&signer, &path, "pw").unwrap();
+        std::env::remove_var("XDG_DATA_HOME");
+        let synced = SYNCED.with(|v| v.borrow().clone());
+        let root = std::path::absolute(data.path()).unwrap();
+        for dir in [
+            &root,
+            &root.join("taskfast"),
+            &root.join("taskfast/wallets"),
+        ] {
+            assert!(synced.contains(dir), "{dir:?} not in {synced:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_with_no_file_name_fails_and_changes_no_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let project = tmp.path().join("team").join("project");
+        fs::create_dir_all(&project).unwrap();
+        fs::set_permissions(&project, fs::Permissions::from_mode(0o755)).unwrap();
+        let res = save_signer(&PrivateKeySigner::random(), &project.join(".."), "pw");
+        assert!(matches!(res, Err(KeystoreError::NotFound(_))), "{res:?}");
+        let mode = fs::metadata(&project).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
     }
 
     #[test]
