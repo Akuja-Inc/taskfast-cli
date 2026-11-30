@@ -31,10 +31,14 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::at("state", 0o700).await
+    }
+
+    async fn at(dir: &str, mode: u32) -> Self {
         let tmp = private_tempdir();
-        let root = tmp.path().join("state");
+        let root = tmp.path().join(dir);
         fs::create_dir(&root).unwrap();
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(mode)).unwrap();
         let server = MockServer::start().await;
         Self {
             _tmp: tmp,
@@ -425,10 +429,12 @@ async fn a_resumed_key_the_server_rejects_is_not_saved_to_the_config() {
     fs::write(&config, other).unwrap();
     fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
 
-    init::run(&fx.ctx("config.json"), keyless_args())
+    let err = init::run(&fx.ctx("config.json"), keyless_args())
         .await
         .unwrap_err();
 
+    assert_eq!(err.code(), "auth");
+    assert!(err.to_string().contains(&shown(&record)), "{err}");
     assert_eq!(fs::read(&config).unwrap(), other);
     assert!(record.exists());
     assert_eq!(mints(&fx.server).await, 0);
@@ -499,4 +505,50 @@ async fn a_dry_run_lookup_does_not_create_the_ignore_file() {
     let v = serde_json::to_value(&env).unwrap();
     assert_eq!(v["data"]["agent"]["action"], "would_resume");
     assert_eq!(tree(&fx.root), before);
+}
+
+#[tokio::test]
+async fn a_dry_run_leaves_a_default_taskfast_directory_untouched() {
+    let fx = Fixture::at(".taskfast", 0o755).await;
+    fx.serve_new().await;
+    fx.seed("01", "config.json", &fx.server, KEY);
+    fs::remove_file(fx.root.join(".taskfast-pending/.gitignore")).unwrap();
+    let before = tree(&fx.root);
+
+    let env = init::run(
+        &ctx_for(&fx.server, fx.config("config.json"), true),
+        keyless_args(),
+    )
+    .await
+    .unwrap();
+
+    let v = serde_json::to_value(&env).unwrap();
+    assert_eq!(v["data"]["agent"]["action"], "would_resume");
+    assert_eq!(tree(&fx.root), before);
+    assert_eq!(
+        fs::metadata(&fx.root).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+}
+
+#[tokio::test]
+async fn a_failed_config_write_keeps_the_config_error_code() {
+    let fx = Fixture::new().await;
+    let config = fx.config("config.json");
+    fs::write(&config, "{\"schema_version\":2}\n").unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&fx.root, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let failed = config::run(
+        &fx.ctx("config.json"),
+        ConfigCommand::Set(SetArgs {
+            key: "agent_id".into(),
+            value: Some("someone".into()),
+            unset: false,
+        }),
+    )
+    .await;
+    fs::set_permissions(&fx.root, fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert_eq!(failed.unwrap_err().code(), "config");
 }

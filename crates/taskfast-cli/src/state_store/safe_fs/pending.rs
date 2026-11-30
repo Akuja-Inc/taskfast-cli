@@ -19,9 +19,9 @@ use rustix::fs::{renameat_with, RenameFlags};
 use rustix::io::Errno;
 
 use super::{
-    dir_flags, file_mode, leaf_of, open_dir, open_dir_pinned, os_err, owned_single_regular,
-    provision_gitignore, recheck_dir, refusal, same_entry, stage_in, sync_plan, trusted_leaf,
-    trusted_state_dir, Staged, SyncDirs, VerifiedDir,
+    dir_flags, file_mode, leaf_of, open_dir, open_dir_pinned, open_dir_pinned_existing, os_err,
+    owned_single_regular, provision_gitignore, recheck_dir, refusal, same_entry, stage_in,
+    sync_plan, trusted_leaf, trusted_state_dir, Staged, SyncDirs, VerifiedDir,
 };
 
 const PENDING_DIR: &str = ".taskfast-pending";
@@ -333,7 +333,12 @@ fn open_pending_existing(root: &Path) -> io::Result<Arc<VerifiedDir>> {
 }
 
 fn open_pending_dir(root: &Path, create: bool) -> io::Result<VerifiedDir> {
-    let mut parent = open_dir_pinned(root)?;
+    let mut parent = if create {
+        open_dir_pinned(root)?
+    } else {
+        open_dir_pinned_existing(root)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "state directory is missing"))?
+    };
     let shown = parent.1.join(PENDING_DIR);
     let mut chain = parent
         .2
@@ -2334,5 +2339,30 @@ mod tests {
         retired.restore().unwrap();
 
         assert!(record.exists());
+    }
+
+    #[test]
+    fn a_retire_whose_directory_sync_fails_puts_the_record_back() {
+        let _reset = Reset;
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        drop(key_attempt(&root, "config.json"));
+        let record = seed_record(&root, &"01".repeat(16), &record_for(b"a.json", ""));
+        let mut found = find_key_records(&root, OsStr::new("a.json")).unwrap();
+        fail_next(Some(Point::PendingDirs));
+
+        let err = found.remove(0).retire().err().unwrap().to_string();
+
+        fail_next(None);
+        assert!(err.contains("could not be synced"), "{err}");
+        assert!(record.exists());
+        assert_eq!(
+            fs::read_dir(root.join(PENDING_DIR))
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().as_bytes().starts_with(b"retired-"))
+                .count(),
+            0
+        );
     }
 }

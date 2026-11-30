@@ -45,6 +45,12 @@ pub(crate) struct FoundKey {
     pending: Pending,
 }
 
+fn sync_dir(dir: &VerifiedDir) -> io::Result<()> {
+    #[cfg(test)]
+    super::injected(Point::PendingDirs)?;
+    fsync(&dir.0).map_err(|e| os_err(&dir.1, e))
+}
+
 pub(crate) struct Retired {
     dir: Arc<VerifiedDir>,
     from: OsString,
@@ -60,7 +66,7 @@ impl Retired {
     pub(crate) fn restore(self) -> io::Result<()> {
         let at = self.dir.1.join(&self.to);
         renameat(&self.dir.0, &self.to, &self.dir.0, &self.from).map_err(|e| os_err(&at, e))?;
-        fsync(&self.dir.0).map_err(|e| os_err(&self.dir.1, e))
+        sync_dir(&self.dir)
     }
 }
 
@@ -91,8 +97,18 @@ impl FoundKey {
         }
         let to = OsString::from(format!("retired-{}", from.to_string_lossy()));
         renameat(&dir.0, &from, &dir.0, &to).map_err(|e| os_err(&at, e))?;
-        fsync(&dir.0).map_err(|e| os_err(&dir.1, e))?;
         let shown = named(&dir, &to, Some(&self.pending.ident));
+        if let Err(synced) = sync_dir(&dir) {
+            return Err(match renameat(&dir.0, &to, &dir.0, &from) {
+                Ok(()) => io::Error::other(format!(
+                    "the key record {} could not be synced after it was renamed ({synced}); it was put back",
+                    self.path
+                )),
+                Err(back) => io::Error::other(format!(
+                    "the key record was renamed to {shown} but the directory could not be synced ({synced}) and the record could not be put back ({back})"
+                )),
+            });
+        }
         Ok(Retired {
             dir,
             from,

@@ -406,6 +406,12 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
                 &msg, &cfg_path, &cfg, ctx, &args,
             )));
         }
+        Err(taskfast_client::Error::Auth(msg)) if resumed.is_some() => {
+            let kept = resumed.as_ref().map_or("", |f| f.path.as_str());
+            return Err(CmdError::Auth(format!(
+                "{msg} (the pending key record {kept} is kept; remove it with `config set api_key --unset` once you have checked the agent)"
+            )));
+        }
         Err(e) => return Err(CmdError::from(e)),
     };
     assert_active(&profile)?;

@@ -153,7 +153,13 @@ fn set(ctx: &Ctx, args: SetArgs) -> CmdResult {
         Ok(written) => written,
         Err(e) => {
             let left = restore_key_records(retired);
-            return Err(CmdError::Usage(format!("{e}{left}")));
+            if left.is_empty() {
+                return Err(e.into());
+            }
+            return Err(CmdError::Config(crate::config::ConfigError::Io {
+                path: ctx.config_path.clone(),
+                source: std::io::Error::other(format!("{e}{left}")),
+            }));
         }
     };
     let mut data = json!({
