@@ -503,8 +503,8 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
     if let Some(path) = wallet_outcome.keystore_path() {
         cfg.keystore_path = Some(path.to_path_buf());
     }
-    if let AgentOutcome::Minted(MintedAgent::Live { id: Some(id), .. }) = &agent_outcome {
-        cfg.agent_id = Some(id.clone());
+    if let AgentOutcome::Minted(MintedAgent::Live { id, .. }) = &agent_outcome {
+        cfg.agent_id.clone_from(id);
     }
     match &agent_outcome {
         // gh#238: the claim link is the only way a person can take the

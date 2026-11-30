@@ -113,20 +113,24 @@ impl Fixture {
     }
 
     fn pending(&self, prefix: &str) -> Vec<PathBuf> {
-        let mut found: Vec<PathBuf> = fs::read_dir(self.root.join(".taskfast-pending"))
-            .map(|d| {
-                d.filter_map(Result::ok)
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        p.file_name()
-                            .is_some_and(|n| n.as_encoded_bytes().starts_with(prefix.as_bytes()))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        found.sort();
-        found
+        pending_files(&self.root, prefix)
     }
+}
+
+fn pending_files(root: &Path, prefix: &str) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = fs::read_dir(root.join(".taskfast-pending"))
+        .map(|d| {
+            d.filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .is_some_and(|n| n.as_encoded_bytes().starts_with(prefix.as_bytes()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    found.sort();
+    found
 }
 
 fn ctx_for(server: &MockServer, config_path: PathBuf, dry_run: bool) -> Ctx {
@@ -721,22 +725,6 @@ fn pat_args() -> Args {
     }
 }
 
-fn record_files(root: &Path) -> Vec<PathBuf> {
-    let mut found: Vec<PathBuf> = fs::read_dir(root.join(".taskfast-pending"))
-        .map(|d| {
-            d.filter_map(Result::ok)
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.file_name()
-                        .is_some_and(|n| n.as_encoded_bytes().starts_with(b"key-"))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    found.sort();
-    found
-}
-
 #[tokio::test]
 async fn a_minted_key_is_in_the_pending_file_before_the_next_request() {
     let fx = Fixture::new().await;
@@ -748,7 +736,7 @@ async fn a_minted_key_is_in_the_pending_file_before_the_next_request() {
         .and(path("/agents/me"))
         .respond_with(Act {
             act: Box::new(move || {
-                let found = record_files(&root)
+                let found = pending_files(&root, "key-")
                     .iter()
                     .map(|p| {
                         (
@@ -789,7 +777,7 @@ async fn a_validated_key_is_published_and_its_pending_record_removed() {
         stored_key(&fx.config("config.json")).as_deref(),
         Some(MINTED_KEY)
     );
-    assert_eq!(record_files(&fx.root), Vec::<PathBuf>::new());
+    assert_eq!(pending_files(&fx.root, "key-"), Vec::<PathBuf>::new());
 }
 
 #[tokio::test]
@@ -830,7 +818,7 @@ async fn pat_key_survives_a_changed_config_in_a_pending_record_and_a_rerun_resum
     assert!(err.contains("changed while the command ran"), "{err}");
     assert!(err.contains(".taskfast-pending/key-"), "{err}");
     assert!(!err.contains("was lost"), "{err}");
-    let records = record_files(&fx.root);
+    let records = pending_files(&fx.root, "key-");
     assert_eq!(records.len(), 1);
     assert!(fs::read_to_string(&records[0]).unwrap().contains(PAT_KEY));
     assert_eq!(fs::read(&config).unwrap(), other);
@@ -844,7 +832,7 @@ async fn pat_key_survives_a_changed_config_in_a_pending_record_and_a_rerun_resum
     assert_eq!(stored_key(&config).as_deref(), Some(PAT_KEY));
     let saved: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
     assert_eq!(saved["webhook_url"], "https://example.com/h");
-    assert_eq!(record_files(&fx.root), Vec::<PathBuf>::new());
+    assert_eq!(pending_files(&fx.root, "key-"), Vec::<PathBuf>::new());
 }
 
 async fn serve_profile_failing_once(server: &MockServer) {
@@ -885,7 +873,7 @@ async fn a_trailing_slash_on_the_api_base_does_not_block_the_retry() {
         stored_key(&fx.config("config.json")).as_deref(),
         Some(PAT_KEY)
     );
-    assert_eq!(record_files(&fx.root), Vec::<PathBuf>::new());
+    assert_eq!(pending_files(&fx.root, "key-"), Vec::<PathBuf>::new());
 }
 
 #[tokio::test]
@@ -902,6 +890,13 @@ async fn a_mint_with_no_agent_id_resumes_without_a_blank_id() {
         .mount(&fx.server)
         .await;
     serve_profile_failing_once(&fx.server).await;
+    let config = fx.config("config.json");
+    fs::write(
+        &config,
+        "{\"schema_version\":2,\"agent_id\":\"old-agent\"}\n",
+    )
+    .unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
 
     init::run(&fx.ctx("config.json"), pat_args())
         .await
@@ -933,4 +928,33 @@ async fn a_resume_needs_no_new_file_in_the_pending_directory() {
     ran.unwrap();
     assert_eq!(stored_key(&fx.config("config.json")).as_deref(), Some(KEY));
     assert!(record.exists());
+}
+
+#[tokio::test]
+async fn a_state_dir_renamed_before_the_publish_fails_and_keeps_the_record() {
+    let fx = Fixture::new().await;
+    serve_pat_mint(&fx.server).await;
+    serve_readiness(&fx.server).await;
+    let (root, moved) = (fx.root.clone(), fx.tmp_path().join("state.old"));
+    Mock::given(method("GET"))
+        .and(path("/agents/me"))
+        .respond_with(Act {
+            act: Box::new(move || fs::rename(&root, &moved).unwrap()),
+            body: json!({
+                "id": "22222222-2222-2222-2222-222222222222",
+                "name": "alice", "status": "active", "capabilities": [],
+            }),
+        })
+        .mount(&fx.server)
+        .await;
+
+    let err = init::run(&fx.ctx("config.json"), pat_args())
+        .await
+        .unwrap_err();
+
+    let old = fx.tmp_path().join("state.old");
+    assert!(err.to_string().contains("moved"), "{err}");
+    assert!(!old.join("config.json").exists());
+    assert!(!fx.config("config.json").exists());
+    assert_eq!(pending_files(&old, "key-").len(), 1);
 }
