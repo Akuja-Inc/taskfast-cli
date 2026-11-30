@@ -267,6 +267,26 @@ pub fn decode_escrow_worker(data: &[u8]) -> Result<Address, String> {
     Ok(e.worker)
 }
 
+/// Parse a server-issued escrow contract address. The zero address is never a
+/// real escrow, so it is refused here for every caller.
+pub fn parse_escrow_contract(field: &str, raw: &str) -> Result<Address, String> {
+    let contract: Address = raw
+        .parse()
+        .map_err(|e| format!("server {field} `{raw}` not a valid EVM address: {e}"))?;
+    if contract == Address::ZERO {
+        return Err(format!(
+            "server returned the zero address as {field}; refusing to proceed"
+        ));
+    }
+    Ok(contract)
+}
+
+/// Parse a server-issued `bytes32` escrow id (0x-prefixed hex).
+pub fn parse_escrow_id(raw: &str) -> Result<B256, String> {
+    raw.parse()
+        .map_err(|e| format!("server escrow_id `{raw}` not a 0x-prefixed 32-byte hex: {e}"))
+}
+
 /// Derive the `bytes32 taskRef` that `TaskBond.post` binds for a given task.
 ///
 /// The server verifier expects `taskRef` = 16 zero bytes concatenated with the
@@ -564,15 +584,14 @@ mod tests {
             hex::encode(&cd),
             "3a9cfef2abababababababababababababababababababababababababababababababab"
         );
-        assert_eq!(hex::encode(&review_window_of_calldata(id)[..4]), "ec853c7d");
-        assert_eq!(hex::encode(&submitted_at_of_calldata(id)[..4]), "53fff8ac");
+        let tail = "abababababababababababababababababababababababababababababababab";
         assert_eq!(
-            review_window_of_calldata(id)[..4],
-            keccak256("reviewWindowOf(bytes32)")[..4]
+            hex::encode(review_window_of_calldata(id)),
+            format!("ec853c7d{tail}")
         );
         assert_eq!(
-            submitted_at_of_calldata(id)[..4],
-            keccak256("submittedAtOf(bytes32)")[..4]
+            hex::encode(submitted_at_of_calldata(id)),
+            format!("53fff8ac{tail}")
         );
     }
 
@@ -652,5 +671,27 @@ mod tests {
         assert_eq!(ESCROW_STATE_OPEN, 1);
         assert!(ESCROW_STATE_LEGEND.contains(&format!("Open={ESCROW_STATE_OPEN}")));
         assert!(ESCROW_STATE_LEGEND.contains(&format!("Disputed={ESCROW_STATE_DISPUTED}")));
+    }
+
+    #[test]
+    fn parse_escrow_contract_refuses_zero_and_malformed() {
+        let zero = "0x0000000000000000000000000000000000000000";
+        let err = parse_escrow_contract("verifying_contract", zero).unwrap_err();
+        assert!(
+            err.contains("zero address") && err.contains("verifying_contract"),
+            "{err}"
+        );
+        assert!(parse_escrow_contract("task_escrow_contract", "0x123").is_err());
+        let ok = parse_escrow_contract("x", "0x0000000000000000000000000000000000000001");
+        assert_eq!(ok.unwrap(), Address::with_last_byte(1));
+    }
+
+    #[test]
+    fn parse_escrow_id_accepts_only_32_bytes() {
+        let full = format!("0x{}", "ab".repeat(32));
+        assert_eq!(parse_escrow_id(&full).unwrap(), B256::repeat_byte(0xab));
+        assert!(parse_escrow_id(&format!("0x{}", "ab".repeat(31))).is_err());
+        assert!(parse_escrow_id(&format!("0x{}", "ab".repeat(20))).is_err());
+        assert!(parse_escrow_id("0xnothex").is_err());
     }
 }

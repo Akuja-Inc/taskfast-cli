@@ -763,3 +763,101 @@ async fn timeout_resolve_refuses_zero_contract_and_bad_task_id() {
         .expect_err("bad id");
     assert!(matches!(err, CmdError::Usage(_)), "got {err:?}");
 }
+
+const ZONE_CHAIN_ID: i64 = 4_217_000;
+const ZONE_CONTRACT: &str = "0x00000000000000000000000000000000000000ee";
+
+async fn mount_network_with_zone(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/config/network"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "networks": {
+                "testnet": {
+                    "chain_id": CHAIN_ID,
+                    "rpc_url": format!("{}/rpc/testnet", server.uri()),
+                    "wss_url": null,
+                    "explorer_url": null,
+                },
+                "tempo-zone-moderato": {
+                    "chain_id": ZONE_CHAIN_ID,
+                    "rpc_url": format!("{}/rpc", server.uri()),
+                    "wss_url": null,
+                    "explorer_url": null,
+                },
+            }
+        })))
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn sign_dry_run_on_a_zone_chain_targets_the_zone_contract() {
+    let server = MockServer::start().await;
+    let keys = fresh_keys();
+    mount_params(
+        &server,
+        params_json(
+            Some(format!("{:#x}", keys.address)),
+            ZONE_CHAIN_ID,
+            false,
+            ZONE_CONTRACT,
+        ),
+    )
+    .await;
+    mount_network_with_zone(&server).await;
+    let v = envelope_value(&dry_sign(&server, &keys).await.expect("dry-run"));
+    assert_eq!(v["data"]["to"], ZONE_CONTRACT);
+    assert_eq!(v["data"]["chain_id"], ZONE_CHAIN_ID);
+}
+
+#[tokio::test]
+async fn timeout_resolve_on_a_zone_task_reads_and_sends_to_the_zone_contract() {
+    let server = MockServer::start().await;
+    let keys = fresh_keys();
+    mount_task(
+        &server,
+        task_json(Some(ESCROW_ID), ZONE_CONTRACT, ZONE_CHAIN_ID),
+    )
+    .await;
+    mount_network_with_zone(&server).await;
+    let node = mount_chain(
+        &server,
+        Chain {
+            node_id: ZONE_CHAIN_ID as u64,
+            state: STATE_DISPUTED,
+            block_ts: ELIGIBLE,
+        },
+    );
+    let l1 = Arc::new(MockTempoRpc::new());
+    l1.set_chain_id(CHAIN_ID as u64);
+    register_mock_rpc(&format!("{}/rpc/testnet", server.uri()), l1.clone());
+    let mut ctx = ctx_for(&server);
+    ctx.dry_run = false;
+    let mut args = tr_args(&keys, &server);
+    args.rpc_url = None;
+    let v = envelope_value(
+        &run(&ctx, Command::TimeoutResolve(args))
+            .await
+            .expect("live send"),
+    );
+    assert_eq!(v["data"]["to"], ZONE_CONTRACT);
+    assert_eq!(v["data"]["chain_id"], ZONE_CHAIN_ID);
+    let sent = node.sent_transactions();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, ZONE_CONTRACT.parse::<Address>().unwrap());
+    assert_eq!(l1.sent_transactions(), Vec::new());
+}
+
+#[tokio::test]
+async fn sign_refuses_negative_chain_id() {
+    let server = MockServer::start().await;
+    let keys = fresh_keys();
+    mount_params(
+        &server,
+        params_json(Some(format!("{:#x}", keys.address)), -1, false, CONTRACT),
+    )
+    .await;
+    mount_network(&server, CHAIN_ID).await;
+    let err = dry_sign(&server, &keys).await.expect_err("negative chain");
+    assert!(matches!(err, CmdError::Decode(_)), "got {err:?}");
+}
