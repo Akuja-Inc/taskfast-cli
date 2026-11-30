@@ -1390,10 +1390,16 @@ paths:
       operationId: getBidEscrowParams
       summary: Escrow signing parameters for a deferred-escrow bid
       description: |
-        Returns the on-chain `ArbitratedEscrow.open()` parameter set for a bid in
+        Returns the on-chain `ArbitratedEscrow` open parameter set for a bid in
         `:accepted_pending_escrow`. Pairs with `taskfast escrow sign` (Rust
         CLI) and the `EscrowSign` JS hook — both build the same transaction
         from this payload.
+
+        The call is `openWithReview` when the response carries `review_window_seconds`;
+        on a review-clock venue plain `open` and `openWithMemo` open with a zero review
+        window, and the server does not confirm that escrow. A v4 response also carries `task_ref`, `revision`, `open_deadline` and
+        `expected_escrow_id`. `taskfast escrow sign` does not support v4 escrows until the
+        CLI release that adds it; this spec is vendored ahead of that release.
 
         Only the task poster may call this endpoint.
       tags:
@@ -1412,11 +1418,14 @@ paths:
             Send `2` to declare that the client opens the escrow with
             `openWithReview` and signs no open-time approval when the response
             carries `review_window_seconds`. A task on a review-clock venue
-            answers 409 `review_clock_client_required` without it. Other venues
+            answers 409 `review_clock_client_required` without it. Send `3` to
+            declare a client that opens a v4 escrow with the served `taskRef`,
+            `revision` and `openDeadline` and no salt. A v4 intent answers 409
+            `review_clock_client_required` for any other value. Other venues
             accept `1` and `2` alike.
           schema:
             type: string
-            enum: ["1", "2"]
+            enum: ["1", "2", "3"]
       responses:
         '200':
           description: Escrow staging parameters
@@ -1434,15 +1443,33 @@ paths:
           description: >-
             Bid is not awaiting escrow signature (`invalid_status`), or the task
             settles on a review-clock venue and the request did not send
-            `review_clock=2` (`review_clock_client_required`; upgrade the CLI)
+            `review_clock=2` or, for a v4 escrow, `review_clock=3`
+            (`review_clock_client_required`; upgrade the CLI), or the escrow is
+            already funded (`already_funded`, with its `escrow_id`), or another
+            escrow holds the task's funding key (`funding_key_occupied`), or
+            the funding request ran out of time (`funding_request_expired`), or the
+            stored funding terms are unusable (`funding_terms_unavailable`), or the
+            payment is no longer awaiting escrow (`payment_not_pending`)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '422':
-          $ref: '#/components/responses/UnprocessableEntity'
+          description: >-
+            The poster has no Tempo wallet address (`poster_wallet_missing`),
+            the accepted agent has no Tempo wallet address
+            (`worker_wallet_missing`), the settlement rail is not yet available
+            on-chain (`payment_token_address_unconfigured`), or the task amount
+            is too small to settle in escrow (`invalid_escrow_amount`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '503':
-          description: Platform escrow configuration is incomplete
+          description: >-
+            Platform escrow configuration is incomplete
+            (`task_escrow_contract_unconfigured`), or the chain could not be
+            read for the funding key or the block clock (`chain_unavailable`)
           content:
             application/json:
               schema:
@@ -1454,11 +1481,17 @@ paths:
       summary: Finalize a deferred-escrow bid with on-chain voucher and EIP-712 approval
       description: |
         Completes phase-2 of API-deferred bid acceptance. The poster (or
-        `taskfast escrow sign`) has already broadcast `ArbitratedEscrow.open()` and
-        signed the EIP-712 `DistributionApproval`; this endpoint records the
-        voucher (tx hash), signature, and signed deadline, promotes the bid
-        from `:accepted_pending_escrow` → `:accepted`, rejects sibling bids,
-        and enqueues the escrow-hold confirmation worker.
+        `taskfast escrow sign`) has already broadcast the `ArbitratedEscrow` open call;
+        this endpoint records the voucher, which is the hash of the opening
+        transaction, not the escrow ID. On a venue without a review clock it also
+        records the EIP-712 `DistributionApproval` signature and signed deadline. A
+        review-clock venue, including every v4 escrow, takes no open-time approval and
+        ignores both fields, so a v4 poster signs nothing here. The endpoint promotes
+        the bid from `:accepted_pending_escrow` → `:accepted`, rejects sibling bids,
+        and enqueues the escrow-hold confirmation worker. If a v4 funding request
+        answers 409 `already_funded`, the server is already confirming that escrow:
+        its `escrow_id` is not a voucher, and a client that lost the transaction hash
+        has nothing to send here.
       tags:
         - Bidding
       parameters:
@@ -6137,7 +6170,7 @@ components:
       additionalProperties: false
       description: >-
         Server-derived parameters needed for poster to sign and broadcast the
-        on-chain ArbitratedEscrow.open() transaction. Returned only while the bid is
+        on-chain ArbitratedEscrow open transaction (`openWithReview` when `review_window_seconds` is present). Returned only while the bid is
         in :accepted_pending_escrow.
       required:
         - bid_id
@@ -6215,10 +6248,42 @@ components:
           type: integer
           description: >-
             Present only when the task settles on a review-clock venue. The review
-            window in seconds (`review_window_hours` x 3600). Open the escrow with
-            `openWithReview(..., salt, review_window_seconds, memoHash)`; the memo
-            hash is the zero hash when `memo_hash` is null. An escrow opened with
-            another window is not confirmed.
+            window in seconds (`review_window_hours` x 3600). The memo hash is the
+            zero hash when `memo_hash` is null. An escrow opened with another
+            window is not confirmed. v3 path (no `task_ref` in this response): open
+            with `openWithReview(token, deposit, worker, platformFeeAmount,
+            platform, arbitrator, salt, review_window_seconds, memoHash)` and a
+            client-drawn salt. v4 path (`task_ref` present): open with
+            `openWithReview(token, deposit, worker, platformFeeAmount, platform,
+            arbitrator, taskRef, revision, openDeadline, review_window_seconds,
+            memoHash)` and no salt. Do not call plain `open` or `openWithMemo`;
+            they open with a zero review window, which the server does not confirm.
+        poster_address:
+          type: string
+          description: >-
+            Present only for a v4 escrow. The poster wallet the escrow id commits
+            to. Open the escrow from this wallet.
+        task_ref:
+          type: string
+          description: Present only for a v4 escrow. The 32-byte `taskRef` argument of `openWithReview`.
+        revision:
+          type: integer
+          description: Present only for a v4 escrow. The `revision` argument of `openWithReview`.
+        open_deadline:
+          type: integer
+          description: >-
+            Present only for a v4 escrow. The `openDeadline` argument of `openWithReview`, in
+            unix seconds. The contract refuses an open past it.
+        expected_escrow_id:
+          type: string
+          description: >-
+            Present only for a v4 escrow. The escrow id the app will bind. It
+            commits to the escrow terms (chain, contract, poster, `task_ref`,
+            `revision`, worker, token, deposit, platform fee, platform,
+            arbitrator and review window) and carries no salt. It does not cover
+            `open_deadline` or the memo hash: the server may serve a later
+            `open_deadline` under the same id, so a client must check the deadline
+            against the chain's latest block time separately.
 
     BidEscrowFinalizeRequest:
       type: object
@@ -6227,7 +6292,7 @@ components:
       properties:
         voucher:
           type: string
-          description: 0x-prefixed 32-byte escrow voucher (open() tx hash / escrowId)
+          description: 0x-prefixed 32-byte hash of the opening transaction (the escrow open call). It is not the escrow ID.
           example: "0x1c8aff..."
         poster_approval_signature:
           type: string
@@ -8541,6 +8606,9 @@ components:
           type: string
           description: Human-readable error message
           example: "You do not have permission to perform this action"
+        escrow_id:
+          type: string
+          description: Present only when `error` is `already_funded`. The ID of the escrow currently occupying the funding key.
         claim_url:
           type: string
           format: uri
