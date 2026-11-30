@@ -20,6 +20,8 @@ updates:
     ignore:
       - dependency-name: "rand"
         versions: [">=0.9"]
+      - dependency-name: "schemars"
+        versions: [">=1.0.0"]
     labels:
       - dependencies
       - triage
