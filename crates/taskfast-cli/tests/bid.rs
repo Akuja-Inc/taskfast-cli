@@ -328,7 +328,7 @@ async fn create_empty_price_is_usage_error_without_any_http() {
 async fn create_409_surfaces_as_validation_error() {
     let server = MockServer::start().await;
     // The task is closed for bidding; server returns 409 with an Error body.
-    // client::map_api_error classifies 409/422 with a `code` as Validation.
+    // TaskFastClient::call classifies 409/422 with a `code` as Validation.
     Mock::given(method("POST"))
         .and(path(format!("/tasks/{TASK_ID}/bids")))
         .respond_with(ResponseTemplate::new(409).set_body_json(json!({

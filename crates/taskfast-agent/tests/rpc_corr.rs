@@ -32,7 +32,7 @@ async fn rpc_calls_leave_no_stale_id_and_record_none() {
     let rpc = TempoRpcClient::with_default_client(rpc_node.uri());
     let _ = take_last_corr();
 
-    let _ = client.inner().get_platform_config().await;
+    let _ = client.call(|c| c.get_platform_config()).await;
     assert_eq!(rpc.chain_id().await.unwrap(), 1);
     assert_eq!(
         take_last_corr(),
@@ -47,7 +47,7 @@ async fn rpc_calls_leave_no_stale_id_and_record_none() {
         "an RPC response header must not be recorded"
     );
 
-    let _ = client.inner().get_platform_config().await;
+    let _ = client.call(|c| c.get_platform_config()).await;
     assert_eq!(
         take_last_corr().as_deref(),
         Some("api-1"),
@@ -60,7 +60,7 @@ async fn rpc_calls_leave_no_stale_id_and_record_none() {
         .mount(&bad_gateway)
         .await;
     let failing = TempoRpcClient::with_default_client(bad_gateway.uri());
-    let _ = client.inner().get_platform_config().await;
+    let _ = client.call(|c| c.get_platform_config()).await;
     let err = failing.chain_id().await.unwrap_err();
     assert!(matches!(err, RpcError::Http { status: 502, .. }), "{err:?}");
     assert_eq!(

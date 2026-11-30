@@ -2,7 +2,7 @@
 //! Cross-cutting error type for the typed client.
 //!
 //! Variants mirror the orchestrator-centric exit-code buckets used by
-//! `taskfast-cli` (see `map_api_error` in [`crate::client`]): callers branch
+//! `taskfast-cli` (see [`TaskFastClient::call`](crate::client::TaskFastClient::call)): callers branch
 //! on `Auth` to re-credential, `Validation` to surface payload/state issues,
 //! `RateLimited` to back off, `Server`/`Network` to retry, `Decode` to bail.
 

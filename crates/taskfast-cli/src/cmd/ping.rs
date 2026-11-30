@@ -32,9 +32,6 @@ use serde_json::json;
 use super::{CmdError, CmdResult, Ctx};
 use crate::envelope::Envelope;
 
-use taskfast_client::map_api_error;
-use taskfast_client::ClientInfo;
-
 /// Connect timeout for the anonymous probe — short on purpose so `ping`
 /// fails fast when the host is unreachable.
 const ANON_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -62,41 +59,26 @@ pub async fn run(ctx: &Ctx, _args: Args) -> CmdResult {
 
 async fn probe_authenticated(ctx: &Ctx) -> Result<(u64, &'static str, String, bool), CmdError> {
     let client = ctx.client()?;
-    let base_url = client.inner().baseurl().to_string();
+    let base_url = client.base_url().to_string();
 
     let started = Instant::now();
-    let result = client.inner().get_agent_profile().await;
+    let result = client.probe_profile().await;
     let latency_ms = started.elapsed().as_millis() as u64;
 
-    if let Err(e) = result {
-        return Err(map_probe_error(e).await);
+    if result?.is_none() {
+        return Err(CmdError::Validation {
+            code: "not_found".into(),
+            message: format!(
+                "GET /agents/me returned 404 from {}: the server is reachable \
+                 but did not rewrite this host to its /api routes (it only rewrites \
+                 hosts in its :api_hosts list). Point --api-base/TASKFAST_API at the \
+                 api.<domain> host for this environment (e.g. https://api.taskfast.app), \
+                 or use 127.0.0.1 against a local dev server.",
+                crate::REDACTED_ENDPOINT
+            ),
+        });
     }
     Ok((latency_ms, "GET /agents/me", base_url, true))
-}
-
-/// gh#145: a 404 from a server that just answered at the HTTP layer means
-/// the host is not in the server's `:api_hosts` rewrite list, so the request
-/// never reached the API routes — a configuration trap, not a dead endpoint.
-/// Diagnose it explicitly (the server's 404 page carries no hint, and a raw
-/// HTML body must not leak into the message). Pairs with the server-side
-/// `:api_hosts` issue Akuja-Inc/taskfast#1163.
-async fn map_probe_error(e: taskfast_client::api::Error<()>) -> CmdError {
-    if let taskfast_client::api::Error::UnexpectedResponse(resp) = &e {
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            return CmdError::Validation {
-                code: "not_found".into(),
-                message: format!(
-                    "GET /agents/me returned 404 from {}: the server is reachable \
-                     but did not rewrite this host to its /api routes (it only rewrites \
-                     hosts in its :api_hosts list). Point --api-base/TASKFAST_API at the \
-                     api.<domain> host for this environment (e.g. https://api.taskfast.app), \
-                     or use 127.0.0.1 against a local dev server.",
-                    crate::REDACTED_ENDPOINT
-                ),
-            };
-        }
-    }
-    map_api_error(e).await.into()
 }
 
 async fn probe_anonymous(ctx: &Ctx) -> Result<(u64, &'static str, String, bool), CmdError> {

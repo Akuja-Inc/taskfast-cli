@@ -652,7 +652,7 @@ async fn approve_bad_uuid_is_usage_error_without_any_http() {
 #[tokio::test]
 async fn approve_403_surfaces_as_auth() {
     // 403 = "only the task poster can approve". Client maps 401|403 → Auth
-    // (see taskfast_client::client::map_api_error) — forbidden is treated as
+    // (see TaskFastClient::call) — forbidden is treated as
     // an auth problem, not a validation one. Orchestrators use the Auth exit
     // code to decide "re-credential" rather than "retry payload".
     let server = MockServer::start().await;
@@ -1150,4 +1150,51 @@ async fn claim_409_invalid_status_propagates_when_status_recheck_fails() {
         CmdError::Validation { code, .. } => assert_eq!(code, "invalid_status"),
         other => panic!("expected Validation, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn claim_409_recheck_does_not_wait_for_a_stalled_get() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        for n in 0..2 {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = tcp.read(&mut buf).await;
+            let body = r#"{"error":"invalid_status","message":"no longer assigned"}"#;
+            let reply = if n == 0 {
+                format!(
+                    "HTTP/1.1 409 Conflict\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+            } else {
+                "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 100\r\n\r\npartial".to_string()
+            };
+            tcp.write_all(reply.as_bytes()).await.unwrap();
+            held.push(tcp);
+        }
+        std::future::pending::<()>().await;
+    });
+    let ctx = Ctx {
+        api_key: Some("test-key".into()),
+        environment: Environment::Local,
+        api_base: Some(base),
+        config_path: std::path::PathBuf::from("/dev/null"),
+        quiet: true,
+        allow_custom_endpoints: true,
+        ..Default::default()
+    };
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        run(&ctx, Command::Claim(IdOnlyArgs { id: TASK_ID.into() })),
+    )
+    .await
+    .expect("claim waited for the error body of the re-check")
+    .expect_err("a failed re-check surfaces the original 409");
+    assert!(
+        matches!(&err, CmdError::Validation { code, .. } if code == "invalid_status"),
+        "got {err:?}"
+    );
 }

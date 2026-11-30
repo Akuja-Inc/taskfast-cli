@@ -64,7 +64,7 @@ async fn correlation_is_captured_cleared_and_never_fed_by_third_parties() {
     let task: uuid::Uuid = TASK.parse().unwrap();
     let _ = take_last_corr();
 
-    let _ = client.inner().get_platform_config().await;
+    let _ = client.call(|c| c.get_platform_config()).await;
     assert_eq!(take_last_corr().as_deref(), Some("gen-ok"), "generated 2xx");
 
     assert!(client.get_user_profile().await.unwrap().is_none());
@@ -104,7 +104,7 @@ async fn correlation_is_captured_cleared_and_never_fed_by_third_parties() {
         "initiate 404"
     );
 
-    let _ = client.inner().get_platform_config().await;
+    let _ = client.call(|c| c.get_platform_config()).await;
     let file = tempfile_with(b"x");
     let put = put_presigned_upload(
         &format!("{}/stored", server.uri()),
@@ -120,18 +120,18 @@ async fn correlation_is_captured_cleared_and_never_fed_by_third_parties() {
         "third-party PUT must not touch correlation"
     );
 
-    let _ = client.inner().get_platform_config().await;
+    let _ = client.call(|c| c.get_platform_config()).await;
     let (dead_uri, _reserved) = unreachable_port();
     let dead = TaskFastClient::from_api_key(&dead_uri, "k").unwrap();
     assert!(dead.get_user_profile().await.is_err());
     assert_eq!(take_last_corr(), None, "hand-rolled transport error clears");
 
-    let _ = client.inner().get_platform_config().await;
+    let _ = client.call(|c| c.get_platform_config()).await;
     assert!(dead.get_agent_profile_raw().await.is_err());
     assert_eq!(take_last_corr(), None, "raw transport error clears");
 
-    let _ = client.inner().get_platform_config().await;
-    assert!(dead.inner().get_platform_config().await.is_err());
+    let _ = client.call(|c| c.get_platform_config()).await;
+    assert!(dead.call(|c| c.get_platform_config()).await.is_err());
     assert_eq!(take_last_corr(), None, "generated transport error clears");
 }
 

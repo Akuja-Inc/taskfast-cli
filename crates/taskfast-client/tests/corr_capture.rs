@@ -27,7 +27,7 @@ async fn post_hook_captures_x_request_id_through_generated_client() {
     let client = TaskFastClient::from_api_key(&server.uri(), "k").expect("client");
     // The hook fires before the body is decoded, so the correlation id is
     // captured regardless of whether the typed decode succeeds.
-    let _ = client.inner().get_platform_config().await;
+    let _ = client.call(|c| c.get_platform_config()).await;
 
     assert_eq!(take_last_corr().as_deref(), Some("req-test-42"));
 }

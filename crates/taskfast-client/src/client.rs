@@ -16,7 +16,8 @@
 //!
 //! Callers invoke generated endpoints through [`TaskFastClient::call`], for example
 //! `client.call(|c| c.get_agent_profile()).await`, which unwraps the body and maps
-//! the error. [`TaskFastClient::inner`] is the raw generated client.
+//! the error. [`TaskFastClient::call_ok`] does the same for a read whose error is
+//! ignored, without waiting for the error body.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -110,17 +111,15 @@ impl TaskFastClient {
     }
 
     /// Underlying reqwest::Client, pre-configured with the `X-API-Key` header.
-    /// Lets callers build requests outside the progenitor-generated surface
-    /// (e.g. to forward a JSON-RPC body to `POST /rpc/{network}` via the
-    /// same connection pool + default headers).
+    /// Use it only for the deployment's own `/rpc/{network}` proxy URL: the
+    /// key is sent to whatever host a request built from it names.
     pub fn http_client(&self) -> reqwest::Client {
         self.inner.client().clone()
     }
 
-    /// Direct access to the generated typed client, for callers that need the raw
-    /// response. Prefer [`Self::call`] for endpoint methods.
-    pub fn inner(&self) -> &api::Client {
-        &self.inner
+    /// The base URL this client sends to, without a trailing `/`.
+    pub fn base_url(&self) -> &str {
+        self.inner.baseurl()
     }
 
     /// `POST /new` — create an unclaimed poster agent with no login
@@ -371,6 +370,33 @@ impl TaskFastClient {
         }
     }
 
+    /// [`Self::call`] for a read whose error is ignored: `None` on failure, error body never read.
+    pub async fn call_ok<'a, T, F, Fut>(&'a self, op: F) -> Option<T>
+    where
+        F: FnOnce(&'a api::Client) -> Fut,
+        Fut: Future<
+            Output = std::result::Result<progenitor_client::ResponseValue<T>, api::Error<()>>,
+        >,
+    {
+        op(&self.inner)
+            .await
+            .ok()
+            .map(progenitor_client::ResponseValue::into_inner)
+    }
+
+    /// `GET /agents/me` once: `Ok(None)` on 404 without reading the body.
+    pub async fn probe_profile(&self) -> Result<Option<api::types::AgentProfile>> {
+        match self.inner.get_agent_profile().await {
+            Ok(v) => Ok(Some(v.into_inner())),
+            Err(api::Error::UnexpectedResponse(r))
+                if r.status() == reqwest::StatusCode::NOT_FOUND =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(map_api_error(e).await),
+        }
+    }
+
     async fn send(&self, req: reqwest::RequestBuilder) -> Result<reqwest::Response> {
         let result = req.send().await;
         crate::corr::record_corr(&result);
@@ -535,7 +561,7 @@ async fn read_body_capped(mut resp: reqwest::Response, cap: usize) -> Result<Vec
 ///
 /// Async because the `UnexpectedResponse` path has to consume the response
 /// body to extract TaskFast's `{error, message}` envelope.
-pub async fn map_api_error(err: api::Error<()>) -> Error {
+async fn map_api_error(err: api::Error<()>) -> Error {
     use api::Error as AE;
     match err {
         AE::InvalidRequest(m) => Error::Server(format!("invalid request: {m}")),

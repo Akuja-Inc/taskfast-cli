@@ -198,3 +198,20 @@ async fn ping_404_diagnoses_api_host_rewrite_trap() {
     }
     server.verify().await;
 }
+
+#[tokio::test]
+async fn ping_reports_the_base_url_without_a_trailing_slash() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&server)
+        .await;
+    let ctx = Ctx {
+        api_base: Some(format!("{}/", server.uri())),
+        ..ctx_for(&server)
+    };
+    let env = run(&ctx, Args).await;
+    let v = envelope_value(&env.expect("ping ok"));
+    assert_eq!(v["data"]["base_url"], server.uri());
+}
