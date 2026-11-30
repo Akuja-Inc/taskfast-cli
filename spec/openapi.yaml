@@ -6234,10 +6234,16 @@ components:
           type: integer
           description: >-
             Present only when the task settles on a review-clock venue. The review
-            window in seconds (`review_window_hours` x 3600). Open the escrow with
-            `openWithReview(..., salt, review_window_seconds, memoHash)`; the memo
-            hash is the zero hash when `memo_hash` is null. An escrow opened with
-            another window is not confirmed.
+            window in seconds (`review_window_hours` x 3600). The memo hash is the
+            zero hash when `memo_hash` is null. An escrow opened with another
+            window is not confirmed. v3 path (no `task_ref` in this response): open
+            with `openWithReview(token, deposit, worker, platformFeeAmount,
+            platform, arbitrator, salt, review_window_seconds, memoHash)` and a
+            client-drawn salt. v4 path (`task_ref` present): open with
+            `openWithReview(token, deposit, worker, platformFeeAmount, platform,
+            arbitrator, taskRef, revision, openDeadline, review_window_seconds,
+            memoHash)` and no salt. Do not call plain `open` or `openWithMemo`;
+            they open with a zero review window, which the server does not confirm.
         poster_address:
           type: string
           description: >-
@@ -6245,20 +6251,25 @@ components:
             to. Open the escrow from this wallet.
         task_ref:
           type: string
-          description: Present only for a v4 escrow. The 32-byte `taskRef` argument of `open`.
+          description: Present only for a v4 escrow. The 32-byte `taskRef` argument of `openWithReview`.
         revision:
           type: integer
-          description: Present only for a v4 escrow. The `revision` argument of `open`.
+          description: Present only for a v4 escrow. The `revision` argument of `openWithReview`.
         open_deadline:
           type: integer
           description: >-
-            Present only for a v4 escrow. The `openDeadline` argument of `open`, in
+            Present only for a v4 escrow. The `openDeadline` argument of `openWithReview`, in
             unix seconds. The contract refuses an open past it.
         expected_escrow_id:
           type: string
           description: >-
             Present only for a v4 escrow. The escrow id the app will bind. It
-            commits to every served term and carries no salt.
+            commits to the escrow terms (chain, contract, poster, `task_ref`,
+            `revision`, worker, token, deposit, platform fee, platform,
+            arbitrator and review window) and carries no salt. It does not cover
+            `open_deadline` or the memo hash: the server may serve a later
+            `open_deadline` under the same id, so a client must check the deadline
+            against the chain's latest block time separately.
 
     BidEscrowFinalizeRequest:
       type: object
@@ -8583,7 +8594,7 @@ components:
           example: "You do not have permission to perform this action"
         escrow_id:
           type: string
-          description: Present only when `error` is `already_funded`. The funding key the escrow occupies.
+          description: Present only when `error` is `already_funded`. The ID of the escrow currently occupying the funding key.
         claim_url:
           type: string
           format: uri
