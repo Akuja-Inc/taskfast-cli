@@ -18,6 +18,9 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 - `init`: when the config cannot be saved after the wallet was registered, the error now names the wallet
   address and, for a generated wallet, the keystore path, with the `config set` commands that record them
   (credential lifecycle T27, I14). The keystore file is synced to disk before the wallet is registered.
+- `taskfast config migrate` now runs on a legacy v1 config that carries `api_base` or
+  `network`, instead of failing at startup with the error that tells you to run it. Every
+  other command still refuses a legacy config, and malformed JSON still fails. (#269)
 
 ### Security
 
@@ -116,6 +119,12 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Added
 
+- `taskfast_client::retry` adds `Retry`, `Step` and `parse_retry_after`: one transient-retry
+  policy (wait `min(base * 2^n, cap)`, or the server's `Retry-After` clamped to a ceiling,
+  with an optional retry limit and a deadline). Artifact upload complete, the Tempo RPC 429
+  retry and the `events stream` reconnect now run on it, with the same waits and stop rules
+  as before, and `Retry-After` parsing lives in one place. `Retry::run_noting` lets the caller log each wait at its own level. The retry timings are tested
+  with paused time.
 - `fee retry <task> --discard-saved-voucher <hash>` forgets this task's saved fee voucher
   and sends nothing. Pass the hash you checked is not on chain: under the lock it is
   compared with the saved hash and refused (`saved_voucher_changed`) if it differs.

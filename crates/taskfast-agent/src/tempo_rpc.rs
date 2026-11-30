@@ -27,6 +27,7 @@ use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use taskfast_client::retry::{parse_retry_after, Retry, Step};
 use thiserror::Error as ThisError;
 
 /// Buffer applied to `eth_estimateGas` output, as numerator/denominator.
@@ -419,42 +420,49 @@ impl TempoRpcClient {
             method,
             params,
         };
-        // Public RPC endpoints throttle shared callers with 429. Retry a few
-        // times with exponential backoff — honoring `Retry-After` — before
-        // surfacing the error, so a rate limit doesn't fail an otherwise-healthy
-        // call. Every other non-2xx (incl. 5xx) surfaces immediately.
-        let mut attempt: u32 = 0;
-        let parsed: RpcResponse = loop {
-            let mut request = self.http.post(&self.url).json(&req);
-            if let Some(timeout) = self.read_timeout.filter(|_| is_read_method(method)) {
-                request = request.timeout(timeout);
-            }
-            if let Some(timeout) = attempt_timeout {
-                request = request.timeout(timeout);
-            }
-            let resp = request.send().await?;
-            let status = resp.status();
-            if status.is_success() {
-                break resp.json().await?;
-            }
-            if status.as_u16() == 429 && attempt < MAX_RPC_RETRIES {
-                let delay = retry_after(&resp)
-                    .map_or_else(|| rpc_backoff(attempt), |d| d.min(MAX_RETRY_AFTER));
-                tracing::debug!(attempt = %(attempt + 1), ?delay, "rpc throttled (429); retrying");
-                attempt += 1;
-                tokio::time::sleep(delay).await;
-                continue;
-            }
-            let body = if self.read_error_bodies {
-                resp.text().await.unwrap_or_default()
-            } else {
-                String::new()
-            };
-            return Err(RpcError::Http {
-                status: status.as_u16(),
-                body,
-            });
-        };
+        let req = &req;
+        let parsed: RpcResponse = RPC_RETRY
+            .run_noting(
+                None,
+                || false,
+                |_, retry, delay| {
+                    tracing::debug!(retry = retry + 1, ?delay, "rpc throttled (429); retrying");
+                },
+                |retry| async move {
+                    let mut request = self.http.post(&self.url).json(&req);
+                    if let Some(timeout) = self.read_timeout.filter(|_| is_read_method(method)) {
+                        request = request.timeout(timeout);
+                    }
+                    if let Some(timeout) = attempt_timeout {
+                        request = request.timeout(timeout);
+                    }
+                    let resp = match request.send().await {
+                        Ok(resp) => resp,
+                        Err(e) => return Step::Done(Err(e.into())),
+                    };
+                    let status = resp.status();
+                    if status.is_success() {
+                        return Step::Done(resp.json().await.map_err(RpcError::from));
+                    }
+                    let hint = parse_retry_after(resp.headers());
+                    let throttled = status.as_u16() == 429 && !RPC_RETRY.exhausted(retry);
+                    let body = if throttled || !self.read_error_bodies {
+                        String::new()
+                    } else {
+                        resp.text().await.unwrap_or_default()
+                    };
+                    let err = RpcError::Http {
+                        status: status.as_u16(),
+                        body,
+                    };
+                    if throttled {
+                        Step::Retry { err, hint }
+                    } else {
+                        Step::Done(Err(err))
+                    }
+                },
+            )
+            .await?;
         if let Some(err) = parsed.error {
             let message = match err.data {
                 Some(d) => format!("{} (data: {})", err.message, d),
@@ -694,31 +702,14 @@ fn decode_0x(s: &str) -> Result<Vec<u8>, RpcError> {
     hex::decode(stripped).map_err(|e| RpcError::Hex(e.to_string()))
 }
 
-/// Max retries for a throttled RPC endpoint (429 only; every other non-2xx,
-/// incl. 5xx, surfaces immediately).
-const MAX_RPC_RETRIES: u32 = 5;
-
-/// Cap on a server-supplied `Retry-After` so a broken or malicious endpoint
-/// can't park the CLI for hours.
-const MAX_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// Exponential backoff, capped: 250ms, 500ms, 1s, 2s, 4s, 4s…
-fn rpc_backoff(attempt: u32) -> std::time::Duration {
-    let ms = 250u64.saturating_mul(1u64 << attempt.min(4));
-    std::time::Duration::from_millis(ms.min(4_000))
-}
-
-/// Honor a numeric `Retry-After: <seconds>` header when the endpoint sends one.
-fn retry_after(resp: &reqwest::Response) -> Option<std::time::Duration> {
-    resp.headers()
-        .get(reqwest::header::RETRY_AFTER)?
-        .to_str()
-        .ok()?
-        .trim()
-        .parse::<u64>()
-        .ok()
-        .map(std::time::Duration::from_secs)
-}
+/// Throttled RPC endpoint (429 only; every other non-2xx, incl. 5xx, surfaces
+/// immediately): 250 ms doubling to 4 s, 5 retries, `Retry-After` capped at 30 s.
+const RPC_RETRY: Retry = Retry {
+    base: std::time::Duration::from_millis(250),
+    cap: std::time::Duration::from_secs(4),
+    max_retries: Some(5),
+    max_hint: std::time::Duration::from_secs(30),
+};
 
 #[cfg(test)]
 mod tests {
@@ -1017,6 +1008,7 @@ mod tests {
             matches!(&err, RpcError::Http { status: 502, body } if body == "upstream"),
             "got {err:?}"
         );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -1046,14 +1038,30 @@ mod tests {
         assert_eq!(out, vec![0x12, 0x34]);
     }
 
-    #[tokio::test]
-    async fn rpc_retries_on_429_then_succeeds() {
+    async fn drive<F: std::future::Future>(fut: F) -> F::Output {
+        tokio::pin!(fut);
+        loop {
+            tokio::select! {
+                out = &mut fut => return out,
+                () = async {
+                    tokio::time::advance(std::time::Duration::from_millis(10)).await;
+                    tokio::task::yield_now().await;
+                } => {}
+            }
+        }
+    }
+
+    /// `n` throttles (with an optional `Retry-After`), then a normal answer.
+    async fn throttled_then_ok(n: u64, retry_after: Option<&str>) -> MockServer {
         let server = MockServer::start().await;
-        // First response 429 (throttled), then a normal 200.
+        let mut throttle = ResponseTemplate::new(429);
+        if let Some(v) = retry_after {
+            throttle = throttle.insert_header("Retry-After", v);
+        }
         Mock::given(method("POST"))
             .and(path("/"))
-            .respond_with(ResponseTemplate::new(429))
-            .up_to_n_times(1)
+            .respond_with(throttle)
+            .up_to_n_times(n)
             .with_priority(1)
             .mount(&server)
             .await;
@@ -1063,8 +1071,119 @@ mod tests {
             .with_priority(2)
             .mount(&server)
             .await;
+        server
+    }
+
+    /// Result of `chain_id` on a paused clock. Real sockets are in flight while
+    /// the clock advances, so socket tests check results and request counts
+    /// only; exact waits are checked on `RPC_RETRY` without a socket.
+    async fn chain_id_of(server: &MockServer) -> Result<u64, RpcError> {
         let rpc = TempoRpcClient::with_default_client(server.uri());
-        assert_eq!(rpc.chain_id().await.unwrap(), 42_431);
+        drive(rpc.chain_id()).await
+    }
+
+    /// Virtual time `RPC_RETRY` spends on `sends` throttled answers carrying
+    /// `hint`, then a success; no socket, so the clock is exact.
+    async fn rpc_policy_wait(sends: u32, hint: Option<std::time::Duration>) -> std::time::Duration {
+        let start = tokio::time::Instant::now();
+        let out: Result<u32, ()> = RPC_RETRY
+            .run(
+                None,
+                || false,
+                |n| async move {
+                    if n < sends {
+                        Step::Retry { err: (), hint }
+                    } else {
+                        Step::Done(Ok(n))
+                    }
+                },
+            )
+            .await;
+        assert_eq!(out, Ok(sends));
+        start.elapsed()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rpc_retries_on_429_then_succeeds() {
+        let server = throttled_then_ok(1, None).await;
+        assert_eq!(chain_id_of(&server).await.unwrap(), 42_431);
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rpc_gives_up_after_five_retries_with_the_last_429() {
+        let server = throttled_then_ok(100, None).await;
+        let out = chain_id_of(&server).await;
+        assert!(
+            matches!(out, Err(RpcError::Http { status: 429, .. })),
+            "{out:?}"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 6);
+    }
+
+    /// The server must run on the test's own paused runtime so its timestamps
+    /// are on the same clock as the client's wait (wiremock runs elsewhere).
+    #[tokio::test(start_paused = true)]
+    async fn rpc_waits_the_retry_after_hint_between_requests() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 8192];
+                let _ = tcp.read(&mut buf).await;
+                let n = {
+                    let mut at = log.lock().unwrap();
+                    at.push(tokio::time::Instant::now());
+                    at.len()
+                };
+                let reply = if n == 1 {
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_string()
+                } else {
+                    let body = r#"{"jsonrpc":"2.0","id":1,"result":"0xa5bf"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = tcp.write_all(reply.as_bytes()).await;
+            }
+        });
+        let rpc = TempoRpcClient::with_default_client(url);
+        assert_eq!(drive(rpc.chain_id()).await.unwrap(), 42_431);
+        let at = seen.lock().unwrap();
+        assert_eq!(at.len(), 2);
+        assert!(
+            at[1] - at[0] >= std::time::Duration::from_secs(1),
+            "{:?}",
+            at[1] - at[0]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rpc_policy_waits_follow_the_schedule_exactly() {
+        use std::time::Duration;
+        assert_eq!(rpc_policy_wait(1, None).await, Duration::from_millis(250));
+        assert_eq!(
+            rpc_policy_wait(5, None).await,
+            Duration::from_millis(250 + 500 + 1000 + 2000 + 4000)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rpc_policy_hint_is_waited_and_capped_at_30s() {
+        use std::time::Duration;
+        assert_eq!(
+            rpc_policy_wait(1, Some(Duration::from_secs(7))).await,
+            Duration::from_secs(7)
+        );
+        assert_eq!(
+            rpc_policy_wait(1, Some(Duration::from_hours(1))).await,
+            Duration::from_secs(30)
+        );
     }
 
     #[tokio::test]

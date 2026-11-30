@@ -30,6 +30,7 @@ use tokio::sync::OnceCell;
 
 use crate::api;
 use crate::errors::{Error, Result};
+use crate::retry::{parse_retry_after, Retry, Step};
 
 /// Default connect timeout for the underlying reqwest::Client.
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -44,9 +45,14 @@ const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// Per-request timeout for upload complete: the server waits on its ingest
 /// Worker hashing the whole object, which can outlast the default 30s.
 const COMPLETE_REQUEST_TIMEOUT: Duration = Duration::from_mins(5);
-const COMPLETE_BASE_DELAY: Duration = Duration::from_millis(500);
-/// Backoff ceiling between upload complete retries.
-const MAX_COMPLETE_BACKOFF: Duration = Duration::from_secs(10);
+/// Upload complete: 500 ms doubling to 10 s, bounded by the ticket expiry.
+/// It ignores `Retry-After` and does not retry a 429.
+pub(crate) const COMPLETE_RETRY: Retry = Retry {
+    base: Duration::from_millis(500),
+    cap: Duration::from_secs(10),
+    max_retries: None,
+    max_hint: Duration::from_secs(10),
+};
 
 fn build_http(headers: HeaderMap) -> Result<reqwest::Client> {
     Ok(reqwest::ClientBuilder::new()
@@ -264,37 +270,49 @@ impl TaskFastClient {
             .max(jiff::SignedDuration::ZERO)
             .unsigned_abs();
         let deadline = tokio::time::Instant::now() + remaining;
-        retry_until(
-            deadline,
-            || jiff::Timestamp::now() >= expires_at,
-            || async {
-                let sent = self
-                    .send(
-                        self.inner
-                            .client()
-                            .post(&url)
-                            .timeout(COMPLETE_REQUEST_TIMEOUT),
-                    )
-                    .await;
-                match sent {
-                    Ok(resp) if resp.status().is_success() => {
-                        match read_body_capped(resp, MAX_RESPONSE_BYTES).await {
-                            Ok(bytes) => {
-                                Step::Done(serde_json::from_slice(&bytes).map_err(Error::from))
+        COMPLETE_RETRY
+            .run_noting(
+                Some(deadline),
+                || jiff::Timestamp::now() >= expires_at,
+                |err: &Error, retry, delay| {
+                    tracing::warn!(
+                        ?delay,
+                        retry,
+                        error = err.kind(),
+                        "retrying after transient error"
+                    );
+                },
+                |_| async {
+                    let sent = self
+                        .send(
+                            self.inner
+                                .client()
+                                .post(&url)
+                                .timeout(COMPLETE_REQUEST_TIMEOUT),
+                        )
+                        .await;
+                    match sent {
+                        Ok(resp) if resp.status().is_success() => {
+                            match read_body_capped(resp, MAX_RESPONSE_BYTES).await {
+                                Ok(bytes) => {
+                                    Step::Done(serde_json::from_slice(&bytes).map_err(Error::from))
+                                }
+                                Err(err @ Error::Network(_)) => Step::Retry { err, hint: None },
+                                Err(err) => Step::Done(Err(err)),
                             }
-                            Err(err @ Error::Network(_)) => Step::Retry(err),
-                            Err(err) => Step::Done(Err(err)),
                         }
+                        Ok(resp) if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE => {
+                            Step::Retry {
+                                err: classify_response(resp).await,
+                                hint: None,
+                            }
+                        }
+                        Ok(resp) => Step::Done(Err(classify_response(resp).await)),
+                        Err(err) => Step::Retry { err, hint: None },
                     }
-                    Ok(resp) if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE => {
-                        Step::Retry(classify_response(resp).await)
-                    }
-                    Ok(resp) => Step::Done(Err(classify_response(resp).await)),
-                    Err(err) => Step::Retry(err),
-                }
-            },
-        )
-        .await
+                },
+            )
+            .await
     }
 
     /// `GET /config/network` — per-network chain metadata.
@@ -686,7 +704,7 @@ struct ErrorBody {
 /// drops are observable in logs.
 async fn classify_response(resp: reqwest::Response) -> Error {
     let status = resp.status();
-    let retry_after = parse_retry_after(&resp);
+    let retry_after = parse_retry_after(resp.headers());
     let body = read_error_body(resp).await;
     classify_status(status, retry_after, &body)
 }
@@ -790,7 +808,7 @@ async fn classify_new_agent_response(resp: reqwest::Response) -> Result<NewAgent
         crate::corr::record_corr_response(&resp);
         return Ok(NewAgentOutcome::RouteOff);
     }
-    let retry_after = parse_retry_after(&resp);
+    let retry_after = parse_retry_after(resp.headers());
     let body = read_error_body(resp).await;
     let parsed = parse_error_body(status.as_u16(), &body);
     let from_server = (!parsed.error.is_empty()).then_some(parsed);
@@ -805,13 +823,6 @@ async fn classify_new_agent_response(resp: reqwest::Response) -> Result<NewAgent
         }),
         (_, _) => Err(classify_status(status, retry_after, &body)),
     }
-}
-
-fn parse_retry_after(resp: &reqwest::Response) -> Option<Duration> {
-    let v = resp.headers().get(reqwest::header::RETRY_AFTER)?;
-    let s = v.to_str().ok()?.trim();
-    // Only seconds form supported for now; HTTP-date form can land later.
-    s.parse::<u64>().ok().map(Duration::from_secs)
 }
 
 fn or_default(s: &str, fallback: &str) -> String {
@@ -834,163 +845,4 @@ fn display_or_status<'a>(body: &'a ErrorBody, status: &'a str) -> &'a str {
 
 fn format_status(code: u16, detail: &str) -> String {
     format!("HTTP {code}: {detail}")
-}
-
-enum Step<T> {
-    Done(Result<T>),
-    Retry(Error),
-}
-
-async fn retry_until<T, F, Fut>(
-    deadline: tokio::time::Instant,
-    expired: impl Fn() -> bool,
-    mut op: F,
-) -> Result<T>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Step<T>>,
-{
-    let mut delay = COMPLETE_BASE_DELAY;
-    loop {
-        match op().await {
-            Step::Done(result) => return result,
-            Step::Retry(err) => {
-                if tokio::time::Instant::now() + delay >= deadline || expired() {
-                    return Err(err);
-                }
-                tracing::warn!(?delay, error = err.kind(), "retrying after transient error");
-                tokio::time::sleep(delay).await;
-                if tokio::time::Instant::now() >= deadline || expired() {
-                    return Err(err);
-                }
-                delay = (delay * 2).min(MAX_COMPLETE_BACKOFF);
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use tokio::time::Instant;
-
-    use super::{retry_until, Step};
-    use crate::errors::Error;
-
-    fn transient() -> Error {
-        Error::Server("HTTP 503".into())
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn retry_until_doubles_the_delay_to_the_cap_and_stops_before_the_deadline() {
-        let start = Instant::now();
-        let mut at = Vec::new();
-        let result: crate::Result<()> = retry_until(
-            start + Duration::from_secs(40),
-            || false,
-            || {
-                at.push(Instant::now() - start);
-                async { Step::Retry(transient()) }
-            },
-        )
-        .await;
-        assert!(matches!(result, Err(Error::Server(_))));
-        let secs: Vec<f64> = at.iter().map(Duration::as_secs_f64).collect();
-        assert_eq!(secs, [0.0, 0.5, 1.5, 3.5, 7.5, 15.5, 25.5, 35.5]);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn retry_until_returns_a_finished_result_after_the_waits_it_needed() {
-        let start = Instant::now();
-        let mut calls = 0;
-        let result = retry_until(
-            start + Duration::from_mins(1),
-            || false,
-            || {
-                calls += 1;
-                let n = calls;
-                async move {
-                    if n < 3 {
-                        Step::Retry(transient())
-                    } else {
-                        Step::Done(Ok(n))
-                    }
-                }
-            },
-        )
-        .await;
-        assert_eq!(result.unwrap(), 3);
-        assert_eq!(Instant::now() - start, Duration::from_millis(1500));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn retry_until_does_not_retry_a_fatal_error() {
-        let mut calls = 0;
-        let result: crate::Result<()> = retry_until(
-            Instant::now() + Duration::from_mins(1),
-            || false,
-            || {
-                calls += 1;
-                async { Step::Done(Err(Error::Auth("no".into()))) }
-            },
-        )
-        .await;
-        assert!(matches!(result, Err(Error::Auth(_))));
-        assert_eq!(calls, 1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn retry_until_stops_without_a_wait_when_the_wall_clock_has_already_expired() {
-        let start = Instant::now();
-        let mut calls = 0;
-        let result: crate::Result<()> = retry_until(
-            start + Duration::from_mins(1),
-            || true,
-            || {
-                calls += 1;
-                async { Step::Retry(transient()) }
-            },
-        )
-        .await;
-        assert!(matches!(result, Err(Error::Server(_))));
-        assert_eq!(calls, 1);
-        assert_eq!(Instant::now() - start, Duration::ZERO);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn retry_until_sends_nothing_once_the_wall_clock_expires_during_the_wait() {
-        let start = Instant::now();
-        let mut calls = 0;
-        let result: crate::Result<()> = retry_until(
-            start + Duration::from_mins(1),
-            || Instant::now() - start >= Duration::from_millis(500),
-            || {
-                calls += 1;
-                async { Step::Retry(transient()) }
-            },
-        )
-        .await;
-        assert!(matches!(result, Err(Error::Server(_))));
-        assert_eq!(calls, 1);
-        assert_eq!(Instant::now() - start, Duration::from_millis(500));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn retry_until_sends_nothing_after_a_late_wake_past_the_deadline() {
-        let start = Instant::now();
-        tokio::spawn(tokio::time::advance(Duration::from_mins(10)));
-        let mut calls = 0;
-        let result: crate::Result<()> = retry_until(
-            start + Duration::from_mins(1),
-            || false,
-            || {
-                calls += 1;
-                async { Step::Retry(transient()) }
-            },
-        )
-        .await;
-        assert!(matches!(result, Err(Error::Server(_))));
-        assert_eq!(calls, 1);
-    }
 }

@@ -162,31 +162,28 @@ fn set(ctx: &Ctx, args: SetArgs) -> CmdResult {
 /// the `Config::load` legacy-fields hard error, which is the whole point
 /// of this command. Idempotent.
 fn migrate(ctx: &Ctx) -> CmdResult {
+    let raw =
+        Config::load_raw(&ctx.config_path).map_err(|e| CmdError::Usage(format!("config: {e}")))?;
+    migrate_with(ctx, raw)
+}
+
+/// Migrate an already-read config (`None` = no file). `main` passes the input
+/// it parsed at startup so a piped config is read once.
+pub fn migrate_with(ctx: &Ctx, input: Option<crate::config::RawConfig>) -> CmdResult {
     let path = ctx.config_path.as_path();
-    let src = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Envelope::success(
-                ctx.environment,
-                ctx.dry_run,
-                json!({
-                    "path": path.display().to_string(),
-                    "removed": Vec::<String>::new(),
-                    "written": false,
-                    "reason": "no_config_file",
-                }),
-            ));
-        }
-        Err(e) => {
-            return Err(CmdError::Usage(format!(
-                "read config {}: {e}",
-                path.display()
-            )));
-        }
+    let Some((mut raw, bytes)) = input else {
+        return Ok(Envelope::success(
+            ctx.environment,
+            ctx.dry_run,
+            json!({
+                "path": path.display().to_string(),
+                "removed": Vec::<String>::new(),
+                "written": false,
+                "reason": "no_config_file",
+            }),
+        ));
     };
-    let baseline = Some(src.clone().into_bytes());
-    let mut raw: serde_json::Value = serde_json::from_str(&src)
-        .map_err(|e| CmdError::Usage(format!("parse config {}: {e}", path.display())))?;
+    let baseline = Some(bytes.clone());
     let mut removed: Vec<String> = Vec::new();
     if let Some(obj) = raw.as_object_mut() {
         for k in ["api_base", "network"] {
@@ -194,19 +191,37 @@ fn migrate(ctx: &Ctx) -> CmdResult {
                 removed.push(k.to_string());
             }
         }
-        obj.insert(
-            "schema_version".to_string(),
-            serde_json::Value::from(crate::config::CURRENT_SCHEMA_VERSION),
-        );
     }
-    // Round-trip through `Config` so any unrecognized-but-typed field that
-    // would have failed strict deserialization surfaces here, not on the
-    // next load.
-    let cfg: Config = serde_json::from_value(raw)
+    let mut cfg: Config = serde_json::from_value(raw)
         .map_err(|e| CmdError::Usage(format!("re-parse migrated config: {e}")))?;
+    if cfg.schema_version > crate::config::CURRENT_SCHEMA_VERSION {
+        return Err(CmdError::Usage(format!(
+            "config {} has schema_version {} but this CLI supports up to {}; upgrade taskfast instead of migrating",
+            path.display(),
+            cfg.schema_version,
+            crate::config::CURRENT_SCHEMA_VERSION
+        )));
+    }
     let written = if ctx.dry_run {
         false
+    } else if let Ok(mut fields) = serde_json::from_slice::<
+        std::collections::BTreeMap<String, Box<serde_json::value::RawValue>>,
+    >(&bytes)
+    {
+        fields.remove("api_base");
+        fields.remove("network");
+        fields.insert(
+            "schema_version".to_string(),
+            serde_json::value::RawValue::from_string(
+                crate::config::CURRENT_SCHEMA_VERSION.to_string(),
+            )
+            .map_err(|e| CmdError::Usage(format!("migrated config: {e}")))?,
+        );
+        let body = serde_json::to_vec_pretty(&fields)
+            .map_err(|e| CmdError::Usage(format!("migrated config: {e}")))?;
+        Config::save_body_reporting(&body, path, baseline)?
     } else {
+        cfg.schema_version = crate::config::CURRENT_SCHEMA_VERSION;
         cfg.save_reporting(path, baseline)?
     };
     Ok(Envelope::success(

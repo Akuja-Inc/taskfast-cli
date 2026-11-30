@@ -493,3 +493,42 @@ mod hardening {
         );
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn register_secret_under_a_fresh_taskfast_dir_is_hardened() {
+    use std::os::unix::fs::PermissionsExt;
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path("/agents/me/webhooks"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "created_at": "2026-04-13T00:00:00Z",
+            "updated_at": "2026-04-13T00:00:00Z",
+            "url": "https://example.com/hook",
+            "events": [],
+            "secret": "whsec_fresh_dir",
+        })))
+        .mount(&server)
+        .await;
+
+    let tmp = private_tempdir();
+    let state = tmp.path().join(".taskfast");
+    let secret = state.join("webhook.secret");
+
+    webhook::run(
+        &ctx_for(&server, false),
+        Command::Register(RegisterArgs {
+            url: "https://example.com/hook".into(),
+            secret_file: Some(secret.clone()),
+            events: Vec::new(),
+        }),
+    )
+    .await
+    .expect("register succeeds");
+
+    let mode = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(fs::read_to_string(&secret).unwrap(), "whsec_fresh_dir");
+    assert_eq!(mode(&state), 0o700);
+    assert_eq!(fs::read_to_string(state.join(".gitignore")).unwrap(), "*\n");
+    assert_eq!(mode(&secret), 0o600);
+}
