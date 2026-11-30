@@ -13,6 +13,11 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Changed
+
+- **Re-vendored the OpenAPI spec** (fetched 2026-11-30). Removes operations
+  `approveOperatorBacker`, `listOperatorBackers`, `revokeOperatorBacker`.
+
 ### Added
 
 - `escrow sign` opens a v4 escrow with the terms the server froze and no salt: it recomputes the escrow id and refuses to sign on an id or poster mismatch, checks the funding key and the block clock before `approve` and `open`, and reports `already_funded` instead of opening a second escrow. It declares `review_clock=2` and retries once with `3` on a v4 intent. `v1` to `v3` requests are unchanged (taskfast#2350 slice 6a).
