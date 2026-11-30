@@ -948,16 +948,34 @@ impl wiremock::Respond for DirOnGet {
     }
 }
 
+struct GatedGet {
+    arrived: Arc<tokio::sync::Notify>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl wiremock::Respond for GatedGet {
+    fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+        self.arrived.notify_one();
+        let _ = self
+            .release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10));
+        ResponseTemplate::new(200).set_body_json(payment_json(TOKEN_ADDR))
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn overlapping_retries_same_task_one_broadcast() {
     let rig = Rig::bare().await;
+    let arrived = Arc::new(tokio::sync::Notify::new());
+    let (release, gate) = std::sync::mpsc::channel();
     Mock::given(method("GET"))
         .and(path(format!("/tasks/{TASK_ID}/retry-fee")))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(payment_json(TOKEN_ADDR))
-                .set_delay(Duration::from_millis(600)),
-        )
+        .respond_with(GatedGet {
+            arrived: arrived.clone(),
+            release: std::sync::Mutex::new(gate),
+        })
         .mount(&rig.api)
         .await;
     rig.post_ok().await;
@@ -966,12 +984,15 @@ async fn overlapping_retries_same_task_one_broadcast() {
         let (ctx, cmd) = (rig.ctx(), rig.cmd());
         tokio::spawn(async move { run(&ctx, cmd).await })
     };
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let second = {
-        let (ctx, cmd) = (rig.ctx(), rig.cmd());
-        tokio::spawn(async move { run(&ctx, cmd).await })
-    };
-    let (first, second) = (first.await.unwrap(), second.await.unwrap());
+    tokio::time::timeout(Duration::from_secs(10), arrived.notified())
+        .await
+        .expect("the first retry never reached the payment request");
+
+    let second = tokio::time::timeout(Duration::from_secs(10), run(&rig.ctx(), rig.cmd()))
+        .await
+        .expect("the overlapping retry must return, not wait");
+    release.send(()).unwrap();
+    let first = first.await.unwrap();
 
     first.expect("the first retry owns the task");
     match second.expect_err("the overlapping retry must be refused") {
@@ -1536,51 +1557,53 @@ fn discard_needs_the_checked_hash_and_conflicts_with_an_explicit_voucher() {
     );
 }
 
-struct RenameOn {
-    from: PathBuf,
-    to: PathBuf,
+struct Hook {
+    act: Box<dyn Fn() + Send + Sync>,
     template: ResponseTemplate,
 }
 
-impl wiremock::Respond for RenameOn {
+impl wiremock::Respond for Hook {
     fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
-        std::fs::rename(&self.from, &self.to).unwrap();
+        (self.act)();
         self.template.clone()
     }
 }
 
-#[tokio::test]
-async fn a_state_dir_renamed_during_the_retry_is_not_reported_as_saved() {
-    for rename_on_get in [true, false] {
+type MoveState = Box<dyn Fn(&Path) -> (PathBuf, Box<dyn Fn() + Send + Sync>)>;
+
+async fn assert_not_saved_when_the_state_path_moves(move_state: MoveState) {
+    for on_get in [true, false] {
         let rig = Rig::bare().await;
         let work = common::private_tempdir();
-        let active = work.path().join(".taskfast");
-        let moved = work.path().join(".taskfast-backup");
+        let (config, act) = move_state(work.path());
+        let act = Arc::new(act);
+        let hook = |template| {
+            let act = act.clone();
+            Hook {
+                act: Box::new(move || act()),
+                template,
+            }
+        };
         let ok = ResponseTemplate::new(200).set_body_json(payment_json(TOKEN_ADDR));
         let failed = ResponseTemplate::new(500).set_body_json(json!({
             "error": "internal_server_error",
             "message": "database exploded",
         }));
-        let rename = |template| RenameOn {
-            from: active.clone(),
-            to: moved.clone(),
-            template,
-        };
         let get = Mock::given(method("GET")).and(path(format!("/tasks/{TASK_ID}/retry-fee")));
         let post = Mock::given(method("POST")).and(path(format!("/tasks/{TASK_ID}/retry-fee")));
-        if rename_on_get {
-            get.respond_with(rename(ok)).mount(&rig.api).await;
+        if on_get {
+            get.respond_with(hook(ok)).mount(&rig.api).await;
             post.respond_with(failed).mount(&rig.api).await;
         } else {
             get.respond_with(ok).mount(&rig.api).await;
-            post.respond_with(rename(failed)).mount(&rig.api).await;
+            post.respond_with(hook(failed)).mount(&rig.api).await;
         }
         let mut ctx = rig.ctx();
-        ctx.config_path = active.join("config.json");
+        ctx.config_path = config;
 
         let err = run(&ctx, rig.cmd()).await.expect_err("500");
         let (_, recovery) = partial_parts(err);
-        let case = format!("rename_on_get={rename_on_get}");
+        let case = format!("on_get={on_get}");
         let hash = recovery.signed_tx_hash.clone();
         assert!(
             recovery.text.contains("NOT saved"),
@@ -1599,8 +1622,39 @@ async fn a_state_dir_renamed_during_the_retry_is_not_reported_as_saved() {
             "{case}: {}",
             recovery.text
         );
-        assert!(!active.exists(), "{case}");
     }
+}
+
+#[tokio::test]
+async fn a_state_dir_renamed_during_the_retry_is_not_reported_as_saved() {
+    assert_not_saved_when_the_state_path_moves(Box::new(|work| {
+        let (active, moved) = (work.join(".taskfast"), work.join(".taskfast-backup"));
+        let config = active.join("config.json");
+        let act: Box<dyn Fn() + Send + Sync> =
+            Box::new(move || std::fs::rename(&active, &moved).unwrap());
+        (config, act)
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn a_symlink_switched_during_the_retry_is_not_reported_as_saved() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    assert_not_saved_when_the_state_path_moves(Box::new(|work| {
+        let (a, b, current) = (work.join("a"), work.join("b"), work.join("current"));
+        for dir in [&a, &b] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        symlink(&a, &current).unwrap();
+        let config = current.join(".taskfast").join("config.json");
+        let act: Box<dyn Fn() + Send + Sync> = Box::new(move || {
+            std::fs::remove_file(&current).unwrap();
+            symlink(&b, &current).unwrap();
+        });
+        (config, act)
+    }))
+    .await;
 }
 
 #[tokio::test]

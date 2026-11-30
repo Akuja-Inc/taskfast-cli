@@ -1005,29 +1005,26 @@ pub(super) fn lock_in(dir_fd: &VerifiedDir, leaf: &str, wait: bool) -> io::Resul
     Ok(fd)
 }
 
-pub(super) fn still_named(dir_fd: &VerifiedDir) -> io::Result<()> {
-    let Some(chain) = &dir_fd.2 else {
-        return Ok(());
+pub(super) fn still_named(dir_fd: &VerifiedDir, origin: &Path) -> io::Result<()> {
+    let changed = || {
+        refusal(
+            origin,
+            "the path no longer leads to the directory that was opened (renamed, replaced or re-linked while the request was in flight)",
+        )
     };
-    let mut all: Vec<(&OwnedFd, &PathBuf)> = chain.held.iter().map(|(f, p)| (f, p)).collect();
-    all.push((&dir_fd.0, &dir_fd.1));
-    for pair in all.windows(2) {
-        let (parent, (child, child_shown)) = (pair[0].0, pair[1]);
-        let Some(name) = child_shown.file_name() else {
-            continue;
-        };
-        let child_st = fstat(child).map_err(|e| os_err(child_shown, e))?;
-        match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(now) if same_entry(&now, &child_st) => {}
-            _ => {
-                return refuse(
-                    child_shown,
-                    "directory was renamed or replaced while the request was in flight",
-                )
-            }
-        }
+    let now = match open_dir_with(origin, false, false) {
+        Ok(Some(now)) => now,
+        Ok(None) | Err(_) => return Err(changed()),
+    };
+    let (open, reached) = (
+        fstat(&dir_fd.0).map_err(|e| os_err(origin, e))?,
+        fstat(&now.0).map_err(|e| os_err(origin, e))?,
+    );
+    if same_entry(&open, &reached) {
+        Ok(())
+    } else {
+        Err(changed())
     }
-    Ok(())
 }
 
 pub(super) fn sync_dir(dir_fd: &VerifiedDir) -> io::Result<()> {

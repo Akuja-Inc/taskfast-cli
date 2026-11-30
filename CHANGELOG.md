@@ -325,9 +325,11 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   `submission_fee_hash_reused` clears the refused hash. An explicit
   `--submission-fee-voucher` clears only the matching saved hash, and `--dry-run` with a
   saved voucher sends nothing and creates no files. A hash is reported as saved only if
-  the state directory still has its name when the retry ends (a rename mid-retry gives
-  the explicit-voucher recovery), and after `submission_fee_hash_reused` the advice to
-  retry for fresh details is given only when the refused hash was really cleared. The
+  the state path, resolved again when the retry ends, still leads to the directory the
+  hash was written to (a rename or a switched symlink mid-retry gives the
+  explicit-voucher recovery), and after `submission_fee_hash_reused` the advice to
+  retry for fresh details is given only when the refused hash was really cleared or
+  absent; a different saved hash is reported as kept and about to be submitted. The
   recovery docs say the same.
 
 - The stale-key hint printed by `taskfast init` now names `--env prod` (it printed `--env production`, which clap rejects). It no longer tells you to delete the whole config: it says to mint a replacement into a fresh `--config` path, keep the original environment, `--api-base` and `--allow-custom-endpoints`, and pass the PAT through `TASKFAST_HUMAN_API_KEY`. When the rejected key came from `--api-key` or `TASKFAST_API_KEY` and differs from the stored one, it says to replace that override with a valid key for the intended agent and deployment.

@@ -63,6 +63,12 @@ pub(crate) struct Lease {
     _task_lock: LockGuard,
 }
 
+enum Cleared {
+    Removed,
+    Absent,
+    Kept(String),
+}
+
 struct Journal {
     dir: PinnedDir,
 }
@@ -136,18 +142,22 @@ impl Journal {
         self.dir.sync()
     }
 
-    fn clear_matching(&self, task: Uuid, submitted: &FeeVoucher) -> io::Result<()> {
+    fn clear_matching(&self, task: Uuid, submitted: &FeeVoucher) -> io::Result<Cleared> {
         let key = task.to_string();
-        self.update(None, |map| {
-            let matches = map
-                .get(&key)
-                .and_then(|saved| saved.parse::<FeeVoucher>().ok())
-                .is_some_and(|saved| saved == *submitted);
-            if matches {
+        let mut outcome = Cleared::Absent;
+        self.update(None, |map| match map.get(&key) {
+            None => false,
+            Some(saved) if saved.parse::<FeeVoucher>().ok().as_ref() == Some(submitted) => {
                 map.remove(&key);
+                outcome = Cleared::Removed;
+                true
             }
-            matches
-        })
+            Some(saved) => {
+                outcome = Cleared::Kept(saved.clone());
+                false
+            }
+        })?;
+        Ok(outcome)
     }
 
     fn confirm(&self, persist: &Persist) -> Persist {
@@ -321,10 +331,22 @@ impl Lease {
         let persist = &self.journal.confirm(persist);
         let (summary, text) = if code == SERVER_REFUSED_HASH {
             let text = match self.journal.clear_matching(task, submitted) {
-                Ok(()) => format!(
+                Ok(Cleared::Removed) => format!(
                     "The server already holds that hash, so it was cleared from the saved \
                      vouchers. Run the same `taskfast fee retry {task}` again for fresh payment \
                      parameters; the server decides whether another payment is needed"
+                ),
+                Ok(Cleared::Absent) => format!(
+                    "The server already holds that hash and no voucher is saved for this task. \
+                     Run the same `taskfast fee retry {task}` again for fresh payment \
+                     parameters; the server decides whether another payment is needed"
+                ),
+                Ok(Cleared::Kept(other)) => format!(
+                    "The server already holds that hash, but a different hash {other} is saved \
+                     for this task and was kept: the next run will submit {other}, not fresh \
+                     payment details. Check {other} on chain first; if it did not land, run \
+                     `taskfast fee retry {task} --discard-saved-voucher {other}` (same --config), \
+                     then retry"
                 ),
                 Err(why) => format!(
                     "The server already holds that hash, but it could NOT be cleared from the \
@@ -662,6 +684,48 @@ mod tests {
         );
         assert!(!notice.contains("fresh payment parameters"), "{notice}");
         assert!(!notice.contains("was cleared"), "{notice}");
+    }
+
+    #[test]
+    fn hash_reused_reports_a_different_saved_hash_as_kept_and_an_absent_one_as_absent() {
+        let dir = crate::state_store::private_tempdir();
+        let store = store_in(dir.path());
+        let task = Uuid::new_v4();
+        let a: FeeVoucher = format!("0x{}", "aa".repeat(32)).parse().unwrap();
+        let b = format!("0x{}", "bb".repeat(32));
+        let mut lease = fresh_lease(&store, task);
+        assert!(matches!(lease.record(&a), Persist::Saved));
+        store.record_pending_fee_retry(&task, &b).unwrap();
+
+        let refused = || {
+            Err::<(), _>(CmdError::Validation {
+                code: "submission_fee_hash_reused".into(),
+                message: "held elsewhere".into(),
+            })
+        };
+        let error = lease.finish(&a, &Persist::Saved, refused()).unwrap_err();
+        let notice = error.recovery().unwrap().notice();
+        assert!(
+            notice.contains(&format!("a different hash {b} is saved")),
+            "{notice}"
+        );
+        assert!(notice.contains("was kept"), "{notice}");
+        assert!(
+            notice.contains(&format!("--discard-saved-voucher {b}")),
+            "{notice}"
+        );
+        assert!(!notice.contains("was cleared"), "{notice}");
+        assert_eq!(store.get_pending_fee_retry(&task), Some(b));
+
+        store.clear_pending_fee_retry(&task).unwrap();
+        let lease = fresh_lease(&store, task);
+        let error = lease.finish(&a, &Persist::Saved, refused()).unwrap_err();
+        let notice = error.recovery().unwrap().notice();
+        assert!(
+            notice.contains("no voucher is saved for this task"),
+            "{notice}"
+        );
+        assert!(notice.contains("fresh payment parameters"), "{notice}");
     }
 
     #[test]

@@ -72,6 +72,7 @@ pub(crate) enum LockGuard {}
 #[derive(Clone)]
 pub(crate) struct PinnedDir {
     dir: std::sync::Arc<safe_fs::VerifiedDir>,
+    origin: PathBuf,
 }
 
 #[cfg(not(unix))]
@@ -188,7 +189,7 @@ impl PinnedDir {
     }
 
     pub(crate) fn still_named(&self) -> io::Result<()> {
-        safe_fs::still_named(&self.dir)
+        safe_fs::still_named(&self.dir, &self.origin)
     }
 }
 
@@ -383,6 +384,7 @@ impl StateStore {
         return match self.root_dir() {
             Some(dir) => Ok(Some(PinnedDir {
                 dir: std::sync::Arc::new(safe_fs::open_dir_pinned(dir)?),
+                origin: dir.to_path_buf(),
             })),
             None => Ok(None),
         };
@@ -492,9 +494,10 @@ impl StateStore {
     pub(crate) fn pin_existing(&self) -> io::Result<Option<PinnedDir>> {
         #[cfg(unix)]
         return match self.root_dir() {
-            Some(dir) => Ok(
-                safe_fs::open_dir_pinned_existing(dir)?.map(|dir| PinnedDir {
+            Some(root) => Ok(
+                safe_fs::open_dir_pinned_existing(root)?.map(|dir| PinnedDir {
                     dir: std::sync::Arc::new(dir),
+                    origin: root.to_path_buf(),
                 }),
             ),
             None => Ok(None),
