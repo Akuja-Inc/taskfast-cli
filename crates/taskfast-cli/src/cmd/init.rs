@@ -1099,8 +1099,10 @@ enum WalletOutcome {
 }
 
 /// One shell word: single quotes, with any embedded quote closed and escaped.
-fn shell_quote(path: &Path) -> String {
-    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
+/// `None` when the path is not valid UTF-8, because printing it would change it.
+fn shell_quote(path: &Path) -> Option<String> {
+    path.to_str()
+        .map(|s| format!("'{}'", s.replace('\'', r"'\''")))
 }
 
 impl WalletOutcome {
@@ -1136,26 +1138,42 @@ impl WalletOutcome {
             return err.into();
         };
         let absolute = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
-        let config = shell_quote(&absolute(&path));
-        let (kept, record) = match keystore {
-            Some(k) => (
-                format!(
-                    "; its keystore is kept at {} (absolute, as written, not verified)",
-                    absolute(k).display()
-                ),
-                format!(
-                    " and `taskfast --config {config} config set keystore_path {}`",
-                    shell_quote(&absolute(k))
-                ),
-            ),
-            None => (String::new(), String::new()),
+        let kept = match keystore.map(|k| (absolute(k), k)) {
+            Some((abs, _)) => match abs.to_str() {
+                Some(shown) => {
+                    format!(
+                        "; its keystore is kept at {shown} (absolute, as written, not verified)"
+                    )
+                }
+                None => "; its keystore path is not valid UTF-8, so it is not printed: use the \
+                         exact `--keystore-path` argument from the original run"
+                    .to_string(),
+            },
+            None => String::new(),
         };
-        let note = format!(
-            "wallet {address} was registered for this agent{kept}. \
-             Before you record it, confirm {config} still belongs to the agent that registered \
-             this wallet. Then run `taskfast --config {config} config set wallet_address \
-             {address}`{record}"
-        );
+        let keystore_quoted = keystore.and_then(|k| shell_quote(&absolute(k)));
+        let note = match shell_quote(&absolute(&path)) {
+            Some(config) => {
+                let record = keystore_quoted
+                    .map(|k| {
+                        format!(" and `taskfast --config {config} config set keystore_path {k}`")
+                    })
+                    .unwrap_or_default();
+                format!(
+                    "wallet {address} was registered for this agent{kept}. \
+                     Before you record it, confirm {config} still belongs to the agent that \
+                     registered this wallet. Then run `taskfast --config {config} config set \
+                     wallet_address {address}`{record}"
+                )
+            }
+            None => format!(
+                "wallet {address} was registered for this agent{kept}. The config path is not \
+                 valid UTF-8, so no command is printed: reuse the exact `--config` argument from \
+                 the original run, confirm that config still belongs to the agent that \
+                 registered this wallet, then run `taskfast --config <that argument> config set \
+                 wallet_address {address}`"
+            ),
+        };
         CmdError::Config(crate::config::ConfigError::Io {
             path,
             source: std::io::Error::new(source.kind(), format!("{source}; {note}")),
@@ -1246,6 +1264,7 @@ fn persist_keystore(
         Some(p) => p.clone(),
         None => keystore::default_keyfile_path(signer.address()).map_err(CmdError::from)?,
     };
+    let path: PathBuf = path.components().collect();
     keystore::save_signer(signer, &path, password).map_err(CmdError::from)?;
     Ok(path)
 }
@@ -1686,6 +1705,26 @@ fn unclaimed_announcement(agent: &AgentOutcome) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_path_that_is_not_utf8_gets_the_reuse_message_and_no_lossy_path() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/te\xffam/alice.json"));
+        let outcome = WalletOutcome::ByoRegistered {
+            address: "0xabc".into(),
+        };
+        let err = outcome.report_on(crate::config::ConfigError::Io {
+            path,
+            source: std::io::Error::other("changed while the command ran"),
+        });
+        let msg = err.to_string();
+        assert!(msg.contains("reuse the exact `--config` argument"), "{msg}");
+        let recovery = msg.split("was registered for this agent").nth(1).unwrap();
+        assert!(!recovery.contains('\u{FFFD}'), "{recovery}");
+        assert!(!recovery.contains("--config '"), "{recovery}");
+        assert!(msg.contains("config set wallet_address 0xabc"), "{msg}");
+    }
     use crate::Environment;
 
     fn base_args() -> Args {

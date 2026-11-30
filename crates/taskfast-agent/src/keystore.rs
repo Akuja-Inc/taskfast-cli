@@ -55,6 +55,11 @@ pub enum KeystoreError {
     },
     #[error("keystore file not found: {0}")]
     NotFound(PathBuf),
+    #[error(
+        "keystore path {0} has no directory part; the CLI makes the keystore's directory \
+         private, so use a dedicated private directory, such as keys/{0}"
+    )]
+    BareFileName(PathBuf),
     #[error("signer/keystore error: {0}")]
     Signer(String),
     #[error("I/O error: {0}")]
@@ -138,6 +143,9 @@ pub fn save_signer(
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(|| KeystoreError::NotFound(path.to_path_buf()))?;
+    if path.parent().is_none_or(|p| p.as_os_str().is_empty()) {
+        return Err(KeystoreError::BareFileName(path.to_path_buf()));
+    }
     let path: &Path = &std::path::absolute(path)?;
     let parent = path
         .parent()
@@ -332,6 +340,26 @@ mod tests {
         ] {
             assert!(synced.contains(dir), "{dir:?} not in {synced:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bare_file_name_is_refused_and_the_working_directory_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let cwd = std::env::current_dir().unwrap();
+        let before = fs::metadata(&cwd).unwrap().permissions().mode() & 0o777;
+        let name = format!("bare-{}.json", std::process::id());
+        let res = save_signer(&PrivateKeySigner::random(), Path::new(&name), "pw");
+        let after = fs::metadata(&cwd).unwrap().permissions().mode() & 0o777;
+        if after != before {
+            fs::set_permissions(&cwd, fs::Permissions::from_mode(before)).unwrap();
+            let _ = fs::remove_file(cwd.join(&name));
+        }
+        let err = res
+            .expect_err("a bare file name has no directory part")
+            .to_string();
+        assert!(err.contains("dedicated private directory"), "{err}");
+        assert_eq!(after, before, "the working directory mode changed");
     }
 
     #[cfg(unix)]

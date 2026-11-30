@@ -943,6 +943,21 @@ mod keystore_report {
         assert!(std::path::absolute(&rel).unwrap().exists());
     }
 
+    #[tokio::test]
+    async fn a_trailing_slash_keystore_path_is_saved_without_the_slash_and_loads() {
+        let mut run = serve(Fault::Untouched).await;
+        let rel_dir = tempfile::tempdir_in(".").unwrap();
+        let name = rel_dir.path().file_name().unwrap().to_owned();
+        let given = format!("{}/keys/wallet.json/", name.to_str().unwrap());
+        run.keystore = PathBuf::from(&given);
+        init::run(&run.fx.ctx(), args(&run)).await.expect("saved");
+
+        let saved = taskfast_cli::config::Config::load(&run.fx.root.join("config.json")).unwrap();
+        let kept = saved.keystore_path.expect("config keeps the keystore path");
+        assert_eq!(kept, Path::new(&given[..given.len() - 1]));
+        assert!(taskfast_agent::keystore::load_signer(&kept, "s3kret").is_ok());
+    }
+
     const BYOW: &str = "0xdEaDbEeF00000000000000000000000000000001";
 
     #[tokio::test]
