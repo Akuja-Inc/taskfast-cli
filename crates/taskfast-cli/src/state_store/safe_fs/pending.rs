@@ -2105,9 +2105,11 @@ mod tests {
             1
         );
 
-        // a hard link stands in for a case-insensitive volume: one file, two spellings
+        // one file, two spellings: real on a case-merging volume, a hard link elsewhere
         fs::write(root.join("a.json"), "{}").unwrap();
-        fs::hard_link(root.join("a.json"), root.join("A.json")).unwrap();
+        if !root.join("A.json").exists() {
+            fs::hard_link(root.join("a.json"), root.join("A.json")).unwrap();
+        }
         let err = find_key_records(&root, OsStr::new("A.json"))
             .err()
             .unwrap()
