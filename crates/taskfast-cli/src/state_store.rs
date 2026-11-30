@@ -63,9 +63,16 @@ pub(crate) fn is_stream_alias(path: &Path) -> bool {
 }
 
 #[cfg(unix)]
+pub(crate) struct LockGuard(#[allow(dead_code)] rustix::fd::OwnedFd);
+
+#[cfg(not(unix))]
+pub(crate) enum LockGuard {}
+
+#[cfg(unix)]
 #[derive(Clone)]
 pub(crate) struct PinnedDir {
     dir: std::sync::Arc<safe_fs::VerifiedDir>,
+    origin: PathBuf,
 }
 
 #[cfg(not(unix))]
@@ -103,6 +110,22 @@ impl PinnedDir {
     }
 
     pub(crate) fn load_seen_lines(&self) -> io::Result<Vec<String>> {
+        match *self {}
+    }
+
+    pub(crate) fn lock(&self, _name: &str, _wait: bool) -> io::Result<LockGuard> {
+        match *self {}
+    }
+
+    pub(crate) fn read_asset(&self, _asset: StateAsset) -> io::Result<Option<Vec<u8>>> {
+        match *self {}
+    }
+
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        match *self {}
+    }
+
+    pub(crate) fn still_named(&self) -> io::Result<()> {
         match *self {}
     }
 }
@@ -151,6 +174,22 @@ impl PinnedDir {
             &self.dir,
             StateAsset::EventsSeen.filename(),
         )?)
+    }
+
+    pub(crate) fn lock(&self, name: &str, wait: bool) -> io::Result<LockGuard> {
+        safe_fs::lock_in(&self.dir, name, wait).map(LockGuard)
+    }
+
+    pub(crate) fn read_asset(&self, asset: StateAsset) -> io::Result<Option<Vec<u8>>> {
+        safe_fs::read_regular_in(&self.dir, asset.filename())
+    }
+
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        safe_fs::sync_dir(&self.dir)
+    }
+
+    pub(crate) fn still_named(&self) -> io::Result<()> {
+        safe_fs::still_named(&self.dir, &self.origin)
     }
 }
 
@@ -345,6 +384,7 @@ impl StateStore {
         return match self.root_dir() {
             Some(dir) => Ok(Some(PinnedDir {
                 dir: std::sync::Arc::new(safe_fs::open_dir_pinned(dir)?),
+                origin: dir.to_path_buf(),
             })),
             None => Ok(None),
         };
@@ -451,6 +491,21 @@ impl StateStore {
         }
     }
 
+    pub(crate) fn pin_existing(&self) -> io::Result<Option<PinnedDir>> {
+        #[cfg(unix)]
+        return match self.root_dir() {
+            Some(root) => Ok(
+                safe_fs::open_dir_pinned_existing(root)?.map(|dir| PinnedDir {
+                    dir: std::sync::Arc::new(dir),
+                    origin: root.to_path_buf(),
+                }),
+            ),
+            None => Ok(None),
+        };
+        #[cfg(not(unix))]
+        Ok(None)
+    }
+
     pub(crate) fn verify_dir(&self) -> io::Result<()> {
         #[cfg(unix)]
         if let Some(dir) = self.root_dir() {
@@ -544,48 +599,63 @@ impl StateStore {
 
     /// Read any pending fee retry transaction hash for `task_id`.
     pub fn get_pending_fee_retry(&self, task_id: &uuid::Uuid) -> Option<String> {
-        let path = self.path_for(StateAsset::FeeRetries)?;
-        let raw = fs::read_to_string(path).ok()?;
-        let map: std::collections::HashMap<String, String> = serde_json::from_str(&raw).ok()?;
-        map.get(&task_id.to_string()).cloned()
+        #[cfg(unix)]
+        return crate::fee_ledger::peek(self, task_id);
+        #[cfg(not(unix))]
+        {
+            let path = self.path_for(StateAsset::FeeRetries)?;
+            let raw = fs::read_to_string(path).ok()?;
+            let map: std::collections::HashMap<String, String> = serde_json::from_str(&raw).ok()?;
+            map.get(&task_id.to_string()).cloned()
+        }
     }
 
     /// Record a pending fee retry transaction hash for `task_id`.
     pub fn record_pending_fee_retry(&self, task_id: &uuid::Uuid, tx_hash: &str) -> io::Result<()> {
-        let Some(path) = self.path_for(StateAsset::FeeRetries) else {
-            return Ok(());
-        };
-        let mut map: std::collections::HashMap<String, String> = if path.exists() {
-            fs::read_to_string(&path)
-                .ok()
-                .and_then(|raw| serde_json::from_str(&raw).ok())
-                .unwrap_or_default()
-        } else {
-            std::collections::HashMap::new()
-        };
-        map.insert(task_id.to_string(), tx_hash.to_string());
-        let body = serde_json::to_vec_pretty(&map)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        Self::atomic_write_file(&path, &body)
+        #[cfg(unix)]
+        return crate::fee_ledger::record_raw(self, task_id, tx_hash);
+        #[cfg(not(unix))]
+        {
+            let Some(path) = self.path_for(StateAsset::FeeRetries) else {
+                return Ok(());
+            };
+            let mut map: std::collections::HashMap<String, String> = if path.exists() {
+                fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+                    .unwrap_or_default()
+            } else {
+                std::collections::HashMap::new()
+            };
+            map.insert(task_id.to_string(), tx_hash.to_string());
+            let body = serde_json::to_vec_pretty(&map)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            Self::atomic_write_file(&path, &body)
+        }
     }
 
     /// Clear any pending fee retry transaction hash for `task_id`.
     pub fn clear_pending_fee_retry(&self, task_id: &uuid::Uuid) -> io::Result<()> {
-        let Some(path) = self.path_for(StateAsset::FeeRetries) else {
-            return Ok(());
-        };
-        if !path.exists() {
-            return Ok(());
+        #[cfg(unix)]
+        return crate::fee_ledger::clear_raw(self, task_id);
+        #[cfg(not(unix))]
+        {
+            let Some(path) = self.path_for(StateAsset::FeeRetries) else {
+                return Ok(());
+            };
+            if !path.exists() {
+                return Ok(());
+            }
+            let raw = fs::read_to_string(&path)?;
+            let mut map: std::collections::HashMap<String, String> =
+                serde_json::from_str(&raw).unwrap_or_default();
+            if map.remove(&task_id.to_string()).is_some() {
+                let body = serde_json::to_vec_pretty(&map)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                Self::atomic_write_file(&path, &body)?;
+            }
+            Ok(())
         }
-        let raw = fs::read_to_string(&path)?;
-        let mut map: std::collections::HashMap<String, String> =
-            serde_json::from_str(&raw).unwrap_or_default();
-        if map.remove(&task_id.to_string()).is_some() {
-            let body = serde_json::to_vec_pretty(&map)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            Self::atomic_write_file(&path, &body)?;
-        }
-        Ok(())
     }
 }
 

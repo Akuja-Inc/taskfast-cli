@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! `fee retry --quiet` when the fee transfer's broadcast acknowledgement is lost.
 
+mod common;
+
 use alloy_primitives::U256;
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::SolCall;
@@ -84,7 +86,7 @@ async fn under_quiet_a_lost_fee_transfer_acknowledgement_prints_the_hash_and_the
         .mount(&node)
         .await;
     let signer = PrivateKeySigner::random();
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = common::private_tempdir();
     let keystore = tmp.path().join("wallet.json");
     taskfast_agent::keystore::save_signer(&signer, &keystore, "pw").unwrap();
     let password = tmp.path().join("pw");

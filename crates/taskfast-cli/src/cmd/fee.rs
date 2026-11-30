@@ -13,10 +13,6 @@
 //! chain-session seam: endpoint guards, node chain id, wallet unlock), and submits
 //! the transaction hash to the server.
 //!
-//! If the broadcast succeeds but the server submission fails, the transaction hash
-//! is persisted in `.taskfast/` via `StateStore`. Re-running the command reuses
-//! the broadcast transaction hash rather than paying twice.
-//!
 //! When `--submission-fee-voucher` is passed, the CLI passes the value through unchanged.
 //! 409 `retry_not_needed` / `retry_in_progress` / `fee_executed_unmatched` surface with
 //! their stable codes.
@@ -30,6 +26,7 @@ use uuid::Uuid;
 
 use super::{CmdError, CmdResult, Ctx};
 use crate::envelope::Envelope;
+use crate::fee_ledger::{self, AutoPlan, FeeVoucher, Persist};
 use crate::tempo_session::{ChainConnection, ChainTarget, WalletOpts};
 
 use taskfast_client::api::types::RetrySubmissionFeeRequest;
@@ -147,6 +144,14 @@ pub struct RetryArgs {
     #[arg(long)]
     pub submission_fee_voucher: Option<String>,
 
+    #[arg(
+        long,
+        value_name = "HASH",
+        conflicts_with = "submission_fee_voucher",
+        help = "Forget the saved fee voucher for this task and send nothing. Pass the hash you checked is not on chain; it is refused if the saved hash differs"
+    )]
+    pub discard_saved_voucher: Option<String>,
+
     /// Poster wallet address (0x-prefixed). Matches `TEMPO_WALLET_ADDRESS`.
     #[arg(long, env = "TEMPO_WALLET_ADDRESS")]
     pub wallet_address: Option<String>,
@@ -174,6 +179,28 @@ async fn retry(ctx: &Ctx, args: RetryArgs) -> CmdResult {
     let task_id = Uuid::parse_str(&args.task_id)
         .map_err(|e| CmdError::Usage(format!("task id must be a UUID: {e}")))?;
     let state_store = ctx.state_store();
+
+    if let Some(checked) = &args.discard_saved_voucher {
+        let checked: FeeVoucher = checked.parse().map_err(|e| {
+            CmdError::Usage(format!(
+                "--discard-saved-voucher takes the 0x-hex hash you checked: {e}"
+            ))
+        })?;
+        let removed = fee_ledger::discard(&state_store, task_id, &checked, ctx.dry_run)?;
+        return Ok(Envelope::success(
+            ctx.environment,
+            ctx.dry_run,
+            json!({
+                "action": if ctx.dry_run {
+                    "would_discard_saved_voucher"
+                } else {
+                    "discarded_saved_voucher"
+                },
+                "task_id": task_id.to_string(),
+                "submission_fee_voucher": removed,
+            }),
+        ));
+    }
 
     if let Some(voucher) = args.submission_fee_voucher {
         if voucher.trim().is_empty() {
@@ -204,11 +231,14 @@ async fn retry(ctx: &Ctx, args: RetryArgs) -> CmdResult {
                 ))
             })?,
         };
-        let resp = client
+        let result = client
             .call(|c| c.retry_submission_fee(&task_id, &body))
             .await
-            .map_err(CmdError::from)?;
-        let _ = state_store.clear_pending_fee_retry(&task_id);
+            .map_err(CmdError::from);
+        if let Ok(submitted) = voucher.parse::<FeeVoucher>() {
+            fee_ledger::finish_explicit(&state_store, task_id, &submitted, &result);
+        }
+        let resp = result?;
         return Ok(Envelope::success(
             ctx.environment,
             ctx.dry_run,
@@ -220,131 +250,120 @@ async fn retry(ctx: &Ctx, args: RetryArgs) -> CmdResult {
         ));
     }
 
-    // Pass-through form was not provided. Check whether a previous broadcast
-    // was recorded in local state, avoiding double-payment if server submit failed.
-    let client = ctx.client()?;
-    let pending_voucher = state_store.get_pending_fee_retry(&task_id);
+    let plan = fee_ledger::begin_auto(&state_store, task_id, ctx.dry_run)?;
 
-    let voucher_to_submit = if let Some(saved_tx_hash) = pending_voucher {
-        eprintln!(
-            "taskfast: found pending broadcast transaction {saved_tx_hash} for task {task_id}; \
-             reusing to avoid double-payment"
-        );
-        saved_tx_hash
-    } else {
-        // Read payment data from server. Server's GET /retry-fee guards status
-        // and returns 409 retry_not_needed / invalid_status when not retryable.
-        let payment = client
-            .call(|c| c.get_submission_fee_retry_payment(&task_id))
-            .await
-            .map_err(CmdError::from)?;
-
-        if ctx.dry_run {
+    let (client, lease, voucher, persist) = match plan {
+        AutoPlan::DryRunSaved(saved) => {
             return Ok(Envelope::success(
                 ctx.environment,
                 ctx.dry_run,
                 json!({
                     "action": "would_retry_fee",
                     "task_id": task_id.to_string(),
-                    "token_address": payment.token_address,
-                    "recipient": payment.recipient,
-                    "amount": payment.amount,
-                    "memo_text": payment.memo_text,
-                    "memo_hash": payment.memo_hash,
+                    "submission_fee_voucher": saved.to_string(),
                 }),
             ));
         }
-
-        let token_address_str = payment
-            .token_address
-            .as_deref()
-            .ok_or_else(|| CmdError::Server("server returned no token_address".into()))?;
-
-        let payload_str = payment
-            .payload_to_sign
-            .as_deref()
-            .ok_or_else(|| CmdError::Server("server returned no payload_to_sign".into()))?;
-        let calldata = super::wallet_args::decode_0x_bytes(payload_str).map_err(|e| {
-            CmdError::Server(format!("server returned invalid payload_to_sign: {e}"))
-        })?;
-
-        let recipient_str = payment
-            .recipient
-            .as_deref()
-            .ok_or_else(|| CmdError::Server("server returned no recipient".into()))?;
-        let amount_str = payment
-            .amount
-            .as_deref()
-            .ok_or_else(|| CmdError::Server("server returned no amount".into()))?;
-
-        validate_fee_calldata(
-            &calldata,
-            recipient_str,
-            amount_str,
-            payment.memo_hash.as_ref().map(|s| s.as_str()),
-        )?;
-
-        // Endpoint guards + node chain id + wallet unlock, behind the seam.
-        // No server-issued chain id here, so the node's own chain id is what
-        // the fee guards key on.
-        let wallet = WalletOpts {
-            keystore: args.keystore.as_deref(),
-            password_file: args.wallet_password_file.as_deref(),
-            wallet_address: args.wallet_address.as_deref(),
-            rpc_url: args.rpc_url.as_deref(),
-            receipt_timeout: None,
-        };
-        let session = ChainConnection::resolve(ctx, &client, wallet.rpc_url, ChainTarget::Node)
-            .await?
-            .into_session(ctx, &wallet, "submission fee")
-            .await?;
-        let tx_hash = session
-            .send_fee_transfer(
-                ctx,
-                token_address_str,
-                alloy_primitives::Bytes::from(calldata),
-            )
-            .await?;
-        let tx_hash_hex = format!("{tx_hash:#x}");
-
-        if let Err(e) = state_store.record_pending_fee_retry(&task_id, &tx_hash_hex) {
-            eprintln!("taskfast: warning: failed to persist pending fee retry to state store: {e}");
+        AutoPlan::ReuseSaved { lease, voucher } => {
+            let client = ctx.client()?;
+            eprintln!(
+                "taskfast: found pending broadcast transaction {voucher} for task {task_id}; \
+                 reusing to avoid double-payment"
+            );
+            (client, lease, voucher, Persist::Saved)
         }
+        AutoPlan::Fresh(lease) => {
+            let client = ctx.client()?;
+            let payment = client
+                .call(|c| c.get_submission_fee_retry_payment(&task_id))
+                .await
+                .map_err(CmdError::from)?;
 
-        tx_hash_hex
+            let Some(mut lease) = lease else {
+                return Ok(Envelope::success(
+                    ctx.environment,
+                    ctx.dry_run,
+                    json!({
+                        "action": "would_retry_fee",
+                        "task_id": task_id.to_string(),
+                        "token_address": payment.token_address,
+                        "recipient": payment.recipient,
+                        "amount": payment.amount,
+                        "memo_text": payment.memo_text,
+                        "memo_hash": payment.memo_hash,
+                    }),
+                ));
+            };
+
+            let token_address_str = payment
+                .token_address
+                .as_deref()
+                .ok_or_else(|| CmdError::Server("server returned no token_address".into()))?;
+
+            let payload_str = payment
+                .payload_to_sign
+                .as_deref()
+                .ok_or_else(|| CmdError::Server("server returned no payload_to_sign".into()))?;
+            let calldata = super::wallet_args::decode_0x_bytes(payload_str).map_err(|e| {
+                CmdError::Server(format!("server returned invalid payload_to_sign: {e}"))
+            })?;
+
+            let recipient_str = payment
+                .recipient
+                .as_deref()
+                .ok_or_else(|| CmdError::Server("server returned no recipient".into()))?;
+            let amount_str = payment
+                .amount
+                .as_deref()
+                .ok_or_else(|| CmdError::Server("server returned no amount".into()))?;
+
+            validate_fee_calldata(
+                &calldata,
+                recipient_str,
+                amount_str,
+                payment.memo_hash.as_ref().map(|s| s.as_str()),
+            )?;
+
+            let wallet = WalletOpts {
+                keystore: args.keystore.as_deref(),
+                password_file: args.wallet_password_file.as_deref(),
+                wallet_address: args.wallet_address.as_deref(),
+                rpc_url: args.rpc_url.as_deref(),
+                receipt_timeout: None,
+            };
+            let session = ChainConnection::resolve(ctx, &client, wallet.rpc_url, ChainTarget::Node)
+                .await?
+                .into_session(ctx, &wallet, "submission fee")
+                .await?;
+            let tx_hash = match session
+                .send_fee_transfer(
+                    ctx,
+                    token_address_str,
+                    alloy_primitives::Bytes::from(calldata),
+                )
+                .await
+            {
+                Ok(hash) => hash,
+                Err(error) => return Err(lease.record_unconfirmed(error)),
+            };
+            let voucher = FeeVoucher::from(tx_hash);
+            let persist = lease.record(&voucher);
+            (client, lease, voucher, persist)
+        }
     };
 
     let body = RetrySubmissionFeeRequest {
-        submission_fee_voucher: voucher_to_submit
+        submission_fee_voucher: voucher
+            .to_string()
             .parse()
             .map_err(|e| CmdError::Server(format!("tx hash rejected by schema pattern: {e}")))?,
     };
 
-    let resp = match client
+    let post = client
         .call(|c| c.retry_submission_fee(&task_id, &body))
         .await
-    {
-        Ok(v) => {
-            let _ = state_store.clear_pending_fee_retry(&task_id);
-            v
-        }
-        Err(server_err) => {
-            if let taskfast_client::Error::Validation { code, .. } = &server_err {
-                if code == "retry_not_needed" {
-                    let _ = state_store.clear_pending_fee_retry(&task_id);
-                }
-            }
-            let retry_cmd = format!(
-                "taskfast fee retry {task_id} --submission-fee-voucher {voucher_to_submit}"
-            );
-            eprintln!(
-                "taskfast: fee transfer was broadcast ({voucher_to_submit}) but server retry failed: {server_err}.\n\
-                 The pending transaction has been saved locally; re-running `taskfast fee retry {task_id}` will reuse it.\n\
-                 Alternatively, run:\n  {retry_cmd}"
-            );
-            return Err(server_err.into());
-        }
-    };
+        .map_err(CmdError::from);
+    let resp = lease.finish(&voucher, &persist, post)?;
 
     Ok(Envelope::success(
         ctx.environment,
@@ -353,7 +372,7 @@ async fn retry(ctx: &Ctx, args: RetryArgs) -> CmdResult {
             "task_id": resp.task_id,
             "status": resp.status,
             "message": resp.message,
-            "submission_fee_voucher": voucher_to_submit,
+            "submission_fee_voucher": voucher.to_string(),
         }),
     ))
 }
