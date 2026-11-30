@@ -128,15 +128,17 @@ impl FoundKey {
     }
 }
 
-pub(in crate::state_store) fn reserve_key(
-    root: &Path,
-    staged: Staged,
-    baseline: Option<Vec<u8>>,
-) -> io::Result<KeyAttempt> {
+struct Prepared {
+    pending_dir: Arc<VerifiedDir>,
+    sync: SyncDirs,
+    pending_sync: SyncDirs,
+}
+
+fn prepare(root: &Path, staged: &Staged) -> io::Result<Prepared> {
     let pending_dir = open_pending(root)?;
     let sync = sync_plan(&staged.dir)?;
     let pending_sync = sync_plan(&pending_dir)?;
-    let root = pending_dir
+    let held = pending_dir
         .2
         .as_ref()
         .and_then(|c| c.held.last())
@@ -145,25 +147,63 @@ pub(in crate::state_store) fn reserve_key(
         (Ok(a), Ok(b)) => same_entry(&a, &b),
         _ => false,
     };
-    if !same(&root.0, &staged.dir.0) {
+    if !same(&held.0, &staged.dir.0) {
         return Err(refusal(
             &pending_dir.1,
             "the state directory was moved or replaced since the config was staged",
         ));
     }
-    let pending = create_pending(&pending_dir, KEY_PREFIX)?;
-    let notes = scan(&pending_dir, &pending.name);
-    Ok(KeyAttempt {
-        pending,
+    Ok(Prepared {
+        pending_dir,
+        sync,
         pending_sync,
+    })
+}
+
+fn assemble(
+    prepared: Prepared,
+    pending: Pending,
+    staged: Staged,
+    baseline: Option<Vec<u8>>,
+) -> KeyAttempt {
+    let notes = scan(&prepared.pending_dir, &pending.name);
+    KeyAttempt {
+        pending,
+        pending_sync: prepared.pending_sync,
         config: staged.dest.clone(),
         destination: Destination {
             staged,
             baseline,
-            sync,
+            sync: prepared.sync,
         },
         notes,
-    })
+    }
+}
+
+pub(in crate::state_store) fn reserve_key(
+    root: &Path,
+    staged: Staged,
+    baseline: Option<Vec<u8>>,
+) -> io::Result<KeyAttempt> {
+    let prepared = prepare(root, &staged)?;
+    let pending = create_pending(&prepared.pending_dir, KEY_PREFIX)?;
+    Ok(assemble(prepared, pending, staged, baseline))
+}
+
+pub(in crate::state_store) fn resume_key(
+    root: &Path,
+    staged: Staged,
+    baseline: Option<Vec<u8>>,
+    found: FoundKey,
+) -> io::Result<KeyAttempt> {
+    let held = found.pending;
+    let prepared = prepare(root, &staged).map_err(|e| {
+        kept(
+            &held,
+            &format!("it could not be prepared for publishing ({e})"),
+        )
+    })?;
+    Ok(assemble(prepared, held, staged, baseline))
 }
 
 fn same_file(dir: &VerifiedDir, a: &OsStr, b: &OsStr) -> bool {
@@ -194,10 +234,6 @@ fn kept(pending: &Pending, reason: &str) -> io::Error {
 }
 
 impl KeyAttempt {
-    pub(in crate::state_store) fn adopt(&mut self, found: FoundKey) {
-        self.pending = found.pending;
-    }
-
     pub(in crate::state_store) fn location(&self) -> Option<String> {
         self.pending.holds.then(|| {
             named(

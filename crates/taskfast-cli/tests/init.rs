@@ -1008,8 +1008,6 @@ async fn unclaimed_key_and_claim_link_survive_a_later_failure_in_a_pending_recor
     .expect_err("the 5xx after the mint still fails the run");
     assert!(matches!(err, CmdError::Server(_)), "got {err:?}");
 
-    // …but the agent is not stranded: the config is untouched and one
-    // pending record holds the key, the agent id and the claim link.
     assert!(!cfg_path.exists());
     let pending = tmp.path().join(".taskfast/.taskfast-pending");
     let records: Vec<_> = fs::read_dir(&pending)
@@ -1026,7 +1024,6 @@ async fn unclaimed_key_and_claim_link_survive_a_later_failure_in_a_pending_recor
     assert_eq!(record["claim_expires_at"], EXPIRES_AT);
     assert!(err.to_string().contains(".taskfast-pending/key-"), "{err}");
 
-    // The re-run resumes that record and publishes the key.
     let envelope = run(
         &ctx_for(&server, None, cfg_path.clone(), false),
         keyless_args(),

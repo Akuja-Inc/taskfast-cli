@@ -846,3 +846,91 @@ async fn pat_key_survives_a_changed_config_in_a_pending_record_and_a_rerun_resum
     assert_eq!(saved["webhook_url"], "https://example.com/h");
     assert_eq!(record_files(&fx.root), Vec::<PathBuf>::new());
 }
+
+async fn serve_profile_failing_once(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/agents/me"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "22222222-2222-2222-2222-222222222222",
+            "name": "alice", "status": "active", "capabilities": [],
+        })))
+        .mount(server)
+        .await;
+    serve_readiness(server).await;
+}
+
+#[tokio::test]
+async fn a_trailing_slash_on_the_api_base_does_not_block_the_retry() {
+    let fx = Fixture::new().await;
+    serve_pat_mint(&fx.server).await;
+    serve_profile_failing_once(&fx.server).await;
+    let slashed = Ctx {
+        api_base: Some(format!("{}/", fx.server.uri())),
+        ..fx.ctx("config.json")
+    };
+
+    init::run(&slashed, pat_args()).await.unwrap_err();
+    init::run(&fx.ctx("config.json"), keyless_args())
+        .await
+        .unwrap();
+
+    assert_eq!(mints(&fx.server).await, 1);
+    assert_eq!(
+        stored_key(&fx.config("config.json")).as_deref(),
+        Some(PAT_KEY)
+    );
+    assert_eq!(record_files(&fx.root), Vec::<PathBuf>::new());
+}
+
+#[tokio::test]
+async fn a_mint_with_no_agent_id_resumes_without_a_blank_id() {
+    let fx = Fixture::new().await;
+    Mock::given(method("POST"))
+        .and(path("/agents"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "api_key": PAT_KEY,
+            "name": "taskfast-agent",
+            "status": "active",
+            "capabilities": ["general"],
+        })))
+        .mount(&fx.server)
+        .await;
+    serve_profile_failing_once(&fx.server).await;
+
+    init::run(&fx.ctx("config.json"), pat_args())
+        .await
+        .unwrap_err();
+    let env = init::run(&fx.ctx("config.json"), keyless_args())
+        .await
+        .unwrap();
+
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(fx.config("config.json")).unwrap()).unwrap();
+    assert_eq!(saved.get("agent_id"), None);
+    let shown = serde_json::to_value(&env).unwrap();
+    assert!(!shown.to_string().contains("\"id\":\"\""), "{shown}");
+}
+
+#[tokio::test]
+async fn a_resume_needs_no_new_file_in_the_pending_directory() {
+    let fx = Fixture::new().await;
+    fx.serve_agent().await;
+    let record = fx.seed("01", "config.json", &fx.server, KEY);
+    let pending = fx.root.join(".taskfast-pending");
+    fs::create_dir(pending.join("attempts")).unwrap();
+    fs::set_permissions(pending.join("attempts"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&pending, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let ran = init::run(&fx.ctx("config.json"), keyless_args()).await;
+    fs::set_permissions(&pending, fs::Permissions::from_mode(0o700)).unwrap();
+
+    ran.unwrap();
+    assert_eq!(stored_key(&fx.config("config.json")).as_deref(), Some(KEY));
+    assert!(record.exists());
+}

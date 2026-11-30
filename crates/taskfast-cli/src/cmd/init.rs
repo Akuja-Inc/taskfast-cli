@@ -359,21 +359,22 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
             }
             let minted = match found {
                 Some(found) => {
-                    let mut attempt = reserve_key_attempt(&cfg_path, &mut staged)?;
                     let agent = resumed_agent(&found.key);
-                    attempt.adopt(found);
-                    resume.attempt = Some(attempt);
+                    resume.attempt =
+                        Some(reserve_key_attempt(&cfg_path, &mut staged, Some(found))?);
                     resumed = true;
                     agent
                 }
                 None => {
                     match resolve_pat(ctx, &args, interactive, prompt_blocked, prompter).await {
                         Ok(pat) => {
-                            resume.attempt = Some(reserve_key_attempt(&cfg_path, &mut staged)?);
+                            resume.attempt =
+                                Some(reserve_key_attempt(&cfg_path, &mut staged, None)?);
                             mint_agent(ctx, &args, &pat).await?
                         }
                         Err(CmdError::MissingApiKey) => {
-                            resume.attempt = Some(reserve_key_attempt(&cfg_path, &mut staged)?);
+                            resume.attempt =
+                                Some(reserve_key_attempt(&cfg_path, &mut staged, None)?);
                             create_unclaimed(ctx, &args).await?
                         }
                         Err(e) => return Err(e),
@@ -1047,10 +1048,11 @@ fn new_agent_refused(outcome: NewAgentOutcome) -> CmdError {
 fn reserve_key_attempt(
     cfg_path: &Path,
     staged: &mut Option<crate::config::ConfigStage>,
+    found: Option<crate::state_store::FoundKey>,
 ) -> Result<crate::state_store::KeyAttempt, CmdError> {
     let (disk, baseline) = staged.take().map_or((None, None), |s| s.into_parts());
     let attempt = crate::state_store::StateStore::from_config_path(cfg_path)
-        .reserve_key(disk, baseline)
+        .reserve_key(disk, baseline, found)
         .map_err(|e| CmdError::Usage(e.to_string()))?;
     for note in attempt.notes() {
         let _ = writeln!(std::io::stderr(), "{note}");
@@ -1092,7 +1094,7 @@ fn pending_key(
 fn resumed_agent(key: &crate::state_store::KeyFields) -> MintedAgent {
     MintedAgent::Live {
         api_key: key.api_key.clone(),
-        id: Some(key.agent_id.clone()),
+        id: Some(key.agent_id.clone()).filter(|id| !id.is_empty()),
         name: None,
         unclaimed: (key.mint == "new").then(|| Unclaimed {
             claim_url: key.claim_url.clone(),

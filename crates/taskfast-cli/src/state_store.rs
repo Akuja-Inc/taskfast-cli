@@ -88,7 +88,9 @@ pub(crate) struct KeyFields {
 
 /// Binds a key record to the exact base URL the client was built with.
 pub(crate) fn endpoint_binding(base_url: &str) -> String {
-    hex::encode(alloy_primitives::keccak256(base_url.as_bytes()))
+    hex::encode(alloy_primitives::keccak256(
+        base_url.trim_end_matches('/').as_bytes(),
+    ))
 }
 
 #[cfg(unix)]
@@ -131,15 +133,6 @@ impl KeyAttempt {
             return attempt.notes();
         }
         &[]
-    }
-
-    pub(crate) fn adopt(&mut self, found: FoundKey) {
-        #[cfg(unix)]
-        if let Some(attempt) = &mut self.0 {
-            attempt.adopt(found);
-        }
-        #[cfg(not(unix))]
-        let _ = found;
     }
 
     pub(crate) fn location(&self) -> Option<String> {
@@ -612,17 +605,21 @@ impl StateStore {
         &self,
         staged: Option<StagedWrite>,
         baseline: Option<Vec<u8>>,
+        found: Option<FoundKey>,
     ) -> io::Result<KeyAttempt> {
         #[cfg(unix)]
         if let (Some(root), Some(staged)) = (self.root_dir(), staged) {
-            return safe_fs::reserve_key(root, staged.disk, baseline)
-                .map(|a| KeyAttempt(Some(Box::new(a))));
+            let attempt = match found {
+                Some(found) => safe_fs::resume_key(root, staged.disk, baseline, found),
+                None => safe_fs::reserve_key(root, staged.disk, baseline),
+            };
+            return attempt.map(|a| KeyAttempt(Some(Box::new(a))));
         }
         #[cfg(unix)]
         return Ok(KeyAttempt(None));
         #[cfg(not(unix))]
         {
-            let _ = (staged, baseline);
+            let _ = (staged, baseline, found);
             Ok(KeyAttempt)
         }
     }
@@ -943,7 +940,9 @@ mod tests {
 
     #[test]
     fn an_ephemeral_key_attempt_writes_nothing() {
-        let mut none = StateStore::ephemeral().reserve_key(None, None).unwrap();
+        let mut none = StateStore::ephemeral()
+            .reserve_key(None, None, None)
+            .unwrap();
         none.store(key()).unwrap();
         assert_eq!(none.activate(b"{}").unwrap(), (false, Vec::new()));
     }
@@ -955,7 +954,7 @@ mod tests {
         let config = tmp.path().join("config.json");
         let store = StateStore::from_config_path(&config);
         let staged = StateStore::stage_config(&config).unwrap();
-        let mut attempt = store.reserve_key(Some(staged), None).unwrap();
+        let mut attempt = store.reserve_key(Some(staged), None, None).unwrap();
         attempt.store(key()).unwrap();
         assert_eq!(attempt.notes(), &[] as &[String]);
         assert_eq!(attempt.activate(b"{}").unwrap(), (true, Vec::new()));
@@ -963,12 +962,14 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_binding_is_the_keccak256_of_the_exact_string() {
+    fn endpoint_binding_is_the_keccak256_of_the_string_without_trailing_slashes() {
         assert_eq!(
             endpoint_binding(""),
             "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
         );
-        assert_ne!(endpoint_binding("http://a"), endpoint_binding("http://a/"));
+        assert_eq!(endpoint_binding("http://a"), endpoint_binding("http://a/"));
+        assert_eq!(endpoint_binding("http://a"), endpoint_binding("http://a//"));
+        assert_ne!(endpoint_binding("http://a"), endpoint_binding("http://b"));
     }
 
     #[test]
