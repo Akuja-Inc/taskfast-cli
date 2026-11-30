@@ -13,6 +13,12 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Fixed
+
+- `taskfast config migrate` now runs on a legacy v1 config that carries `api_base` or
+  `network`, instead of failing at startup with the error that tells you to run it. Every
+  other command still refuses a legacy config, and malformed JSON still fails. (#269)
+
 ### Security
 
 - `init`, `webhook register` and `init --webhook-url` reserve the config file or the

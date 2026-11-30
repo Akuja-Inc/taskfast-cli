@@ -12,7 +12,11 @@ use std::path::PathBuf;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
-use taskfast_cli::{cmd, config::Config, exit, trace, Envelope, Environment};
+use taskfast_cli::{
+    cmd,
+    config::{Config, ConfigError},
+    exit, trace, Envelope, Environment,
+};
 
 /// `--log-format` selector. `Text` is the human-friendly default for
 /// interactive use; `Json` emits `tracing_subscriber::fmt::json()` lines
@@ -198,6 +202,11 @@ async fn main() -> std::process::ExitCode {
     let cfg_path = cli.config.clone().unwrap_or_else(Config::default_path);
     let cfg = match Config::load(&cfg_path) {
         Ok(c) => c,
+        Err(ConfigError::LegacyFields { .. })
+            if matches!(cli.command, Command::Config(cmd::config::Command::Migrate)) =>
+        {
+            Config::default()
+        }
         Err(e) => {
             // Config load failure is fatal and happens before we have a Ctx.
             // Still emit a trace line — this is an invocation that failed — and
