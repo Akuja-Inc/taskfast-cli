@@ -631,6 +631,17 @@ mod tests {
         assert_eq!(&data[..4], &keccak256(sig)[..4]);
         assert_eq!(data.len(), 4 + 11 * 32);
         let word = |i: usize| &data[4 + i * 32..4 + (i + 1) * 32];
+        let addr_word = |a: Address| {
+            let mut w = [0u8; 32];
+            w[12..].copy_from_slice(a.as_slice());
+            w
+        };
+        assert_eq!(word(0), addr_word(p.token));
+        assert_eq!(U256::from_be_slice(word(1)), p.deposit);
+        assert_eq!(word(2), addr_word(p.worker));
+        assert_eq!(U256::from_be_slice(word(3)), p.platform_fee_amount);
+        assert_eq!(word(4), addr_word(p.platform));
+        assert_eq!(word(5), addr_word(p.arbitrator));
         assert_eq!(word(6), p.task_ref.as_slice());
         assert_eq!(U256::from_be_slice(word(7)), U256::from(3u64));
         assert_eq!(U256::from_be_slice(word(8)), U256::from(1_700_000_900u64));

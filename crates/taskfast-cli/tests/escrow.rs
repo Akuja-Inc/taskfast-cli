@@ -1142,18 +1142,67 @@ async fn s6_e8_time_that_runs_out_during_approve_stops_the_open() {
     );
     let err = v4_sign(&w).await.expect_err("expiring");
     let approval = format!("{:#x}", w.node.tx_hashes()[0]);
-    match err {
-        CmdError::Validation { code, message } => {
-            assert_eq!(code, "funding_request_expiring");
-            assert!(message.contains("no open was sent"), "{message}");
-            assert!(!message.contains("nothing was sent"), "{message}");
-            assert!(message.contains(&approval), "{message}");
-        }
-        other => panic!("expected Validation, got {other:?}"),
-    }
+    let recovery = err
+        .recovery()
+        .unwrap_or_else(|| panic!("approval hash lost: {err:?}"));
+    assert_eq!(recovery.signed_tx_hash, approval);
+    assert!(
+        recovery.text.contains("no open was sent"),
+        "{}",
+        recovery.text
+    );
+    assert!(recovery.text.contains("still active"), "{}", recovery.text);
     let sent = w.node.sent_transactions();
     assert_eq!(sent.len(), 1, "only the approve");
     assert_eq!(&sent[0].1[..4], sel("approve(address,uint256)"));
+}
+
+#[tokio::test]
+async fn s6_r5_a_clock_read_failure_after_approve_keeps_the_approval_hash() {
+    let w = v4_world(|_, _| {}).await;
+    w.node.set_allowance(
+        TOKEN_ADDR.parse().unwrap(),
+        w.keys.address,
+        TASK_ESCROW.parse().unwrap(),
+        U256::ZERO,
+    );
+    w.node.after_broadcast_set_raw(
+        sel("approve(address,uint256)"),
+        "eth_getBlockByNumber",
+        json!({}),
+    );
+    let err = v4_sign(&w).await.expect_err("clock unreadable");
+    let recovery = err
+        .recovery()
+        .unwrap_or_else(|| panic!("approval hash lost: {err:?}"));
+    assert_eq!(
+        recovery.signed_tx_hash,
+        format!("{:#x}", w.node.tx_hashes()[0])
+    );
+    assert!(recovery.text.contains("still active"), "{}", recovery.text);
+    assert_eq!(w.node.sent_transactions().len(), 1, "no open");
+}
+
+#[tokio::test]
+async fn s6_r6_time_that_runs_out_while_waiting_for_the_wallet_lock_sends_no_approve() {
+    let w = v4_world(|_, _| {}).await;
+    w.node.set_allowance(
+        TOKEN_ADDR.parse().unwrap(),
+        w.keys.address,
+        TASK_ESCROW.parse().unwrap(),
+        U256::ZERO,
+    );
+    let held = taskfast_cli::wallet_lock::acquire(&w.keys.keystore_path).expect("hold the lock");
+    let node = w.node.clone();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        node.set_raw("eth_getBlockByNumber", block_json(V4_DEADLINE - 10));
+        drop(held);
+    });
+    let r = v4_sign(&w).await;
+    releaser.join().unwrap();
+    assert_eq!(refusal_code(r), "funding_request_expiring");
+    assert_eq!(w.node.sent_transactions().len(), 0, "no approve was sent");
 }
 
 #[tokio::test]

@@ -15,7 +15,7 @@ use super::escrow::{decimal_to_u256, review_window_from, SignArgs};
 use super::{CmdError, CmdResult, Ctx};
 use crate::envelope::Envelope;
 use crate::tempo_session::{
-    chain_read_err, rpc_failure, ChainConnection, ChainTarget, TempoSession, WalletOpts,
+    chain_read_err, rpc_failure, ChainConnection, ChainTarget, Guarded, TempoSession, WalletOpts,
 };
 use std::str::FromStr;
 
@@ -146,21 +146,44 @@ async fn time_left(session: &TempoSession, t: &Terms) -> Result<i128, CmdError> 
     Ok(i128::from(t.open_deadline) - i128::try_from(now).unwrap_or(i128::MAX))
 }
 
+fn approval_active(error: CmdError, approval_tx: Option<&str>) -> CmdError {
+    let Some(hash) = approval_tx else {
+        return error;
+    };
+    let note = format!(
+        "no open was sent, but the token approval {hash} succeeded and its spending permission \
+         for the escrow contract is still active. Re-run `escrow sign` to fetch a fresh request, \
+         or revoke the allowance"
+    );
+    CmdError::partial(
+        error,
+        crate::partial::Recovery {
+            summary: format!("token approval {hash} succeeded but no open was sent"),
+            operation: "token_approval".to_string(),
+            state: "open_not_sent",
+            signed_tx_hash: hash.to_string(),
+            draft_id: None,
+            text: note,
+        },
+    )
+}
+
 async fn require_time(
     session: &TempoSession,
     t: &Terms,
     approval_tx: Option<&str>,
 ) -> Result<(), CmdError> {
-    if time_left(session, t).await? < i128::from(MARGIN_SECONDS) {
-        let approval = approval_tx.map_or_else(String::new, |hash| {
-            format!("; the token approval {hash} was already sent and its allowance stays active")
-        });
-        return Err(refuse(
-            "funding_request_expiring",
-            format!(
-                "the funding request is about to run out of time on chain; no open was sent{approval}. \
-                 Re-run `escrow sign` once the server issues a fresh request"
+    let left = time_left(session, t)
+        .await
+        .map_err(|e| approval_active(e, approval_tx))?;
+    if left < i128::from(MARGIN_SECONDS) {
+        return Err(approval_active(
+            refuse(
+                "funding_request_expiring",
+                "the funding request is about to run out of time on chain; no open was sent. \
+                 Re-run `escrow sign` once the server issues a fresh request",
             ),
+            approval_tx,
         ));
     }
     Ok(())
@@ -262,14 +285,22 @@ pub(super) async fn sign_v4(
             .await?
             .map(|h| format!("{h:#x}"));
     }
-    require_time(&session, &t, approval_tx.as_deref()).await?;
 
     let voucher = match session
-        .send_transaction_and_wait(t.id.contract, calldata, "open", Some(" — finalize aborted"))
+        .send_transaction_and_wait_guarded(
+            t.id.contract,
+            calldata,
+            "open",
+            Some(" — finalize aborted"),
+            || require_time(&session, &t, approval_tx.as_deref()),
+        )
         .await
     {
         Ok(hash) => format!("{hash:#x}"),
-        Err(err) => return after_failed_open(ctx, &session, &t, escrow_id, err).await,
+        Err(Guarded::Refused(err)) => return Err(err),
+        Err(Guarded::Failed(err)) => {
+            return after_failed_open(ctx, &session, &t, escrow_id, err).await;
+        }
     };
 
     let body = BidEscrowFinalizeRequest {

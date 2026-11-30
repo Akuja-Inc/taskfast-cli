@@ -221,6 +221,24 @@ enum BroadcastError {
     Unconfirmed(TxHash, Option<u16>),
 }
 
+/// Outcome of a send that runs a guard inside the wallet lock.
+#[derive(Debug)]
+pub enum Guarded<T> {
+    /// The guard refused; nothing was sent.
+    Refused(CmdError),
+    /// The guard passed and the send failed.
+    Failed(T),
+}
+
+impl Guarded<CmdError> {
+    /// The underlying error, whichever stage produced it.
+    pub fn into_error(self) -> CmdError {
+        match self {
+            Self::Refused(e) | Self::Failed(e) => e,
+        }
+    }
+}
+
 /// Why [`TempoSession::send_transaction_and_wait_typed`] failed.
 #[derive(Debug)]
 pub(crate) enum WaitFailure {
@@ -945,7 +963,65 @@ impl TempoSession {
         action: &str,
         revert_suffix: Option<&str>,
     ) -> Result<TxHash, WaitFailure> {
-        let _guard = self.acquire_lock().map_err(WaitFailure::Other)?;
+        self.send_guarded_typed(to, calldata, action, revert_suffix, || async { Ok(()) })
+            .await
+            .map_err(|e| match e {
+                Guarded::Refused(error) => WaitFailure::Other(error),
+                Guarded::Failed(failure) => failure,
+            })
+    }
+
+    /// [`Self::send_transaction_and_wait`] that runs `guard` once the wallet
+    /// lock is held, just before the transaction is sent. A refusal from the
+    /// guard means nothing was sent.
+    pub async fn send_transaction_and_wait_guarded<F, Fut>(
+        &self,
+        to: Address,
+        calldata: Bytes,
+        action: &str,
+        revert_suffix: Option<&str>,
+        guard: F,
+    ) -> Result<TxHash, Guarded<CmdError>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), CmdError>>,
+    {
+        self.send_guarded_typed(to, calldata, action, revert_suffix, guard)
+            .await
+            .map_err(|e| match e {
+                Guarded::Refused(error) => Guarded::Refused(error),
+                Guarded::Failed(failure) => Guarded::Failed(Self::render(failure)),
+            })
+    }
+
+    async fn send_guarded_typed<F, Fut>(
+        &self,
+        to: Address,
+        calldata: Bytes,
+        action: &str,
+        revert_suffix: Option<&str>,
+        guard: F,
+    ) -> Result<TxHash, Guarded<WaitFailure>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), CmdError>>,
+    {
+        let _lock = self
+            .acquire_lock()
+            .map_err(|e| Guarded::Failed(WaitFailure::Other(e)))?;
+        guard().await.map_err(Guarded::Refused)?;
+        self.send_locked_typed(to, calldata, action, revert_suffix)
+            .await
+            .map_err(Guarded::Failed)
+    }
+
+    async fn send_locked_typed(
+        &self,
+        to: Address,
+        calldata: Bytes,
+        action: &str,
+        revert_suffix: Option<&str>,
+    ) -> Result<TxHash, WaitFailure> {
         let (broadcast_msg, receipt_msg, tx_prefix) = if action.is_empty() {
             (
                 "broadcast failed".to_string(),
@@ -1002,9 +1078,9 @@ impl TempoSession {
             .await
     }
 
-    /// [`Self::ensure_allowance`] that runs `before_approve` after the allowance
-    /// lookup and just before `approve` is sent, so a check that must hold at
-    /// send time cannot go stale during the lookup.
+    /// [`Self::ensure_allowance`] that runs `before_approve` inside the wallet
+    /// lock, just before `approve` is sent, so a check that must hold at send
+    /// time cannot go stale during the lookup or while waiting for the lock.
     pub async fn ensure_allowance_checked<F, Fut>(
         &self,
         token: Address,
@@ -1020,7 +1096,6 @@ impl TempoSession {
         if current_allowance >= required {
             return Ok(None);
         }
-        before_approve().await?;
         let approve_calldata: Bytes = IERC20::approveCall {
             spender,
             amount: required,
@@ -1028,8 +1103,15 @@ impl TempoSession {
         .abi_encode()
         .into();
         let approve_hash = self
-            .send_transaction_and_wait(token, approve_calldata, "approve", None)
-            .await?;
+            .send_transaction_and_wait_guarded(
+                token,
+                approve_calldata,
+                "approve",
+                None,
+                before_approve,
+            )
+            .await
+            .map_err(Guarded::into_error)?;
         let new_allowance = self.erc20_allowance(token, self.address(), spender).await?;
         if new_allowance < required {
             return Err(CmdError::Server(format!(
