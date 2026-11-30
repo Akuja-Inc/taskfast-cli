@@ -401,7 +401,8 @@ fn guard_destination(pending: &VerifiedDir, dest: &VerifiedDir, leaf: &OsStr) ->
         .ok_or_else(|| refusal(&pending.1, "state directory is not pinned"))?;
     let root_st = fstat(&root.0).map_err(|e| os_err(&root.1, e))?;
     let dest_st = fstat(&dest.0).map_err(|e| os_err(&dest.1, e))?;
-    if is_reserved_name(leaf) && same_entry(&dest_st, &root_st) {
+    let config_lock = leaf.as_bytes().eq_ignore_ascii_case(LOCK_FILE.as_bytes());
+    if config_lock || (is_reserved_name(leaf) && same_entry(&dest_st, &root_st)) {
         return Err(refusal(&shown, "that file name is reserved by the CLI"));
     }
     Ok(())
@@ -619,6 +620,8 @@ fn publish(
     };
     recheck_dir(&dir)?;
     staged.write_contents(contents)?;
+    #[cfg(test)]
+    run_synced_hook();
     let cap = baseline.as_ref().map_or(0, Vec::len) as u64 + 1;
     if read_capped(&dir, &staged.dest, cap)? != baseline {
         return Err(io::Error::other(format!(
@@ -626,6 +629,7 @@ fn publish(
             staged.shown.display()
         )));
     }
+    recheck_dir(&dir)?;
     #[cfg(test)]
     run_checked_hook(&staged.shown);
     match baseline {
@@ -803,6 +807,20 @@ thread_local! {
 #[cfg(test)]
 fn run_reserve_hook() {
     RESERVE_HOOK.with(|h| {
+        if let Some(hook) = h.borrow().as_ref() {
+            hook();
+        }
+    });
+}
+
+#[cfg(test)]
+thread_local! {
+    static SYNCED_HOOK: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_synced_hook() {
+    SYNCED_HOOK.with(|h| {
         if let Some(hook) = h.borrow().as_ref() {
             hook();
         }
@@ -1601,9 +1619,8 @@ mod tests {
         let cfg = tmp.path().join("config.json");
         fs::write(&cfg, "{}").unwrap();
         fs::set_permissions(&cfg, fs::Permissions::from_mode(0o600)).unwrap();
-        let dir = Arc::new(open_dir_pinned(tmp.path()).unwrap());
-        let first = stage_in(dir.clone(), OsStr::new("config.json")).unwrap();
-        let second = stage_in(dir.clone(), OsStr::new("config.json")).unwrap();
+        let first = super::super::stage_config(&cfg).unwrap();
+        let second = super::super::stage_config(&cfg).unwrap();
         let shown = first.shown.clone();
 
         let (checked_tx, checked_rx) = channel();
@@ -1642,6 +1659,46 @@ mod tests {
         let err = b.join().unwrap().unwrap_err().to_string();
         assert!(err.contains("changed while the command ran"), "{err}");
         assert_eq!(fs::read_to_string(&cfg).unwrap(), "{\"from\":\"a\"}");
+    }
+
+    #[test]
+    fn a_directory_moved_during_the_temp_file_sync_is_refused_and_nothing_is_written() {
+        let tmp = private();
+        let (a, b) = (root_in(tmp.path(), "a"), root_in(tmp.path(), "b"));
+        let state = root_in(&a, "state");
+        let cfg = state.join("config.json");
+        fs::write(&cfg, "{}").unwrap();
+        fs::set_permissions(&cfg, fs::Permissions::from_mode(0o600)).unwrap();
+        let staged = super::super::stage_config(&cfg).unwrap();
+        let (from, to) = (state.clone(), b.join("state"));
+        SYNCED_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || fs::rename(&from, &to).unwrap()));
+        });
+
+        let err = publish_config(staged, b"{\"x\":1}", Some(b"{}".to_vec()));
+
+        SYNCED_HOOK.with(|h| *h.borrow_mut() = None);
+        let err = err.unwrap_err().to_string();
+        assert!(err.contains("moved"), "{err}");
+        assert_eq!(
+            fs::read_to_string(b.join("state/config.json")).unwrap(),
+            "{}"
+        );
+    }
+
+    #[test]
+    fn a_webhook_destination_named_like_the_config_lock_is_refused_under_any_root() {
+        let tmp = private();
+        let (mine, theirs) = (root_in(tmp.path(), "mine"), root_in(tmp.path(), "theirs"));
+        for name in [LOCK_FILE, ".TASKFAST-CONFIG.LOCK"] {
+            let dest = theirs.join(name);
+            let err = match reserve(&mine, Some(&dest)) {
+                Ok(_) => panic!("{name} was accepted"),
+                Err(e) => e.to_string(),
+            };
+            assert!(err.contains("reserved"), "{name}: {err}");
+            assert!(!dest.exists(), "{name}");
+        }
     }
 
     #[test]
