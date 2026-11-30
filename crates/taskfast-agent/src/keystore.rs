@@ -187,7 +187,24 @@ pub fn save_signer(
         perms.set_mode(0o600);
         fs::set_permissions(&written, perms)?;
     }
+    sync_to_disk(&written, parent)?;
     Ok(written)
+}
+
+/// The caller registers the wallet's address with the server right after
+/// this returns, so the key file and its directory entry must be durable
+/// first: a crash after the registration must not lose the only copy.
+fn sync_to_disk(file: &Path, dir: &Path) -> Result<(), KeystoreError> {
+    #[cfg(test)]
+    if tests::FAIL_SYNC.with(std::cell::Cell::get) {
+        return Err(std::io::Error::other("injected sync failure").into());
+    }
+    fs::File::open(file)?.sync_all()?;
+    #[cfg(unix)]
+    fs::File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
 
 /// Generates a fresh random signer, encrypts it, writes it to the default
@@ -246,6 +263,21 @@ pub fn load(source: &KeySource, password: &str) -> Result<PrivateKeySigner, Keys
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    thread_local! {
+        pub(super) static FAIL_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn a_failed_sync_fails_the_save_so_the_wallet_is_not_registered() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("k.json");
+        FAIL_SYNC.with(|f| f.set(true));
+        let res = save_signer(&PrivateKeySigner::random(), &path, "pw");
+        FAIL_SYNC.with(|f| f.set(false));
+        assert!(matches!(res, Err(KeystoreError::Io(_))), "{res:?}");
+        assert!(save_signer(&PrivateKeySigner::random(), &path, "pw").is_ok());
+    }
 
     #[test]
     fn default_keyfile_name_is_lowercase_hex_without_prefix() {

@@ -13,6 +13,12 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Fixed
+
+- `init`: when the config cannot be saved after the wallet was registered, the error now names the wallet
+  address and, for a generated wallet, the keystore path, with the `config set` commands that record them
+  (credential lifecycle T27, I14). The keystore file is synced to disk before the wallet is registered.
+
 ### Security
 
 - `init`, `config set` and `config migrate` save the config only if it still holds the bytes they read

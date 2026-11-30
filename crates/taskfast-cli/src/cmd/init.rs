@@ -475,15 +475,18 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
     let config_written = if ctx.dry_run {
         false
     } else {
-        let stage = match staged.take() {
-            Some(stage) => stage,
-            None => Config::stage(&cfg_path)?.with_baseline(baseline.clone()),
-        };
-        if matches!(agent_outcome, AgentOutcome::Minted(_)) && !key_on_disk {
-            cfg.commit_staged_minted(stage)?
-        } else {
-            cfg.commit_staged(stage)?
-        }
+        let saved = (|| {
+            let stage = match staged.take() {
+                Some(stage) => stage,
+                None => Config::stage(&cfg_path)?.with_baseline(baseline.clone()),
+            };
+            if matches!(agent_outcome, AgentOutcome::Minted(_)) && !key_on_disk {
+                cfg.commit_staged_minted(stage)
+            } else {
+                cfg.commit_staged(stage)
+            }
+        })();
+        saved.map_err(|e| wallet_outcome.report_on(e))?
     };
 
     // 4b. Testnet funding. When a wallet was just generated on `--network
@@ -1110,6 +1113,41 @@ impl WalletOutcome {
             Self::Generated { keystore_path, .. } => Some(keystore_path),
             _ => None,
         }
+    }
+
+    /// I14: a failed config save after this run registered a wallet must
+    /// still say which wallet and where its keystore is, because the config
+    /// that would have recorded them was not written.
+    fn report_on(&self, err: crate::config::ConfigError) -> CmdError {
+        let (address, keystore) = match self {
+            Self::Generated {
+                address,
+                keystore_path,
+            } => (address, Some(keystore_path)),
+            Self::ByoRegistered { address } => (address, None),
+            _ => return err.into(),
+        };
+        let crate::config::ConfigError::Io { path, source } = err else {
+            return err.into();
+        };
+        let (kept, record) = match keystore {
+            Some(k) => (
+                format!(
+                    "; its keystore is kept at {} (path as written, not verified)",
+                    k.display()
+                ),
+                format!(" and `taskfast config set keystore_path {}`", k.display()),
+            ),
+            None => (String::new(), String::new()),
+        };
+        let note = format!(
+            "wallet {address} was registered for this agent{kept}. \
+             Record it with `taskfast config set wallet_address {address}`{record}"
+        );
+        CmdError::Config(crate::config::ConfigError::Io {
+            path,
+            source: std::io::Error::new(source.kind(), format!("{source}; {note}")),
+        })
     }
 
     fn tag(&self) -> &'static str {

@@ -108,7 +108,7 @@ Each row is one test row (section 5). "Key" is `init`; "Secret" is the webhook s
 | T24 | I (next run, secret) | Non-empty, unlocked secret pending found | I | kept | path printed before the PUT |
 | T25 | I (next run) | Locked pending found (another run is live) | I | untouched | none |
 | T26 | I (next run) | Unreadable or malformed pending | I | kept, never deleted | path printed |
-| T27 | V (key) | Wallet registered, then T17 or T18 | Kept | pending and keystore kept | keystore path and wallet address (I14) |
+| T27 | after step 3 (any key source; V for a pending key once S3 lands) | This run registered a wallet (generated or `--wallet-address`), then the config stage or publish fails (T17 or T18) | Kept | keystore kept, `config.json` untouched; a pending key record kept (**waits for S3**) | the config error, plus the wallet address, the keystore path for a generated wallet, and the `config set` commands that record them (I14) |
 | T28 | I (next run, key) | As T23, but more than one record names this config path | I | all kept | every matching path; none is resumed, no mint |
 | T29 | M (secret) | Secret returned and no secret-file flag | Kept | pending holds the secret | verified path |
 | T30 | P (resumed key) | The record's endpoint differs from the effective endpoint, also with `--allow-custom-endpoints` | Kept | pending kept | usage error with `<redacted endpoint>`; no request to either API |
@@ -187,8 +187,13 @@ Each one can be checked from outside: requests seen by the mock server, bytes on
 - **I13. Report before the next fallible step.** Once a pending file holds a credential that this run will
   not activate, its path is on stderr before any later request. A failed stderr write never panics and never
   changes the envelope. (T14, T24, T26)
-- **I14. Keystore reported [D4].** If activation fails after the wallet was registered, the error names the
-  keystore path and the wallet address, and the keystore file stays. (T27)
+- **I14. Keystore reported [D4].** If the config stage or publish fails after this run registered a wallet,
+  the error names the wallet address and, for a generated wallet, the keystore path (absolute, as written;
+  it is not a verified path under I4). It also names the `config set` commands that record them. The keystore
+  file and its directory are synced before the wallet is registered. A keystore is removed only when its own
+  registration was refused. A run that registered no wallet adds nothing. The pending key record kept after
+  this failure, and the PAT-mint row, **wait for S3** (the key pending file). (T27; tests in
+  `keystore_report` in `tests/credential_lifecycle.rs`)
 - **I15. No secret or endpoint in output.** No message, envelope or trace contains the key or secret bytes,
   or an endpoint value. (all rows)
 - **I16. A null secret changes nothing.** `secret: null` leaves an existing secret file byte-identical and
@@ -363,7 +368,7 @@ block the publish), the two-writer test. I8: T16, T17 with the destination absen
 T11, T18 (destination parent swapped, pending dir untouched). I10: T4, T19, T21, T25. I11: T32 then `init` (1 mint request, retired file unchanged), T23 (two rows:
 `team/a.json` resumes its own record; a keyless `team/b.json` in the same dir mints fresh and leaves the
 `a` record untouched), T28. I12: T2 (one row each for `.taskfast-pending` and `.taskfast-config.lock`), T7. I3 also covers T22 (one
-row per prefix). I13: T14, T24, T26. I14: T27. I15: every row greps the output for
+row per prefix). I13: T14, T24, T26. I14: T27 (generated, `POST /new`, BYOW and no-wallet control rows; the PAT row and the pending-kept check come with S3). I15: every row greps the output for
 the key, the secret and the mock URL. I16: T20. I17: T19, T31 (fault hook on the directory `fsync`).
 
 **CI.** Both layers run in the existing `cargo test --workspace --locked` job on `ubuntu-22.04` and

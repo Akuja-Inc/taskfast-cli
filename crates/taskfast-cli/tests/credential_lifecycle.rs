@@ -749,3 +749,272 @@ async fn a_config_command_cannot_write_over_a_pending_secret() {
     assert_eq!(fs::read(&kept[0]).unwrap(), before);
     assert!(String::from_utf8_lossy(&before).contains("whsec_one_time"));
 }
+
+mod keystore_report {
+    use super::*;
+    use taskfast_cli::cmd::init::{self, Args};
+
+    const OTHER: &[u8] = b"{\"schema_version\":2,\"agent_id\":\"someone-else\"}\n";
+
+    #[derive(Clone, Copy)]
+    enum Fault {
+        ReplaceConfig,
+        LoosenStateDir,
+    }
+
+    struct RegistersWallet {
+        fault: Fault,
+        state: PathBuf,
+    }
+
+    impl Respond for RegistersWallet {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            match self.fault {
+                Fault::ReplaceConfig => {
+                    let cfg = self.state.join("config.json");
+                    fs::write(&cfg, OTHER).unwrap();
+                    fs::set_permissions(&cfg, fs::Permissions::from_mode(0o600)).unwrap();
+                }
+                Fault::LoosenStateDir => {
+                    fs::set_permissions(&self.state, fs::Permissions::from_mode(0o777)).unwrap();
+                }
+            }
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "tempo_wallet_address": body["tempo_wallet_address"],
+                "payout_method": "tempo_wallet",
+                "payment_method": "tempo",
+            }))
+        }
+    }
+
+    struct Run {
+        fx: Fixture,
+        keystore: PathBuf,
+    }
+
+    async fn serve(fault: Fault) -> Run {
+        let fx = Fixture::new().await;
+        Mock::given(method("GET"))
+            .and(path("/agents/me"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "00000000-0000-0000-0000-000000000042",
+                "name": "alice", "status": "active", "capabilities": [],
+            })))
+            .mount(&fx.server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/agents/me/readiness"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "ready_to_work": false,
+                "checks": {
+                    "api_key": {"status": "complete"},
+                    "wallet": {"status": "missing"},
+                    "funded": {"status": "no_wallet"},
+                    "webhook": {"status": "not_configured", "required": false},
+                },
+                "settlement_domain": {
+                    "chain_id": 42431,
+                    "verifying_contract": "0x0000000000000000000000000000000000000000",
+                },
+            })))
+            .mount(&fx.server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/agents/me/wallet"))
+            .respond_with(RegistersWallet {
+                fault,
+                state: fx.root.clone(),
+            })
+            .mount(&fx.server)
+            .await;
+        let keystore = fx.tmp.path().join("keys").join("wallet.json");
+        Run { fx, keystore }
+    }
+
+    fn args(run: &Run) -> Args {
+        let pw = run.fx.tmp.path().join("pw");
+        fs::write(&pw, "s3kret\n").unwrap();
+        Args {
+            wallet_address: None,
+            generate_wallet: true,
+            wallet_password_file: Some(pw),
+            keystore_path: Some(run.keystore.clone()),
+            skip_wallet: false,
+            fund: false,
+            human_api_key: None,
+            agent_name: "taskfast-agent".into(),
+            agent_description: "d".into(),
+            agent_capabilities: Vec::new(),
+            webhook_url: None,
+            webhook_secret_file: None,
+            webhook_events: Vec::new(),
+            no_default_events: false,
+            no_interactive: true,
+            inline_wallet_password: None,
+        }
+    }
+
+    async fn registered_address(run: &Run) -> String {
+        let reqs = run.fx.server.received_requests().await.unwrap();
+        let req = reqs
+            .iter()
+            .find(|r| r.url.path() == "/agents/me/wallet")
+            .expect("one wallet request");
+        let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+        body["tempo_wallet_address"].as_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn t27_generated_wallet_then_changed_config_names_wallet_and_keystore() {
+        let run = serve(Fault::ReplaceConfig).await;
+        let err = init::run(&run.fx.ctx(), args(&run))
+            .await
+            .expect_err("config changed during the run");
+        let msg = err.to_string();
+        let address = registered_address(&run).await;
+
+        assert!(msg.contains("changed while the command ran"), "{msg}");
+        assert!(msg.contains(&address), "{msg}");
+        let shown = msg
+            .split_whitespace()
+            .find(|w| w.ends_with("wallet.json"))
+            .unwrap_or_else(|| panic!("no keystore path in: {msg}"));
+        assert_eq!(
+            fs::canonicalize(shown).unwrap(),
+            fs::canonicalize(&run.keystore).unwrap()
+        );
+        assert!(msg.contains("config set wallet_address"), "{msg}");
+        assert!(msg.contains("config set keystore_path"), "{msg}");
+        assert_eq!(mode(&run.keystore), 0o600);
+        assert_eq!(
+            fs::read(run.fx.root.join("config.json")).unwrap(),
+            OTHER,
+            "the other writer's bytes stay"
+        );
+        assert!(!msg.contains("test-key"), "{msg}");
+        assert!(!msg.contains(&run.fx.server.uri()), "{msg}");
+    }
+
+    const BYOW: &str = "0xdEaDbEeF00000000000000000000000000000001";
+
+    #[tokio::test]
+    async fn t27_generated_wallet_then_loosened_state_dir_names_wallet_and_keystore() {
+        let run = serve(Fault::LoosenStateDir).await;
+        let err = init::run(&run.fx.ctx(), args(&run))
+            .await
+            .expect_err("state dir loosened during the run");
+        let msg = err.to_string();
+        let address = registered_address(&run).await;
+
+        assert!(msg.contains(&address), "{msg}");
+        assert!(msg.contains(&run.keystore.display().to_string()), "{msg}");
+        assert!(run.keystore.exists());
+        assert!(!run.fx.root.join("config.json").exists());
+    }
+
+    #[tokio::test]
+    async fn t27_byow_wallet_then_changed_config_names_wallet_only() {
+        let run = serve(Fault::ReplaceConfig).await;
+        let mut a = args(&run);
+        a.generate_wallet = false;
+        a.wallet_address = Some(BYOW.into());
+        a.wallet_password_file = None;
+        a.keystore_path = None;
+        let err = init::run(&run.fx.ctx(), a).await.expect_err("changed");
+        let msg = err.to_string();
+
+        assert!(msg.contains("changed while the command ran"), "{msg}");
+        assert!(msg.contains(BYOW), "{msg}");
+        assert!(msg.contains("config set wallet_address"), "{msg}");
+        assert!(!msg.contains("keystore"), "{msg}");
+        assert_eq!(fs::read(run.fx.root.join("config.json")).unwrap(), OTHER);
+    }
+
+    struct ReplacesConfigOnProfile(PathBuf);
+
+    impl Respond for ReplacesConfigOnProfile {
+        fn respond(&self, _: &Request) -> ResponseTemplate {
+            fs::write(&self.0, OTHER).unwrap();
+            fs::set_permissions(&self.0, fs::Permissions::from_mode(0o600)).unwrap();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id": "00000000-0000-0000-0000-000000000042",
+                "name": "alice", "status": "active", "capabilities": [],
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn t27_no_wallet_registered_adds_nothing_to_the_config_error() {
+        let run = serve(Fault::ReplaceConfig).await;
+        run.fx.server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/agents/me"))
+            .respond_with(ReplacesConfigOnProfile(run.fx.root.join("config.json")))
+            .mount(&run.fx.server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/agents/me/readiness"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "ready_to_work": true,
+                "checks": {
+                    "api_key": {"status": "complete"},
+                    "wallet": {"status": "complete"},
+                    "funded": {"status": "complete"},
+                    "webhook": {"status": "not_configured", "required": false},
+                },
+                "settlement_domain": {
+                    "chain_id": 42431,
+                    "verifying_contract": "0x0000000000000000000000000000000000000000",
+                },
+            })))
+            .mount(&run.fx.server)
+            .await;
+        let mut a = args(&run);
+        a.generate_wallet = false;
+        a.wallet_password_file = None;
+        a.keystore_path = None;
+        let err = init::run(&run.fx.ctx(), a).await.expect_err("changed");
+        let msg = err.to_string();
+
+        assert!(msg.contains("changed while the command ran"), "{msg}");
+        assert!(!msg.contains("registered for this agent"), "{msg}");
+        assert!(!msg.contains("config set"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn t27_new_agent_key_then_wallet_then_changed_config_names_wallet_and_keystore() {
+        let run = serve(Fault::ReplaceConfig).await;
+        Mock::given(method("POST"))
+            .and(path("/new"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "agent_id": "22222222-2222-2222-2222-222222222222",
+                "api_key": "am_live_unclaimed_placeholder",
+                "claim_url": "https://staging.taskfast.app/new/claim?claim_token=tok",
+                "expires_at": "2026-11-26T17:48:51Z",
+                "terms_accepted": true,
+                "terms_url": "https://staging.taskfast.app/terms/agents",
+                "terms_version": "2026-11-15",
+                "terms_notice": "n",
+                "wallet_required": true,
+                "quick_start": "q",
+                "links": {"mcp": "https://x/mcp", "openapi": "https://x/spec"},
+            })))
+            .mount(&run.fx.server)
+            .await;
+        let ctx = Ctx {
+            api_key: None,
+            ..run.fx.ctx()
+        };
+        let err = init::run(&ctx, args(&run)).await.expect_err("changed");
+        let msg = err.to_string();
+        let address = registered_address(&run).await;
+
+        assert!(msg.contains("changed while the command ran"), "{msg}");
+        assert!(msg.contains(&address), "{msg}");
+        assert!(msg.contains(&run.keystore.display().to_string()), "{msg}");
+        assert!(run.keystore.exists());
+        assert_eq!(fs::read(run.fx.root.join("config.json")).unwrap(), OTHER);
+        assert!(!msg.contains("am_live_unclaimed_placeholder"), "{msg}");
+    }
+}
