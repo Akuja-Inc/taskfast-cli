@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: MIT
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
+use rustix::fs::{fstat, openat, Mode, OFlags};
+
+use super::{
+    create_pending, is_reservation_name, listed, named, open_pending, os_err, publish, read_capped,
+    remove_own, scan, store, sync_dirs, sync_plan, wait_for_lock, Destination, Pending, Point,
+    Staged, Stored, SyncDirs, CONFIG_LOCK, KEY_PREFIX, MAX_BASELINE,
+};
+use crate::state_store::KeyFields;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Body {
+    kind: String,
+    config: String,
+    config_hex: String,
+    created: u64,
+    #[serde(flatten)]
+    key: KeyFields,
+}
+
+pub(in crate::state_store) struct KeyAttempt {
+    pending: Pending,
+    pending_sync: SyncDirs,
+    destination: Destination,
+    config: OsString,
+    notes: Vec<String>,
+}
+
+pub(in crate::state_store) struct FoundKey {
+    pub(in crate::state_store) key: KeyFields,
+    pub(in crate::state_store) path: String,
+    _pending: Pending,
+}
+
+pub(in crate::state_store) fn reserve_key(
+    root: &Path,
+    staged: Staged,
+    baseline: Option<Vec<u8>>,
+) -> io::Result<KeyAttempt> {
+    let pending_dir = open_pending(root)?;
+    let sync = sync_plan(&staged.dir)?;
+    let pending_sync = sync_plan(&pending_dir)?;
+    let pending = create_pending(&pending_dir, KEY_PREFIX)?;
+    let notes = scan(&pending_dir, &pending.name);
+    Ok(KeyAttempt {
+        pending,
+        pending_sync,
+        config: staged.dest.clone(),
+        destination: Destination {
+            staged,
+            baseline,
+            sync,
+        },
+        notes,
+    })
+}
+
+fn kept(pending: &Pending, reason: &str) -> io::Error {
+    let at = named(&pending.dir, &pending.name, Some(&pending.ident));
+    io::Error::other(format!("the new agent's key is kept at {at}: {reason}"))
+}
+
+impl KeyAttempt {
+    pub(in crate::state_store) fn notes(&self) -> &[String] {
+        &self.notes
+    }
+
+    pub(in crate::state_store) fn store(&mut self, key: KeyFields) -> io::Result<()> {
+        let created = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let body = serde_json::to_vec(&Body {
+            kind: "key".into(),
+            config: self.config.to_string_lossy().into_owned(),
+            config_hex: hex::encode(self.config.as_bytes()),
+            created,
+            key,
+        })
+        .map_err(io::Error::other)?;
+        match store(&mut self.pending, &self.pending_sync, &body) {
+            Ok(()) => Ok(()),
+            Err(Stored::Lost(reason)) => Err(io::Error::other(format!(
+                "the new agent's key was lost and could not be saved: {reason}"
+            ))),
+            Err(Stored::Unsynced(reason)) => Err(kept(
+                &self.pending,
+                &format!("it was written but not synced ({reason})"),
+            )),
+        }
+    }
+
+    pub(in crate::state_store) fn activate(self, body: &[u8]) -> io::Result<(bool, Vec<String>)> {
+        let Destination {
+            staged,
+            baseline,
+            sync,
+        } = self.destination;
+        publish(staged, baseline, body, Some(CONFIG_LOCK))
+            .map_err(|e| kept(&self.pending, &format!("it could not be published ({e})")))?;
+        sync_dirs(&sync, Point::DestinationDirs).map_err(|e| {
+            kept(
+                &self.pending,
+                &format!("it was published but the final copy may not be durable ({e})"),
+            )
+        })?;
+        let mut warnings = Vec::new();
+        if let Err(e) = remove_own(&self.pending.dir, &self.pending.name, &self.pending.ident) {
+            warnings.push(format!(
+                "the key is saved, but the pending copy at {} could not be removed ({e}); delete it by hand",
+                named(&self.pending.dir, &self.pending.name, Some(&self.pending.ident))
+            ));
+        }
+        Ok((true, warnings))
+    }
+}
+
+pub(in crate::state_store) fn find_key_records(
+    root: &Path,
+    config: &OsStr,
+) -> io::Result<Vec<FoundKey>> {
+    let dir = open_pending(root)?;
+    let mut found = Vec::new();
+    for name in listed(&dir)? {
+        let Ok(Some(bytes)) = read_capped(&dir, &name, MAX_BASELINE + 1) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        let Some(theirs) = value["config_hex"]
+            .as_str()
+            .and_then(|h| hex::decode(h).ok())
+        else {
+            continue;
+        };
+        if !is_reservation_name(&name) || !name.as_bytes().starts_with(KEY_PREFIX.as_bytes()) {
+            continue;
+        }
+        let path = named(&dir, &name, None);
+        if theirs != config.as_bytes() {
+            if theirs.eq_ignore_ascii_case(config.as_bytes()) {
+                return Err(io::Error::other(format!(
+                    "the key record {path} belongs to a config whose name differs only in letter case; it is kept"
+                )));
+            }
+            continue;
+        }
+        let Ok(body) = serde_json::from_value::<Body>(value) else {
+            return Err(io::Error::other(format!(
+                "the key record {path} is malformed; it is kept"
+            )));
+        };
+        let fd = openat(
+            &dir.0,
+            &name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| os_err(&dir.1.join(&name), e))?;
+        wait_for_lock(&fd, &dir.1.join(&name))?;
+        let ident = fstat(&fd).map_err(|e| os_err(&dir.1.join(&name), e))?;
+        found.push(FoundKey {
+            key: body.key,
+            path,
+            _pending: Pending {
+                dir: dir.clone(),
+                name,
+                file: File::from(fd),
+                ident,
+                holds: true,
+                prefix: KEY_PREFIX,
+            },
+        });
+    }
+    Ok(found)
+}
