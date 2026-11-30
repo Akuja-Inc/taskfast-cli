@@ -264,6 +264,9 @@ backer's key for `--source external-backer`.
 
 If the report response was lost, check the stake quote first: if `bond_status` is
 `posted`, stop and do not report again (the API answers `409 bond_not_pending`).
+If the report was refused for access (for example `403 backer_auth_required`), fix the
+credential or escalate to your operator before you report that same hash; do not post
+again.
 
 ```bash
 TASKFAST_API=https://...  # the API base URL of the original run (the same value as --api-base), without a trailing slash
