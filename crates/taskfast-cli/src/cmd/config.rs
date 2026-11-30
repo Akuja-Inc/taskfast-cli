@@ -315,11 +315,12 @@ fn apply_set(cfg: &mut Config, key: &str, value: Option<&str>) -> Result<(), Cmd
                 let from = cfg.environment.unwrap_or(super::DEFAULT_ENVIRONMENT);
                 let to = next.unwrap_or(super::DEFAULT_ENVIRONMENT);
                 if from != to {
+                    let target = clap::ValueEnum::to_possible_value(&to).unwrap();
                     return Err(CmdError::Usage(format!(
-                        "cannot change environment while an api_key is saved: the key is bound to the {} endpoint, and the server shows a minted key only once. To use {}, run `taskfast init` with a new config in its own directory (`--config <other-dir>/config.json`), after you unset TASKFAST_API_KEY, omit --api-key, and check that TASKFAST_ENV and TASKFAST_API point at {}. Only to discard the old key: pass the same --config to every step, run `taskfast config set api_key --unset`, retry `taskfast config set environment {}`, then run `taskfast init` with the same checks",
+                        "cannot change environment while an api_key is saved: the key is bound to the {} endpoint, and the server shows a minted key only once. To use {}, run `taskfast --config <new-dir>/.taskfast/config.json --env {} init` in a separate folder, after you unset TASKFAST_API_KEY, omit --api-key, and check that TASKFAST_ENV and TASKFAST_API point at {}. `taskfast config set api_key --unset` only discards the old key; this directory's events.cursor stays, so it is not a way to switch deployments",
                         from.as_str(),
                         to.as_str(),
-                        to.as_str(),
+                        target.get_name(),
                         to.as_str()
                     )));
                 }
@@ -861,15 +862,20 @@ mod tests {
         match err {
             CmdError::Usage(msg) => {
                 assert!(msg.contains("config set api_key --unset"), "{msg}");
-                assert!(msg.contains("same --config"), "{msg}");
                 assert!(msg.contains("only once"), "{msg}");
                 for var in ["TASKFAST_API_KEY", "TASKFAST_ENV", "TASKFAST_API"] {
                     assert!(msg.contains(var), "{msg}");
                 }
-                let fresh = msg.find("<other-dir>/config.json").unwrap();
-                let unset = msg.find("api_key --unset").unwrap();
-                let retry = msg.find("set environment staging").unwrap();
-                assert!(fresh < unset && unset < retry, "{msg}");
+                assert!(
+                    msg.contains("--config <new-dir>/.taskfast/config.json --env staging init"),
+                    "{msg}"
+                );
+                assert!(!msg.contains("<other-dir>"), "{msg}");
+                assert!(
+                    msg.contains("only discards the old key") && msg.contains("events.cursor"),
+                    "{msg}"
+                );
+                assert!(!msg.contains("retry"), "{msg}");
                 assert!(msg.contains("prod") && msg.contains("staging"), "{msg}");
             }
             other => panic!("expected Usage, got {other:?}"),
