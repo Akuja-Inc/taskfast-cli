@@ -2,6 +2,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -9,8 +10,8 @@ use rustix::fs::{fstat, openat, Mode, OFlags};
 
 use super::{
     create_pending, is_reservation_name, listed, named, open_pending, os_err, publish, read_capped,
-    remove_own, scan, store, sync_dirs, sync_plan, wait_for_lock, Destination, Pending, Point,
-    Staged, Stored, SyncDirs, CONFIG_LOCK, KEY_PREFIX, MAX_BASELINE,
+    refusal, remove_own, same_entry, scan, store, sync_dirs, sync_plan, wait_for_lock, Destination,
+    Pending, Point, Staged, Stored, SyncDirs, VerifiedDir, CONFIG_LOCK, KEY_PREFIX, MAX_BASELINE,
 };
 use crate::state_store::KeyFields;
 
@@ -46,6 +47,21 @@ pub(in crate::state_store) fn reserve_key(
     let pending_dir = open_pending(root)?;
     let sync = sync_plan(&staged.dir)?;
     let pending_sync = sync_plan(&pending_dir)?;
+    let root = pending_dir
+        .2
+        .as_ref()
+        .and_then(|c| c.held.last())
+        .ok_or_else(|| refusal(&pending_dir.1, "state directory is not pinned"))?;
+    let same = |a: &OwnedFd, b: &OwnedFd| match (fstat(a), fstat(b)) {
+        (Ok(a), Ok(b)) => same_entry(&a, &b),
+        _ => false,
+    };
+    if !same(&root.0, &staged.dir.0) {
+        return Err(refusal(
+            &pending_dir.1,
+            "the state directory was moved or replaced since the config was staged",
+        ));
+    }
     let pending = create_pending(&pending_dir, KEY_PREFIX)?;
     let notes = scan(&pending_dir, &pending.name);
     Ok(KeyAttempt {
@@ -59,6 +75,21 @@ pub(in crate::state_store) fn reserve_key(
         },
         notes,
     })
+}
+
+fn same_file(dir: &VerifiedDir, a: &OsStr, b: &OsStr) -> bool {
+    let open = |n: &OsStr| {
+        let fd = dir.2.as_ref()?.held.last()?;
+        let fd = openat(
+            &fd.0,
+            n,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?;
+        fstat(&fd).ok()
+    };
+    matches!((open(a), open(b)), (Some(a), Some(b)) if same_entry(&a, &b))
 }
 
 fn kept(pending: &Pending, reason: &str) -> io::Error {
@@ -144,7 +175,9 @@ pub(in crate::state_store) fn find_key_records(
         }
         let path = named(&dir, &name, None);
         if theirs != config.as_bytes() {
-            if theirs.eq_ignore_ascii_case(config.as_bytes()) {
+            if theirs.eq_ignore_ascii_case(config.as_bytes())
+                && same_file(&dir, OsStr::from_bytes(&theirs), config)
+            {
                 return Err(io::Error::other(format!(
                     "the key record {path} belongs to a config whose name differs only in letter case; it is kept"
                 )));

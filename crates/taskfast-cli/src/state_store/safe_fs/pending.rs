@@ -57,6 +57,7 @@ fn lock_wait_ms() -> u64 {
 thread_local! {
     static FAIL_AT: std::cell::Cell<Option<Point>> = const { std::cell::Cell::new(None) };
     static FAIL_DIR: std::cell::RefCell<Option<OsString>> = const { std::cell::RefCell::new(None) };
+    static FAIL_LIST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -542,10 +543,17 @@ fn inspect(dir: &VerifiedDir, name: &OsStr) -> Option<String> {
 }
 
 fn listed(dir: &VerifiedDir) -> io::Result<Vec<OsString>> {
-    Ok(Dir::read_from(&dir.0)?
-        .filter_map(Result::ok)
-        .map(|e| OsStr::from_bytes(e.file_name().to_bytes()).to_os_string())
-        .collect())
+    let mut names = Vec::new();
+    for entry in Dir::read_from(&dir.0)? {
+        #[cfg(test)]
+        let entry = if FAIL_LIST.with(std::cell::Cell::get) && !names.is_empty() {
+            Err(Errno::IO)
+        } else {
+            entry
+        };
+        names.push(OsStr::from_bytes(entry?.file_name().to_bytes()).to_os_string());
+    }
+    Ok(names)
 }
 
 fn scan(dir: &VerifiedDir, own: &OsStr) -> Vec<String> {
@@ -887,6 +895,11 @@ pub(super) fn on_checked(shown: PathBuf, hook: CheckedHook) {
 #[cfg(test)]
 pub(super) fn fail_next(at: Option<Point>) {
     FAIL_AT.with(|f| f.set(at));
+}
+
+#[cfg(test)]
+fn fail_list(on: bool) {
+    FAIL_LIST.with(|f| f.set(on));
 }
 
 #[cfg(test)]
@@ -1980,11 +1993,6 @@ mod tests {
         assert!(find_key_records(&root, OsStr::new("b.json"))
             .unwrap()
             .is_empty());
-        let err = find_key_records(&root, OsStr::new("A.json"))
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(err.contains("letter case"), "{err}");
     }
 
     #[test]
@@ -2044,5 +2052,91 @@ mod tests {
         assert!(err.contains(ours.to_str().unwrap()), "{err}");
         assert!(err.contains("malformed"), "{err}");
         assert!(garbage.exists() && ours.exists());
+    }
+
+    #[test]
+    fn a_reservation_refuses_when_the_state_root_was_replaced_after_staging() {
+        let tmp = private();
+        let root = root_in(tmp.path(), "work");
+        let staged = config_stage(&root, OsStr::new("config.json"));
+        fs::rename(&root, tmp.path().join("archive")).unwrap();
+        let root = root_in(tmp.path(), "work");
+
+        let err = reserve_key(&root, staged, None).err().unwrap().to_string();
+
+        assert!(err.contains("moved or replaced"), "{err}");
+        assert_eq!(key_files(&root), Vec::<PathBuf>::new());
+        assert_eq!(
+            key_files(&tmp.path().join("archive")),
+            Vec::<PathBuf>::new()
+        );
+    }
+
+    #[test]
+    fn a_failed_directory_scan_is_an_error_not_no_match() {
+        let _reset = Reset;
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        drop(key_attempt(&root, "config.json"));
+        seed_record(&root, &"01".repeat(16), &record_for(b"a.json", ""));
+        fail_list(true);
+
+        let err = find_key_records(&root, OsStr::new("a.json")).err();
+
+        fail_list(false);
+        assert!(err.is_some_and(|e| e.to_string().contains("Input/output")));
+    }
+
+    #[test]
+    fn a_case_only_name_is_refused_only_when_the_filesystem_merges_it() {
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        drop(key_attempt(&root, "config.json"));
+        seed_record(&root, &"01".repeat(16), &record_for(b"a.json", ""));
+        seed_record(&root, &"02".repeat(16), &record_for(b"A.json", ""));
+
+        // distinct names: each config resumes only its own record
+        assert_eq!(
+            find_key_records(&root, OsStr::new("A.json")).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            find_key_records(&root, OsStr::new("a.json")).unwrap().len(),
+            1
+        );
+
+        // a hard link stands in for a case-insensitive volume: one file, two spellings
+        fs::write(root.join("a.json"), "{}").unwrap();
+        fs::hard_link(root.join("a.json"), root.join("A.json")).unwrap();
+        let err = find_key_records(&root, OsStr::new("A.json"))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("letter case"), "{err}");
+    }
+
+    #[test]
+    fn a_config_changed_after_reservation_is_refused_and_the_key_stays_recoverable() {
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        let config = root.join("config.json");
+        fs::write(&config, "{\"mine\":1}").unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut attempt = reserve_key(
+            &root,
+            config_stage(&root, OsStr::new("config.json")),
+            Some(b"{\"mine\":1}".to_vec()),
+        )
+        .unwrap();
+        attempt.store(fields("minted-key")).unwrap();
+        fs::write(&config, "{\"theirs\":2}").unwrap();
+
+        let err = attempt.activate(b"{\"mine\":3}").unwrap_err().to_string();
+
+        assert!(err.contains("is kept at"), "{err}");
+        assert_eq!(fs::read_to_string(&config).unwrap(), "{\"theirs\":2}");
+        let found = find_key_records(&root, OsStr::new("config.json")).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].key.api_key, "minted-key");
     }
 }
