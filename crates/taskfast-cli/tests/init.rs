@@ -655,12 +655,18 @@ async fn dry_run_human_api_key_reports_would_mint_and_skips_post() {
     // Any HTTP hit would 404 and the envelope would be an error, not ok.
     let tmp = private_tempdir();
     let cfg_path = config_path_in(tmp.path());
+    let existing = tmp.path().join("existing-keystore.json");
+    fs::write(&existing, "old keystore bytes").unwrap();
     let mut args = base_args();
     args.human_api_key = Some("tf_user_test".into());
+    args.generate_wallet = true;
+    args.inline_wallet_password = Some("s3kret".into());
+    args.keystore_path = Some(existing.clone());
 
     let envelope = run(&ctx_for(&server, None, cfg_path.clone(), true), args)
         .await
         .expect("dry-run mint should succeed without HTTP");
+    assert_eq!(fs::read_to_string(&existing).unwrap(), "old keystore bytes");
 
     let v = envelope_value(&envelope);
     assert_eq!(v["dry_run"], true);
@@ -1926,4 +1932,235 @@ async fn a_new_agent_refusal_quoting_the_receipt_text_prints_no_bond_notice() {
     );
     assert!(!stderr.contains("report-only-bond-recovery"), "{stderr}");
     assert!(!stderr.contains("bond post"), "{stderr}");
+}
+
+async fn refused_keystore_path(
+    server: &MockServer,
+    cfg_path: PathBuf,
+    keystore_path: PathBuf,
+    pw_dir: &std::path::Path,
+) -> String {
+    let pw_path = pw_dir.join("pw");
+    fs::write(&pw_path, "s3kret\n").unwrap();
+    let mut args = base_args();
+    args.generate_wallet = true;
+    args.wallet_password_file = Some(pw_path);
+    args.keystore_path = Some(keystore_path);
+    let err = run(&ctx_for(server, Some("test-key"), cfg_path, false), args)
+        .await
+        .expect_err("an unsafe --keystore-path must be refused");
+    assert_eq!(server.received_requests().await.unwrap().len(), 0);
+    match err {
+        CmdError::Usage(msg) => msg,
+        other => panic!("expected Usage error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn keystore_path_equal_to_config_is_refused_before_any_request() {
+    let server = MockServer::start().await;
+    let tmp = private_tempdir();
+    let cfg_path = config_path_in(tmp.path());
+    let msg = refused_keystore_path(&server, cfg_path.clone(), cfg_path.clone(), tmp.path()).await;
+    assert!(msg.contains("config"), "{msg}");
+    assert!(!cfg_path.exists());
+}
+
+#[tokio::test]
+async fn keystore_path_named_config_lock_is_refused_before_any_request() {
+    let server = MockServer::start().await;
+    let tmp = private_tempdir();
+    let lock = tmp.path().join(".taskfast-config.lock");
+    let msg = refused_keystore_path(
+        &server,
+        config_path_in(tmp.path()),
+        lock.clone(),
+        tmp.path(),
+    )
+    .await;
+    assert!(msg.contains("reserved"), "{msg}");
+    assert!(!lock.exists());
+}
+
+#[tokio::test]
+async fn keystore_path_below_pending_dir_is_refused_before_any_request() {
+    let server = MockServer::start().await;
+    let tmp = private_tempdir();
+    let target = tmp.path().join(".taskfast-pending").join("k.json");
+    let msg = refused_keystore_path(
+        &server,
+        config_path_in(tmp.path()),
+        target.clone(),
+        tmp.path(),
+    )
+    .await;
+    assert!(msg.contains("pending"), "{msg}");
+    assert!(!target.exists());
+}
+
+#[tokio::test]
+async fn existing_keystore_is_refused_without_force_before_any_request() {
+    let server = MockServer::start().await;
+    let tmp = private_tempdir();
+    let target = tmp.path().join("k.json");
+    fs::write(&target, "old keystore bytes").unwrap();
+    let msg = refused_keystore_path(
+        &server,
+        config_path_in(tmp.path()),
+        target.clone(),
+        tmp.path(),
+    )
+    .await;
+    assert!(msg.contains("already exists"), "{msg}");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "old keystore bytes");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn keystore_path_through_a_symlinked_pending_dir_is_refused() {
+    let server = MockServer::start().await;
+    let tmp = private_tempdir();
+    let pending = tmp.path().join(".taskfast-pending");
+    fs::create_dir(&pending).unwrap();
+    std::os::unix::fs::symlink(&pending, tmp.path().join("p")).unwrap();
+    let msg = refused_keystore_path(
+        &server,
+        config_path_in(tmp.path()),
+        tmp.path().join("p").join("k.json"),
+        tmp.path(),
+    )
+    .await;
+    assert!(msg.contains("pending"), "{msg}");
+    assert_eq!(fs::read_dir(&pending).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn relative_keystore_path_resolving_to_the_config_is_refused() {
+    let server = MockServer::start().await;
+    let tmp = private_tempdir();
+    fs::create_dir(tmp.path().join("sub")).unwrap();
+    let cfg_path = tmp.path().join("a.json");
+    let cwd = std::env::current_dir().unwrap();
+    let mut keystore = PathBuf::new();
+    for _ in cwd.components().skip(1) {
+        keystore.push("..");
+    }
+    keystore.push(tmp.path().strip_prefix("/").unwrap());
+    keystore.push("sub");
+    keystore.push("..");
+    keystore.push("a.json");
+    assert!(keystore.is_relative());
+    let msg = refused_keystore_path(&server, cfg_path.clone(), keystore, tmp.path()).await;
+    assert!(msg.contains("config"), "{msg}");
+    assert!(!cfg_path.exists());
+}
+
+#[tokio::test]
+async fn trailing_slash_keystore_path_does_not_hide_an_existing_file() {
+    let server = MockServer::start().await;
+    let tmp = private_tempdir();
+    let keys = tmp.path().join("keys");
+    fs::create_dir(&keys).unwrap();
+    let target = keys.join("wallet.json");
+    fs::write(&target, "old keystore bytes").unwrap();
+    let given = PathBuf::from(format!("{}/", target.display()));
+    let msg = refused_keystore_path(&server, config_path_in(tmp.path()), given, tmp.path()).await;
+    assert!(msg.contains("already exists"), "{msg}");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "old keystore bytes");
+}
+
+#[tokio::test]
+async fn skip_wallet_wins_over_generate_wallet_and_ignores_the_keystore_path() {
+    let server = MockServer::start().await;
+    mount_profile_active(&server).await;
+    mount_readiness(&server, "missing", false).await;
+    let tmp = private_tempdir();
+    let target = tmp.path().join("k.json");
+    fs::write(&target, "old keystore bytes").unwrap();
+    let mut args = base_args();
+    args.generate_wallet = true;
+    args.skip_wallet = true;
+    args.keystore_path = Some(target.clone());
+    let envelope = run(
+        &ctx_for(&server, Some("test-key"), config_path_in(tmp.path()), false),
+        args,
+    )
+    .await
+    .expect("skip-wallet must not be refused by the keystore check");
+    assert_eq!(
+        envelope_value(&envelope)["data"]["wallet"]["status"],
+        "skipped"
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), "old keystore bytes");
+}
+
+#[tokio::test]
+async fn a_directory_named_like_the_config_lock_is_an_ordinary_keystore_directory() {
+    let server = MockServer::start().await;
+    mount_profile_active(&server).await;
+    mount_readiness(&server, "missing", false).await;
+    Mock::given(method("POST"))
+        .and(path("/agents/me/wallet"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "tempo_wallet_address": "0x0000000000000000000000000000000000000000",
+            "payout_method": "tempo_wallet",
+            "payment_method": "tempo",
+        })))
+        .mount(&server)
+        .await;
+    let tmp = private_tempdir();
+    let pw_path = tmp.path().join("pw");
+    fs::write(&pw_path, "s3kret\n").unwrap();
+    let keystore_path = tmp
+        .path()
+        .join("wallets")
+        .join(".taskfast-config.lock")
+        .join("agent.json");
+    let mut args = base_args();
+    args.generate_wallet = true;
+    args.wallet_password_file = Some(pw_path);
+    args.keystore_path = Some(keystore_path.clone());
+    run(
+        &ctx_for(&server, Some("test-key"), config_path_in(tmp.path()), false),
+        args,
+    )
+    .await
+    .expect("a directory with that name is not the lock file");
+    assert!(keystore_path.exists());
+}
+
+#[tokio::test]
+async fn a_keystore_path_that_leaves_the_pending_dir_again_works_on_a_fresh_project() {
+    let server = MockServer::start().await;
+    mount_profile_active(&server).await;
+    mount_readiness(&server, "missing", false).await;
+    Mock::given(method("POST"))
+        .and(path("/agents/me/wallet"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "tempo_wallet_address": "0x0000000000000000000000000000000000000000",
+            "payout_method": "tempo_wallet",
+            "payment_method": "tempo",
+        })))
+        .mount(&server)
+        .await;
+    let tmp = private_tempdir();
+    let pw_path = tmp.path().join("pw");
+    fs::write(&pw_path, "s3kret\n").unwrap();
+    let dot = tmp.path().join(".taskfast");
+    let keystore_path = dot
+        .join(".taskfast-pending")
+        .join("..")
+        .join("wallets")
+        .join("wallet.json");
+    let mut args = base_args();
+    args.generate_wallet = true;
+    args.wallet_password_file = Some(pw_path);
+    args.keystore_path = Some(keystore_path);
+    run(
+        &ctx_for(&server, Some("test-key"), config_path_in(tmp.path()), false),
+        args,
+    )
+    .await
+    .expect("the path resolves outside the pending directory");
+    assert!(dot.join("wallets").join("wallet.json").exists());
 }

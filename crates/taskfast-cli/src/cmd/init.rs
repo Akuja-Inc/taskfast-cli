@@ -314,7 +314,6 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
     resume: &mut Resume,
 ) -> CmdResult {
     let cfg_path = ctx.config_path.clone();
-
     // 1. Load any existing config so re-running init is idempotent. A
     //    config-supplied api_key is layered under the CLI/env sources
     //    Ctx already resolved (flag > env var > config).
@@ -325,6 +324,9 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
             .attempt_guard(&cfg_path)
             .map_err(|e| CmdError::Usage(e.to_string()))?
     };
+    if !ctx.dry_run {
+        check_generated_keystore(&args, &cfg_path)?;
+    }
     let (mut cfg, baseline) = Config::load_baselined(&cfg_path)?;
     // The key as it was on disk when the run started, for step 4's check
     // that a claim link saved earlier still belongs to the key in use.
@@ -356,6 +358,16 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
                     ctx.dry_run,
                     build_dry_run_resume_envelope(&cfg_path, found),
                 ));
+            }
+            if interactive
+                && !ctx.dry_run
+                && args.keystore_path.is_some()
+                && args.wallet_address.is_none()
+                && !args.generate_wallet
+                && !args.skip_wallet
+            {
+                apply_wallet_mode_prompt(&mut args, prompter)?;
+                check_generated_keystore(&args, &cfg_path)?;
             }
             let minted = match found {
                 Some(found) => {
@@ -429,12 +441,6 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
             })?;
     }
 
-    // 1b. Interactive wallet-mode prompt. Only fires when this run just
-    //     minted a fresh agent AND the human gave us zero wallet signal
-    //     on the command line. Re-init against an existing agent key is
-    //     treated as silent (preserves `init_idempotent_on_reinit`) so
-    //     humans re-running `taskfast init` to refresh state don't get
-    //     re-prompted about wallet setup they already completed.
     if interactive
         && matches!(agent_outcome, AgentOutcome::Minted(_))
         && args.wallet_address.is_none()
@@ -488,7 +494,7 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
         // forcing a new one.
         WalletOutcome::AlreadyConfigured
     } else {
-        provision_wallet(&client, &args, ctx.dry_run).await?
+        provision_wallet(&client, &args, &cfg_path, ctx.dry_run).await?
     };
 
     // 4. Update the config in-memory (always — writing is gated by dry-run).
@@ -1356,6 +1362,7 @@ impl WalletOutcome {
 async fn provision_wallet(
     client: &TaskFastClient,
     args: &Args,
+    cfg_path: &Path,
     dry_run: bool,
 ) -> Result<WalletOutcome, CmdError> {
     if let Some(addr) = args.wallet_address.as_deref() {
@@ -1389,7 +1396,7 @@ async fn provision_wallet(
     }
 
     let password = resolve_wallet_password(args)?;
-    let keystore_path = persist_keystore(&signer, args, &password)?;
+    let keystore_path = persist_keystore(&signer, args, cfg_path, &password)?;
     match wallet::register_wallet(client, &address).await {
         Ok(wallet::WalletRegistration::Configured(_)) => Ok(WalletOutcome::Generated {
             address,
@@ -1417,13 +1424,77 @@ fn resolve_wallet_password(args: &Args) -> Result<zeroize::Zeroizing<String>, Cm
     )
 }
 
+fn resolve_through(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let abs: PathBuf = abs.components().collect();
+    for base in abs.ancestors() {
+        if let Ok(real) = base.canonicalize() {
+            let rest = abs.strip_prefix(base).unwrap_or(Path::new(""));
+            return real.join(rest);
+        }
+    }
+    abs
+}
+
+fn check_generated_keystore(args: &Args, cfg_path: &Path) -> Result<(), CmdError> {
+    match &args.keystore_path {
+        Some(dest) if args.generate_wallet && !args.skip_wallet => {
+            check_keystore_dest(dest, cfg_path)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_keystore_dest(dest: &Path, cfg_path: &Path) -> Result<(), CmdError> {
+    let dest: &Path = &dest.components().collect::<PathBuf>();
+    let shown = dest.display();
+    let resolved = match dest.file_name() {
+        Some(leaf) => resolve_through(dest.parent().unwrap_or(Path::new(""))).join(leaf),
+        None => resolve_through(dest),
+    };
+    let named = |name: &str| {
+        resolved
+            .components()
+            .any(|c| c.as_os_str().eq_ignore_ascii_case(name))
+    };
+    let leaf_is = |name: &str| {
+        resolved
+            .file_name()
+            .is_some_and(|l| l.eq_ignore_ascii_case(name))
+    };
+    let refuse = |why: &str| Err(CmdError::Usage(format!("--keystore-path {shown}: {why}")));
+    if leaf_is(".taskfast-config.lock") {
+        return refuse("that file name is reserved by the CLI");
+    }
+    if named(".taskfast-pending") {
+        return refuse("that path is inside a pending directory, which holds one-time credentials");
+    }
+    let cfg = match cfg_path.file_name() {
+        Some(leaf) => resolve_through(cfg_path.parent().unwrap_or(Path::new(""))).join(leaf),
+        None => resolve_through(cfg_path),
+    };
+    if resolved == cfg {
+        return refuse("that path is the config file; choose another keystore path");
+    }
+    if std::fs::symlink_metadata(dest).is_ok() {
+        return refuse(
+            "a file already exists there and is never overwritten; choose another path or move it away",
+        );
+    }
+    Ok(())
+}
+
 fn persist_keystore(
     signer: &PrivateKeySigner,
     args: &Args,
+    cfg_path: &Path,
     password: &str,
 ) -> Result<PathBuf, CmdError> {
     let path = match &args.keystore_path {
-        Some(p) => p.clone(),
+        Some(p) => {
+            check_keystore_dest(p, cfg_path)?;
+            p.clone()
+        }
         None => keystore::default_keyfile_path(signer.address()).map_err(CmdError::from)?,
     };
     let path: PathBuf = path.components().collect();
