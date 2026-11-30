@@ -352,7 +352,6 @@ mod mint {
             webhook_events: Vec::new(),
             no_default_events: false,
             no_interactive: true,
-            inline_wallet_password: None,
         }
     }
 
@@ -879,7 +878,6 @@ mod keystore_report {
             webhook_events: Vec::new(),
             no_default_events: false,
             no_interactive: true,
-            inline_wallet_password: None,
         }
     }
 

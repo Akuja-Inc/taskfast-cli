@@ -26,6 +26,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   record made for another API endpoint, and reports `would_resume` under `--dry-run`. `config set api_key
   --unset` (or an empty value) retires that config's records to `retired-key-*.json` and prints their paths (#334).
 
+### Changed
+
+- **BREAKING (Rust):** in `taskfast-cli`, `Args::inline_wallet_password` is removed, and `Prompter::pat` and `Prompter::wallet_password` now return `io::Result<Zeroizing<String>>` instead of `io::Result<String>`. A password or PAT typed at the `init` prompt now stays in `Zeroizing` until its last use and cannot appear in `{:?}` output (#272, #267).
+
 ### Fixed
 
 - `fee retry` writes the fee hash to `.taskfast/fee_retries.json` after signing and before the transaction is broadcast, and sends nothing when that write fails, so a process killed during the send is resumed from the saved hash instead of paying twice. One nonblocking lock per state directory (`fee_retries.run.lock`, error `retry_in_progress`) now covers the automatic send, `--submission-fee-voucher` and `--discard-saved-voucher`; a dry run still takes none. A lost broadcast acknowledgement with a saved hash gives one instruction (repeat the command), not two (#310).
