@@ -75,24 +75,30 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use clap::Parser;
 use serde_json::json;
 
 use super::{CmdError, CmdResult, Ctx};
 use crate::bootstrap::{
-    wallet_preflight, AgentOutcome, Bootstrap, Identity, KeyIntent, MintedAgent, Plan, Session,
-    WalletGate, WALLET_FLAG_HINT,
+    build_dry_run_mint_envelope, build_dry_run_resume_envelope, new_agent_refused, pending_key,
+    reserve_key_attempt, resolve_api_key, resumed_agent, AgentOutcome, MintIntent, MintKind,
+    MintedAgent, Unclaimed,
 };
 use crate::config::Config;
 use crate::envelope::Envelope;
 
 use alloy_signer_local::PrivateKeySigner;
+use taskfast_agent::bootstrap::create_agent_headless;
 use taskfast_agent::faucet::{request_testnet_funds_from, FaucetDrop, TEMPO_TESTNET_FAUCET_URL};
 use taskfast_agent::keystore;
 use taskfast_agent::wallet;
-use taskfast_client::api::types::AgentReadiness;
-use taskfast_client::TaskFastClient;
+use taskfast_client::api::types::{
+    AgentCreateRequest, AgentReadiness, NewAgentRequest, NewAgentRequestDescription,
+    NewAgentRequestName,
+};
+use taskfast_client::{NewAgentOutcome, TaskFastClient};
 use zeroize::Zeroizing;
 
 /// Wallet status string emitted by the server when the agent hasn't
@@ -245,7 +251,7 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
 
 #[derive(Default)]
 struct Resume {
-    session: Session,
+    attempt: Option<crate::state_store::KeyAttempt>,
     saved: bool,
 }
 
@@ -275,7 +281,6 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
     )
     .await;
     let kept = resume
-        .session
         .attempt
         .as_ref()
         .filter(|_| !resume.saved)
@@ -324,7 +329,7 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
     // The key as it was on disk when the run started, for step 4's check
     // that a claim link saved earlier still belongs to the key in use.
     let config_api_key_on_start = cfg.api_key.clone();
-    resume.session.staged = if ctx.dry_run {
+    let mut staged = if ctx.dry_run {
         None
     } else {
         Some(Config::stage(&cfg_path)?.with_baseline(baseline.clone()))
@@ -341,39 +346,70 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
     //     within 72 hours. The interactive prompt is TTY-only, so a script
     //     with no key at all goes straight to `POST /new`.
     let mut prompted: Option<PromptedWallet> = None;
-    let plan = Plan {
-        key: KeyIntent {
-            human_api_key: args.human_api_key.clone(),
-            name: args.agent_name.clone(),
-            description: args.agent_description.clone(),
-            capabilities: args.agent_capabilities.clone(),
-        },
-    };
-    let identity = Bootstrap {
-        ctx,
-        prompter,
-        interactive,
-        prompt_blocked,
-    }
-    .identity(
-        &plan,
-        &cfg,
-        &mut resume.session,
-        &mut InitWallet {
-            args: &mut args,
-            prompted: &mut prompted,
-            prompter,
-            interactive,
-            dry_run: ctx.dry_run,
-            cfg_path: &cfg_path,
-        },
-    )
-    .await?;
-    let (api_key, agent_outcome) = match identity {
-        Identity::Preview(data) => {
-            return Ok(Envelope::success(ctx.environment, ctx.dry_run, data))
+    let mut resumed = false;
+    let (api_key, agent_outcome) = match resolve_api_key(ctx, &cfg) {
+        Ok(k) => (k, AgentOutcome::PreExisting),
+        Err(CmdError::MissingApiKey) => {
+            let found = pending_key(ctx, &cfg_path)?;
+            if let (true, Some(found)) = (ctx.dry_run, &found) {
+                return Ok(Envelope::success(
+                    ctx.environment,
+                    ctx.dry_run,
+                    build_dry_run_resume_envelope(&cfg_path, found),
+                ));
+            }
+            let resumed_agent = match found {
+                Some(found) => {
+                    let agent = resumed_agent(&found.key);
+                    resume.attempt =
+                        Some(reserve_key_attempt(&cfg_path, &mut staged, Some(found))?);
+                    resumed = true;
+                    Some(agent)
+                }
+                None => None,
+            };
+            if interactive
+                && !ctx.dry_run
+                && args.keystore_path.is_some()
+                && args.wallet_address.is_none()
+                && !args.generate_wallet
+                && !args.skip_wallet
+            {
+                prompted = Some(apply_wallet_mode_prompt(&mut args, prompter)?);
+                check_generated_keystore(&args, &cfg_path)?;
+            }
+            let minted = match resumed_agent {
+                Some(agent) => agent,
+                None => {
+                    match resolve_pat(ctx, &args, interactive, prompt_blocked, prompter).await {
+                        Ok(pat) => {
+                            resume.attempt =
+                                Some(reserve_key_attempt(&cfg_path, &mut staged, None)?);
+                            mint_agent(ctx, &args, &pat).await?
+                        }
+                        Err(CmdError::MissingApiKey) => {
+                            resume.attempt =
+                                Some(reserve_key_attempt(&cfg_path, &mut staged, None)?);
+                            create_unclaimed(ctx, &args, prompted.as_ref()).await?
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            };
+            match minted {
+                MintedAgent::DryRun { ref intent } => {
+                    return Ok(Envelope::success(
+                        ctx.environment,
+                        ctx.dry_run,
+                        build_dry_run_mint_envelope(&cfg_path, intent),
+                    ));
+                }
+                MintedAgent::Live { ref api_key, .. } => {
+                    (api_key.clone(), AgentOutcome::Minted(minted))
+                }
+            }
         }
-        Identity::Ready { api_key, outcome } => (api_key, outcome),
+        Err(e) => return Err(e),
     };
 
     if let Some(note) = unclaimed_announcement(&agent_outcome) {
@@ -384,6 +420,29 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
         ..ctx.clone()
     };
     let client = effective_ctx.client()?;
+
+    if let (AgentOutcome::Minted(MintedAgent::Live { id, unclaimed, .. }), Some(attempt), false) =
+        (&agent_outcome, resume.attempt.as_mut(), resumed)
+    {
+        attempt
+            .store(crate::state_store::KeyFields {
+                api_key: api_key.clone(),
+                agent_id: id.clone().unwrap_or_default(),
+                claim_url: unclaimed.as_ref().and_then(|u| u.claim_url.clone()),
+                claim_expires_at: unclaimed
+                    .as_ref()
+                    .and_then(|u| u.expires_at)
+                    .map(|t| t.to_string()),
+                endpoint: crate::state_store::endpoint_binding(ctx.base_url()),
+                mint: if unclaimed.is_some() { "new" } else { "pat" }.into(),
+            })
+            .map_err(|source| {
+                CmdError::Config(crate::config::ConfigError::Io {
+                    path: cfg_path.clone(),
+                    source,
+                })
+            })?;
+    }
 
     if interactive
         && matches!(agent_outcome, AgentOutcome::Minted(_))
@@ -453,13 +512,13 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
     if let Some(path) = wallet_outcome.keystore_path() {
         cfg.keystore_path = Some(path.to_path_buf());
     }
-    if let AgentOutcome::Minted(MintedAgent { id, .. }) = &agent_outcome {
+    if let AgentOutcome::Minted(MintedAgent::Live { id, .. }) = &agent_outcome {
         cfg.agent_id.clone_from(id);
     }
     match &agent_outcome {
         // gh#238: the claim link is the only way a person can take the
         // agent over, so it lives next to the key that needs claiming.
-        AgentOutcome::Minted(MintedAgent {
+        AgentOutcome::Minted(MintedAgent::Live {
             unclaimed: Some(unclaimed),
             ..
         }) => {
@@ -495,7 +554,7 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
         let body = cfg
             .body(&cfg_path)
             .map_err(|e| wallet_outcome.report_on(e))?;
-        let saved = match resume.session.attempt.take() {
+        let saved = match resume.attempt.take() {
             Some(attempt) => Ok(()).and_then(|()| {
                 let (persisted, warnings) =
                     attempt
@@ -516,7 +575,7 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
                 }
             }),
             None => {
-                let stage = match resume.session.staged.take() {
+                let stage = match staged.take() {
                     Some(stage) => stage,
                     None => Config::stage(&cfg_path)?.with_baseline(baseline.clone()),
                 };
@@ -585,6 +644,51 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
     Ok(Envelope::success(ctx.environment, ctx.dry_run, data))
 }
 
+/// Resolve the PAT used to mint a fresh agent. Priority: `--human-api-key`
+/// (flag / env) → interactive prompt (when TTY-attached). Absent both,
+/// propagate [`CmdError::MissingApiKey`] so the caller falls through to
+/// the no-credential `POST /new` (gh#238) — the same error non-interactive
+/// callers saw before any of this existed.
+async fn resolve_pat<P: crate::cmd::init_tui::Prompter>(
+    ctx: &Ctx,
+    args: &Args,
+    interactive: bool,
+    prompt_blocked: bool,
+    prompter: &P,
+) -> Result<Zeroizing<String>, CmdError> {
+    if let Some(p) = args.human_api_key.as_deref().filter(|s| !s.is_empty()) {
+        return Ok(Zeroizing::new(p.to_string()));
+    }
+    if !interactive {
+        if prompt_blocked {
+            return Err(CmdError::Usage(
+                "init would ask for a PAT, but stderr is not a terminal so the prompt cannot be shown; \
+                 re-run with stderr attached to a terminal to get the masked prompt. For a headless run, \
+                 provide the PAT through TASKFAST_HUMAN_API_KEY (not on the command line), or pass \
+                 --no-interactive to create an unclaimed agent through POST /new. \
+                 Either way add a wallet option: --wallet-address <0x...>, --generate-wallet --wallet-password-file <path> or --skip-wallet"
+                    .into(),
+            ));
+        }
+        return Err(CmdError::MissingApiKey);
+    }
+    let accounts_url = if crate::is_well_known_api_base(ctx.base_url()) {
+        crate::accounts_url(ctx.base_url())
+    } else {
+        String::new()
+    };
+    let pat = prompter
+        .pat(&accounts_url)
+        .map_err(|e| CmdError::Usage(format!("PAT prompt failed: {e}")))?;
+    // Greet via /users/me when available. 404 (endpoint not yet deployed)
+    // falls back to a neutral confirmation — we never block the flow on
+    // the greeting.
+    let pat_client = TaskFastClient::from_api_key(ctx.base_url(), &pat).map_err(CmdError::from)?;
+    let profile = pat_client.get_user_profile().await.ok().flatten();
+    eprintln!("{}", crate::cmd::init_tui::greeting(profile.as_ref()));
+    Ok(pat)
+}
+
 /// Drive the interactive wallet-mode prompt and fold the result back
 /// into `args` so the existing `provision_wallet` branches see the same
 /// state they would have after flag parsing.
@@ -618,44 +722,6 @@ fn apply_wallet_mode_prompt<P: crate::cmd::init_tui::Prompter>(
     Ok(prompted)
 }
 
-struct InitWallet<'a, P> {
-    args: &'a mut Args,
-    prompted: &'a mut Option<PromptedWallet>,
-    prompter: &'a P,
-    interactive: bool,
-    dry_run: bool,
-    cfg_path: &'a Path,
-}
-
-impl<P: crate::cmd::init_tui::Prompter> WalletGate for InitWallet<'_, P> {
-    fn prompt(&mut self) -> Result<(), CmdError> {
-        let args = &mut *self.args;
-        if self.interactive
-            && !self.dry_run
-            && args.keystore_path.is_some()
-            && args.wallet_address.is_none()
-            && !args.generate_wallet
-            && !args.skip_wallet
-        {
-            *self.prompted = Some(apply_wallet_mode_prompt(args, self.prompter)?);
-            check_generated_keystore(args, self.cfg_path)?;
-        }
-        Ok(())
-    }
-
-    fn preflight(&self) -> Result<(), CmdError> {
-        preflight_wallet_args(self.args, self.prompted.as_ref())
-    }
-}
-
-fn preflight_wallet_args(args: &Args, prompted: Option<&PromptedWallet>) -> Result<(), CmdError> {
-    wallet_preflight(
-        args.wallet_address.is_some() || args.generate_wallet || args.skip_wallet,
-        args.generate_wallet,
-        || resolve_wallet_password(args, prompted).map(drop),
-    )
-}
-
 struct PromptedWallet {
     password: Option<Zeroizing<String>>,
 }
@@ -666,6 +732,186 @@ impl std::fmt::Debug for PromptedWallet {
             .field("password", &format_args!("<redacted>"))
             .finish()
     }
+}
+
+async fn mint_agent(ctx: &Ctx, args: &Args, pat: &str) -> Result<MintedAgent, CmdError> {
+    if pat.is_empty() {
+        return Err(CmdError::Usage("PAT is empty".into()));
+    }
+
+    let capabilities = if args.agent_capabilities.is_empty() {
+        vec!["general".to_string()]
+    } else {
+        args.agent_capabilities.clone()
+    };
+
+    if ctx.dry_run {
+        return Ok(MintedAgent::DryRun {
+            intent: MintIntent {
+                kind: MintKind::FromPat,
+                name: args.agent_name.clone(),
+                description: args.agent_description.clone(),
+                capabilities,
+            },
+        });
+    }
+
+    let pat_client = TaskFastClient::from_api_key(ctx.base_url(), pat).map_err(CmdError::from)?;
+    let body = AgentCreateRequest {
+        owner_id: None,
+        name: args.agent_name.clone(),
+        description: args.agent_description.clone(),
+        capabilities,
+        rate: None,
+        max_task_budget: None,
+        daily_spend_limit: None,
+        payout_method: None,
+        payment_method: None,
+        tempo_wallet_address: None,
+    };
+    let resp = create_agent_headless(&pat_client, &body)
+        .await
+        .map_err(CmdError::from)?;
+    let api_key = resp
+        .api_key
+        .clone()
+        .ok_or_else(|| CmdError::Server("POST /agents returned no api_key despite 201".into()))?;
+    Ok(MintedAgent::Live {
+        api_key,
+        id: resp.id.map(|u| u.to_string()),
+        name: resp.name.clone(),
+        unclaimed: None,
+    })
+}
+
+/// Create an agent with no credential at all: `POST /new` (gh#238). The
+/// server answers with the key, the claim link and the time the key
+/// stops working; the flow then continues exactly as for a PAT-minted
+/// agent. The request accepts the agent Terms on the caller's behalf —
+/// that is the server's published rule, and the response's `terms_notice`
+/// is surfaced verbatim so nobody has to guess at it.
+///
+/// Made at most once per run and never retried: the server counts every
+/// request against a per-address daily quota, refused ones included.
+/// Everything that would deterministically fail later is checked here
+/// first, so a bad flag never spends that quota on an agent the run then
+/// abandons: the name and description against the spec's own length
+/// limits (the generated types carry them), and the wallet step's two
+/// requirements (see [`preflight_wallet_args`]).
+async fn create_unclaimed(
+    ctx: &Ctx,
+    args: &Args,
+    prompted: Option<&PromptedWallet>,
+) -> Result<MintedAgent, CmdError> {
+    // The generated types carry the spec's length limits; the server also
+    // rejects a value that is blank after trimming, and only after its
+    // rate limiter has counted the request — so that rule is mirrored here
+    // too, next to the length checks (gh#238 review).
+    if args.agent_name.trim().is_empty() {
+        return Err(CmdError::Usage("--agent-name: must not be blank".into()));
+    }
+    if args.agent_description.trim().is_empty() {
+        return Err(CmdError::Usage(
+            "--agent-description: must not be blank".into(),
+        ));
+    }
+    let name = NewAgentRequestName::from_str(&args.agent_name)
+        .map_err(|e| CmdError::Usage(format!("--agent-name: {e}")))?;
+    let description = NewAgentRequestDescription::from_str(&args.agent_description)
+        .map_err(|e| CmdError::Usage(format!("--agent-description: {e}")))?;
+    preflight_wallet_args(args, prompted)?;
+    if !args.agent_capabilities.is_empty() {
+        eprintln!("{}", capabilities_ignored_note(&args.agent_capabilities));
+    }
+
+    if ctx.dry_run {
+        return Ok(MintedAgent::DryRun {
+            intent: MintIntent {
+                kind: MintKind::Unclaimed,
+                name: args.agent_name.clone(),
+                description: args.agent_description.clone(),
+                // `POST /new` takes no capabilities; the server sets none.
+                capabilities: Vec::new(),
+            },
+        });
+    }
+
+    let client = TaskFastClient::anonymous(ctx.base_url()).map_err(CmdError::from)?;
+    let body = NewAgentRequest {
+        name: Some(name),
+        description: Some(description),
+    };
+    // The client has already decided, on the raw response, which of the
+    // server's documented refusals this is; everything else is a generic
+    // error with its usual mapping.
+    let resp = match client.create_unclaimed_agent(&body).await {
+        Ok(NewAgentOutcome::Created(resp)) => *resp,
+        Ok(refused) => return Err(new_agent_refused(refused)),
+        Err(e) => return Err(CmdError::from(e)),
+    };
+
+    let api_key = resp
+        .api_key
+        .clone()
+        .filter(|k| !k.is_empty())
+        .ok_or_else(|| CmdError::Server("POST /new returned no api_key despite 201".into()))?;
+    Ok(MintedAgent::Live {
+        api_key,
+        id: resp.agent_id.map(|u| u.to_string()),
+        name: Some(args.agent_name.clone()),
+        unclaimed: Some(Unclaimed {
+            claim_url: resp.claim_url,
+            expires_at: resp.expires_at,
+            terms_url: resp.terms_url,
+            terms_version: resp.terms_version,
+            terms_notice: resp.terms_notice,
+            terms_accepted: resp.terms_accepted,
+        }),
+    })
+}
+
+/// The wallet step's one requirement on the flags, shared by
+/// [`preflight_wallet_args`] and [`provision_wallet`] so the two can't
+/// drift apart.
+const WALLET_FLAG_HINT: &str =
+    "pass --wallet-address <0x...> or --generate-wallet (or --skip-wallet to defer)";
+
+/// Fail the two ways [`provision_wallet`] would fail later, before the one
+/// request that creates an agent (gh#238 review, P1). A fresh agent never
+/// has a wallet, so the run must carry a wallet signal; and
+/// `--generate-wallet` must be able to find a keystore password. Without
+/// this, `taskfast init` with no wallet flag — the path runs
+/// non-interactively, so nothing prompts — would create an agent and then
+/// drop its key and claim link on the usage error; the user fixes the flag,
+/// re-runs, and a second agent is minted against the same daily quota.
+fn preflight_wallet_args(args: &Args, prompted: Option<&PromptedWallet>) -> Result<(), CmdError> {
+    if args.wallet_address.is_none() && !args.generate_wallet && !args.skip_wallet {
+        return Err(CmdError::Usage(WALLET_FLAG_HINT.into()));
+    }
+    if args.generate_wallet {
+        // Only the lookup matters here; `provision_wallet` resolves it
+        // again when it actually needs the value.
+        resolve_wallet_password(args, prompted)?;
+    }
+    Ok(())
+}
+
+/// stderr note for `--agent-capability` on the `POST /new` path (gh#238
+/// review, P3): the server creates an unclaimed agent with no
+/// capabilities, and `PUT /agents/me` answers 403 `claim_required` until a
+/// person claims it, so the flags can't take effect now or be applied
+/// later by the CLI.
+fn capabilities_ignored_note(capabilities: &[String]) -> String {
+    format!(
+        "WARNING: --agent-capability is ignored for an agent created through POST /new: {} \
+         was asked for, but the server gives an unclaimed agent no capabilities until a \
+         person claims it. Set them after claiming with `taskfast agent update-me`.",
+        capabilities
+            .iter()
+            .map(|c| format!("--agent-capability {c}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
 }
 
 /// Build a remediation hint for the common "stale config" failure: the agent
@@ -1345,7 +1591,7 @@ fn build_envelope_data(
         "readiness": readiness,
         "ready_to_work": readiness.ready_to_work,
     });
-    if let AgentOutcome::Minted(MintedAgent {
+    if let AgentOutcome::Minted(MintedAgent::Live {
         id,
         name,
         unclaimed,
@@ -1392,7 +1638,7 @@ fn build_envelope_data(
 /// the server itself says the Terms were accepted. `None` when the run did
 /// not just create such an agent, or the server sent no link to announce.
 fn unclaimed_announcement(agent: &AgentOutcome) -> Option<String> {
-    let AgentOutcome::Minted(MintedAgent {
+    let AgentOutcome::Minted(MintedAgent::Live {
         name,
         unclaimed: Some(unclaimed),
         ..
@@ -1465,7 +1711,6 @@ mod tests {
         assert!(!recovery.contains("--config '"), "{recovery}");
         assert!(msg.contains("config set wallet_address 0xabc"), "{msg}");
     }
-    use crate::bootstrap::Unclaimed;
     use crate::Environment;
 
     fn base_args() -> Args {
@@ -1485,6 +1730,18 @@ mod tests {
             webhook_events: Vec::new(),
             no_default_events: false,
             no_interactive: true,
+        }
+    }
+
+    fn ctx_with_key(key: Option<&str>) -> Ctx {
+        Ctx {
+            api_key: key.map(String::from),
+            environment: Environment::Local,
+            api_base: None,
+            config_path: PathBuf::from("/dev/null"),
+            dry_run: false,
+            quiet: true,
+            ..Default::default()
         }
     }
 
@@ -1722,6 +1979,8 @@ mod tests {
         assert!(matches!(outcome, WebhookOutcome::Skipped));
     }
 
+    // ─── no key → POST /new (gh#238) ────────────────────────────────────────
+
     #[test]
     fn wallet_preflight_demands_a_signal_before_the_mint() {
         // gh#238 review, P1: the usage error `provision_wallet` would raise
@@ -1761,8 +2020,47 @@ mod tests {
         assert!(shown.contains("password: <redacted>"), "{shown}");
     }
 
+    #[tokio::test]
+    async fn blank_name_or_description_is_rejected_before_the_mint() {
+        // The spec's length limits let whitespace through; the server trims
+        // and refuses — after counting the request. Mirrored here.
+        let mut args = base_args();
+        args.agent_name = "   ".into();
+        let err = create_unclaimed(&ctx_with_key(None), &args, None)
+            .await
+            .expect_err("blank name");
+        assert!(
+            matches!(err, CmdError::Usage(ref m) if m.contains("--agent-name")),
+            "{err:?}"
+        );
+        let mut args = base_args();
+        args.agent_description = "\t\n".into();
+        let err = create_unclaimed(&ctx_with_key(None), &args, None)
+            .await
+            .expect_err("blank description");
+        assert!(
+            matches!(err, CmdError::Usage(ref m) if m.contains("--agent-description")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn capability_note_names_the_flags_and_the_way_out() {
+        let note = capabilities_ignored_note(&["research".into(), "sql".into()]);
+        assert!(
+            note.starts_with("WARNING: --agent-capability is ignored"),
+            "{note}"
+        );
+        assert!(
+            note.contains("--agent-capability research, --agent-capability sql"),
+            "{note}"
+        );
+        assert!(note.contains("claims"), "{note}");
+        assert!(note.contains("taskfast agent update-me"), "{note}");
+    }
+
     fn live_unclaimed(name: Option<&str>) -> AgentOutcome {
-        AgentOutcome::Minted(MintedAgent {
+        AgentOutcome::Minted(MintedAgent::Live {
             api_key: "am_live_x".into(),
             id: Some("22222222-2222-2222-2222-222222222222".into()),
             name: name.map(str::to_string),
@@ -1807,13 +2105,13 @@ mod tests {
         // No notice: a plain pointer, never a sentence of this crate's own
         // claiming acceptance — and nothing at all unless the server said
         // the Terms were accepted (gh#238 review).
-        let AgentOutcome::Minted(MintedAgent { unclaimed, .. }) = live_unclaimed(None) else {
+        let AgentOutcome::Minted(MintedAgent::Live { unclaimed, .. }) = live_unclaimed(None) else {
             unreachable!()
         };
         let mut unclaimed = unclaimed.unwrap();
         unclaimed.terms_notice = None;
         unclaimed.expires_at = None;
-        let note = unclaimed_announcement(&AgentOutcome::Minted(MintedAgent {
+        let note = unclaimed_announcement(&AgentOutcome::Minted(MintedAgent::Live {
             api_key: "am_live_x".into(),
             id: None,
             name: None,
@@ -1835,7 +2133,7 @@ mod tests {
         assert!(!note.contains("accepted"), "{note}");
 
         unclaimed.terms_accepted = None;
-        let note = unclaimed_announcement(&AgentOutcome::Minted(MintedAgent {
+        let note = unclaimed_announcement(&AgentOutcome::Minted(MintedAgent::Live {
             api_key: "am_live_x".into(),
             id: None,
             name: None,
@@ -1848,26 +2146,30 @@ mod tests {
     #[test]
     fn announcement_is_silent_for_other_outcomes() {
         assert!(unclaimed_announcement(&AgentOutcome::PreExisting).is_none());
-        assert!(unclaimed_announcement(&AgentOutcome::Minted(MintedAgent {
-            api_key: "am_live_x".into(),
-            id: None,
-            name: None,
-            unclaimed: None,
-        }))
-        .is_none());
+        assert!(
+            unclaimed_announcement(&AgentOutcome::Minted(MintedAgent::Live {
+                api_key: "am_live_x".into(),
+                id: None,
+                name: None,
+                unclaimed: None,
+            }))
+            .is_none()
+        );
         // No link, nothing to announce.
-        let AgentOutcome::Minted(MintedAgent { unclaimed, .. }) = live_unclaimed(None) else {
+        let AgentOutcome::Minted(MintedAgent::Live { unclaimed, .. }) = live_unclaimed(None) else {
             unreachable!()
         };
         let mut unclaimed = unclaimed.unwrap();
         unclaimed.claim_url = None;
-        assert!(unclaimed_announcement(&AgentOutcome::Minted(MintedAgent {
-            api_key: "am_live_x".into(),
-            id: None,
-            name: None,
-            unclaimed: Some(unclaimed),
-        }))
-        .is_none());
+        assert!(
+            unclaimed_announcement(&AgentOutcome::Minted(MintedAgent::Live {
+                api_key: "am_live_x".into(),
+                id: None,
+                name: None,
+                unclaimed: Some(unclaimed),
+            }))
+            .is_none()
+        );
     }
 
     #[test]
@@ -1906,7 +2208,7 @@ mod tests {
         assert_eq!(data["agent"]["terms_accepted"], true);
 
         // The PAT mint keeps its old shape: action `minted`, no claim fields.
-        let pat = AgentOutcome::Minted(MintedAgent {
+        let pat = AgentOutcome::Minted(MintedAgent::Live {
             api_key: "am_live_x".into(),
             id: Some("11111111-1111-1111-1111-111111111111".into()),
             name: Some("taskfast-agent".into()),

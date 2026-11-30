@@ -1,341 +1,102 @@
 // SPDX-License-Identifier: MIT
 use std::io::Write;
 use std::path::Path;
-use std::str::FromStr;
 
 use serde_json::json;
-use taskfast_agent::bootstrap::create_agent_headless;
-use taskfast_client::api::types::{
-    AgentCreateRequest, NewAgentRequest, NewAgentRequestDescription, NewAgentRequestName,
-};
-use taskfast_client::{NewAgentOutcome, TaskFastClient};
-use zeroize::Zeroizing;
+use taskfast_client::NewAgentOutcome;
 
-use super::{
-    AgentOutcome, Bootstrap, Identity, KeyIntent, MintedAgent, Plan, Session, Unclaimed, WalletGate,
-};
-use crate::cmd::init_tui::Prompter;
+use super::{MintIntent, MintedAgent, Unclaimed};
 use crate::cmd::{CmdError, Ctx};
 use crate::config::Config;
 
-enum Minted {
-    Live(MintedAgent),
-    DryRun {
-        action: &'static str,
-        capabilities: Vec<String>,
-    },
+/// Why `POST /new` refused to create an agent. The three cases the server
+/// documents are expected outcomes rather than faults, so each maps to
+/// the plain message an orchestrator can branch on and a human can read.
+/// The client already told them apart on the raw response
+/// ([`NewAgentOutcome`]); nothing here parses an error's `Display`.
+#[derive(Debug, PartialEq, Eq)]
+enum NewAgentRefusal {
+    /// 404: the deployment has the no-login route switched off.
+    Off,
+    /// 429 with the server's `rate_limited` envelope: this address used up
+    /// its daily quota; `Retry-After` says when the window closes (up to
+    /// a day).
+    DailyLimit { retry_after: std::time::Duration },
+    /// 503 with the server's `try_later` envelope: the agent Terms are not
+    /// published yet. Carries the server's own sentence explaining it.
+    NotReady(String),
 }
 
-impl<P: Prompter> Bootstrap<'_, P> {
-    pub async fn identity<G: WalletGate>(
-        &self,
-        plan: &Plan,
-        cfg: &Config,
-        session: &mut Session,
-        gate: &mut G,
-    ) -> Result<Identity, CmdError> {
-        let ctx = self.ctx;
-        let cfg_path = &ctx.config_path;
-        let key = &plan.key;
-        let mut resumed = false;
-        let (api_key, outcome) = match resolve_api_key(ctx, cfg) {
-            Ok(k) => (k, AgentOutcome::PreExisting),
-            Err(CmdError::MissingApiKey) => {
-                let found = pending_key(ctx, cfg_path)?;
-                if let (true, Some(found)) = (ctx.dry_run, &found) {
-                    return Ok(Identity::Preview(json!({
-                        "agent": { "action": "would_resume", "pending_key": found.path },
-                        "config_file": config_file(cfg_path),
-                        "ready_to_work": false,
-                    })));
-                }
-                let resumed_agent = match found {
-                    Some(found) => {
-                        let agent = resumed_agent(&found.key);
-                        session.attempt = Some(reserve_key_attempt(
-                            cfg_path,
-                            &mut session.staged,
-                            Some(found),
-                        )?);
-                        resumed = true;
-                        Some(agent)
-                    }
-                    None => None,
-                };
-                gate.prompt()?;
-                let minted = match resumed_agent {
-                    Some(agent) => agent,
-                    None => match self.resolve_pat(key).await {
-                        Ok(pat) => {
-                            session.attempt =
-                                Some(reserve_key_attempt(cfg_path, &mut session.staged, None)?);
-                            mint_agent(ctx, key, &pat).await?
-                        }
-                        Err(CmdError::MissingApiKey) => {
-                            session.attempt =
-                                Some(reserve_key_attempt(cfg_path, &mut session.staged, None)?);
-                            create_unclaimed(ctx, key, gate).await?
-                        }
-                        Err(e) => return Err(e),
-                    },
-                };
-                match minted {
-                    Minted::DryRun {
-                        action,
-                        capabilities,
-                    } => {
-                        return Ok(Identity::Preview(json!({
-                            "agent": {
-                                "action": action,
-                                "name": key.name,
-                                "description": key.description,
-                                "capabilities": capabilities,
-                            },
-                            "config_file": config_file(cfg_path),
-                            "ready_to_work": false,
-                        })));
-                    }
-                    Minted::Live(agent) => (agent.api_key.clone(), AgentOutcome::Minted(agent)),
-                }
-            }
-            Err(e) => return Err(e),
-        };
-
-        if let (AgentOutcome::Minted(MintedAgent { id, unclaimed, .. }), Some(attempt), false) =
-            (&outcome, session.attempt.as_mut(), resumed)
-        {
-            attempt
-                .store(crate::state_store::KeyFields {
-                    api_key: api_key.clone(),
-                    agent_id: id.clone().unwrap_or_default(),
-                    claim_url: unclaimed.as_ref().and_then(|u| u.claim_url.clone()),
-                    claim_expires_at: unclaimed
-                        .as_ref()
-                        .and_then(|u| u.expires_at)
-                        .map(|t| t.to_string()),
-                    endpoint: crate::state_store::endpoint_binding(ctx.base_url()),
-                    mint: if unclaimed.is_some() { "new" } else { "pat" }.into(),
-                })
-                .map_err(|source| {
-                    CmdError::Config(crate::config::ConfigError::Io {
-                        path: cfg_path.clone(),
-                        source,
-                    })
-                })?;
+impl NewAgentRefusal {
+    /// The refusal the client reported. `None` for `Created`, which the
+    /// caller has already matched before reaching the refusal path.
+    fn from_outcome(outcome: &NewAgentOutcome) -> Option<Self> {
+        match outcome {
+            NewAgentOutcome::RouteOff => Some(Self::Off),
+            NewAgentOutcome::RateLimited { retry_after } => Some(Self::DailyLimit {
+                retry_after: *retry_after,
+            }),
+            NewAgentOutcome::NotReady { message } => Some(Self::NotReady(message.clone())),
+            NewAgentOutcome::Created(_) => None,
         }
-        Ok(Identity::Ready { api_key, outcome })
     }
 
-    async fn resolve_pat(&self, key: &KeyIntent) -> Result<Zeroizing<String>, CmdError> {
-        if let Some(p) = key.human_api_key.as_deref().filter(|s| !s.is_empty()) {
-            return Ok(Zeroizing::new(p.to_string()));
+    /// The error `init` returns. Nothing has been written at this point
+    /// in the run, so every arm saves nothing by construction.
+    ///
+    /// `Off` keeps the exact error and exit code a keyless run always
+    /// had: the caller needs a key, and existing orchestrators already
+    /// branch on `missing_api_key` for it. `DailyLimit` keeps
+    /// `retry_after_seconds` in the envelope through [`CmdError::RateLimited`].
+    fn cmd_error(&self) -> CmdError {
+        match self {
+            Self::Off => CmdError::MissingApiKey,
+            Self::DailyLimit { retry_after } => CmdError::RateLimited {
+                retry_after: *retry_after,
+            },
+            Self::NotReady(msg) => CmdError::Server(msg.clone()),
         }
-        if !self.interactive {
-            if self.prompt_blocked {
-                return Err(CmdError::Usage(
-                    "init would ask for a PAT, but stderr is not a terminal so the prompt cannot be shown; \
-                     re-run with stderr attached to a terminal to get the masked prompt. For a headless run, \
-                     provide the PAT through TASKFAST_HUMAN_API_KEY (not on the command line), or pass \
-                     --no-interactive to create an unclaimed agent through POST /new. \
-                     Either way add a wallet option: --wallet-address <0x...>, --generate-wallet --wallet-password-file <path> or --skip-wallet"
-                        .into(),
-                ));
-            }
-            return Err(CmdError::MissingApiKey);
-        }
-        let accounts_url = if crate::is_well_known_api_base(self.ctx.base_url()) {
-            crate::accounts_url(self.ctx.base_url())
-        } else {
-            String::new()
-        };
-        let pat = self
-            .prompter
-            .pat(&accounts_url)
-            .map_err(|e| CmdError::Usage(format!("PAT prompt failed: {e}")))?;
-        let pat_client =
-            TaskFastClient::from_api_key(self.ctx.base_url(), &pat).map_err(CmdError::from)?;
-        let profile = pat_client.get_user_profile().await.ok().flatten();
-        eprintln!("{}", crate::cmd::init_tui::greeting(profile.as_ref()));
-        Ok(pat)
     }
-}
 
-fn config_file(cfg_path: &Path) -> serde_json::Value {
-    json!({
-        "path": cfg_path.display().to_string(),
-        "written": false,
-        "would_write": true,
-    })
-}
-
-fn resolve_api_key(ctx: &Ctx, cfg: &Config) -> Result<String, CmdError> {
-    ctx.api_key
-        .as_deref()
-        .filter(|k| !k.is_empty())
-        .or_else(|| cfg.api_key.as_deref().filter(|k| !k.is_empty()))
-        .map(str::to_string)
-        .ok_or(CmdError::MissingApiKey)
-}
-
-async fn mint_agent(ctx: &Ctx, key: &KeyIntent, pat: &str) -> Result<Minted, CmdError> {
-    if pat.is_empty() {
-        return Err(CmdError::Usage("PAT is empty".into()));
-    }
-    let capabilities = if key.capabilities.is_empty() {
-        vec!["general".to_string()]
-    } else {
-        key.capabilities.clone()
-    };
-    if ctx.dry_run {
-        return Ok(Minted::DryRun {
-            action: "would_mint",
-            capabilities,
-        });
-    }
-    let pat_client = TaskFastClient::from_api_key(ctx.base_url(), pat).map_err(CmdError::from)?;
-    let body = AgentCreateRequest {
-        owner_id: None,
-        name: key.name.clone(),
-        description: key.description.clone(),
-        capabilities,
-        rate: None,
-        max_task_budget: None,
-        daily_spend_limit: None,
-        payout_method: None,
-        payment_method: None,
-        tempo_wallet_address: None,
-    };
-    let resp = create_agent_headless(&pat_client, &body)
-        .await
-        .map_err(CmdError::from)?;
-    let api_key = resp
-        .api_key
-        .clone()
-        .ok_or_else(|| CmdError::Server("POST /agents returned no api_key despite 201".into()))?;
-    Ok(Minted::Live(MintedAgent {
-        api_key,
-        id: resp.id.map(|u| u.to_string()),
-        name: resp.name.clone(),
-        unclaimed: None,
-    }))
-}
-
-async fn create_unclaimed<G: WalletGate>(
-    ctx: &Ctx,
-    key: &KeyIntent,
-    gate: &G,
-) -> Result<Minted, CmdError> {
-    if key.name.trim().is_empty() {
-        return Err(CmdError::Usage("--agent-name: must not be blank".into()));
-    }
-    if key.description.trim().is_empty() {
-        return Err(CmdError::Usage(
-            "--agent-description: must not be blank".into(),
-        ));
-    }
-    let name = NewAgentRequestName::from_str(&key.name)
-        .map_err(|e| CmdError::Usage(format!("--agent-name: {e}")))?;
-    let description = NewAgentRequestDescription::from_str(&key.description)
-        .map_err(|e| CmdError::Usage(format!("--agent-description: {e}")))?;
-    gate.preflight()?;
-    if !key.capabilities.is_empty() {
-        eprintln!("{}", capabilities_ignored_note(&key.capabilities));
-    }
-    if ctx.dry_run {
-        return Ok(Minted::DryRun {
-            action: "would_mint_unclaimed",
-            capabilities: Vec::new(),
-        });
-    }
-    let client = TaskFastClient::anonymous(ctx.base_url()).map_err(CmdError::from)?;
-    let body = NewAgentRequest {
-        name: Some(name),
-        description: Some(description),
-    };
-    let resp = match client.create_unclaimed_agent(&body).await {
-        Ok(NewAgentOutcome::Created(resp)) => *resp,
-        Ok(refused) => return Err(new_agent_refused(refused)),
-        Err(e) => return Err(CmdError::from(e)),
-    };
-    let api_key = resp
-        .api_key
-        .clone()
-        .filter(|k| !k.is_empty())
-        .ok_or_else(|| CmdError::Server("POST /new returned no api_key despite 201".into()))?;
-    Ok(Minted::Live(MintedAgent {
-        api_key,
-        id: resp.agent_id.map(|u| u.to_string()),
-        name: Some(key.name.clone()),
-        unclaimed: Some(Unclaimed {
-            claim_url: resp.claim_url,
-            expires_at: resp.expires_at,
-            terms_url: resp.terms_url,
-            terms_version: resp.terms_version,
-            terms_notice: resp.terms_notice,
-            terms_accepted: resp.terms_accepted,
-        }),
-    }))
-}
-
-fn capabilities_ignored_note(capabilities: &[String]) -> String {
-    format!(
-        "WARNING: --agent-capability is ignored for an agent created through POST /new: {} \
-         was asked for, but the server gives an unclaimed agent no capabilities until a \
-         person claims it. Set them after claiming with `taskfast agent update-me`.",
-        capabilities
-            .iter()
-            .map(|c| format!("--agent-capability {c}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    )
-}
-
-fn refusal(outcome: NewAgentOutcome) -> (CmdError, String) {
-    match outcome {
-        NewAgentOutcome::RouteOff => (
-            CmdError::MissingApiKey,
-            String::from(
+    /// The human-readable reason and next step, for stderr. The envelope's
+    /// message is the stable machine one; these lines say what happened.
+    fn note(&self) -> String {
+        match self {
+            Self::Off => String::from(
                 "taskfast init: no API key was given, and the configured deployment \
                  (check --api-base / TASKFAST_API) does not create agents \
                  without an account (POST /new answered 404). Nothing was saved.\n  \
                  To create a claimed agent instead: taskfast init --human-api-key <PAT> \
                  (or pass --api-key / TASKFAST_API_KEY).",
             ),
-        ),
-        NewAgentOutcome::RateLimited { retry_after } => (
-            CmdError::RateLimited { retry_after },
-            format!(
+            Self::DailyLimit { retry_after } => format!(
                 "taskfast init: the configured deployment (check --api-base / TASKFAST_API) \
                  refused to create an agent without an account: too \
                  many were created from this address today (POST /new answered 429). \
                  Nothing was saved.\n  Try again in {} seconds.",
                 retry_after.as_secs()
             ),
-        ),
-        NewAgentOutcome::NotReady { message } => {
-            let note = format!(
+            Self::NotReady(msg) => format!(
                 "taskfast init: the configured deployment (check --api-base / TASKFAST_API) \
                  refused to create an agent without an account: \
-                 {message} (POST /new answered 503). Nothing was saved.\n  Try again later."
-            );
-            (CmdError::Server(message), note)
+                 {msg} (POST /new answered 503). Nothing was saved.\n  Try again later."
+            ),
         }
-        NewAgentOutcome::Created(_) => (
-            CmdError::Server("POST /new: created an agent on the refusal path".into()),
-            String::new(),
-        ),
     }
 }
 
-fn new_agent_refused(outcome: NewAgentOutcome) -> CmdError {
-    let (error, note) = refusal(outcome);
-    if !note.is_empty() {
-        eprintln!("{note}");
-    }
-    error
+/// Map a refused `POST /new` (gh#238) to the error `init` returns, with the
+/// reason on stderr for whoever is watching the terminal.
+pub(crate) fn new_agent_refused(outcome: NewAgentOutcome) -> CmdError {
+    let refusal = match NewAgentRefusal::from_outcome(&outcome) {
+        Some(refusal) => refusal,
+        None => return CmdError::Server("POST /new: created an agent on the refusal path".into()),
+    };
+    eprintln!("{}", refusal.note());
+    refusal.cmd_error()
 }
 
-fn reserve_key_attempt(
+pub(crate) fn reserve_key_attempt(
     cfg_path: &Path,
     staged: &mut Option<crate::config::ConfigStage>,
     found: Option<crate::state_store::FoundKey>,
@@ -350,7 +111,7 @@ fn reserve_key_attempt(
     Ok(attempt)
 }
 
-fn pending_key(
+pub(crate) fn pending_key(
     ctx: &Ctx,
     cfg_path: &Path,
 ) -> Result<Option<crate::state_store::FoundKey>, CmdError> {
@@ -381,8 +142,8 @@ fn pending_key(
     }
 }
 
-fn resumed_agent(key: &crate::state_store::KeyFields) -> Minted {
-    Minted::Live(MintedAgent {
+pub(crate) fn resumed_agent(key: &crate::state_store::KeyFields) -> MintedAgent {
+    MintedAgent::Live {
         api_key: key.api_key.clone(),
         id: Some(key.agent_id.clone()).filter(|id| !id.is_empty()),
         name: None,
@@ -394,17 +155,80 @@ fn resumed_agent(key: &crate::state_store::KeyFields) -> Minted {
             terms_notice: None,
             terms_accepted: None,
         }),
+    }
+}
+
+pub(crate) fn build_dry_run_resume_envelope(
+    cfg_path: &Path,
+    found: &crate::state_store::FoundKey,
+) -> serde_json::Value {
+    json!({
+        "agent": { "action": "would_resume", "pending_key": found.path },
+        "config_file": {
+            "path": cfg_path.display().to_string(),
+            "written": false,
+            "would_write": true,
+        },
+        "ready_to_work": false,
     })
+}
+
+pub(crate) fn build_dry_run_mint_envelope(
+    cfg_path: &Path,
+    intent: &MintIntent,
+) -> serde_json::Value {
+    json!({
+        "agent": {
+            "action": intent.kind.dry_run_action(),
+            "name": intent.name,
+            "description": intent.description,
+            "capabilities": intent.capabilities,
+        },
+        "config_file": {
+            "path": cfg_path.display().to_string(),
+            "written": false,
+            "would_write": true,
+        },
+        "ready_to_work": false,
+    })
+}
+
+/// Layered api_key resolution: Ctx (flag / env var / already-merged
+/// config value) wins, then the on-disk config, else
+/// [`CmdError::MissingApiKey`].
+///
+/// `Ctx::from_parts` already folds `cfg.api_key` into `ctx.api_key`, so
+/// by the time we get here the config lookup is a redundant last resort
+/// — kept for the test-driven path that constructs `Ctx` directly
+/// without going through `from_parts`.
+pub(crate) fn resolve_api_key(ctx: &Ctx, cfg: &Config) -> Result<String, CmdError> {
+    if let Some(k) = ctx.api_key.as_deref() {
+        if !k.is_empty() {
+            return Ok(k.to_string());
+        }
+    }
+    if let Some(k) = cfg.api_key.as_deref() {
+        if !k.is_empty() {
+            return Ok(k.to_string());
+        }
+    }
+    Err(CmdError::MissingApiKey)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use crate::bootstrap::MintKind;
+    use crate::Environment;
 
     fn ctx_with_key(key: Option<&str>) -> Ctx {
         Ctx {
             api_key: key.map(String::from),
+            environment: Environment::Local,
+            api_base: None,
+            config_path: std::path::PathBuf::from("/dev/null"),
+            dry_run: false,
+            quiet: true,
             ..Default::default()
         }
     }
@@ -440,46 +264,112 @@ mod tests {
         }
     }
 
-    #[test]
-    fn refusals_keep_the_error_and_say_what_happened() {
-        let (error, note) = refusal(NewAgentOutcome::RouteOff);
-        assert!(matches!(error, CmdError::MissingApiKey));
-        assert!(note.contains("--api-base / TASKFAST_API"), "{note}");
-        assert!(note.contains("404"), "{note}");
-        assert!(note.contains("--human-api-key"), "{note}");
-        assert!(note.contains("Nothing was saved"), "{note}");
-
-        let (error, note) = refusal(NewAgentOutcome::RateLimited {
-            retry_after: Duration::from_hours(24),
-        });
-        assert!(
-            matches!(error, CmdError::RateLimited { retry_after } if retry_after == Duration::from_hours(24))
-        );
-        assert!(note.contains("429"), "{note}");
-        assert!(note.contains("86400 seconds"), "{note}");
-        assert!(note.contains("Nothing was saved"), "{note}");
-
-        let (error, note) = refusal(NewAgentOutcome::NotReady {
-            message: "Terms are not published yet.".into(),
-        });
-        assert!(matches!(&error, CmdError::Server(m) if m == "Terms are not published yet."));
-        assert!(note.contains("Terms are not published yet."), "{note}");
-        assert!(note.contains("503"), "{note}");
-        assert!(note.contains("Nothing was saved"), "{note}");
+    fn created_outcome() -> NewAgentOutcome {
+        NewAgentOutcome::Created(Box::default())
     }
 
     #[test]
-    fn capability_note_names_the_flags_and_the_way_out() {
-        let note = capabilities_ignored_note(&["research".into(), "sql".into()]);
-        assert!(
-            note.starts_with("WARNING: --agent-capability is ignored"),
-            "{note}"
+    fn refusal_comes_from_the_typed_outcome_not_from_error_display() {
+        // The client decides the documented refusals on the raw response;
+        // here they only map to the CLI's note + error. Nothing parses an
+        // error string (gh#238 review).
+        use std::time::Duration;
+        assert_eq!(
+            NewAgentRefusal::from_outcome(&NewAgentOutcome::RouteOff),
+            Some(NewAgentRefusal::Off)
         );
-        assert!(
-            note.contains("--agent-capability research, --agent-capability sql"),
-            "{note}"
+        assert_eq!(
+            NewAgentRefusal::from_outcome(&NewAgentOutcome::RateLimited {
+                retry_after: Duration::from_hours(24),
+            }),
+            Some(NewAgentRefusal::DailyLimit {
+                retry_after: Duration::from_hours(24),
+            })
         );
-        assert!(note.contains("claims"), "{note}");
-        assert!(note.contains("taskfast agent update-me"), "{note}");
+        assert_eq!(
+            NewAgentRefusal::from_outcome(&NewAgentOutcome::NotReady {
+                message: "The Terms of Service are not published yet; try again later.".into(),
+            }),
+            Some(NewAgentRefusal::NotReady(
+                "The Terms of Service are not published yet; try again later.".into()
+            ))
+        );
+        // A created agent is not a refusal; the caller matches it first.
+        assert_eq!(NewAgentRefusal::from_outcome(&created_outcome()), None);
+    }
+
+    #[test]
+    fn refusal_off_keeps_the_keyless_error_and_exit_code() {
+        // The error a keyless run always had, so `missing_api_key` handling
+        // in existing orchestrators keeps working on deployments without
+        // the route.
+        assert!(matches!(
+            NewAgentRefusal::Off.cmd_error(),
+            CmdError::MissingApiKey
+        ));
+    }
+
+    #[test]
+    fn refusal_daily_limit_keeps_retry_after_for_the_envelope() {
+        use std::time::Duration;
+        match (NewAgentRefusal::DailyLimit {
+            retry_after: Duration::from_hours(24),
+        })
+        .cmd_error()
+        {
+            CmdError::RateLimited { retry_after } => {
+                assert_eq!(retry_after, Duration::from_hours(24))
+            }
+            other => panic!("expected RateLimited, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn refusal_not_ready_carries_the_server_wording() {
+        match NewAgentRefusal::NotReady(
+            "The Terms of Service are not published yet; try again later.".into(),
+        )
+        .cmd_error()
+        {
+            CmdError::Server(msg) => assert_eq!(
+                msg,
+                "The Terms of Service are not published yet; try again later."
+            ),
+            other => panic!("expected Server, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn refusal_notes_say_what_happened_and_what_next() {
+        use std::time::Duration;
+        let off = NewAgentRefusal::Off.note();
+        assert!(off.contains("--api-base / TASKFAST_API"), "{off}");
+        assert!(off.contains("404"), "{off}");
+        assert!(off.contains("--human-api-key"), "{off}");
+        assert!(off.contains("Nothing was saved"), "{off}");
+
+        let limited = NewAgentRefusal::DailyLimit {
+            retry_after: Duration::from_hours(24),
+        }
+        .note();
+        assert!(limited.contains("429"), "{limited}");
+        assert!(limited.contains("86400 seconds"), "{limited}");
+        assert!(limited.contains("Nothing was saved"), "{limited}");
+
+        let not_ready = NewAgentRefusal::NotReady("Terms are not published yet.".into()).note();
+        assert!(
+            not_ready.contains("Terms are not published yet."),
+            "{not_ready}"
+        );
+        assert!(not_ready.contains("503"), "{not_ready}");
+        assert!(not_ready.contains("Nothing was saved"), "{not_ready}");
+    }
+
+    #[test]
+    fn dry_run_action_distinguishes_the_two_mints() {
+        // Orchestrators branch on `data.agent.action`; the PAT preview is
+        // unchanged and the new one gets its own tag.
+        assert_eq!(MintKind::FromPat.dry_run_action(), "would_mint");
+        assert_eq!(MintKind::Unclaimed.dry_run_action(), "would_mint_unclaimed");
     }
 }

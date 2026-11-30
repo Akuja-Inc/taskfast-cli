@@ -1,93 +1,80 @@
 // SPDX-License-Identifier: MIT
 mod identity;
 
-use crate::cmd::init_tui::Prompter;
-use crate::cmd::{CmdError, Ctx};
+pub(crate) use identity::{
+    build_dry_run_mint_envelope, build_dry_run_resume_envelope, new_agent_refused, pending_key,
+    reserve_key_attempt, resolve_api_key, resumed_agent,
+};
 
-pub struct Bootstrap<'a, P: Prompter> {
-    pub ctx: &'a Ctx,
-    pub prompter: &'a P,
-    pub interactive: bool,
-    pub prompt_blocked: bool,
-}
-
-pub struct Plan {
-    pub key: KeyIntent,
-}
-
-pub struct KeyIntent {
-    pub human_api_key: Option<String>,
-    pub name: String,
-    pub description: String,
-    pub capabilities: Vec<String>,
-}
-
-#[derive(Default)]
-pub struct Session {
-    pub(crate) staged: Option<crate::config::ConfigStage>,
-    pub(crate) attempt: Option<crate::state_store::KeyAttempt>,
-}
-
-impl Session {
-    pub fn staged(cfg_path: &std::path::Path) -> Result<Self, CmdError> {
-        let (_, baseline) = crate::config::Config::load_baselined(cfg_path)?;
-        Ok(Self {
-            staged: Some(crate::config::Config::stage(cfg_path)?.with_baseline(baseline)),
-            attempt: None,
-        })
-    }
-}
-
-pub trait WalletGate {
-    fn prompt(&mut self) -> Result<(), CmdError>;
-    fn preflight(&self) -> Result<(), CmdError>;
-}
-
-pub enum Identity {
-    Preview(serde_json::Value),
-    Ready {
-        api_key: String,
-        outcome: AgentOutcome,
-    },
-}
-
-pub enum AgentOutcome {
+/// Result of the agent-key resolution step. When the caller already had
+/// a key (flag / env var / config file), this is `PreExisting` and the
+/// envelope stays quiet about it. When a key was minted without one —
+/// from `--human-api-key` or through `POST /new` — the envelope surfaces
+/// the new agent's id and name.
+pub(crate) enum AgentOutcome {
     PreExisting,
     Minted(MintedAgent),
 }
 
+/// Live vs dry-run distinction for minting. Live carries the full
+/// response; dry-run carries just the would-have-called payload so the
+/// envelope can echo it back without touching the network.
 #[cfg_attr(test, derive(Debug))]
-pub struct MintedAgent {
-    pub api_key: String,
-    pub id: Option<String>,
-    pub name: Option<String>,
-    pub unclaimed: Option<Unclaimed>,
+pub(crate) enum MintedAgent {
+    Live {
+        api_key: String,
+        id: Option<String>,
+        name: Option<String>,
+        /// Set when the agent came from `POST /new` (gh#238): nobody owns
+        /// it until a person opens the claim link.
+        unclaimed: Option<Unclaimed>,
+    },
+    DryRun {
+        intent: MintIntent,
+    },
 }
 
+/// The claim half of a `POST /new` response. Every field is optional
+/// because the generated response type is (the spec marks them required
+/// and the server sends them all); each consumer omits what is absent
+/// rather than failing a run whose key already works.
 #[derive(Clone)]
 #[cfg_attr(test, derive(Debug))]
-pub struct Unclaimed {
-    pub claim_url: Option<String>,
-    pub expires_at: Option<jiff::Timestamp>,
-    pub terms_url: Option<String>,
-    pub terms_version: Option<String>,
-    pub terms_notice: Option<String>,
-    pub terms_accepted: Option<bool>,
+pub(crate) struct Unclaimed {
+    /// Link a person opens to take the agent over.
+    pub(crate) claim_url: Option<String>,
+    /// When the agent's key stops working unless it is claimed first.
+    pub(crate) expires_at: Option<jiff::Timestamp>,
+    pub(crate) terms_url: Option<String>,
+    pub(crate) terms_version: Option<String>,
+    /// The server's own sentence stating that the request accepted the
+    /// Terms — printed verbatim, never reworded here.
+    pub(crate) terms_notice: Option<String>,
+    pub(crate) terms_accepted: Option<bool>,
 }
 
-pub(crate) const WALLET_FLAG_HINT: &str =
-    "pass --wallet-address <0x...> or --generate-wallet (or --skip-wallet to defer)";
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MintKind {
+    /// `POST /agents` with a user PAT: the agent belongs to that user now.
+    FromPat,
+    /// `POST /new` with no login: the agent waits to be claimed.
+    Unclaimed,
+}
 
-pub(crate) fn wallet_preflight(
-    has_signal: bool,
-    generate: bool,
-    password: impl FnOnce() -> Result<(), CmdError>,
-) -> Result<(), CmdError> {
-    if !has_signal {
-        return Err(CmdError::Usage(WALLET_FLAG_HINT.into()));
+impl MintKind {
+    /// `data.agent.action` of the `--dry-run` envelope.
+    pub(crate) fn dry_run_action(self) -> &'static str {
+        match self {
+            Self::FromPat => "would_mint",
+            Self::Unclaimed => "would_mint_unclaimed",
+        }
     }
-    if generate {
-        password()?;
-    }
-    Ok(())
+}
+
+#[cfg_attr(test, derive(Debug))]
+pub(crate) struct MintIntent {
+    pub(crate) kind: MintKind,
+    pub(crate) name: String,
+    pub(crate) description: String,
+    pub(crate) capabilities: Vec<String>,
 }
