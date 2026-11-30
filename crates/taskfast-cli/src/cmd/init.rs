@@ -359,6 +359,16 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
                     build_dry_run_resume_envelope(&cfg_path, found),
                 ));
             }
+            let resumed_agent = match found {
+                Some(found) => {
+                    let agent = resumed_agent(&found.key);
+                    resume.attempt =
+                        Some(reserve_key_attempt(&cfg_path, &mut staged, Some(found))?);
+                    resumed = true;
+                    Some(agent)
+                }
+                None => None,
+            };
             if interactive
                 && !ctx.dry_run
                 && args.keystore_path.is_some()
@@ -369,14 +379,8 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
                 apply_wallet_mode_prompt(&mut args, prompter)?;
                 check_generated_keystore(&args, &cfg_path)?;
             }
-            let minted = match found {
-                Some(found) => {
-                    let agent = resumed_agent(&found.key);
-                    resume.attempt =
-                        Some(reserve_key_attempt(&cfg_path, &mut staged, Some(found))?);
-                    resumed = true;
-                    agent
-                }
+            let minted = match resumed_agent {
+                Some(agent) => agent,
                 None => {
                     match resolve_pat(ctx, &args, interactive, prompt_blocked, prompter).await {
                         Ok(pat) => {
