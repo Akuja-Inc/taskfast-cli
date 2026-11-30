@@ -1054,7 +1054,7 @@ async fn s6_e4_a_wallet_that_is_not_the_poster_sends_nothing() {
     })
     .await;
     assert_eq!(refusal_code(v4_sign(&w).await), "poster_wallet_mismatch");
-    assert!(w.node.sent_transactions().is_empty());
+    assert_eq!(w.node.sent_transactions().len(), 0);
 }
 
 #[tokio::test]
@@ -1074,7 +1074,7 @@ async fn s6_e5_one_changed_term_refuses_on_the_local_id() {
     })
     .await;
     assert_eq!(refusal_code(v4_sign(&w).await), "funding_terms_mismatch");
-    assert!(w.node.sent_transactions().is_empty());
+    assert_eq!(w.node.sent_transactions().len(), 0);
 }
 
 #[tokio::test]
@@ -1090,7 +1090,7 @@ async fn s6_e6_a_key_that_holds_the_expected_id_is_already_funded() {
     let v = envelope_value(&env);
     assert_eq!(v["data"]["action"], "already_funded");
     assert_eq!(v["data"]["escrow_id"], v4_expected_id(w.keys.address));
-    assert!(w.node.sent_transactions().is_empty());
+    assert_eq!(w.node.sent_transactions().len(), 0);
 }
 
 #[tokio::test]
@@ -1102,7 +1102,7 @@ async fn s6_e7_the_margin_is_read_from_the_block_not_the_host_clock() {
         refusal_code(v4_sign(&near).await),
         "funding_request_expiring"
     );
-    assert!(near.node.sent_transactions().is_empty());
+    assert_eq!(near.node.sent_transactions().len(), 0);
 
     let ok = v4_world(|_, _| {}).await;
     ok.node
