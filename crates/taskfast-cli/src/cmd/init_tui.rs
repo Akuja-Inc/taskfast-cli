@@ -16,6 +16,7 @@ use dialoguer::console::{Key, Term};
 use dialoguer::theme::{ColorfulTheme, Theme};
 use dialoguer::{Input, Password, Select};
 use taskfast_client::UserProfile;
+use zeroize::Zeroizing;
 
 use super::terminal::dialoguer_err;
 
@@ -40,13 +41,13 @@ pub trait Prompter {
     /// where the human can mint/copy one. It is the empty string for a
     /// custom API base, whose link could carry credentials: implementations
     /// must then prompt without a link and must not parse the value.
-    fn pat(&self, accounts_url: &str) -> io::Result<String>;
+    fn pat(&self, accounts_url: &str) -> io::Result<Zeroizing<String>>;
     /// Prompt for a wallet-mode choice (BYOW / generate / skip).
     fn wallet_mode(&self) -> io::Result<WalletMode>;
     /// Prompt for a `0x…`-prefixed wallet address (BYOW path).
     fn wallet_address(&self) -> io::Result<String>;
     /// Prompt for a keystore password, asking for confirmation (generate path).
-    fn wallet_password(&self) -> io::Result<String>;
+    fn wallet_password(&self) -> io::Result<Zeroizing<String>>;
 }
 
 /// Real [`Prompter`] backed by `dialoguer`. Uses the crate's default
@@ -55,7 +56,7 @@ pub trait Prompter {
 pub struct DialoguerPrompter;
 
 impl Prompter for DialoguerPrompter {
-    fn pat(&self, accounts_url: &str) -> io::Result<String> {
+    fn pat(&self, accounts_url: &str) -> io::Result<Zeroizing<String>> {
         // Printed to stderr so the envelope on stdout stays machine-parseable
         // in pipelines that happen to be TTY-attached.
         if accounts_url.is_empty() {
@@ -93,11 +94,12 @@ impl Prompter for DialoguerPrompter {
             .map_err(dialoguer_err)
     }
 
-    fn wallet_password(&self) -> io::Result<String> {
+    fn wallet_password(&self) -> io::Result<Zeroizing<String>> {
         Password::with_theme(&ColorfulTheme::default())
             .with_prompt("Keystore password")
             .with_confirmation("Confirm password", "Passwords don't match")
             .interact()
+            .map(Zeroizing::new)
             .map_err(dialoguer_err)
     }
 }
@@ -105,7 +107,7 @@ impl Prompter for DialoguerPrompter {
 /// Like `Password::interact`, but echoes `*` per character so a paste is
 /// visibly received — `Password` turns echo off entirely and dialoguer
 /// 0.11 has no mask option. Empty input re-prompts, matching `Password`.
-fn read_masked(prompt: &str) -> io::Result<String> {
+fn read_masked(prompt: &str) -> io::Result<Zeroizing<String>> {
     let term = Term::stderr();
     if !term.is_term() {
         // `read_key` returns `Key::Unknown` forever off-TTY.
@@ -117,7 +119,7 @@ fn read_masked(prompt: &str) -> io::Result<String> {
         .format_password_prompt(&mut line, prompt)
         .map_err(io::Error::other)?;
     term.write_str(&line)?;
-    let mut secret = String::new();
+    let mut secret = Zeroizing::new(String::new());
     loop {
         match term.read_key()? {
             Key::Enter if !secret.is_empty() => break,

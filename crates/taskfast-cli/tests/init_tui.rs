@@ -13,7 +13,9 @@ use std::sync::Mutex;
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+use zeroize::Zeroizing;
 
+use taskfast_agent::keystore::{self, KeySource};
 use taskfast_cli::cmd::init::{run_with_prompter, Args};
 use taskfast_cli::cmd::init_tui::{Prompter, WalletMode};
 use taskfast_cli::cmd::{CmdError, Ctx};
@@ -31,11 +33,11 @@ const MINTED_KEY: &str = "am_live_minted_tui_abcdef";
 /// question type; `None` in a slot means the test didn't expect that
 /// prompt to fire and panics with a clear message when it does.
 struct MockPrompter {
-    pat: Mutex<Option<String>>,
+    pat: Mutex<Option<Zeroizing<String>>>,
     pat_urls: Mutex<Vec<String>>,
     wallet_mode: Mutex<Option<WalletMode>>,
     wallet_address: Mutex<Option<String>>,
-    wallet_password: Mutex<Option<String>>,
+    wallet_password: Mutex<Option<Zeroizing<String>>>,
 }
 
 impl MockPrompter {
@@ -50,7 +52,7 @@ impl MockPrompter {
     }
 
     fn with_pat(self, v: &str) -> Self {
-        *self.pat.lock().unwrap() = Some(v.into());
+        *self.pat.lock().unwrap() = Some(Zeroizing::new(v.into()));
         self
     }
 
@@ -65,11 +67,11 @@ impl MockPrompter {
     }
 
     fn with_wallet_password(self, p: &str) -> Self {
-        *self.wallet_password.lock().unwrap() = Some(p.into());
+        *self.wallet_password.lock().unwrap() = Some(Zeroizing::new(p.into()));
         self
     }
 
-    fn take(slot: &Mutex<Option<String>>, kind: &str) -> io::Result<String> {
+    fn take<T>(slot: &Mutex<Option<T>>, kind: &str) -> io::Result<T> {
         slot.lock()
             .unwrap()
             .take()
@@ -78,7 +80,7 @@ impl MockPrompter {
 }
 
 impl Prompter for MockPrompter {
-    fn pat(&self, accounts_url: &str) -> io::Result<String> {
+    fn pat(&self, accounts_url: &str) -> io::Result<Zeroizing<String>> {
         self.pat_urls.lock().unwrap().push(accounts_url.to_string());
         Self::take(&self.pat, "PAT")
     }
@@ -95,7 +97,7 @@ impl Prompter for MockPrompter {
         Self::take(&self.wallet_address, "wallet_address")
     }
 
-    fn wallet_password(&self) -> io::Result<String> {
+    fn wallet_password(&self) -> io::Result<Zeroizing<String>> {
         Self::take(&self.wallet_password, "wallet_password")
     }
 }
@@ -133,7 +135,6 @@ fn base_args() -> Args {
         webhook_events: Vec::new(),
         no_default_events: false,
         no_interactive: false,
-        inline_wallet_password: None,
     }
 }
 
@@ -386,11 +387,22 @@ async fn non_interactive_no_key_falls_through_to_post_new() {
     );
 }
 
+#[test]
+fn prompted_secret_debug_hides_the_value() {
+    let prompter = MockPrompter::new()
+        .with_pat("tf_user_s3kret")
+        .with_wallet_password("s3kret-prompt");
+    let pat = prompter.pat("").unwrap();
+    let password = prompter.wallet_password().unwrap();
+    assert!(!format!("{pat:?}").contains("tf_user_s3kret"));
+    assert!(!format!("{password:?}").contains("s3kret-prompt"));
+}
+
 #[tokio::test]
 async fn interactive_generate_wallet_uses_prompted_password() {
-    // Generate path must pick up the prompted password via
-    // `inline_wallet_password` (the only route that doesn't require a
-    // file or env var). Keystore write + wallet register both land.
+    // Generate path must pick up the prompted password (the only route
+    // that doesn't require a file or env var). Keystore write + wallet
+    // register both land.
     let server = MockServer::start().await;
     mount_users_me(&server, "Gen", "gen@example.com").await;
     mount_post_agents(&server).await;
@@ -426,6 +438,11 @@ async fn interactive_generate_wallet_uses_prompted_password() {
     assert_eq!(v["ok"], true);
     assert_eq!(v["data"]["wallet"]["status"], "generated");
     assert!(keystore_path.exists(), "keystore must be written");
+    let source = KeySource::File {
+        path: keystore_path,
+    };
+    keystore::load(&source, "s3kret-prompt").expect("prompted password must decrypt the keystore");
+    assert!(keystore::load(&source, "wrong-password").is_err());
 }
 
 #[tokio::test]
