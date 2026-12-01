@@ -89,7 +89,7 @@ fn judge_receipt(hash: &FeeVoucher, reply: &Value) -> Result<(), Why> {
 
 fn unverified(task: Uuid, hash: &FeeVoucher, why: Why) -> CmdError {
     let reason = match why {
-        Why::Unknown => "The node gave no valid record of that transaction",
+        Why::Unknown => "The node gave no valid record of that transaction, which it may not have seen yet; repeating the same invocation asks again",
         Why::Reverted => "That transaction reverted on chain, so it cannot pay the fee",
         Why::Unreachable => "The node could not be asked about that transaction",
     };

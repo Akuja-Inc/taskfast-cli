@@ -2230,3 +2230,41 @@ async fn a_saved_hash_check_does_not_start_while_another_run_holds_the_lock() {
     assert_eq!(rig.node.request_count(), 0);
     assert_eq!(rig.requests("POST").await, 0);
 }
+
+#[tokio::test]
+async fn a_saved_hash_is_checked_through_the_deployment_node_without_an_rpc_url() {
+    let api = MockServer::start().await;
+    let wallet = create_test_wallet();
+    let node = mount_network_config_mock(&api).await;
+    let saved = hash_of(0x44);
+    node_holds(&node, &saved);
+    Mock::given(method("POST"))
+        .and(path(format!("/tasks/{TASK_ID}/retry-fee")))
+        .and(body_json(json!({ "submission_fee_voucher": saved })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "task_id": TASK_ID,
+            "status": "pending_evaluation",
+            "message": "ok",
+        })))
+        .expect(1)
+        .mount(&api)
+        .await;
+    let cmd = retry_wallet(
+        &wallet.keystore_path,
+        &wallet.password_path,
+        &wallet.address,
+        None,
+    );
+    let mut ctx = ctx_for(&api);
+    let state = state_dir(&mut ctx);
+    ctx.environment = Environment::Local;
+    write_private(
+        &state.path().join("fee_retries.json"),
+        &json!({ TASK_ID: saved }).to_string(),
+    );
+
+    run(&ctx, cmd).await.expect("the proxy node holds it");
+    assert!(node.sent_transactions().is_empty());
+    assert_eq!(node.raw_calls().len(), 2);
+    assert_eq!(journal_in(state.path()).len(), 0);
+}
