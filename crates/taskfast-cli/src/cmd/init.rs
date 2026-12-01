@@ -526,7 +526,7 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
             &cfg_path,
             ctx.dry_run,
             ctx.quiet,
-            matches!(agent_outcome, AgentOutcome::Minted(_)),
+            config_api_key_on_start.as_deref() != Some(api_key.as_str()),
         )
         .await?
     };
@@ -879,7 +879,7 @@ async fn provision_wallet(
     cfg_path: &Path,
     dry_run: bool,
     quiet: bool,
-    new_agent: bool,
+    save_key: bool,
 ) -> Result<WalletOutcome, CmdError> {
     if let Some(addr) = args.wallet_address.as_deref() {
         if dry_run {
@@ -941,27 +941,32 @@ async fn provision_wallet(
                 || "the exact `--config` argument from the original run".to_string(),
                 |c| format!("`--config {c}`"),
             );
-            let save_key = if new_agent {
+            let kept = kept_note(
+                &address,
+                Some(&keystore_path),
+                cfg_path,
+                "may not be registered for this agent; the server's answer was not confirmed",
+            );
+            let rerun = format!(
+                "If it is not registered there, rerun the original command with the same \
+                 deployment and credentials, replacing `--generate-wallet` with \
+                 `--wallet-address {address}` and keeping {config}; never generate another key."
+            );
+            let note = if save_key {
                 format!(
-                    "If it is registered there, first rerun `init` with `--skip-wallet`, \
-                     {config} and the same deployment to save the agent key; then record it. "
+                    "Do not record this wallet until you have done these steps in order. \
+                     1. Save the agent key: rerun `init` with `--skip-wallet`, {config} and the \
+                     same deployment and credentials. \
+                     2. Check that exact address on this agent, for example with `taskfast me`. \
+                     3. If it is registered there, record it: {kept}. {rerun}"
                 )
             } else {
-                String::new()
-            };
-            let note = format!(
-                "Do not record this wallet until you have checked that exact address on this \
-                 agent. If it is not registered there, rerun the original command with the same \
-                 deployment and credentials, replacing `--generate-wallet` with \
-                 `--wallet-address {address}` and keeping {config}; never generate another key. \
-                 {save_key}{}",
-                kept_note(
-                    &address,
-                    Some(&keystore_path),
-                    cfg_path,
-                    "may not be registered for this agent; the server's answer was not confirmed",
+                format!(
+                    "Do not record this wallet until you have done these steps in order. \
+                     1. Check that exact address on this agent, for example with `taskfast me`. \
+                     2. If it is registered there, record it: {kept}. {rerun}"
                 )
-            );
+            };
             if quiet {
                 let _ = writeln!(std::io::stderr(), "taskfast: {note}");
             }

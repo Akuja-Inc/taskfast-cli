@@ -283,7 +283,57 @@ async fn generate_wallet_keeps_the_keystore_when_registration_fails_with_a_serve
         )),
         "{msg}"
     );
-    assert!(msg.contains("config set wallet_address"), "{msg}");
+    let skip = msg
+        .find(&format!(
+            "1. Save the agent key: rerun `init` with `--skip-wallet`, `--config {config}`"
+        ))
+        .unwrap_or_else(|| panic!("{msg}"));
+    let check = msg.find("2. Check that exact address").expect(&msg);
+    let record = msg.find("3. If it is registered there").expect(&msg);
+    let set = msg.find("config set wallet_address").expect(&msg);
+    assert!(skip < check && check < record && record < set, "{msg}");
+}
+
+#[tokio::test]
+async fn a_saved_config_key_makes_the_check_the_first_step() {
+    let server = MockServer::start().await;
+    mount_profile_active(&server).await;
+    mount_readiness(&server, "missing", false).await;
+    Mock::given(method("POST"))
+        .and(path("/agents/me/wallet"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+
+    let tmp = private_tempdir();
+    let cfg_path = config_path_in(tmp.path());
+    Config {
+        api_key: Some("test-key".into()),
+        ..Config::default()
+    }
+    .save(&cfg_path)
+    .unwrap();
+    let pw_path = tmp.path().join("pw");
+    fs::write(&pw_path, "s3kret\n").unwrap();
+
+    let mut args = base_args();
+    args.generate_wallet = true;
+    args.wallet_password_file = Some(pw_path);
+    args.keystore_path = Some(tmp.path().join("wallet.json"));
+
+    let err = run(
+        &ctx_for(&server, Some("test-key"), cfg_path.clone(), false),
+        args,
+    )
+    .await
+    .expect_err("a 503 on wallet registration must fail the run");
+
+    let msg = err.to_string();
+    assert!(!msg.contains("--skip-wallet"), "{msg}");
+    let check = msg.find("1. Check that exact address").expect(&msg);
+    let record = msg.find("2. If it is registered there").expect(&msg);
+    let set = msg.find("config set wallet_address").expect(&msg);
+    assert!(check < record && record < set, "{msg}");
 }
 
 #[tokio::test]
@@ -328,8 +378,9 @@ async fn new_agent_wallet_server_error_tells_the_operator_to_save_the_agent_key_
     let skip = msg
         .find(&format!("`--skip-wallet`, `--config {config}`"))
         .unwrap_or_else(|| panic!("{msg}"));
+    let check = msg.find("2. Check that exact address").expect(&msg);
     let record = msg.find("config set wallet_address").expect(&msg);
-    assert!(skip < record, "{msg}");
+    assert!(skip < check && check < record, "{msg}");
     assert!(!msg.contains(MINTED_KEY), "{msg}");
 }
 
