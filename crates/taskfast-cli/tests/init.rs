@@ -12,7 +12,8 @@ use serde_json::json;
 use wiremock::matchers::{body_partial_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use taskfast_cli::cmd::init::{run, Args};
+use taskfast_cli::cmd::init::{run, run_with, Args};
+use taskfast_cli::cmd::init_tui::DialoguerPrompter;
 use taskfast_cli::cmd::{CmdError, Ctx};
 use taskfast_cli::config::Config;
 use taskfast_cli::{Envelope, Environment};
@@ -1516,6 +1517,90 @@ async fn unfunded_wallet_at_init_end_surfaces_machine_signals_and_stays_ok() {
         v["data"]["readiness"]["checks"]["funded"]["funding_hint"],
         "https://wallet.tempo.xyz/"
     );
+}
+
+async fn fund_run(faucet: &MockServer) -> serde_json::Value {
+    let server = MockServer::start().await;
+    mount_profile_active(&server).await;
+    mount_readiness(&server, "missing", false).await;
+    Mock::given(method("POST"))
+        .and(path("/agents/me/wallet"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "tempo_wallet_address": "0x0000000000000000000000000000000000000000",
+            "payout_method": "tempo_wallet",
+            "payment_method": "tempo",
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me/wallet/balance"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "chain": "tempo",
+            "wallet_address": "0x0000000000000000000000000000000000000000",
+            "available_balance": "0x1",
+            "currency": "USDC",
+            "checked_at": "2026-09-07T12:00:00Z",
+        })))
+        .mount(&server)
+        .await;
+
+    let tmp = private_tempdir();
+    let pw_path = tmp.path().join("pw");
+    fs::write(&pw_path, "s3kret\n").unwrap();
+    let mut args = base_args();
+    args.generate_wallet = true;
+    args.fund = true;
+    args.wallet_password_file = Some(pw_path);
+    args.keystore_path = Some(tmp.path().join("wallet.json"));
+
+    let envelope = run_with(
+        &ctx_for(&server, Some("test-key"), config_path_in(tmp.path()), false),
+        args,
+        &DialoguerPrompter,
+        &faucet.uri(),
+        false,
+    )
+    .await
+    .expect("a funding outcome never fails the run");
+    envelope_value(&envelope)
+}
+
+#[tokio::test]
+async fn fund_through_the_run_posts_the_generated_address_to_the_injected_faucet() {
+    let faucet = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{"token": "pathUSD", "hash": "0xfeed"}],
+        })))
+        .mount(&faucet)
+        .await;
+
+    let v = fund_run(&faucet).await;
+
+    let sent = faucet.received_requests().await.unwrap();
+    assert_eq!(sent.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&sent[0].body).unwrap();
+    assert_eq!(body["address"], v["data"]["wallet"]["address"]);
+    assert_eq!(v["data"]["faucet"]["status"], "requested");
+    assert_eq!(v["data"]["faucet"]["drops"][0]["tx_hash"], "0xfeed");
+}
+
+#[tokio::test]
+async fn fund_failure_through_the_run_is_reported_and_the_run_stays_ok() {
+    let faucet = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&faucet)
+        .await;
+
+    let v = fund_run(&faucet).await;
+
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["data"]["faucet"]["status"], "failed");
+    assert!(v["data"]["faucet"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("500"));
 }
 
 #[cfg(unix)]

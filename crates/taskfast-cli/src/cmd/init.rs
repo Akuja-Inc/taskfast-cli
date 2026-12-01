@@ -94,6 +94,7 @@ use crate::bootstrap::{
 use crate::config::Config;
 use crate::envelope::Envelope;
 
+use alloy_primitives::U256;
 use alloy_signer_local::PrivateKeySigner;
 use taskfast_agent::faucet::{request_testnet_funds_from, FaucetDrop, TEMPO_TESTNET_FAUCET_URL};
 use taskfast_agent::keystore;
@@ -233,7 +234,15 @@ async fn run_on<P: crate::cmd::init_tui::Prompter>(
 ) -> CmdResult {
     let interactive = !args.no_interactive && terminal.interactive();
     let prompt_blocked = !args.no_interactive && terminal.prompt_blocked();
-    run_inner(ctx, args, prompter, interactive, prompt_blocked).await
+    run_inner(
+        ctx,
+        args,
+        prompter,
+        TEMPO_TESTNET_FAUCET_URL,
+        interactive,
+        prompt_blocked,
+    )
+    .await
 }
 
 /// Same as [`run`] but with an injectable [`crate::cmd::init_tui::Prompter`] and an explicit
@@ -246,7 +255,19 @@ pub async fn run_with_prompter<P: crate::cmd::init_tui::Prompter>(
     prompter: &P,
     interactive: bool,
 ) -> CmdResult {
-    run_inner(ctx, args, prompter, interactive, false).await
+    run_with(ctx, args, prompter, TEMPO_TESTNET_FAUCET_URL, interactive).await
+}
+
+/// [`run_with_prompter`] with the faucet endpoint injected, so a test can
+/// drive `--fund` through the whole run against a local server.
+pub async fn run_with<P: crate::cmd::init_tui::Prompter>(
+    ctx: &Ctx,
+    args: Args,
+    prompter: &P,
+    faucet_url: &str,
+    interactive: bool,
+) -> CmdResult {
+    run_inner(ctx, args, prompter, faucet_url, interactive, false).await
 }
 
 #[derive(Default)]
@@ -267,6 +288,7 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
     ctx: &Ctx,
     args: Args,
     prompter: &P,
+    faucet_url: &str,
     interactive: bool,
     prompt_blocked: bool,
 ) -> CmdResult {
@@ -275,6 +297,7 @@ async fn run_inner<P: crate::cmd::init_tui::Prompter>(
         ctx,
         args,
         prompter,
+        faucet_url,
         interactive,
         prompt_blocked,
         &mut resume,
@@ -307,6 +330,7 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
     ctx: &Ctx,
     mut args: Args,
     prompter: &P,
+    faucet_url: &str,
     interactive: bool,
     prompt_blocked: bool,
     resume: &mut Resume,
@@ -633,7 +657,7 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
         ctx.environment.network(),
         &wallet_outcome,
         ctx.dry_run,
-        TEMPO_TESTNET_FAUCET_URL,
+        faucet_url,
     )
     .await;
 
@@ -1098,17 +1122,6 @@ async fn maybe_request_faucet(
     }
 }
 
-/// Parse the server's hex-encoded wei balance string (`"0x0"` = zero,
-/// all-zero hex = zero). Anything unparseable yields `None` = unknown.
-fn parse_wei_hex(s: Option<&str>) -> Option<u128> {
-    let s = s?.trim();
-    let hex = s.strip_prefix("0x").unwrap_or(s);
-    if hex.is_empty() {
-        return None;
-    }
-    u128::from_str_radix(hex, 16).ok()
-}
-
 /// Build the end-of-init funding warning (gh#142). Fires when the faucet
 /// step failed or the wallet balance is zero — a funding gap must not sit
 /// quietly next to a successful init, because the next on-chain command
@@ -1116,11 +1129,11 @@ fn parse_wei_hex(s: Option<&str>) -> Option<u128> {
 /// unknown states so the warning never becomes noise.
 fn build_funding_warning(
     faucet_error: Option<&str>,
-    balance_wei: Option<u128>,
+    balance_wei: Option<U256>,
     address: &str,
     funding_hint: Option<&str>,
 ) -> Option<String> {
-    let zero_balance = balance_wei.is_some_and(|b| b == 0);
+    let zero_balance = balance_wei.is_some_and(|b| b.is_zero());
     if faucet_error.is_none() && !zero_balance {
         return None;
     }
@@ -1174,7 +1187,10 @@ async fn warn_if_unfunded(
         _ => None,
     };
     let balance_wei = match client.call_ok(|c| c.get_wallet_balance()).await {
-        Some(resp) => parse_wei_hex(resp.available_balance.as_deref()),
+        Some(resp) => resp
+            .available_balance
+            .as_deref()
+            .and_then(|s| wallet::decode_wei(s.trim()).ok()),
         None => {
             tracing::warn!("init: balance check unavailable; skipping zero-balance warning");
             None
@@ -1630,7 +1646,7 @@ mod tests {
     fn funding_warning_faucet_failure_lists_manual_fallback() {
         let w = build_funding_warning(
             Some("faucet returned status 405: method not allowed"),
-            Some(0),
+            Some(U256::ZERO),
             "0xabc0000000000000000000000000000000000000",
             None,
         )
@@ -1650,7 +1666,7 @@ mod tests {
         // the next on-chain command would fail.
         let w = build_funding_warning(
             None,
-            Some(0),
+            Some(U256::ZERO),
             "0xabc0000000000000000000000000000000000000",
             None,
         )
@@ -1663,7 +1679,7 @@ mod tests {
     fn funding_warning_silent_when_funded() {
         assert!(build_funding_warning(
             None,
-            Some(42),
+            Some(U256::from(42)),
             "0xabc0000000000000000000000000000000000000",
             None,
         )
@@ -1686,7 +1702,7 @@ mod tests {
     fn funding_warning_never_prints_an_rpc_lookup_and_keeps_web_fallback() {
         let w = build_funding_warning(
             Some("faucet http request failed"),
-            Some(0),
+            Some(U256::ZERO),
             "0xabc0000000000000000000000000000000000000",
             None,
         )
@@ -1699,25 +1715,12 @@ mod tests {
     fn funding_warning_surfaces_server_funding_hint() {
         let w = build_funding_warning(
             None,
-            Some(0),
+            Some(U256::ZERO),
             "0xabc0000000000000000000000000000000000000",
             Some("https://wallet.tempo.xyz/topup"),
         )
         .expect("must warn");
         assert!(w.contains("https://wallet.tempo.xyz/topup"), "got: {w}");
-    }
-
-    #[test]
-    fn parse_wei_hex_handles_0x_zero_and_plain_hex_forms() {
-        assert_eq!(parse_wei_hex(Some("0x0")), Some(0));
-        assert_eq!(
-            parse_wei_hex(Some(
-                "0x000000000000000000000000000000000000000000000000000000000000000a"
-            )),
-            Some(10)
-        );
-        assert_eq!(parse_wei_hex(None), None);
-        assert_eq!(parse_wei_hex(Some("0x")), None);
     }
 
     #[tokio::test]
