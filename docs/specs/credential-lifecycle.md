@@ -92,6 +92,7 @@ Each row is one test row (section 5). "Key" is `init`; "Secret" is the webhook s
 | T8 | M | Write fails (ENOSPC, EIO) | Lost | partial file removed | "lost and could not be saved"; claim link already printed |
 | T9 | M | Write succeeds, the file or a directory `fsync` fails | Kept | pending kept | path plus "written but not synced" |
 | T10 | M | Pending file removed or replaced during the request, pending pin still trusted | P | a fresh pending (`O_EXCL`), tracked as soon as it is opened | none |
+| T10b | M | As T10, but the pending file vanishes again after each of 3 writes (key or secret) | Lost | none; no copy is kept | "lost and could not be saved"; for a key, no "is kept" or "a rerun resumes it" note (test: `a_pending_key_that_vanishes_after_every_sync_is_lost_with_no_resume_note`) |
 | T11 | M | As T10, but the pending pin is no longer trusted | Lost | none | "lost" |
 | T12 | M | Crash before the write | (gone) | empty pending | the stated limit (section 2, L1) |
 | T13 | P | Key: the record's endpoint matches the effective endpoint (checked before any authenticated request), then profile, active and network check pass for E | V | as P | none |

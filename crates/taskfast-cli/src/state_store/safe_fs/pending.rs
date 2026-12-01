@@ -57,6 +57,7 @@ thread_local! {
     static FAIL_AT: std::cell::Cell<Option<Point>> = const { std::cell::Cell::new(None) };
     static FAIL_DIR: std::cell::RefCell<Option<OsString>> = const { std::cell::RefCell::new(None) };
     static FAIL_LIST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static VANISH_AFTER_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -751,12 +752,17 @@ fn store(pending: &mut Pending, plan: &SyncDirs, body: &[u8]) -> Result<(), Stor
         sync_file(&pending.file)
             .and_then(|()| sync_dirs(plan, Point::PendingDirs))
             .map_err(|e| Stored::Unsynced(e.to_string()))?;
+        #[cfg(test)]
+        if VANISH_AFTER_SYNC.with(std::cell::Cell::get) {
+            let _ = unlinkat(&pending.dir.0, &pending.name, AtFlags::empty());
+        }
         let mine = fstat(&pending.file).map_err(|e| Stored::Lost(e.to_string()))?;
         if statat(&pending.dir.0, &pending.name, AtFlags::SYMLINK_NOFOLLOW)
             .is_ok_and(|now| same_entry(&now, &mine))
         {
             return Ok(());
         }
+        pending.holds = false; // our copy is no longer at its name, so it is not kept
     }
     Err(Stored::Lost(
         "the pending file kept disappearing while it was written".into(),
@@ -933,6 +939,14 @@ fn run_checked_hook(shown: &Path) {
 #[cfg(test)]
 pub(super) fn on_checked(shown: PathBuf, hook: CheckedHook) {
     CHECKED_HOOKS.lock().unwrap().push((shown, hook));
+}
+
+/// Test hook for callers outside this module: every pending write vanishes
+/// after its sync, or the pending directory sync fails.
+#[cfg(test)]
+pub(crate) fn inject(vanish_after_sync: bool, fail_dirs_sync: bool) {
+    VANISH_AFTER_SYNC.with(|v| v.set(vanish_after_sync));
+    fail_next(fail_dirs_sync.then_some(Point::PendingDirs));
 }
 
 #[cfg(test)]

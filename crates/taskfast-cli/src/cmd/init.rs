@@ -2192,4 +2192,57 @@ mod tests {
         assert!(matches!(err, CmdError::MissingApiKey), "{err:?}");
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
+
+    /// Mint a fixture key with a PAT, then run `init` with the pending writes rigged.
+    async fn mint_with_rigged_pending(vanish: bool, fail_dirs: bool) -> (String, usize) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/agents"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "22222222-2222-2222-2222-222222222222",
+                "api_key": "am_live_x",
+                "name": "taskfast-agent",
+                "status": "active",
+                "capabilities": ["general"],
+            })))
+            .mount(&server)
+            .await;
+        let tmp = crate::state_store::private_tempdir();
+        let args = Args {
+            skip_wallet: true,
+            human_api_key: Some("tf_user_fixture".into()),
+            ..base_args()
+        };
+        crate::state_store::inject(vanish, fail_dirs);
+        let outcome = run(&local_ctx(&server, tmp.path().join("config.json")), args).await;
+        crate::state_store::inject(false, false);
+        let msg = outcome.expect_err("the key could not be saved").to_string();
+        let left = std::fs::read_dir(tmp.path().join(".taskfast-pending")).map_or(0, |d| {
+            d.flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("key-"))
+                .count()
+        });
+        (msg, left)
+    }
+
+    #[tokio::test]
+    async fn a_pending_key_that_vanishes_after_every_sync_is_lost_with_no_resume_note() {
+        let (msg, left) = mint_with_rigged_pending(true, false).await;
+
+        assert!(msg.contains("was lost and could not be saved"), "{msg}");
+        assert!(!msg.contains("is kept"), "{msg}");
+        assert!(!msg.contains("rerun"), "{msg}");
+        assert_eq!(left, 0, "{msg}");
+    }
+
+    #[tokio::test]
+    async fn a_pending_key_written_but_not_synced_keeps_the_resume_note() {
+        let (msg, left) = mint_with_rigged_pending(false, true).await;
+
+        assert!(msg.contains("written but not synced"), "{msg}");
+        assert!(msg.contains("is kept; a rerun resumes it"), "{msg}");
+        assert_eq!(left, 1, "{msg}");
+    }
 }
