@@ -10,6 +10,7 @@
 // Tracked under the rust-best-practices follow-up.
 #![allow(missing_docs)]
 
+pub(crate) mod bootstrap;
 pub mod cmd;
 pub mod config;
 pub mod envelope;

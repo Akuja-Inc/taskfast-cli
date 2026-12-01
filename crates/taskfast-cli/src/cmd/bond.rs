@@ -385,11 +385,16 @@ fn bond_recovery(
 }
 
 fn report_failed(tx_hash: &str, err: CmdError) -> CmdError {
+    let first = if matches!(err, CmdError::Auth(_)) {
+        "The API refused the credential (for example 403 `backer_auth_required`): fix the \
+         credential or escalate to your operator before reporting that same hash"
+    } else {
+        "If the report response may have been lost, check the stake quote before reporting \
+         again; if it shows `posted`, stop and do not report again; otherwise report that same \
+         hash"
+    };
     let note = format!(
-        "TaskBond.post {tx_hash} succeeded on chain but reporting it failed. If the report \
-         response may have been lost, check the stake quote before reporting again; if it shows `posted`, stop and do \
-         not report again; otherwise report \
-         that same hash (steps: \
+        "TaskBond.post {tx_hash} succeeded on chain but reporting it failed. {first} (steps: \
          https://github.com/Akuja-Inc/taskfast-cli#report-only-bond-recovery). Do not run \
          `bond post` again: it would send a new transaction with a new salt. Any retry delay \
          in this error applies to reporting, not to `bond post`"
@@ -614,6 +619,19 @@ mod tests {
             !message.contains("0xdead") && !message.contains('\u{1b}'),
             "{message:?}"
         );
+    }
+
+    #[test]
+    fn an_access_error_on_the_report_says_fix_the_credential_before_reporting_again() {
+        let err = report_failed(
+            "0xabc",
+            CmdError::Auth("HTTP 403: backer_auth_required".into()),
+        );
+
+        let text = &err.recovery().expect("recovery").text;
+        assert!(text.contains("fix the credential or escalate"), "{text}");
+        assert!(text.contains("before reporting that same hash"), "{text}");
+        assert!(text.contains("Do not run `bond post` again"), "{text}");
     }
 
     #[test]

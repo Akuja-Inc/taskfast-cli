@@ -26,8 +26,22 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   record made for another API endpoint, and reports `would_resume` under `--dry-run`. `config set api_key
   --unset` (or an empty value) retires that config's records to `retired-key-*.json` and prints their paths (#334).
 
+### Changed
+
+- **BREAKING (Rust):** in `taskfast-cli`, `Args::inline_wallet_password` is removed, and `Prompter::pat` and `Prompter::wallet_password` now return `io::Result<Zeroizing<String>>` instead of `io::Result<String>`. A password or PAT typed at the `init` prompt now stays in `Zeroizing` until its last use and cannot appear in `{:?}` output (#272, #267).
+
 ### Fixed
 
+- `init` no longer mints a second agent after a mint request whose answer was lost: a transport error after the request was sent, a `201` with an unreadable body or a `201` with no key keeps an uncertain marker in `.taskfast-pending/`, and a rerun for that config stops with its path until `taskfast config set api_key --unset` retires it (gh#314, part of #267).
+- `config set environment` now refuses to change the effective environment while an `api_key` is saved, because a saved key is bound to its environment's endpoint. To switch deployments, run `taskfast init` with a new `--config <new-dir>/.taskfast/config.json` in a separate folder; `config set api_key --unset` only discards the old key and leaves its `events.cursor` (#316).
+- `init`: a freshly minted agent key (from a PAT or `POST /new`) is written to a private pending record before the next request and published to the config only after the profile, active and network checks pass. A failed check or a changed config keeps the record and names it in the error, and the next `init` resumes it without minting again. The early write of a `POST /new` key to `config.json` is removed (#334, #323).
+- `bond post`: when reporting a confirmed `TaskBond.post` is refused for access (401/403, for example
+  `backer_auth_required`), the recovery text now says to fix the credential or escalate before reporting
+  the same hash, instead of telling the caller to report it again at once. The README and worker guide say
+  the same (#324).
+- `taskfast post`: when the draft submit reply cannot be read (`decode`), the recovery text now allows one
+  retry of the same draft with the same voucher, and says to escalate with the draft id and the hash if that
+  retry also fails. Before, it allowed a retry only on 429, 5xx or a network error (#325).
 - `init`: `--keystore-path` is now checked before any request, after `init` takes its config lock and
   creates the pending directory. A path that is the config file, `.taskfast-config.lock` or inside a
   `.taskfast-pending` directory is refused, also through symlinks and relative paths. A file that is already

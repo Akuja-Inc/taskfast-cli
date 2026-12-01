@@ -88,7 +88,9 @@ pub(crate) struct KeyFields {
 
 /// Binds a key record to the exact base URL the client was built with.
 pub(crate) fn endpoint_binding(base_url: &str) -> String {
-    hex::encode(alloy_primitives::keccak256(base_url.as_bytes()))
+    hex::encode(alloy_primitives::keccak256(
+        base_url.trim_end_matches('/').as_bytes(),
+    ))
 }
 
 #[cfg(unix)]
@@ -98,13 +100,7 @@ pub(crate) use safe_fs::{FoundKey, Retired};
 pub(crate) struct FoundKey {
     pub(crate) key: KeyFields,
     pub(crate) path: String,
-}
-
-#[cfg(not(unix))]
-impl FoundKey {
-    pub(crate) fn location(&self) -> String {
-        self.path.clone()
-    }
+    pub(crate) uncertain: bool,
 }
 
 #[cfg(not(unix))]
@@ -129,10 +125,8 @@ impl FoundKey {
 }
 
 /// A key record reserved before the mint; without a pending dir it does nothing.
-#[allow(dead_code)]
 pub(crate) struct KeyAttempt(#[cfg(unix)] Option<Box<safe_fs::KeyAttempt>>);
 
-#[allow(dead_code)]
 impl KeyAttempt {
     pub(crate) fn notes(&self) -> &[String] {
         #[cfg(unix)]
@@ -140,6 +134,29 @@ impl KeyAttempt {
             return attempt.notes();
         }
         &[]
+    }
+
+    pub(crate) fn location(&self) -> Option<String> {
+        #[cfg(unix)]
+        if let Some(attempt) = &self.0 {
+            return attempt.location();
+        }
+        None
+    }
+
+    /// Keeps the reserved record as a marker that the server may hold an
+    /// agent whose key never arrived; `None` means there is no pending dir.
+    pub(crate) fn mark_uncertain(
+        self,
+        endpoint: String,
+        mint: String,
+    ) -> io::Result<Option<String>> {
+        #[cfg(unix)]
+        if let Some(attempt) = self.0 {
+            return attempt.mark_uncertain(endpoint, mint).map(Some);
+        }
+        let _ = (endpoint, mint);
+        Ok(None)
     }
 
     pub(crate) fn store(&mut self, key: KeyFields) -> io::Result<()> {
@@ -600,22 +617,25 @@ impl StateStore {
         }))
     }
 
-    #[allow(dead_code)]
     pub(crate) fn reserve_key(
         &self,
         staged: Option<StagedWrite>,
         baseline: Option<Vec<u8>>,
+        found: Option<FoundKey>,
     ) -> io::Result<KeyAttempt> {
         #[cfg(unix)]
         if let (Some(root), Some(staged)) = (self.root_dir(), staged) {
-            return safe_fs::reserve_key(root, staged.disk, baseline)
-                .map(|a| KeyAttempt(Some(Box::new(a))));
+            let attempt = match found {
+                Some(found) => safe_fs::resume_key(root, staged.disk, baseline, found),
+                None => safe_fs::reserve_key(root, staged.disk, baseline),
+            };
+            return attempt.map(|a| KeyAttempt(Some(Box::new(a))));
         }
         #[cfg(unix)]
         return Ok(KeyAttempt(None));
         #[cfg(not(unix))]
         {
-            let _ = (staged, baseline);
+            let _ = (staged, baseline, found);
             Ok(KeyAttempt)
         }
     }
@@ -936,7 +956,9 @@ mod tests {
 
     #[test]
     fn an_ephemeral_key_attempt_writes_nothing() {
-        let mut none = StateStore::ephemeral().reserve_key(None, None).unwrap();
+        let mut none = StateStore::ephemeral()
+            .reserve_key(None, None, None)
+            .unwrap();
         none.store(key()).unwrap();
         assert_eq!(none.activate(b"{}").unwrap(), (false, Vec::new()));
     }
@@ -948,7 +970,7 @@ mod tests {
         let config = tmp.path().join("config.json");
         let store = StateStore::from_config_path(&config);
         let staged = StateStore::stage_config(&config).unwrap();
-        let mut attempt = store.reserve_key(Some(staged), None).unwrap();
+        let mut attempt = store.reserve_key(Some(staged), None, None).unwrap();
         attempt.store(key()).unwrap();
         assert_eq!(attempt.notes(), &[] as &[String]);
         assert_eq!(attempt.activate(b"{}").unwrap(), (true, Vec::new()));
@@ -956,12 +978,14 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_binding_is_the_keccak256_of_the_exact_string() {
+    fn endpoint_binding_is_the_keccak256_of_the_string_without_trailing_slashes() {
         assert_eq!(
             endpoint_binding(""),
             "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
         );
-        assert_ne!(endpoint_binding("http://a"), endpoint_binding("http://a/"));
+        assert_eq!(endpoint_binding("http://a"), endpoint_binding("http://a/"));
+        assert_eq!(endpoint_binding("http://a"), endpoint_binding("http://a//"));
+        assert_ne!(endpoint_binding("http://a"), endpoint_binding("http://b"));
     }
 
     #[test]

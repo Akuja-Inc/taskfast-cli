@@ -211,7 +211,8 @@ taskfast task claim "$TASK_ID"
     [report-only recovery](https://github.com/Akuja-Inc/taskfast-cli#report-only-bond-recovery)
     (`POST /tasks/$TASK_ID/stake/report`, same stake source and credential as the
     original run). If the report failed and its response may have been lost, check
-    the stake quote before reporting again. Do not run `bond post` again while the
+    the stake quote before reporting again. If it was refused for access (for example
+    403 `backer_auth_required`), fix the credential or escalate before reporting it. Do not run `bond post` again while the
     outcome is unknown or the transaction succeeded: it sends a new transaction
     with a new salt. If it is confirmed reverted, fix the cause or escalate to your
     operator.

@@ -51,7 +51,6 @@ fn base_args() -> Args {
         webhook_events: Vec::new(),
         no_default_events: false,
         no_interactive: true,
-        inline_wallet_password: None,
     }
 }
 
@@ -660,7 +659,6 @@ async fn dry_run_human_api_key_reports_would_mint_and_skips_post() {
     let mut args = base_args();
     args.human_api_key = Some("tf_user_test".into());
     args.generate_wallet = true;
-    args.inline_wallet_password = Some("s3kret".into());
     args.keystore_path = Some(existing.clone());
 
     let envelope = run(&ctx_for(&server, None, cfg_path.clone(), true), args)
@@ -969,7 +967,8 @@ async fn no_key_generate_wallet_without_a_password_stops_before_post_new() {
 }
 
 #[tokio::test]
-async fn unclaimed_key_and_claim_link_survive_a_later_failure_and_no_remint_happens() {
+async fn unclaimed_key_and_claim_link_survive_a_later_failure_in_a_pending_record_and_no_remint_happens(
+) {
     // gh#238 review, P1, the non-deterministic case: `POST /new` answers
     // 201 and the very next call (GET /agents/me) fails with a 5xx. The
     // key and the claim link must already be on disk, and the re-run must
@@ -1013,27 +1012,34 @@ async fn unclaimed_key_and_claim_link_survive_a_later_failure_and_no_remint_happ
     .expect_err("the 5xx after the mint still fails the run");
     assert!(matches!(err, CmdError::Server(_)), "got {err:?}");
 
-    // …but the agent is not stranded: key and claim link are on disk.
-    let loaded = Config::load(&cfg_path).unwrap();
-    assert_eq!(loaded.api_key.as_deref(), Some(NEW_AGENT_KEY));
-    assert_eq!(loaded.agent_id.as_deref(), Some(NEW_AGENT_ID));
-    assert_eq!(loaded.claim_url.as_deref(), Some(CLAIM_URL));
-    assert_eq!(loaded.claim_expires_at.as_deref(), Some(EXPIRES_AT));
+    assert!(!cfg_path.exists());
+    let pending = tmp.path().join(".taskfast/.taskfast-pending");
+    let records: Vec<_> = fs::read_dir(&pending)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("key-"))
+        .collect();
+    assert_eq!(records.len(), 1);
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(&records[0]).unwrap()).unwrap();
+    assert_eq!(record["api_key"], NEW_AGENT_KEY);
+    assert_eq!(record["agent_id"], NEW_AGENT_ID);
+    assert_eq!(record["claim_url"], CLAIM_URL);
+    assert_eq!(record["claim_expires_at"], EXPIRES_AT);
+    assert!(err.to_string().contains(".taskfast-pending/key-"), "{err}");
 
-    // The re-run finds that key and continues as a pre-existing agent.
     let envelope = run(
         &ctx_for(&server, None, cfg_path.clone(), false),
         keyless_args(),
     )
     .await
-    .expect("re-run continues from the saved key");
+    .expect("re-run resumes from the pending record");
     let v = envelope_value(&envelope);
     assert_eq!(v["ok"], true);
-    assert!(
-        v["data"].get("agent").is_none(),
-        "the re-run must not mint again: {:?}",
-        v["data"]["agent"]
-    );
+    let loaded = Config::load(&cfg_path).unwrap();
+    assert_eq!(loaded.api_key.as_deref(), Some(NEW_AGENT_KEY));
+    assert_eq!(loaded.claim_url.as_deref(), Some(CLAIM_URL));
+    assert!(!records[0].exists());
     // `mount_post_new` carries expect(1) and verifies on server drop.
 }
 
@@ -1219,7 +1225,14 @@ async fn created_201_without_an_api_key_is_a_server_error_and_saves_nothing() {
         .expect_err("201 without a usable key");
         match err {
             CmdError::Server(msg) => {
-                assert_eq!(msg, "POST /new returned no api_key despite 201")
+                assert!(
+                    msg.starts_with("POST /new returned no api_key despite 201 ("),
+                    "{msg}"
+                );
+                assert!(
+                    msg.contains("the server may have created an agent"),
+                    "{msg}"
+                );
             }
             other => panic!("expected Server, got {other:?}"),
         }
@@ -1426,8 +1439,16 @@ mod hardening {
 
         assert!(res.is_err());
         assert_eq!(fs::read_dir(&attacker).unwrap().count(), 0);
-        let saved = fs::read_to_string(tmp.path().join(".taskfast.old/config.json")).unwrap();
-        assert!(saved.contains(NEW_AGENT_KEY), "{saved}");
+        assert!(!tmp.path().join(".taskfast.old/config.json").exists());
+        let kept: Vec<_> = fs::read_dir(tmp.path().join(".taskfast.old/.taskfast-pending"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("key-"))
+            .collect();
+        assert_eq!(kept.len(), 1);
+        assert!(fs::read_to_string(&kept[0])
+            .unwrap()
+            .contains(NEW_AGENT_KEY));
     }
 
     #[tokio::test]
@@ -1496,7 +1517,6 @@ mod hardening {
 
     impl wiremock::Respond for BlocksFinalSave {
         fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
-            fs::remove_file(&self.0).unwrap();
             fs::create_dir(&self.0).unwrap();
             ResponseTemplate::new(200).set_body_json(json!({
                 "id": NEW_AGENT_ID,
@@ -1508,7 +1528,7 @@ mod hardening {
     }
 
     #[tokio::test]
-    async fn a_failed_final_save_after_the_early_save_is_not_reported_as_a_lost_key() {
+    async fn a_failed_final_save_keeps_the_key_record_and_is_not_reported_as_a_lost_key() {
         let tmp = private_tempdir();
         let cfg_path = config_path_in(tmp.path());
         let server = MockServer::start().await;
@@ -1530,10 +1550,11 @@ mod hardening {
         let msg = err.to_string();
         assert!(!msg.contains("was lost"), "{msg}");
         assert!(msg.contains("config.json"), "{msg}");
+        assert!(msg.contains(".taskfast-pending/key-"), "{msg}");
     }
 
     #[tokio::test]
-    async fn pat_minted_key_is_reported_lost_and_the_temp_is_deleted_when_publishing_fails() {
+    async fn pat_minted_key_is_kept_in_a_record_and_the_temp_is_deleted_when_publishing_fails() {
         let tmp = private_tempdir();
         let cfg_path = config_path_in(tmp.path());
         let server = MockServer::start().await;
@@ -1552,14 +1573,24 @@ mod hardening {
             .expect_err("publish fails");
 
         let msg = err.to_string();
-        assert!(msg.contains("was lost and could not be saved"), "{msg}");
-        assert!(msg.contains(&cfg_path.display().to_string()), "{msg}");
+        assert!(msg.contains("is kept at"), "{msg}");
+        assert!(msg.contains(".taskfast-pending/key-"), "{msg}");
+        assert!(!msg.contains("was lost"), "{msg}");
         assert!(!msg.contains(MINTED_KEY), "{msg}");
         let names: Vec<_> = fs::read_dir(tmp.path().join(".taskfast"))
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert!(names.iter().all(|n| !n.contains(".tmp.")), "{names:?}");
+        let records: Vec<_> = fs::read_dir(tmp.path().join(".taskfast/.taskfast-pending"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("key-"))
+            .collect();
+        assert_eq!(records.len(), 1);
+        assert!(fs::read_to_string(&records[0])
+            .unwrap()
+            .contains(MINTED_KEY));
     }
 }
 
