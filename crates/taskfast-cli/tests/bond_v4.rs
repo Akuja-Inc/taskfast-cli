@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+use taskfast_agent::chain::{compute_bond_id_v4, get_bond_calldata};
 use taskfast_cli::cmd::bond::{run, BondStakeSource, Command, PostArgs};
 use taskfast_cli::cmd::{CmdError, Ctx};
 use taskfast_cli::tempo_session::{register_mock_rpc, MockTempoRpc};
@@ -311,6 +312,42 @@ async fn v4_bond_already_on_chain_reports_already_posted_and_sends_nothing() {
         .filter(|r| r.url.path().ends_with("/stake/report"))
         .count();
     assert_eq!(reports, 0);
+}
+
+#[tokio::test]
+async fn v4_looks_up_the_exact_bond_on_the_quoted_contract() {
+    let w = world(|a| v4_quote(wallet_of(a))).await;
+    let mut posted = vec![0u8; 160];
+    posted[159] = 1;
+    w.node.set_call_result(sel("getBond(bytes32)"), posted);
+    mount_quote(&w.api, v4_quote(wallet_of(w.keys.address)), None).await;
+
+    go(&w, args(&w.keys)).await.expect("already posted");
+
+    let bond_id = compute_bond_id_v4(
+        CHAIN_ID,
+        PINNED_BOND.parse().unwrap(),
+        w.keys.address,
+        TASK_REF.parse().unwrap(),
+    );
+    assert_eq!(
+        w.node.checked_calls(),
+        vec![(PINNED_BOND.parse().unwrap(), get_bond_calldata(bond_id))]
+    );
+}
+
+#[tokio::test]
+async fn v4_refuses_a_bond_state_that_overflows_one_byte() {
+    let w = world(|a| v4_quote(wallet_of(a))).await;
+    let mut posted = vec![0u8; 160];
+    posted[158] = 1;
+    posted[159] = 1;
+    w.node.set_call_result(sel("getBond(bytes32)"), posted);
+
+    let err = go(&w, args(&w.keys)).await.expect_err("state 257");
+
+    assert!(!format!("{err:?}").contains("already_posted"), "{err:?}");
+    assert_eq!(w.node.sent_transactions().len(), 0);
 }
 
 #[tokio::test]

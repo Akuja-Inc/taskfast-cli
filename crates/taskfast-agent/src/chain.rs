@@ -484,7 +484,7 @@ pub fn is_bond_not_found(revert: &[u8]) -> bool {
 
 pub fn decode_bond_state(data: &[u8]) -> Result<u8, String> {
     use alloy_sol_types::SolCall;
-    bond_v4_abi::getBondCall::abi_decode_returns(data)
+    bond_v4_abi::getBondCall::abi_decode_returns_validate(data)
         .map(|b| b.state)
         .map_err(|e| format!("not a TaskBond.getBond return: {e}"))
 }

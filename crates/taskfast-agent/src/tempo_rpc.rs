@@ -130,9 +130,13 @@ pub enum CallOutcome {
     Reverted(Vec<u8>),
 }
 
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 struct RpcResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     result: Option<Value>,
     #[serde(default)]
     error: Option<RpcErrorBody>,
@@ -279,10 +283,16 @@ impl TempoRpcClient {
             "latest",
         ]);
         let parsed = self.exchange("eth_call", params, None).await?;
+        if parsed.error.is_some() && parsed.result.is_some() {
+            return Err(RpcError::Decode(
+                "rpc response carries both result and error".into(),
+            ));
+        }
         if let Some(err) = parsed.error {
             let revert = err
                 .data
                 .as_ref()
+                .filter(|_| err.code == 3)
                 .and_then(|d| d.as_str().or_else(|| d.get("data")?.as_str()))
                 .and_then(|d| decode_0x(d).ok());
             return match revert {
@@ -832,6 +842,51 @@ mod tests {
             .await;
         let rpc = TempoRpcClient::with_default_client(server.uri());
         assert_eq!(rpc.chain_id().await.unwrap(), 42_431);
+    }
+
+    #[tokio::test]
+    async fn an_explicit_null_result_is_returned_as_null() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .respond_with(rpc_ok(serde_json::Value::Null))
+            .mount(&server)
+            .await;
+        let rpc = TempoRpcClient::with_default_client(server.uri());
+        let found = rpc
+            .raw_call("eth_getTransactionByHash", json!(["0x01"]))
+            .await;
+        assert_eq!(found.unwrap(), serde_json::Value::Null);
+        assert_eq!(
+            rpc.transaction_receipt_status(TxHash::ZERO).await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_response_with_neither_result_nor_error_is_still_a_decode_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"jsonrpc": "2.0", "id": 1})),
+            )
+            .mount(&server)
+            .await;
+        let rpc = TempoRpcClient::with_default_client(server.uri());
+        match rpc
+            .raw_call("eth_getTransactionByHash", json!(["0x01"]))
+            .await
+        {
+            Err(RpcError::Decode(message)) => {
+                assert!(message.contains("missing both"), "{message}")
+            }
+            other => panic!("expected a decode error, got {other:?}"),
+        }
+        assert_eq!(
+            rpc.transaction_receipt_status(TxHash::ZERO).await.unwrap(),
+            None
+        );
     }
 
     #[tokio::test]

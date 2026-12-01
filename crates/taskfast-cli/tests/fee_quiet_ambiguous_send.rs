@@ -42,8 +42,8 @@ impl wiremock::Respond for Node {
 }
 
 #[tokio::test]
-async fn under_quiet_a_lost_fee_transfer_acknowledgement_prints_the_hash_and_the_voucher_recovery()
-{
+async fn under_quiet_a_lost_fee_transfer_acknowledgement_prints_the_hash_and_the_saved_hash_recovery(
+) {
     let calldata = format!(
         "0x{}",
         hex::encode(
@@ -130,5 +130,7 @@ async fn under_quiet_a_lost_fee_transfer_acknowledgement_prints_the_hash_and_the
         alloy_primitives::keccak256(hex::decode(raws[0].trim_start_matches("0x")).unwrap())
     );
     assert!(stderr.contains(&local), "{stderr}");
-    assert!(stderr.contains("--submission-fee-voucher"), "{stderr}");
+    assert!(stderr.contains("The hash is saved"), "{stderr}");
+    assert!(stderr.contains("taskfast fee retry"), "{stderr}");
+    assert!(!stderr.contains("--submission-fee-voucher"), "{stderr}");
 }

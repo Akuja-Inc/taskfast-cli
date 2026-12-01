@@ -74,3 +74,28 @@ async fn an_error_without_usable_data_stays_an_error() {
         assert!(matches!(got, Err(RpcError::Rpc { .. })), "{body}: {got:?}");
     }
 }
+
+#[tokio::test]
+async fn revert_bytes_outside_an_execution_revert_stay_an_error() {
+    let got = outcome(json!({
+        "jsonrpc": "2.0", "id": 1,
+        "error": {"code": -32602, "message": "invalid params", "data": "0xdeadbeef"},
+    }))
+    .await;
+
+    assert!(
+        matches!(got, Err(RpcError::Rpc { code: -32602, .. })),
+        "{got:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_reply_with_both_result_and_error_is_refused() {
+    let got = outcome(json!({
+        "jsonrpc": "2.0", "id": 1, "result": "0x0102",
+        "error": {"code": 3, "message": "execution reverted", "data": "0xdeadbeef"},
+    }))
+    .await;
+
+    assert!(matches!(got, Err(RpcError::Decode(_))), "{got:?}");
+}

@@ -446,6 +446,27 @@ async fn interactive_generate_wallet_uses_prompted_password() {
 }
 
 #[tokio::test]
+async fn interactive_empty_pat_is_rejected_before_any_mint_request() {
+    let server = MockServer::start().await;
+    mount_post_agents(&server).await;
+    let tmp = private_tempdir();
+    let cfg_path = config_path_in(tmp.path());
+    let mut args = base_args();
+    args.skip_wallet = true;
+    let prompter = MockPrompter::new().with_pat("");
+
+    let err = run_with_prompter(&ctx_for(&server, cfg_path), args, &prompter, true)
+        .await
+        .expect_err("an empty PAT must not mint");
+    assert!(err.to_string().contains("PAT is empty"), "{err}");
+    let sent = server.received_requests().await.unwrap();
+    assert!(
+        sent.iter().all(|r| r.url.path() != "/agents"),
+        "no mint request: {sent:?}"
+    );
+}
+
+#[tokio::test]
 async fn interactive_skipped_when_api_key_already_in_ctx() {
     // Idempotent re-init: ctx already carries an agent key, so even
     // though interactive=true, neither the PAT nor the wallet-mode
