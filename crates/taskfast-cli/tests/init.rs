@@ -241,6 +241,40 @@ async fn generate_wallet_409_already_configured_returns_validation_error_and_cle
 }
 
 #[tokio::test]
+async fn generate_wallet_keeps_the_keystore_when_registration_fails_with_a_server_error() {
+    let server = MockServer::start().await;
+    mount_profile_active(&server).await;
+    mount_readiness(&server, "missing", false).await;
+    Mock::given(method("POST"))
+        .and(path("/agents/me/wallet"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+
+    let tmp = private_tempdir();
+    let cfg_path = config_path_in(tmp.path());
+    let pw_path = tmp.path().join("pw");
+    fs::write(&pw_path, "s3kret\n").unwrap();
+    let keystore_path = tmp.path().join("wallet.json");
+
+    let mut args = base_args();
+    args.generate_wallet = true;
+    args.wallet_password_file = Some(pw_path);
+    args.keystore_path = Some(keystore_path.clone());
+
+    let err = run(&ctx_for(&server, Some("test-key"), cfg_path, false), args)
+        .await
+        .expect_err("a 503 on wallet registration must fail the run");
+
+    let signer = taskfast_agent::keystore::load_signer(&keystore_path, "s3kret")
+        .expect("the keystore of an unconfirmed registration must survive");
+    let address = format!("0x{}", hex::encode(signer.address().as_slice()));
+    let msg = err.to_string();
+    assert!(msg.contains(&address), "{msg}");
+    assert!(msg.contains(keystore_path.to_str().unwrap()), "{msg}");
+}
+
+#[tokio::test]
 async fn init_provisions_webhook_and_subscriptions_end_to_end() {
     let server = MockServer::start().await;
     mount_profile_active(&server).await;

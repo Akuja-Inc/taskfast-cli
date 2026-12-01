@@ -83,6 +83,10 @@ pub(crate) mod uncertain;
 
 use super::{CmdError, CmdResult, Ctx};
 use crate::bootstrap::{
+    apply_wallet_mode_prompt, preflight_wallet_args, resolve_wallet_password, PromptedWallet,
+    WALLET_FLAG_HINT,
+};
+use crate::bootstrap::{
     build_dry_run_mint_envelope, build_dry_run_resume_envelope, create_unclaimed, mint_agent,
     pending_key, reserve_key_attempt, resolve_api_key, resolve_pat, resumed_agent, AgentOutcome,
     KeyIntent, MintedAgent,
@@ -96,7 +100,6 @@ use taskfast_agent::keystore;
 use taskfast_agent::wallet;
 use taskfast_client::api::types::AgentReadiness;
 use taskfast_client::TaskFastClient;
-use zeroize::Zeroizing;
 
 /// Wallet status string emitted by the server when the agent hasn't
 /// registered one yet. `AgentReadinessChecks.wallet.status == "complete"`
@@ -372,7 +375,7 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
                 && !args.generate_wallet
                 && !args.skip_wallet
             {
-                prompted = Some(apply_wallet_mode_prompt(&mut args, prompter)?);
+                prompted = apply_wallet_mode_prompt(&mut args, prompter)?;
                 check_generated_keystore(&args, &cfg_path)?;
             }
             let key = KeyIntent {
@@ -469,7 +472,7 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
         && !args.generate_wallet
         && !args.skip_wallet
     {
-        prompted = Some(apply_wallet_mode_prompt(&mut args, prompter)?);
+        prompted = apply_wallet_mode_prompt(&mut args, prompter)?;
     }
 
     // 2. Validate auth + fetch readiness.
@@ -663,77 +666,6 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
     Ok(Envelope::success(ctx.environment, ctx.dry_run, data))
 }
 
-/// Drive the interactive wallet-mode prompt and fold the result back
-/// into `args` so the existing `provision_wallet` branches see the same
-/// state they would have after flag parsing.
-fn apply_wallet_mode_prompt<P: crate::cmd::init_tui::Prompter>(
-    args: &mut Args,
-    prompter: &P,
-) -> Result<PromptedWallet, CmdError> {
-    use crate::cmd::init_tui::WalletMode;
-    let mode = prompter
-        .wallet_mode()
-        .map_err(|e| CmdError::Usage(format!("wallet-mode prompt failed: {e}")))?;
-    let mut prompted = PromptedWallet { password: None };
-    match mode {
-        WalletMode::Byow => {
-            let addr = prompter
-                .wallet_address()
-                .map_err(|e| CmdError::Usage(format!("wallet-address prompt failed: {e}")))?;
-            args.wallet_address = Some(addr.trim().to_string());
-        }
-        WalletMode::Generate => {
-            args.generate_wallet = true;
-            let pw = prompter
-                .wallet_password()
-                .map_err(|e| CmdError::Usage(format!("password prompt failed: {e}")))?;
-            prompted.password = Some(pw);
-        }
-        WalletMode::Skip => {
-            args.skip_wallet = true;
-        }
-    }
-    Ok(prompted)
-}
-
-struct PromptedWallet {
-    password: Option<Zeroizing<String>>,
-}
-
-impl std::fmt::Debug for PromptedWallet {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PromptedWallet")
-            .field("password", &format_args!("<redacted>"))
-            .finish()
-    }
-}
-
-/// The wallet step's one requirement on the flags, shared by
-/// [`preflight_wallet_args`] and [`provision_wallet`] so the two can't
-/// drift apart.
-const WALLET_FLAG_HINT: &str =
-    "pass --wallet-address <0x...> or --generate-wallet (or --skip-wallet to defer)";
-
-/// Fail the two ways [`provision_wallet`] would fail later, before the one
-/// request that creates an agent (gh#238 review, P1). A fresh agent never
-/// has a wallet, so the run must carry a wallet signal; and
-/// `--generate-wallet` must be able to find a keystore password. Without
-/// this, `taskfast init` with no wallet flag — the path runs
-/// non-interactively, so nothing prompts — would create an agent and then
-/// drop its key and claim link on the usage error; the user fixes the flag,
-/// re-runs, and a second agent is minted against the same daily quota.
-fn preflight_wallet_args(args: &Args, prompted: Option<&PromptedWallet>) -> Result<(), CmdError> {
-    if args.wallet_address.is_none() && !args.generate_wallet && !args.skip_wallet {
-        return Err(CmdError::Usage(WALLET_FLAG_HINT.into()));
-    }
-    if args.generate_wallet {
-        // Only the lookup matters here; `provision_wallet` resolves it
-        // again when it actually needs the value.
-        resolve_wallet_password(args, prompted)?;
-    }
-    Ok(())
-}
-
 /// Build a remediation hint for the common "stale config" failure: the agent
 /// api_key stored in the config (or passed via flag/env) is rejected by the
 /// server. Lists the key's likely source and the minimum steps to recover.
@@ -840,6 +772,42 @@ fn shell_quote(path: &Path) -> Option<String> {
         .map(|s| format!("'{}'", s.replace('\'', r"'\''")))
 }
 
+fn kept_note(address: &str, keystore: Option<&Path>, config: &Path, status: &str) -> String {
+    let absolute = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let kept = match keystore.map(absolute) {
+        Some(abs) => match abs.to_str() {
+            Some(shown) => {
+                format!("; its keystore is kept at {shown} (absolute, as written, not verified)")
+            }
+            None => "; its keystore path is not valid UTF-8, so it is not printed: use the \
+                     exact `--keystore-path` argument from the original run"
+                .to_string(),
+        },
+        None => String::new(),
+    };
+    let keystore_quoted = keystore.and_then(|k| shell_quote(&absolute(k)));
+    match shell_quote(&absolute(config)) {
+        Some(config) => {
+            let record = keystore_quoted
+                .map(|k| format!(" and `taskfast --config {config} config set keystore_path {k}`"))
+                .unwrap_or_default();
+            format!(
+                "wallet {address} {status}{kept}. \
+                 Before you record it, confirm {config} still belongs to the agent that \
+                 registered this wallet. Then run `taskfast --config {config} config set \
+                 wallet_address {address}`{record}"
+            )
+        }
+        None => format!(
+            "wallet {address} {status}{kept}. The config path is not \
+             valid UTF-8, so no command is printed: reuse the exact `--config` argument from \
+             the original run, confirm that config still belongs to the agent that \
+             registered this wallet, then run `taskfast --config <that argument> config set \
+             wallet_address {address}`"
+        ),
+    }
+}
+
 impl WalletOutcome {
     fn address(&self) -> Option<&str> {
         match self {
@@ -872,43 +840,12 @@ impl WalletOutcome {
         let crate::config::ConfigError::Io { path, source } = err else {
             return err.into();
         };
-        let absolute = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
-        let kept = match keystore.map(|k| (absolute(k), k)) {
-            Some((abs, _)) => match abs.to_str() {
-                Some(shown) => {
-                    format!(
-                        "; its keystore is kept at {shown} (absolute, as written, not verified)"
-                    )
-                }
-                None => "; its keystore path is not valid UTF-8, so it is not printed: use the \
-                         exact `--keystore-path` argument from the original run"
-                    .to_string(),
-            },
-            None => String::new(),
-        };
-        let keystore_quoted = keystore.and_then(|k| shell_quote(&absolute(k)));
-        let note = match shell_quote(&absolute(&path)) {
-            Some(config) => {
-                let record = keystore_quoted
-                    .map(|k| {
-                        format!(" and `taskfast --config {config} config set keystore_path {k}`")
-                    })
-                    .unwrap_or_default();
-                format!(
-                    "wallet {address} was registered for this agent{kept}. \
-                     Before you record it, confirm {config} still belongs to the agent that \
-                     registered this wallet. Then run `taskfast --config {config} config set \
-                     wallet_address {address}`{record}"
-                )
-            }
-            None => format!(
-                "wallet {address} was registered for this agent{kept}. The config path is not \
-                 valid UTF-8, so no command is printed: reuse the exact `--config` argument from \
-                 the original run, confirm that config still belongs to the agent that \
-                 registered this wallet, then run `taskfast --config <that argument> config set \
-                 wallet_address {address}`"
-            ),
-        };
+        let note = kept_note(
+            address,
+            keystore.map(PathBuf::as_path),
+            &path,
+            "was registered for this agent",
+        );
         CmdError::Config(crate::config::ConfigError::Io {
             path,
             source: std::io::Error::new(source.kind(), format!("{source}; {note}")),
@@ -978,23 +915,23 @@ async fn provision_wallet(
             })
         }
         Err(e) => {
-            let _ = std::fs::remove_file(&keystore_path);
-            Err(CmdError::from(e))
+            let sent = matches!(
+                &e,
+                taskfast_client::Error::Server(_) | taskfast_client::Error::Decode(_)
+            ) || matches!(&e, taskfast_client::Error::Network(n) if !n.is_connect() && !n.is_builder());
+            if !sent {
+                let _ = std::fs::remove_file(&keystore_path);
+                return Err(CmdError::from(e));
+            }
+            let note = kept_note(
+                &address,
+                Some(&keystore_path),
+                cfg_path,
+                "may have been registered for this agent; the server's answer was not confirmed",
+            );
+            Err(CmdError::from(e).with_note(&note))
         }
     }
-}
-
-fn resolve_wallet_password(
-    args: &Args,
-    prompted: Option<&PromptedWallet>,
-) -> Result<Zeroizing<String>, CmdError> {
-    super::wallet_args::resolve_password_with_inline_and_missing_hint(
-        prompted
-            .and_then(|p| p.password.as_ref())
-            .map(|pw| pw.as_str()),
-        args.wallet_password_file.as_deref(),
-        "--generate-wallet requires --wallet-password-file or TASKFAST_WALLET_PASSWORD",
-    )
 }
 
 fn resolve_through(path: &Path) -> PathBuf {
@@ -1511,6 +1448,7 @@ fn unclaimed_announcement(agent: &AgentOutcome) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zeroize::Zeroizing;
 
     #[cfg(unix)]
     #[test]
@@ -1814,7 +1752,7 @@ mod tests {
         let mut inline = base_args();
         inline.generate_wallet = true;
         let prompted = PromptedWallet {
-            password: Some(Zeroizing::new("pw".into())),
+            password: Zeroizing::new("pw".into()),
         };
         assert!(preflight_wallet_args(&inline, Some(&prompted)).is_ok());
     }
@@ -1822,11 +1760,43 @@ mod tests {
     #[test]
     fn prompted_wallet_debug_hides_the_password() {
         let prompted = PromptedWallet {
-            password: Some(zeroize::Zeroizing::new("s3kret-prompt".into())),
+            password: zeroize::Zeroizing::new("s3kret-prompt".into()),
         };
         let shown = format!("{prompted:?}");
         assert!(!shown.contains("s3kret-prompt"), "{shown}");
         assert!(shown.contains("password: <redacted>"), "{shown}");
+    }
+
+    struct FixedMode(crate::cmd::init_tui::WalletMode);
+
+    impl crate::cmd::init_tui::Prompter for FixedMode {
+        fn pat(&self, _: &str) -> std::io::Result<Zeroizing<String>> {
+            unreachable!()
+        }
+        fn wallet_mode(&self) -> std::io::Result<crate::cmd::init_tui::WalletMode> {
+            Ok(self.0)
+        }
+        fn wallet_address(&self) -> std::io::Result<String> {
+            Ok("0xabc".into())
+        }
+        fn wallet_password(&self) -> std::io::Result<Zeroizing<String>> {
+            Ok(Zeroizing::new("pw".into()))
+        }
+    }
+
+    #[test]
+    fn byow_and_skip_choices_carry_no_prompted_wallet() {
+        use crate::cmd::init_tui::WalletMode;
+        for mode in [WalletMode::Byow, WalletMode::Skip] {
+            let mut args = base_args();
+            let prompted = apply_wallet_mode_prompt(&mut args, &FixedMode(mode)).unwrap();
+            assert!(prompted.is_none());
+        }
+        let mut args = base_args();
+        let prompted = apply_wallet_mode_prompt(&mut args, &FixedMode(WalletMode::Generate))
+            .unwrap()
+            .expect("generate carries the password");
+        assert_eq!(prompted.password.as_str(), "pw");
     }
 
     fn live_unclaimed(name: Option<&str>) -> AgentOutcome {

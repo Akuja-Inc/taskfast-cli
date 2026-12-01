@@ -60,6 +60,8 @@ pub enum KeystoreError {
          private, so use a dedicated private directory, such as keys/{0}"
     )]
     BareFileName(PathBuf),
+    #[error("a file already exists at {0}; a keystore is never replaced")]
+    Exists(PathBuf),
     #[error("signer/keystore error: {0}")]
     Signer(String),
     #[error("I/O error: {0}")]
@@ -129,8 +131,8 @@ pub fn default_keyfile_path(address: Address) -> Result<PathBuf, KeystoreError> 
 }
 
 /// Encrypts `signer` with `password` and writes it to `path`, creating parent
-/// directories as needed. Overwrites any existing file at the same path —
-/// callers wanting idempotency should check [`Path::exists`] first.
+/// directories as needed. Never replaces anything: an existing entry at the
+/// path, a symlink included, fails with [`KeystoreError::Exists`].
 ///
 /// On unix the final file is chmod'd to `0600`. Returns the absolute path
 /// actually written.
@@ -158,51 +160,50 @@ pub fn save_signer(
     // ciphertext. eth-keystore (0.5.0) writes via `File::create(dir/name)`,
     // whose `0o666` mode is honored only when the inode is *created* — so it
     // reopens this existing `0600` inode and rewrites without widening the
-    // mode. Relying on the post-write chmod alone leaves a window where the
-    // encrypted key is `0o666 & ~umask` (e.g. `0664` under `umask 002`) and
-    // world-readable. See gh#78.
-    //
-    // Note: no `.truncate(true)` here on purpose. Truncating would wipe an
-    // existing keystore before `encrypt_keystore` writes the new ciphertext,
-    // so a crash in between would leave an empty file and destroy recoverable
-    // key material. `encrypt_keystore` performs its own truncate-on-write.
+    // mode. See gh#78.
+    let mut open = fs::OpenOptions::new();
+    open.write(true).create_new(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false) // deliberate: don't wipe an existing keystore (see above)
-            .mode(0o600)
-            .open(&written)?;
-        // `.mode()` is a no-op when the file already existed (e.g. a stale
-        // `0664` keystore from an older build); tighten it explicitly so the
-        // overwrite path repairs broad perms too.
-        let mut perms = f.metadata()?.permissions();
-        perms.set_mode(0o600);
-        f.set_permissions(perms)?;
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    match open.open(&written) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(KeystoreError::Exists(written));
+        }
+        Err(e) => return Err(e.into()),
     }
 
+    let saved = write_keystore(signer, parent, file_name, &written, password)
+        .and_then(|()| sync_to_disk(&written, parent, &created));
+    if let Err(e) = saved {
+        let _ = fs::remove_file(&written);
+        return Err(e);
+    }
+    Ok(written)
+}
+
+fn write_keystore(
+    signer: &PrivateKeySigner,
+    parent: &Path,
+    file_name: &str,
+    written: &Path,
+    password: &str,
+) -> Result<(), KeystoreError> {
     let mut rng = rand::thread_rng();
-    // `encrypt_keystore` writes `{parent}/{name}` via eth-keystore's
-    // scrypt + AES-128-CTR pipeline. We pass the already-generated key's
-    // bytes so the saved file corresponds to an existing signer.
     let pk_bytes = signer.to_bytes();
     PrivateKeySigner::encrypt_keystore(parent, &mut rng, pk_bytes, password, Some(file_name))
         .map_err(|e| KeystoreError::Signer(e.to_string()))?;
 
-    // Backstop: re-assert `0600` after the write in case a future
-    // eth-keystore changes its write strategy (e.g. temp-file + rename,
-    // which would bypass the pre-created inode above).
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&written)?.permissions();
+        let mut perms = fs::metadata(written)?.permissions();
         perms.set_mode(0o600);
-        fs::set_permissions(&written, perms)?;
+        fs::set_permissions(written, perms)?;
     }
-    sync_to_disk(&written, parent, &created)?;
-    Ok(written)
+    #[cfg(not(unix))]
+    let _ = written;
+    Ok(())
 }
 
 /// The caller registers the wallet's address with the server right after
@@ -384,6 +385,7 @@ mod tests {
         let res = save_signer(&PrivateKeySigner::random(), &path, "pw");
         FAIL_SYNC.with(|f| f.set(false));
         assert!(matches!(res, Err(KeystoreError::Io(_))), "{res:?}");
+        assert!(!path.exists());
         assert!(save_signer(&PrivateKeySigner::random(), &path, "pw").is_ok());
     }
 
@@ -453,22 +455,30 @@ mod tests {
         assert_eq!(mode, 0o600, "keyfile must be owner-only readable/writable");
     }
 
-    #[cfg(unix)]
     #[test]
-    fn overwriting_a_world_readable_keystore_tightens_to_0600() {
-        // A stale 0664 keystore (older build / foreign umask) must be
-        // repaired to 0600 when re-saved, not left wide. gh#78.
-        use std::os::unix::fs::PermissionsExt;
+    fn an_existing_keystore_file_is_never_replaced() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("wallet.json");
-        fs::write(&path, b"stale").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o664)).unwrap();
+        fs::write(&path, b"old").unwrap();
 
-        let signer = PrivateKeySigner::random();
-        save_signer(&signer, &path, "pw").expect("save over existing file");
+        let res = save_signer(&PrivateKeySigner::random(), &path, "pw");
 
-        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "overwrite must tighten 0664 -> 0600");
+        assert!(matches!(res, Err(KeystoreError::Exists(_))), "{res:?}");
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_is_refused_and_its_target_is_not_created() {
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join("target.json");
+        let path = tmp.path().join("wallet.json");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        let res = save_signer(&PrivateKeySigner::random(), &path, "pw");
+
+        assert!(matches!(res, Err(KeystoreError::Exists(_))), "{res:?}");
+        assert!(!target.exists());
     }
 
     #[cfg(unix)]
