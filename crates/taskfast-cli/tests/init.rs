@@ -296,6 +296,69 @@ async fn generate_wallet_keeps_the_keystore_when_registration_fails_with_a_serve
 }
 
 #[tokio::test]
+async fn generate_wallet_keeps_the_keystore_when_the_registration_reply_is_lost() {
+    let profile = json!({
+        "id": "00000000-0000-0000-0000-000000000042",
+        "name": "alice",
+        "status": "active",
+        "capabilities": ["coding"],
+    })
+    .to_string();
+    let readiness = json!({
+        "ready_to_work": false,
+        "checks": {
+            "api_key": {"status": "complete"},
+            "wallet": {"status": "missing"},
+            "funded": {"status": "no_wallet"},
+            "webhook": {"status": "not_configured", "required": false},
+        },
+        "settlement_domain": {
+            "chain_id": 42431,
+            "verifying_contract": "0x0000000000000000000000000000000000000000",
+        },
+    })
+    .to_string();
+    let (base, lost) = common::lost_reply_server(
+        "/agents/me/wallet",
+        vec![("/agents/me", profile), ("/agents/me/readiness", readiness)],
+    );
+
+    let tmp = private_tempdir();
+    let cfg_path = config_path_in(tmp.path());
+    let pw_path = tmp.path().join("pw");
+    fs::write(&pw_path, "s3kret\n").unwrap();
+    let keystore_path = tmp.path().join("wallet.json");
+
+    let mut args = base_args();
+    args.generate_wallet = true;
+    args.wallet_password_file = Some(pw_path);
+    args.keystore_path = Some(keystore_path.clone());
+
+    let ctx = Ctx {
+        api_key: Some("test-key".into()),
+        environment: Environment::Local,
+        api_base: Some(base),
+        config_path: cfg_path,
+        quiet: true,
+        ..Default::default()
+    };
+    let err = run(&ctx, args)
+        .await
+        .expect_err("a lost reply on wallet registration must fail the run");
+
+    let signer = taskfast_agent::keystore::load_signer(&keystore_path, "s3kret")
+        .expect("the keystore of an unconfirmed registration must survive");
+    let address = format!("0x{}", hex::encode(signer.address().as_slice()));
+    let sent = lost.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].to_lowercase().contains(&address), "{sent:?}");
+    let msg = err.to_string();
+    assert!(msg.contains(&address), "{msg}");
+    assert!(msg.contains(keystore_path.to_str().unwrap()), "{msg}");
+    assert!(msg.contains("may not be registered"), "{msg}");
+}
+
+#[tokio::test]
 async fn a_saved_config_key_makes_the_check_the_first_step() {
     let server = MockServer::start().await;
     mount_profile_active(&server).await;
