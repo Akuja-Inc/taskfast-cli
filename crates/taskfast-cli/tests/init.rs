@@ -286,6 +286,53 @@ async fn generate_wallet_keeps_the_keystore_when_registration_fails_with_a_serve
     assert!(msg.contains("config set wallet_address"), "{msg}");
 }
 
+#[tokio::test]
+async fn new_agent_wallet_server_error_tells_the_operator_to_save_the_agent_key_before_config_set()
+{
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/agents"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": MINTED_AGENT_ID,
+            "api_key": MINTED_KEY,
+            "name": "taskfast-agent",
+            "status": "active",
+        })))
+        .mount(&server)
+        .await;
+    mount_profile_active(&server).await;
+    mount_readiness(&server, "missing", false).await;
+    Mock::given(method("POST"))
+        .and(path("/agents/me/wallet"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+
+    let tmp = private_tempdir();
+    let cfg_path = config_path_in(tmp.path());
+    let pw_path = tmp.path().join("pw");
+    fs::write(&pw_path, "s3kret\n").unwrap();
+
+    let mut args = base_args();
+    args.human_api_key = Some("tf_user_test".into());
+    args.generate_wallet = true;
+    args.wallet_password_file = Some(pw_path);
+    args.keystore_path = Some(tmp.path().join("wallet.json"));
+
+    let err = run(&ctx_for(&server, None, cfg_path.clone(), false), args)
+        .await
+        .expect_err("a 503 on wallet registration must fail the run");
+
+    let msg = err.to_string();
+    let config = format!("'{}'", cfg_path.to_str().unwrap());
+    let skip = msg
+        .find(&format!("`--skip-wallet`, `--config {config}`"))
+        .unwrap_or_else(|| panic!("{msg}"));
+    let record = msg.find("config set wallet_address").expect(&msg);
+    assert!(skip < record, "{msg}");
+    assert!(!msg.contains(MINTED_KEY), "{msg}");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn quiet_still_prints_the_kept_keystore_note_to_stderr() {

@@ -526,6 +526,7 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
             &cfg_path,
             ctx.dry_run,
             ctx.quiet,
+            matches!(agent_outcome, AgentOutcome::Minted(_)),
         )
         .await?
     };
@@ -878,6 +879,7 @@ async fn provision_wallet(
     cfg_path: &Path,
     dry_run: bool,
     quiet: bool,
+    new_agent: bool,
 ) -> Result<WalletOutcome, CmdError> {
     if let Some(addr) = args.wallet_address.as_deref() {
         if dry_run {
@@ -939,11 +941,20 @@ async fn provision_wallet(
                 || "the exact `--config` argument from the original run".to_string(),
                 |c| format!("`--config {c}`"),
             );
+            let save_key = if new_agent {
+                format!(
+                    "If it is registered there, first rerun `init` with `--skip-wallet`, \
+                     {config} and the same deployment to save the agent key; then record it. "
+                )
+            } else {
+                String::new()
+            };
             let note = format!(
                 "Do not record this wallet until you have checked that exact address on this \
                  agent. If it is not registered there, rerun the original command with the same \
                  deployment and credentials, replacing `--generate-wallet` with \
-                 `--wallet-address {address}` and keeping {config}; never generate another key. {}",
+                 `--wallet-address {address}` and keeping {config}; never generate another key. \
+                 {save_key}{}",
                 kept_note(
                     &address,
                     Some(&keystore_path),
