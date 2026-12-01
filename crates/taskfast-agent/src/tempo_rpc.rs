@@ -124,9 +124,13 @@ struct RpcRequest<'a, P: Serialize> {
     params: P,
 }
 
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 struct RpcResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     result: Option<Value>,
     #[serde(default)]
     error: Option<RpcErrorBody>,
@@ -782,6 +786,51 @@ mod tests {
             .await;
         let rpc = TempoRpcClient::with_default_client(server.uri());
         assert_eq!(rpc.chain_id().await.unwrap(), 42_431);
+    }
+
+    #[tokio::test]
+    async fn an_explicit_null_result_is_returned_as_null() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .respond_with(rpc_ok(serde_json::Value::Null))
+            .mount(&server)
+            .await;
+        let rpc = TempoRpcClient::with_default_client(server.uri());
+        let found = rpc
+            .raw_call("eth_getTransactionByHash", json!(["0x01"]))
+            .await;
+        assert_eq!(found.unwrap(), serde_json::Value::Null);
+        assert_eq!(
+            rpc.transaction_receipt_status(TxHash::ZERO).await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_response_with_neither_result_nor_error_is_still_a_decode_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"jsonrpc": "2.0", "id": 1})),
+            )
+            .mount(&server)
+            .await;
+        let rpc = TempoRpcClient::with_default_client(server.uri());
+        match rpc
+            .raw_call("eth_getTransactionByHash", json!(["0x01"]))
+            .await
+        {
+            Err(RpcError::Decode(message)) => {
+                assert!(message.contains("missing both"), "{message}")
+            }
+            other => panic!("expected a decode error, got {other:?}"),
+        }
+        assert_eq!(
+            rpc.transaction_receipt_status(TxHash::ZERO).await.unwrap(),
+            None
+        );
     }
 
     #[tokio::test]

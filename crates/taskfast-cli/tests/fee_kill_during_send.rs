@@ -291,6 +291,9 @@ async fn a_planted_hash_the_node_never_saw_stops_under_quiet_without_sending() {
     assert!(!out.status.success(), "{stderr}");
     assert!(stderr.contains(&planted), "{stderr}");
     assert!(stderr.contains("Do not pay again"), "{stderr}");
+    assert!(stderr.contains("gave no valid record"), "{stderr}");
+    assert!(stderr.contains("independent evidence"), "{stderr}");
+    assert!(!stderr.contains("could not be asked"), "{stderr}");
     assert!(!stderr.contains(&rig.node_url), "{stderr}");
     assert!(!stderr.contains("--submission-fee-voucher"), "{stderr}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "");
