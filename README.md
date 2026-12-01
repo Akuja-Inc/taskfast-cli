@@ -110,7 +110,7 @@ The current Rust CLI surface is intentionally explicit about what is implemented
 | `taskfast bid list/create/cancel` | Implemented | Worker bidding commands are available |
 | `taskfast bid accept/reject` | Implemented | Poster accepts/rejects a pending bid by UUID; `reject` takes optional `--reason` (≤500 chars) |
 | `taskfast post` | Implemented | Two-phase poster flow: prepare draft, sign and broadcast submission-fee transfer locally, then submit using the tx-hash voucher path; supports required `--pickup-deadline-hours=1\|4\|12\|24\|72`, `--execution-deadline`, and `--network=mainnet\|testnet` |
-| `taskfast bond post` | Implemented | Operator posts the on-chain bond for an **auction** task in one step. Quotes, resolves the bond token + chain, derives `taskRef`, ERC-20 `approve`s the TaskBond contract, broadcasts `TaskBond.post(token, amount, taskRef, salt)`, reports the tx hash, then polls the quote until `bond_status=posted`. Requires `--task-bond` (env `TASKFAST_TASK_BOND_ADDRESS`; not server-advertised); `--token` overrides `default_stablecoin`. `--dry-run` emits a `would_post_bond` envelope |
+| `taskfast bond post` | Implemented | Operator posts the on-chain bond for an **auction** task in one step. Quotes, resolves the bond token + chain, derives `taskRef`, ERC-20 `approve`s the TaskBond contract, broadcasts `TaskBond.post(token, amount, taskRef, salt)`, reports the tx hash, then polls the quote until `bond_status=posted`. Requires `--task-bond` (env `TASKFAST_TASK_BOND_ADDRESS`; not server-advertised); `--token` overrides `default_stablecoin`. `--dry-run` emits a `would_post_bond` envelope. When the quote carries the v4 fields (`task_ref`, `task_bond_contract`, `contract_generation`, `operator_wallets`), it posts `TaskBond.post(token, amount, taskRef)` with no salt to the served contract, refuses `--task-bond`, `--token`, a different `--amount` and a wallet not served as the operator wallet, and reports `already_posted` when `getBond` finds the bond |
 | `taskfast cast call/send/rpc` | Implemented | General-purpose contract interaction (foundry-`cast` replacement, gh#101): `call` does a read-only `eth_call` decoded per the signature's return types (`'paused()(bool)'`), `send` signs + broadcasts a tx to any function (`'setSlashRecipient(address,bool)' 0x… true`), `rpc` is a raw JSON-RPC passthrough (`tempo_fundAddress '["0x…"]'`). Signatures are parsed at runtime via dynamic ABI — no per-contract bindings. Same `--keystore`/`--rpc-url` wiring as `escrow`/`bond`; `--dry-run` short-circuits `send` and `rpc` |
 | `taskfast backer list/add/revoke` | Implemented | Operator manages its external-backer allowlist (`/operators/{operator_id}/backers`). Owning-user only: pass a user PAT via `--human-api-key`; `operator_id` via `--operator` (no operator-discovery endpoint yet) |
 | `taskfast events poll` | Implemented | One-page lifecycle event polling |
@@ -225,6 +225,10 @@ debugging on a network the CLI doesn't yet target, or reproducing by hand.
 offline, since the server's `BondPosted` verifier reconstructs the same value
 from the task id. The verifier matches contract/token/`taskRef`/amount and does
 **not** pin `salt`, so any 32-byte salt is accepted.
+
+A v4 bond has no salt: the quote serves `task_ref`, the pinned `task_bond_contract` and
+`operator_wallets`, and `post(token, amount, taskRef)` takes three arguments. A second
+post for the same wallet and task reverts. The steps below are the v3 form.
 
 ```bash
 TASK_ID=11111111-1111-1111-1111-111111111111

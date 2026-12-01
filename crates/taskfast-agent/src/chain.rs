@@ -448,6 +448,47 @@ pub fn obligation_escrow_calldata(poster: Address, task_ref: B256) -> Vec<u8> {
     })
 }
 
+mod bond_v4_abi {
+    alloy_sol_types::sol! {
+        function post(address token, uint256 amount, bytes32 taskRef) external returns (bytes32);
+        function getBond(bytes32 bondId) external view returns (address operator, address token, uint256 amount, bytes32 taskRef, uint8 state);
+        error BondNotFound();
+    }
+}
+
+pub fn compute_bond_id_v4(
+    chain_id: u64,
+    contract: Address,
+    operator: Address,
+    task_ref: B256,
+) -> B256 {
+    keccak256((U256::from(chain_id), contract, operator, task_ref).abi_encode())
+}
+
+pub fn post_calldata_v4(token: Address, amount: U256, task_ref: B256) -> Vec<u8> {
+    alloy_sol_types::SolCall::abi_encode(&bond_v4_abi::postCall {
+        token,
+        amount,
+        taskRef: task_ref,
+    })
+}
+
+pub fn get_bond_calldata(bond_id: B256) -> Vec<u8> {
+    alloy_sol_types::SolCall::abi_encode(&bond_v4_abi::getBondCall { bondId: bond_id })
+}
+
+pub fn is_bond_not_found(revert: &[u8]) -> bool {
+    use alloy_sol_types::SolError;
+    revert == bond_v4_abi::BondNotFound::SELECTOR
+}
+
+pub fn decode_bond_state(data: &[u8]) -> Result<u8, String> {
+    use alloy_sol_types::SolCall;
+    bond_v4_abi::getBondCall::abi_decode_returns(data)
+        .map(|b| b.state)
+        .map_err(|e| format!("not a TaskBond.getBond return: {e}"))
+}
+
 /// Decode a single `bytes32` return word.
 pub fn decode_b256(data: &[u8]) -> Result<B256, String> {
     <B256 as alloy_sol_types::SolValue>::abi_decode(data).map_err(|e| format!("not a bytes32: {e}"))

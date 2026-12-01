@@ -180,6 +180,13 @@ this task is unresolved. If an earlier attempt printed a transaction hash and
 its outcome is unknown, check that transaction first (see the receipt-not-observed
 note below), and escalate to your operator if its outcome cannot be found.
 
+For a **v4** bond the stake quote carries `task_ref`, `task_bond_contract`,
+`contract_generation` and `operator_wallets`. `bond post` then posts
+`post(token, amount, taskRef)` with no salt to that contract, and refuses
+`--task-bond`, `--token`, an `--amount` other than the quote, and a wallet not in
+`operator_wallets`. Re-running `bond post` is safe: it reports `already_posted`
+once the bond is on chain.
+
 ```bash
 # Quote → token approve → TaskBond.post → report, in one command:
 taskfast bond post "$TASK_ID" --task-bond "$BOND_ADDRESS"

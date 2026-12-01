@@ -34,7 +34,7 @@ use taskfast_agent::chain::{decode_u256, parse_escrow_contract, parse_escrow_id,
 #[cfg(any(test, feature = "test-support"))]
 use taskfast_agent::tempo_rpc::{sign_legacy_tx, signed_tx_chain_id};
 use taskfast_agent::tempo_rpc::{
-    sign_tx_for_chain_hashed, sign_tx_hashed, RpcError, TempoRpcClient,
+    sign_tx_for_chain_hashed, sign_tx_hashed, CallOutcome, RpcError, TempoRpcClient,
 };
 use taskfast_chains::tempo::{
     is_allowed_fee_token, is_known_network, TEMPO_MAINNET_CHAIN_ID, TEMPO_TESTNET_CHAIN_ID,
@@ -757,6 +757,14 @@ impl ChainConnection {
         self.backend.eth_call(None, to, calldata).await
     }
 
+    pub async fn eth_call_checked(
+        &self,
+        to: Address,
+        calldata: &Bytes,
+    ) -> Result<CallOutcome, RpcError> {
+        self.backend.eth_call_checked(to, calldata).await
+    }
+
     /// Raw JSON-RPC passthrough.
     pub async fn raw_call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         self.backend.raw_call(method, params).await
@@ -837,6 +845,14 @@ impl TempoSession {
     /// View call on the session's verified chain (`eth_call`, no sender).
     pub async fn eth_call(&self, to: Address, calldata: &Bytes) -> Result<Vec<u8>, RpcError> {
         self.chain.eth_call(to, calldata).await
+    }
+
+    pub async fn eth_call_checked(
+        &self,
+        to: Address,
+        calldata: &Bytes,
+    ) -> Result<CallOutcome, RpcError> {
+        self.chain.eth_call_checked(to, calldata).await
     }
 
     /// Raw JSON-RPC passthrough on the session's verified chain.
@@ -1312,6 +1328,18 @@ impl TempoRpcBackend {
         }
     }
 
+    async fn eth_call_checked(
+        &self,
+        to: Address,
+        calldata: &Bytes,
+    ) -> Result<CallOutcome, RpcError> {
+        match self {
+            Self::Client(client) => client.eth_call_checked(to, calldata).await,
+            #[cfg(any(test, feature = "test-support"))]
+            Self::Mock(mock) => mock.eth_call_checked(to, calldata),
+        }
+    }
+
     async fn raw_call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         match self {
             Self::Client(client) => client.raw_call(method, params).await,
@@ -1440,6 +1468,7 @@ pub struct MockTempoRpc {
     /// node: `eth_call` answers by selector, and raw results by method.
     after_broadcast_calls: Mutex<HashMap<[u8; 4], Vec<CallChange>>>,
     after_broadcast_raw: Mutex<HashMap<[u8; 4], Vec<RawChange>>>,
+    revert_data: Mutex<HashMap<[u8; 4], Vec<u8>>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1467,6 +1496,7 @@ impl Default for MockTempoRpc {
             signed_chain_ids: Mutex::new(Vec::new()),
             after_broadcast_calls: Mutex::new(HashMap::new()),
             after_broadcast_raw: Mutex::new(HashMap::new()),
+            revert_data: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -1511,11 +1541,17 @@ impl MockTempoRpc {
     /// Answer every `eth_call` whose calldata starts with `selector` (outside
     /// the token balance/allowance reads) with `result`.
     pub fn set_call_result(&self, selector: [u8; 4], result: Vec<u8>) {
+        self.revert_data.lock().unwrap().remove(&selector);
         self.calls.lock().unwrap().insert(selector, Ok(result));
+    }
+
+    pub fn set_call_revert_data(&self, selector: [u8; 4], data: Vec<u8>) {
+        self.revert_data.lock().unwrap().insert(selector, data);
     }
 
     /// Make every `eth_call` starting with `selector` revert.
     pub fn set_call_revert(&self, selector: [u8; 4]) {
+        self.revert_data.lock().unwrap().remove(&selector);
         self.calls
             .lock()
             .unwrap()
@@ -1648,6 +1684,23 @@ impl MockTempoRpc {
                 .map_err(|message| RpcError::Rpc { code: 3, message });
         }
         Ok(vec![0u8; 32])
+    }
+
+    fn eth_call_checked(&self, to: Address, calldata: &[u8]) -> Result<CallOutcome, RpcError> {
+        let reverted = self
+            .revert_data
+            .lock()
+            .unwrap()
+            .get(&selector_of(calldata))
+            .cloned();
+        match reverted {
+            Some(data) => {
+                self.touch();
+                self.apply_triggers(selector_of(calldata));
+                Ok(CallOutcome::Reverted(data))
+            }
+            None => self.eth_call(to, calldata).map(CallOutcome::Returned),
+        }
     }
 
     fn raw_call(&self, method: &str, params: Value) -> Result<Value, RpcError> {

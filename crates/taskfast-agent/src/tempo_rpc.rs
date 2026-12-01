@@ -124,6 +124,12 @@ struct RpcRequest<'a, P: Serialize> {
     params: P,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallOutcome {
+    Returned(Vec<u8>),
+    Reverted(Vec<u8>),
+}
+
 #[derive(Deserialize)]
 struct RpcResponse {
     #[serde(default)]
@@ -258,6 +264,37 @@ impl TempoRpcClient {
             )
             .await?;
         decode_0x(&raw)
+    }
+
+    pub async fn eth_call_checked(
+        &self,
+        to: Address,
+        data: &Bytes,
+    ) -> Result<CallOutcome, RpcError> {
+        let params = json!([
+            {
+                "to": format!("{to:#x}"),
+                "data": format!("0x{}", hex::encode(data)),
+            },
+            "latest",
+        ]);
+        let parsed = self.exchange("eth_call", params, None).await?;
+        if let Some(err) = parsed.error {
+            let revert = err
+                .data
+                .as_ref()
+                .and_then(Value::as_str)
+                .and_then(|d| decode_0x(d).ok());
+            return match revert {
+                Some(bytes) => Ok(CallOutcome::Reverted(bytes)),
+                None => Err(rpc_error(err)),
+            };
+        }
+        let raw: String = serde_json::from_value(parsed.result.ok_or_else(|| {
+            RpcError::Decode("rpc response missing both result and error".into())
+        })?)
+        .map_err(|e| RpcError::Decode(e.to_string()))?;
+        decode_0x(&raw).map(CallOutcome::Returned)
     }
 
     /// `eth_call({from, to, data}, "latest")` → returned bytes.
@@ -413,6 +450,22 @@ impl TempoRpcClient {
     where
         R: for<'de> Deserialize<'de>,
     {
+        let parsed = self.exchange(method, params, attempt_timeout).await?;
+        if let Some(err) = parsed.error {
+            return Err(rpc_error(err));
+        }
+        let result = parsed
+            .result
+            .ok_or_else(|| RpcError::Decode("rpc response missing both result and error".into()))?;
+        serde_json::from_value(result).map_err(|e| RpcError::Decode(e.to_string()))
+    }
+
+    async fn exchange(
+        &self,
+        method: &str,
+        params: Value,
+        attempt_timeout: Option<std::time::Duration>,
+    ) -> Result<RpcResponse, RpcError> {
         taskfast_client::clear_last_corr();
         let req = RpcRequest {
             jsonrpc: "2.0",
@@ -421,7 +474,7 @@ impl TempoRpcClient {
             params,
         };
         let req = &req;
-        let parsed: RpcResponse = RPC_RETRY
+        RPC_RETRY
             .run_noting(
                 None,
                 || false,
@@ -462,21 +515,18 @@ impl TempoRpcClient {
                     }
                 },
             )
-            .await?;
-        if let Some(err) = parsed.error {
-            let message = match err.data {
-                Some(d) => format!("{} (data: {})", err.message, d),
-                None => err.message,
-            };
-            return Err(RpcError::Rpc {
-                code: err.code,
-                message,
-            });
-        }
-        let result = parsed
-            .result
-            .ok_or_else(|| RpcError::Decode("rpc response missing both result and error".into()))?;
-        serde_json::from_value(result).map_err(|e| RpcError::Decode(e.to_string()))
+            .await
+    }
+}
+
+fn rpc_error(err: RpcErrorBody) -> RpcError {
+    let message = match err.data {
+        Some(d) => format!("{} (data: {})", err.message, d),
+        None => err.message,
+    };
+    RpcError::Rpc {
+        code: err.code,
+        message,
     }
 }
 

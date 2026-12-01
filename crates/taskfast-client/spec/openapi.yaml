@@ -2843,6 +2843,33 @@ paths:
                     type: string
                     nullable: true
                     example: new
+                  task_ref:
+                    type: string
+                    nullable: true
+                    pattern: '^0x[0-9a-fA-F]{64}$'
+                    description: The bond row's task reference, the third argument of a v4 `post`, after `token` and `amount`. Null when no bond row exists.
+                    example: '0x0000000000000000000000000000000000000000000000000000000000000001'
+                  task_bond_contract:
+                    type: string
+                    nullable: true
+                    description: The TaskBond contract the bond row is pinned to. A v4 post goes to this address, not the network config's. Null when no bond row exists or its pin is parked or missing.
+                    example: '0x00000000000000000000000000000000000000b0'
+                  contract_generation:
+                    type: string
+                    nullable: true
+                    description: The contract generation the bond row is pinned to (`v3`, `v4`). Null when no bond row exists or its pin is parked or missing.
+                    example: v4
+                  contract_chain_id:
+                    type: integer
+                    nullable: true
+                    description: The chain id the bond row is pinned to. The v4 bond key is hashed with it. Null when no bond row exists or its pin is parked or missing.
+                    example: 42431
+                  operator_wallets:
+                    type: array
+                    nullable: true
+                    items:
+                      type: string
+                    description: The wallets the verifier accepts as the bond's poster, lowercase. Present for a `v4` bond row staked by the operator and null otherwise, including for an external backer's bond, and null when no bond row exists or its pin is parked or missing. A post from any other wallet fails verification.
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -5105,11 +5132,13 @@ components:
           type: string
           nullable: true
           description: |
-            TaskBond contract address for this deployment — the on-chain
-            SSOT that bond verification checks against. Clients posting a
-            bond resolve the contract from this field rather than pinning a
-            copy that can go stale. `null` when bond posting is not
-            configured for the deployment.
+            TaskBond contract address for this deployment. It is the
+            deployment default that seeds the pin of each new bond row.
+            Bond verification scans the row's pinned address, not this
+            field. A client posting a v4 bond resolves the contract from
+            the stake quote's `task_bond_contract`, the pinned address the
+            verifier scans. `null` when bond posting is not configured for
+            the deployment.
           example: null
 
     JsonRpcRequest:
