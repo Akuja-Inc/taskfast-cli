@@ -374,7 +374,7 @@ pub(crate) async fn mint_agent(
 /// first, so a bad flag never spends that quota on an agent the run then
 /// abandons: the name and description against the spec's own length
 /// limits (the generated types carry them), and the wallet step's two
-/// requirements (see [`preflight_wallet_args`]).
+/// requirements (checked by the `preflight` callback).
 pub(crate) async fn create_unclaimed(
     ctx: &Ctx,
     key: &KeyIntent<'_>,
