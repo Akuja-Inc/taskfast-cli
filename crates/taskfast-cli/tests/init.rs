@@ -272,6 +272,56 @@ async fn generate_wallet_keeps_the_keystore_when_registration_fails_with_a_serve
     let msg = err.to_string();
     assert!(msg.contains(&address), "{msg}");
     assert!(msg.contains(keystore_path.to_str().unwrap()), "{msg}");
+    assert!(msg.contains("may not be registered"), "{msg}");
+    assert!(
+        msg.contains(&format!("init --wallet-address {address}")),
+        "{msg}"
+    );
+    assert!(msg.contains("config set wallet_address"), "{msg}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn quiet_still_prints_the_kept_keystore_note_to_stderr() {
+    let server = MockServer::start().await;
+    mount_profile_active(&server).await;
+    mount_readiness(&server, "missing", false).await;
+    Mock::given(method("POST"))
+        .and(path("/agents/me/wallet"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    let tmp = private_tempdir();
+    let dir = tmp.path().to_path_buf();
+    fs::write(dir.join("pw"), "s3kret\n").unwrap();
+    let base = server.uri();
+    let out = tokio::task::spawn_blocking({
+        let dir = dir.clone();
+        move || {
+            std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
+                .current_dir(&dir)
+                .env_clear()
+                .args(["--env", "local", "--allow-custom-endpoints", "--no-trace"])
+                .args(["--api-base", &base, "--api-key", "k", "--quiet"])
+                .args(["--config", ".taskfast/config.json"])
+                .args(["init", "--generate-wallet", "--no-interactive"])
+                .args(["--wallet-password-file", "pw", "--keystore-path"])
+                .arg(dir.join("ks.json"))
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    let keystore = dir.join("ks.json");
+    let signer = taskfast_agent::keystore::load_signer(&keystore, "s3kret").unwrap();
+    let address = format!("0x{}", hex::encode(signer.address().as_slice()));
+    assert!(stderr.contains(&address), "{stderr}");
+    assert!(stderr.contains(keystore.to_str().unwrap()), "{stderr}");
 }
 
 #[tokio::test]

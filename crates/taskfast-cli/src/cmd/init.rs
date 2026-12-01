@@ -519,7 +519,15 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
         // forcing a new one.
         WalletOutcome::AlreadyConfigured
     } else {
-        provision_wallet(&client, &args, prompted.as_ref(), &cfg_path, ctx.dry_run).await?
+        provision_wallet(
+            &client,
+            &args,
+            prompted.as_ref(),
+            &cfg_path,
+            ctx.dry_run,
+            ctx.quiet,
+        )
+        .await?
     };
 
     // 4. Update the config in-memory (always — writing is gated by dry-run).
@@ -869,6 +877,7 @@ async fn provision_wallet(
     prompted: Option<&PromptedWallet>,
     cfg_path: &Path,
     dry_run: bool,
+    quiet: bool,
 ) -> Result<WalletOutcome, CmdError> {
     if let Some(addr) = args.wallet_address.as_deref() {
         if dry_run {
@@ -923,12 +932,20 @@ async fn provision_wallet(
                 let _ = std::fs::remove_file(&keystore_path);
                 return Err(CmdError::from(e));
             }
-            let note = kept_note(
-                &address,
-                Some(&keystore_path),
-                cfg_path,
-                "may have been registered for this agent; the server's answer was not confirmed",
+            let note = format!(
+                "Do not record this wallet until you have checked that exact address on this \
+                 agent; if it is not registered there, run `taskfast init --wallet-address \
+                 {address}` with the saved keystore and never generate another key. {}",
+                kept_note(
+                    &address,
+                    Some(&keystore_path),
+                    cfg_path,
+                    "may not be registered for this agent; the server's answer was not confirmed",
+                )
             );
+            if quiet {
+                let _ = writeln!(std::io::stderr(), "taskfast: {note}");
+            }
             Err(CmdError::from(e).with_note(&note))
         }
     }
