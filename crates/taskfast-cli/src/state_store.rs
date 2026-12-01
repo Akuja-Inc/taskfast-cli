@@ -100,6 +100,7 @@ pub(crate) use safe_fs::{FoundKey, Retired};
 pub(crate) struct FoundKey {
     pub(crate) key: KeyFields,
     pub(crate) path: String,
+    pub(crate) uncertain: bool,
 }
 
 #[cfg(not(unix))]
@@ -141,6 +142,21 @@ impl KeyAttempt {
             return attempt.location();
         }
         None
+    }
+
+    /// Keeps the reserved record as a marker that the server may hold an
+    /// agent whose key never arrived; `None` means there is no pending dir.
+    pub(crate) fn mark_uncertain(
+        self,
+        endpoint: String,
+        mint: String,
+    ) -> io::Result<Option<String>> {
+        #[cfg(unix)]
+        if let Some(attempt) = self.0 {
+            return attempt.mark_uncertain(endpoint, mint).map(Some);
+        }
+        let _ = (endpoint, mint);
+        Ok(None)
     }
 
     pub(crate) fn store(&mut self, key: KeyFields) -> io::Result<()> {

@@ -30,3 +30,27 @@ pub(crate) fn private_tempdir() -> tempfile::TempDir {
 pub(crate) fn private_tempdir() -> tempfile::TempDir {
     tempfile::tempdir().unwrap()
 }
+
+#[allow(dead_code)]
+pub(crate) fn dropping_server() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = seen.clone();
+    std::thread::spawn(move || {
+        for tcp in listener.incoming().flatten() {
+            let mut tcp = tcp;
+            let mut buf = [0u8; 8192];
+            let _ = tcp.read(&mut buf);
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    (format!("http://127.0.0.1:{port}"), seen)
+}
+
+#[allow(dead_code)]
+pub(crate) fn refused_server() -> (String, tokio::net::TcpSocket) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    (format!("http://{}", socket.local_addr().unwrap()), socket)
+}
