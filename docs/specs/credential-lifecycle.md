@@ -150,7 +150,7 @@ Each one can be checked from outside: requests seen by the mock server, bytes on
   error that prints `<redacted endpoint>` (ADR 0003). A resumed pending key is checked against its record's
   endpoint before any authenticated request, also with `--allow-custom-endpoints`. On a mismatch the record
   stays, and neither API receives a request. A key bound to a non-default endpoint is stored in a form that
-  an older CLI (v2 loader) refuses to parse, so a rollback sends 0 requests. (T16, T30)
+  an older CLI (v2 loader) refuses to parse, so a rollback sends 0 requests. `config set environment` refuses to change the effective environment while an `api_key` is saved, because a plain key is bound to that environment's default endpoint; the way to switch deployments is a new config in a separate folder, because clearing the key leaves the old `events.cursor`. (T16, T30)
 - **I7. No lost update [D2].** Activation publishes only if its own destination still equals its baseline:
   `config.json` for a key, the secret file for a secret. For a key, the check and the rename run under the
   state-root lock, whose file is opened and validated when the config is staged, before any mint, and
