@@ -2,9 +2,16 @@
 mod identity;
 
 pub(crate) use identity::{
-    build_dry_run_mint_envelope, build_dry_run_resume_envelope, new_agent_refused, pending_key,
-    reserve_key_attempt, resolve_api_key, resumed_agent,
+    build_dry_run_mint_envelope, build_dry_run_resume_envelope, create_unclaimed, mint_agent,
+    pending_key, reserve_key_attempt, resolve_api_key, resolve_pat, resumed_agent, MintError,
 };
+
+pub(crate) struct KeyIntent<'a> {
+    pub(crate) human_api_key: Option<&'a str>,
+    pub(crate) name: &'a str,
+    pub(crate) description: &'a str,
+    pub(crate) capabilities: &'a [String],
+}
 
 /// Result of the agent-key resolution step. When the caller already had
 /// a key (flag / env var / config file), this is `PreExisting` and the
