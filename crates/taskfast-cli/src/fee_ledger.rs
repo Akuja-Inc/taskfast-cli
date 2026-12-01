@@ -5,11 +5,14 @@ use std::io;
 use std::str::FromStr;
 
 use alloy_primitives::{hex, Bytes, B256};
+use serde_json::{json, Value};
+use taskfast_client::TaskFastClient;
 use uuid::Uuid;
 
-use crate::cmd::CmdError;
+use crate::cmd::{CmdError, Ctx};
 use crate::partial::Recovery;
 use crate::state_store::{LockGuard, PinnedDir, StagedWrite, StateAsset, StateStore};
+use crate::tempo_session::{ChainConnection, ChainTarget};
 
 const LEDGER_LOCK: &str = "fee_retries.lock";
 const RUN_LOCK: &str = "fee_retries.run.lock";
@@ -49,6 +52,100 @@ impl From<B256> for FeeVoucher {
     fn from(hash: B256) -> Self {
         Self(Bytes::copy_from_slice(hash.as_slice()))
     }
+}
+
+enum Why {
+    Unknown,
+    Reverted,
+    Unreachable,
+}
+
+fn hex_field(reply: &Value, key: &str) -> Option<FeeVoucher> {
+    reply.get(key)?.as_str()?.parse().ok()
+}
+
+fn judge_transaction(hash: &FeeVoucher, reply: &Value) -> Result<bool, Why> {
+    let named = hex_field(reply, "hash").as_ref() == Some(hash);
+    let number = reply.get("blockNumber").and_then(Value::as_str);
+    let mined = number.is_some_and(|n| n.starts_with("0x"))
+        && hex_field(reply, "blockHash").is_some_and(|b| b.0.len() == 32);
+    let pending = [reply.get("blockNumber"), reply.get("blockHash")] == [Some(&Value::Null); 2];
+    match named && (mined || pending) {
+        true => Ok(mined),
+        false => Err(Why::Unknown),
+    }
+}
+
+fn judge_receipt(hash: &FeeVoucher, reply: &Value) -> Result<(), Why> {
+    let status = reply.get("status").and_then(Value::as_str);
+    match (
+        hex_field(reply, "transactionHash").as_ref() == Some(hash),
+        status,
+    ) {
+        (true, Some("0x1")) => Ok(()),
+        (true, Some("0x0")) => Err(Why::Reverted),
+        _ => Err(Why::Unknown),
+    }
+}
+
+fn unverified(task: Uuid, hash: &FeeVoucher, why: Why) -> CmdError {
+    let reason = match why {
+        Why::Unknown => "The node gave no valid record of that transaction",
+        Why::Reverted => "That transaction reverted on chain, so it cannot pay the fee",
+        Why::Unreachable => "The node could not be asked about that transaction",
+    };
+    let next = match why {
+        Why::Unreachable => {
+            "Repeat the same invocation (same --config) when the node answers".into()
+        }
+        _ => format!(
+            "`taskfast fee retry {task} --discard-saved-voucher {hash}` (same --config) is safe \
+             only after independent evidence shows the original transaction cannot settle the fee"
+        ),
+    };
+    let summary = format!("The saved fee transfer {hash} for task {task} could not be verified");
+    CmdError::partial(
+        CmdError::Server(summary.clone()),
+        Recovery {
+            operation: "fee_transfer".to_string(),
+            state: "broadcast_unconfirmed",
+            signed_tx_hash: hash.to_string(),
+            draft_id: None,
+            text: format!(
+                "{reason}. Nothing was submitted or sent and the saved hash is kept. Do not pay \
+                 again. {next}"
+            ),
+            summary,
+        },
+    )
+}
+
+pub(crate) async fn verify_saved(
+    ctx: &Ctx,
+    client: &TaskFastClient,
+    rpc_url: Option<&str>,
+    task: Uuid,
+    voucher: &FeeVoucher,
+) -> Result<(), CmdError> {
+    let check = async {
+        let node = ChainConnection::connect(ctx, client, rpc_url, ChainTarget::Node)
+            .await
+            .map_err(|_| Why::Unreachable)?;
+        let ask = |method| node.raw_call(method, json!([voucher.to_string()]));
+        let found = ask("eth_getTransactionByHash")
+            .await
+            .ok()
+            .ok_or(Why::Unreachable)?;
+        if !judge_transaction(voucher, &found)? {
+            return Ok(());
+        }
+        let receipt = ask("eth_getTransactionReceipt")
+            .await
+            .ok()
+            .ok_or(Why::Unreachable)?;
+        judge_receipt(voucher, &receipt)
+    };
+    check.await.map_err(|why| unverified(task, voucher, why))
 }
 
 pub(crate) enum AutoPlan {
@@ -623,6 +720,63 @@ mod tests {
             ("503", Err(CmdError::Server("HTTP 503: server text".into()))),
             ("network", Err(CmdError::Network("server text".into()))),
         ]
+    }
+
+    fn voucher_of(byte: u8) -> FeeVoucher {
+        format!("0x{}", format!("{byte:02x}").repeat(32))
+            .parse()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_lookup_is_judged_by_hash_and_explicit_block_fields() {
+        let hash = voucher_of(0x11);
+        let name = hash.to_string();
+        let block = voucher_of(0x22).to_string();
+        let pending = json!({ "hash": name, "blockNumber": null, "blockHash": null });
+        let mined = json!({ "hash": name, "blockNumber": "0x1a2b3", "blockHash": block });
+        assert!(matches!(judge_transaction(&hash, &pending), Ok(false)));
+        assert!(matches!(judge_transaction(&hash, &mined), Ok(true)));
+        let upper = json!({ "hash": name.to_uppercase().replace("0X", "0x"), "blockNumber": null, "blockHash": null });
+        assert!(matches!(judge_transaction(&hash, &upper), Ok(false)));
+        let unusable = [
+            Value::Null,
+            json!("0x11"),
+            json!({ "hash": name }),
+            json!({ "hash": name, "blockNumber": null }),
+            json!({ "hash": name, "blockNumber": "0x1", "blockHash": null }),
+            json!({ "hash": name, "blockNumber": 1, "blockHash": block }),
+            json!({ "hash": name, "blockNumber": "0x1", "blockHash": "0xab" }),
+            json!({ "hash": voucher_of(0x33).to_string(), "blockNumber": null, "blockHash": null }),
+        ];
+        for reply in unusable {
+            assert!(
+                matches!(judge_transaction(&hash, &reply), Err(Why::Unknown)),
+                "{reply}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_receipt_is_judged_by_hash_and_status() {
+        let hash = voucher_of(0x11);
+        let name = hash.to_string();
+        let receipt = |status: Value| json!({ "transactionHash": name, "status": status });
+        assert!(judge_receipt(&hash, &receipt(json!("0x1"))).is_ok());
+        assert!(matches!(
+            judge_receipt(&hash, &receipt(json!("0x0"))),
+            Err(Why::Reverted)
+        ));
+        for status in [json!("0x2"), json!(1), Value::Null] {
+            assert!(matches!(
+                judge_receipt(&hash, &receipt(status)),
+                Err(Why::Unknown)
+            ));
+        }
+        let other = json!({ "transactionHash": voucher_of(0x33).to_string(), "status": "0x1" });
+        for reply in [Value::Null, json!({}), other] {
+            assert!(matches!(judge_receipt(&hash, &reply), Err(Why::Unknown)));
+        }
     }
 
     #[test]

@@ -37,6 +37,20 @@ impl wiremock::Respond for Node {
             "eth_getTransactionCount" => json!("0x0"),
             "eth_gasPrice" => json!("0x1"),
             "eth_estimateGas" => json!("0x5208"),
+            "eth_getTransactionByHash" => {
+                let asked = body["params"][0].as_str().unwrap();
+                let held = self
+                    .raws
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|r| hash_of_raw(r) == asked);
+                if held {
+                    json!({ "hash": asked, "blockNumber": null, "blockHash": null })
+                } else {
+                    Value::Null
+                }
+            }
             "eth_sendRawTransaction" => {
                 self.journal_at_send
                     .lock()
@@ -247,4 +261,41 @@ async fn a_retry_killed_during_the_send_is_resumed_without_a_second_payment() {
     );
     let left = std::fs::read_to_string(rig.home.path().join(".taskfast/fee_retries.json")).ok();
     assert_eq!(journal_hash(left.as_ref()), None);
+}
+
+#[tokio::test]
+async fn a_planted_hash_the_node_never_saw_stops_under_quiet_without_sending() {
+    let rig = Rig::new(false).await;
+    let state = rig.home.path().join(".taskfast");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let planted = format!("0x{}", "44".repeat(32));
+    let journal = state.join("fee_retries.json");
+    let body = json!({ TASK_ID: planted }).to_string();
+    std::fs::write(&journal, &body).unwrap();
+    std::fs::set_permissions(
+        &journal,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+
+    let command = rig.command();
+    let out = tokio::task::spawn_blocking(move || {
+        let mut command = command;
+        command.output().unwrap()
+    })
+    .await
+    .unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains(&planted), "{stderr}");
+    assert!(stderr.contains("Do not pay again"), "{stderr}");
+    assert!(!stderr.contains(&rig.node_url), "{stderr}");
+    assert!(!stderr.contains("--submission-fee-voucher"), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    assert!(rig.raws.lock().unwrap().is_empty());
+    assert!(rig.requests("POST").await.is_empty());
+    assert!(rig.requests("GET").await.is_empty());
+    assert_eq!(std::fs::read_to_string(&journal).unwrap(), body);
 }

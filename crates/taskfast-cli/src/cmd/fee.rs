@@ -267,6 +267,8 @@ async fn retry(ctx: &Ctx, args: RetryArgs) -> CmdResult {
         }
         AutoPlan::ReuseSaved { lease, voucher } => {
             let client = ctx.client()?;
+            fee_ledger::verify_saved(ctx, &client, args.rpc_url.as_deref(), task_id, &voucher)
+                .await?;
             eprintln!(
                 "taskfast: found pending broadcast transaction {voucher} for task {task_id}; \
                  reusing to avoid double-payment"
