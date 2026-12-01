@@ -64,7 +64,7 @@ pub(super) fn settle(
     }
 }
 
-pub(super) fn refusal(found: &[FoundKey], config: &Path) -> Option<CmdError> {
+pub(crate) fn refusal(found: &[FoundKey], config: &Path) -> Option<CmdError> {
     let paths: Vec<&str> = found
         .iter()
         .filter(|f| f.uncertain)
