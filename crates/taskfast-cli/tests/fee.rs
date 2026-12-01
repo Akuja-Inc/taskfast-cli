@@ -1977,6 +1977,8 @@ fn a_single_thread_join_of_two_tasks_sends_once_and_does_not_hang() {
 
 const SECRET: &str = "secret-rpc-text";
 
+type Reply = Box<dyn Fn(&str) -> Value>;
+
 async fn assert_saved_hash_stops(name: &str, script: impl FnOnce(&MockTempoRpc, &str)) {
     let rig = Rig::new().await;
     rig.post_ok().await;
@@ -2026,7 +2028,7 @@ async fn a_saved_hash_with_a_mismatched_lookup_is_not_submitted() {
 
 #[tokio::test]
 async fn a_saved_hash_with_an_unusable_lookup_is_not_submitted() {
-    let cases: Vec<(&str, Box<dyn Fn(&str) -> Value>)> = vec![
+    let cases: Vec<(&str, Reply)> = vec![
         ("a string", Box::new(|_| json!(SECRET))),
         ("no block fields", Box::new(|h| json!({ "hash": h }))),
         (
@@ -2056,7 +2058,7 @@ async fn a_saved_hash_with_an_unusable_lookup_is_not_submitted() {
 
 #[tokio::test]
 async fn a_saved_hash_mined_without_a_valid_receipt_is_not_submitted() {
-    let cases: Vec<(&str, Box<dyn Fn(&str) -> Value>)> = vec![
+    let cases: Vec<(&str, Reply)> = vec![
         ("a null receipt", Box::new(|_| Value::Null)),
         ("an empty receipt", Box::new(|_| json!({}))),
         (

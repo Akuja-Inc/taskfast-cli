@@ -70,10 +70,9 @@ fn judge_transaction(hash: &FeeVoucher, reply: &Value) -> Result<bool, Why> {
     let mined = number.is_some_and(|n| n.starts_with("0x"))
         && hex_field(reply, "blockHash").is_some_and(|b| b.0.len() == 32);
     let pending = [reply.get("blockNumber"), reply.get("blockHash")] == [Some(&Value::Null); 2];
-    match named && (mined || pending) {
-        true => Ok(mined),
-        false => Err(Why::Unknown),
-    }
+    (named && (mined || pending))
+        .then_some(mined)
+        .ok_or(Why::Unknown)
 }
 
 fn judge_receipt(hash: &FeeVoucher, reply: &Value) -> Result<(), Why> {
