@@ -295,8 +295,11 @@ fn located(dir: &VerifiedDir, name: &OsStr, ident: Option<&Stat>) -> io::Result<
         return Ok(None);
     };
     let now = fstat(&now.0)?;
-    let there = statat(&dir.0, name, AtFlags::SYMLINK_NOFOLLOW)
-        .is_ok_and(|now| ident.is_none_or(|ident| same_entry(&now, ident)));
+    let there = match statat(&dir.0, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(now) => ident.is_none_or(|ident| same_entry(&now, ident)),
+        Err(Errno::NOENT) => false,
+        Err(e) => return Err(e.into()),
+    };
     Ok((there && same_entry(&held, &now)).then(|| dir.1.join(name).display().to_string()))
 }
 
