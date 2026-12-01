@@ -1116,6 +1116,37 @@ async fn t5_a_pending_dir_renamed_during_the_mint_warns_that_a_retry_may_mint() 
 }
 
 #[tokio::test]
+async fn t5_a_pending_dir_that_cannot_be_reopened_is_reported_as_unverified() {
+    let fx = Fixture::new().await;
+    let dir = fx.root.join(".taskfast-pending");
+    let shut = dir.clone();
+    Mock::given(method("POST"))
+        .and(path("/new"))
+        .respond_with(move |_: &Request| {
+            fs::set_permissions(&shut, fs::Permissions::from_mode(0o300)).unwrap();
+            ResponseTemplate::new(201).set_body_string("{")
+        })
+        .mount(&fx.server)
+        .await;
+
+    let first = init::run(&fx.ctx("config.json"), keyless_args())
+        .await
+        .unwrap_err()
+        .to_string();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert!(first.contains("could not be verified"), "{first}");
+    assert!(!first.contains("not where the next run looks"), "{first}");
+    assert!(first.contains("a retry may mint"), "{first}");
+    assert_eq!(uncertain_records(&fx.root).len(), 1);
+    let again = init::run(&fx.ctx("config.json"), keyless_args())
+        .await
+        .unwrap_err();
+    assert!(matches!(again, CmdError::Usage(_)), "{again:?}");
+    assert_eq!(mints(&fx.server).await, 1);
+}
+
+#[tokio::test]
 async fn t5_an_uncertain_marker_does_not_block_a_sibling_config() {
     let fx = Fixture::new().await;
     fx.serve_new().await;

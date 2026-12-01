@@ -291,21 +291,29 @@ impl KeyAttempt {
             },
         )?;
         match store(&mut self.pending, &self.pending_sync, &body) {
-            Ok(()) => located(
+            Ok(()) => match located(
                 &self.pending.dir,
                 &self.pending.name,
                 Some(&self.pending.ident),
-            )
-            .ok_or_else(|| {
-                io::Error::other(format!(
+            ) {
+                Ok(Some(at)) => Ok(at),
+                Ok(None) => Err(io::Error::other(format!(
                     "the uncertain record was saved at {}, which is not where the next run looks",
                     named(
                         &self.pending.dir,
                         &self.pending.name,
                         Some(&self.pending.ident)
                     )
-                ))
-            }),
+                ))),
+                Err(e) => Err(io::Error::other(format!(
+                    "the uncertain record is kept at {} but its location could not be checked ({e})",
+                    named(
+                        &self.pending.dir,
+                        &self.pending.name,
+                        Some(&self.pending.ident)
+                    )
+                ))),
+            },
             Err(Stored::Lost(reason)) => Err(io::Error::other(format!(
                 "the uncertain record could not be saved: {reason}"
             ))),
