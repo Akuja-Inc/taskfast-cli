@@ -2206,7 +2206,7 @@ async fn a_dry_run_with_a_saved_hash_asks_no_node() {
 
     run(&ctx, rig.cmd()).await.expect("a dry run previews");
     assert_eq!(rig.node.request_count(), 0);
-    assert!(rig.node.raw_calls().is_empty());
+    assert_eq!(rig.node.raw_calls().len(), 0);
     assert_eq!(rig.requests("POST").await, 0);
     assert_eq!(lock_files(rig.state.path()), Vec::<String>::new());
     assert_eq!(
@@ -2264,7 +2264,7 @@ async fn a_saved_hash_is_checked_through_the_deployment_node_without_an_rpc_url(
     );
 
     run(&ctx, cmd).await.expect("the proxy node holds it");
-    assert!(node.sent_transactions().is_empty());
+    assert_eq!(node.sent_transactions().len(), 0);
     assert_eq!(node.raw_calls().len(), 2);
     assert_eq!(journal_in(state.path()).len(), 0);
 }
