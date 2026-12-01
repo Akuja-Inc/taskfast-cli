@@ -19,6 +19,8 @@ use super::{
 };
 use crate::state_store::KeyFields;
 
+const UNCERTAIN: &str = "uncertain";
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Body {
     kind: String,
@@ -40,6 +42,7 @@ pub(in crate::state_store) struct KeyAttempt {
 pub(crate) struct FoundKey {
     pub(crate) key: KeyFields,
     pub(crate) path: String,
+    pub(crate) uncertain: bool,
     pending: Pending,
 }
 
@@ -257,18 +260,58 @@ impl KeyAttempt {
         &self.notes
     }
 
-    pub(in crate::state_store) fn store(&mut self, key: KeyFields) -> io::Result<()> {
+    fn record(&self, kind: &str, key: KeyFields) -> io::Result<Vec<u8>> {
         let created = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let body = serde_json::to_vec(&Body {
-            kind: "key".into(),
+        serde_json::to_vec(&Body {
+            kind: kind.into(),
             config: self.config.to_string_lossy().into_owned(),
             config_hex: hex::encode(self.config.as_bytes()),
             created,
             key,
         })
-        .map_err(io::Error::other)?;
+        .map_err(io::Error::other)
+    }
+
+    pub(in crate::state_store) fn mark_uncertain(
+        mut self,
+        endpoint: String,
+        mint: String,
+    ) -> io::Result<String> {
+        let body = self.record(
+            UNCERTAIN,
+            KeyFields {
+                api_key: String::new(),
+                agent_id: String::new(),
+                claim_url: None,
+                claim_expires_at: None,
+                endpoint,
+                mint,
+            },
+        )?;
+        match store(&mut self.pending, &self.pending_sync, &body) {
+            Ok(()) => Ok(named(
+                &self.pending.dir,
+                &self.pending.name,
+                Some(&self.pending.ident),
+            )),
+            Err(Stored::Lost(reason)) => Err(io::Error::other(format!(
+                "the uncertain record could not be saved: {reason}"
+            ))),
+            Err(Stored::Unsynced(reason)) => Err(io::Error::other(format!(
+                "the uncertain record is kept at {} but was not synced ({reason})",
+                named(
+                    &self.pending.dir,
+                    &self.pending.name,
+                    Some(&self.pending.ident)
+                )
+            ))),
+        }
+    }
+
+    pub(in crate::state_store) fn store(&mut self, key: KeyFields) -> io::Result<()> {
+        let body = self.record("key", key)?;
         match store(&mut self.pending, &self.pending_sync, &body) {
             Ok(()) => Ok(()),
             Err(Stored::Lost(reason)) => Err(io::Error::other(format!(
@@ -402,7 +445,7 @@ pub(in crate::state_store) fn find_key_records(
         let verified = serde_json::from_slice::<serde_json::Value>(&read_whole(&file, &shown)?)
             .ok()
             .filter(|v| {
-                v["kind"] == "key"
+                (v["kind"] == "key" || v["kind"] == UNCERTAIN)
                     && v["config_hex"]
                         .as_str()
                         .and_then(|h| hex::decode(h).ok())
@@ -415,6 +458,7 @@ pub(in crate::state_store) fn find_key_records(
             )));
         };
         found.push(FoundKey {
+            uncertain: body.kind == UNCERTAIN,
             key: body.key,
             path,
             pending: Pending {

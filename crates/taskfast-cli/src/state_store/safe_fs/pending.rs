@@ -533,6 +533,12 @@ fn inspect(dir: &VerifiedDir, name: &OsStr) -> Option<String> {
         return Some(unreadable(dir, name));
     }
     let record: Option<serde_json::Value> = serde_json::from_slice(&body).ok();
+    if key && record.as_ref().is_some_and(|v| v["kind"] == "uncertain") {
+        return Some(format!(
+            "an earlier `init` may have created an agent whose key was never received; its record is kept at {}",
+            named(dir, name, Some(&st))
+        ));
+    }
     let (kind, field) = if key {
         ("key", "api_key")
     } else {
