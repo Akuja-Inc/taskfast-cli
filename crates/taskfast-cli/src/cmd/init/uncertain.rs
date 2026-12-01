@@ -1,46 +1,10 @@
 // SPDX-License-Identifier: MIT
 use std::path::Path;
 
-use taskfast_client::Error as ClientError;
-
 use super::unset_hint;
+use crate::bootstrap::MintError;
 use crate::cmd::CmdError;
 use crate::state_store::{endpoint_binding, FoundKey, KeyAttempt};
-
-pub(super) struct MintError {
-    pub(super) err: CmdError,
-    uncertain: bool,
-}
-
-impl From<CmdError> for MintError {
-    fn from(err: CmdError) -> Self {
-        Self {
-            err,
-            uncertain: false,
-        }
-    }
-}
-
-impl MintError {
-    pub(super) fn from_client(e: ClientError) -> Self {
-        let uncertain = match &e {
-            ClientError::Network(n) => !n.is_connect() && !n.is_builder(),
-            ClientError::Decode(_) => true,
-            _ => false,
-        };
-        Self {
-            err: CmdError::from(e),
-            uncertain,
-        }
-    }
-
-    pub(super) fn no_key(message: &str) -> Self {
-        Self {
-            err: CmdError::Server(message.into()),
-            uncertain: true,
-        }
-    }
-}
 
 pub(super) fn settle(
     attempt: Option<KeyAttempt>,
