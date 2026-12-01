@@ -6,9 +6,11 @@ pub(crate) use identity::{
     build_dry_run_mint_envelope, build_dry_run_resume_envelope, create_unclaimed, mint_agent,
     pending_key, reserve_key_attempt, resolve_api_key, resolve_pat, resumed_agent, MintError,
 };
+#[cfg(test)]
+pub(crate) use wallet::WALLET_FLAG_HINT;
 pub(crate) use wallet::{
-    apply_wallet_mode_prompt, preflight_wallet_args, resolve_wallet_password, PromptedWallet,
-    WALLET_FLAG_HINT,
+    apply_wallet_mode_prompt, check_generated_keystore, preflight_wallet_args, provision_wallet,
+    shell_quote, PromptedWallet, WalletOutcome,
 };
 
 pub(crate) struct KeyIntent<'a> {
