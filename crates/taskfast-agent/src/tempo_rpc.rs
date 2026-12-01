@@ -283,7 +283,7 @@ impl TempoRpcClient {
             let revert = err
                 .data
                 .as_ref()
-                .and_then(Value::as_str)
+                .and_then(|d| d.as_str().or_else(|| d.get("data")?.as_str()))
                 .and_then(|d| decode_0x(d).ok());
             return match revert {
                 Some(bytes) => Ok(CallOutcome::Reverted(bytes)),

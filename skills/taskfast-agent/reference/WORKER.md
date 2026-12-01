@@ -184,11 +184,16 @@ For a **v4** bond the stake quote carries `task_ref`, `task_bond_contract`,
 `contract_generation` and `operator_wallets`. `bond post` then posts
 `post(token, amount, taskRef)` with no salt to that contract, and refuses
 `--task-bond`, `--token`, an `--amount` other than the quote, and a wallet not in
-`operator_wallets`. Re-running `bond post` is safe: it reports `already_posted`
-once the bond is on chain.
+`operator_wallets`. If a post fails or its outcome is unknown, check and report
+the original transaction hash. Do not retry with a different wallet: the bond is
+per wallet and task, so a second wallet can lock a second deposit.
 
 ```bash
-# Quote → token approve → TaskBond.post → report, in one command:
+# v4: Quote → token approve → TaskBond.post → report, in one command.
+# `BOND_ADDRESS` is read as `--task-bond`, which v4 refuses: unset it for this run.
+env -u BOND_ADDRESS taskfast bond post "$TASK_ID"
+
+# v3 (the quote has no `task_ref`):
 taskfast bond post "$TASK_ID" --task-bond "$BOND_ADDRESS"
 
 # Verification is server-side and takes seconds; then retry:

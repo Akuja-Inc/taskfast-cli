@@ -569,13 +569,13 @@ async fn post_v4(
 
 const POST_RECOVERY_V4: &str = "Check that transaction: if it is pending, wait; if it succeeded, \
      report that same hash (steps: \
-     https://github.com/Akuja-Inc/taskfast-cli#report-only-bond-recovery). Running `bond post` \
-     again is safe: it reports `already_posted` once the bond is on chain, and a second post \
-     reverts before any transfer. If the transaction is confirmed reverted, fix the cause or \
-     escalate";
+     https://github.com/Akuja-Inc/taskfast-cli#report-only-bond-recovery). Keep the original \
+     transaction hash; a retry with a different wallet is not a safe retry, because the bond is \
+     per wallet and task. If the transaction is confirmed reverted, fix the cause or escalate";
 
-const REPORT_TAIL_V4: &str = "Running `bond post` again is safe: it reports `already_posted` \
-     once the bond is on chain. Any retry delay in this error applies to reporting";
+const REPORT_TAIL_V4: &str = "Keep the original transaction hash and report it; a retry with a \
+     different wallet is not a safe retry, because the bond is per wallet and task. Any retry \
+     delay in this error applies to reporting";
 
 const POST_RECOVERY: &str = "Check that transaction: if it is pending, wait; if it succeeded, \
      report that same hash (steps: \
@@ -857,6 +857,18 @@ mod tests {
         assert!(text.contains("fix the credential or escalate"), "{text}");
         assert!(text.contains("before reporting that same hash"), "{text}");
         assert!(text.contains("Do not run `bond post` again"), "{text}");
+    }
+
+    #[test]
+    fn v4_recovery_text_never_calls_a_rerun_safe_and_warns_about_other_wallets() {
+        for text in [POST_RECOVERY_V4, REPORT_TAIL_V4] {
+            assert!(!text.contains("is safe"), "{text}");
+            assert!(text.contains("original transaction hash"), "{text}");
+            assert!(
+                text.contains("different wallet is not a safe retry"),
+                "{text}"
+            );
+        }
     }
 
     #[test]

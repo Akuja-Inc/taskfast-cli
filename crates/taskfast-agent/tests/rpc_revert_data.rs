@@ -48,6 +48,20 @@ async fn hex_error_data_is_the_exact_revert_bytes() {
 }
 
 #[tokio::test]
+async fn nested_error_data_is_the_exact_revert_bytes() {
+    let got = outcome(json!({
+        "jsonrpc": "2.0", "id": 1,
+        "error": {"code": 3, "message": "execution reverted", "data": {"data": "0xdeadbeef"}},
+    }))
+    .await;
+
+    assert_eq!(
+        got.unwrap(),
+        CallOutcome::Reverted(vec![0xde, 0xad, 0xbe, 0xef])
+    );
+}
+
+#[tokio::test]
 async fn an_error_without_usable_data_stays_an_error() {
     let bodies = [
         json!({"jsonrpc": "2.0", "id": 1, "error": {"code": 3, "message": "execution reverted"}}),

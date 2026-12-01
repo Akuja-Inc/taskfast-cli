@@ -211,8 +211,9 @@ cargo run -p taskfast-cli -- \
 ```
 
 The TaskBond contract address is not advertised by any server response, so
-`--task-bond` (or `TASKFAST_TASK_BOND_ADDRESS`) is required; the value above is
-the Tempo Moderato testnet deployment. The bond token defaults to the
+`--task-bond` (or `TASKFAST_TASK_BOND_ADDRESS`) is required for a v3 quote; the value above is
+the Tempo Moderato testnet deployment. For a v4 quote omit `--task-bond` and unset
+`BOND_ADDRESS` for that run: the CLI reads it as `--task-bond`, which v4 refuses. The bond token defaults to the
 deployment's `default_stablecoin` (`GET /config/network`); override with
 `--token`. Add `--dry-run` to emit a `would_post_bond` envelope without
 broadcasting.
