@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: MIT
 mod identity;
+mod wallet;
 
 pub(crate) use identity::{
     build_dry_run_mint_envelope, build_dry_run_resume_envelope, create_unclaimed, mint_agent,
     pending_key, reserve_key_attempt, resolve_api_key, resolve_pat, resumed_agent, MintError,
+};
+pub(crate) use wallet::{
+    apply_wallet_mode_prompt, preflight_wallet_args, resolve_wallet_password, PromptedWallet,
+    WALLET_FLAG_HINT,
 };
 
 pub(crate) struct KeyIntent<'a> {
