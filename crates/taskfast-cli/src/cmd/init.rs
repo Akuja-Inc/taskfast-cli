@@ -932,10 +932,18 @@ async fn provision_wallet(
                 let _ = std::fs::remove_file(&keystore_path);
                 return Err(CmdError::from(e));
             }
+            let config = shell_quote(
+                &std::path::absolute(cfg_path).unwrap_or_else(|_| cfg_path.to_path_buf()),
+            )
+            .map_or_else(
+                || "the exact `--config` argument from the original run".to_string(),
+                |c| format!("`--config {c}`"),
+            );
             let note = format!(
                 "Do not record this wallet until you have checked that exact address on this \
-                 agent; if it is not registered there, run `taskfast init --wallet-address \
-                 {address}` with the saved keystore and never generate another key. {}",
+                 agent. If it is not registered there, rerun the original command with the same \
+                 deployment and credentials, replacing `--generate-wallet` with \
+                 `--wallet-address {address}` and keeping {config}; never generate another key. {}",
                 kept_note(
                     &address,
                     Some(&keystore_path),

@@ -165,21 +165,33 @@ pub fn save_signer(
     open.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
-    match open.open(&written) {
-        Ok(_) => {}
+    let file = match open.open(&written) {
+        Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             return Err(KeystoreError::Exists(written));
         }
         Err(e) => return Err(e.into()),
-    }
+    };
 
-    let saved = write_keystore(signer, parent, file_name, &written, password)
+    let saved = owner_only(&file)
+        .and_then(|()| write_keystore(signer, parent, file_name, &written, password))
         .and_then(|()| sync_to_disk(&written, parent, &created));
     if let Err(e) = saved {
         let _ = fs::remove_file(&written);
         return Err(e);
     }
     Ok(written)
+}
+
+fn owner_only(file: &fs::File) -> Result<(), KeystoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    let _ = file;
+    Ok(())
 }
 
 fn write_keystore(
