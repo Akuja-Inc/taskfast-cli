@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+//! `eth_call_checked` and node revert data.
 
 use alloy_primitives::Bytes;
 use serde_json::{json, Value};

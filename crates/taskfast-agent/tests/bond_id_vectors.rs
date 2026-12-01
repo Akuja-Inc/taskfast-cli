@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+//! Shared bond id vectors and the v4 `TaskBond` calldata.
 
 use alloy_primitives::{Address, B256, U256};
 use sha2::{Digest, Sha256};
