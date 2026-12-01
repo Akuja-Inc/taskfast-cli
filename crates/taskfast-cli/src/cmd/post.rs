@@ -451,11 +451,22 @@ fn parse_iso_opt(s: Option<&str>, flag: &str) -> Result<Option<jiff::Timestamp>,
 }
 
 fn voucher_submit_failed(draft_id: &str, tx_hash: &str, err: CmdError) -> CmdError {
+    let (retry, then) = if matches!(err, CmdError::Decode(_)) {
+        (
+            "The reply could not be read: retry the submission of the same draft once",
+            " If that retry also fails, escalate with the draft id and the hash.",
+        )
+    } else {
+        (
+            "Retry the submission of the same draft only on a transient failure (429, 5xx, network)",
+            "",
+        )
+    };
     let text = format!(
         "The fee transfer {tx_hash} for draft {draft_id} was sent, but submitting the draft \
-         failed or its response was lost. Retry the submission of the same draft only on a \
-         transient failure (429, 5xx, network): `POST /task_drafts/{draft_id}/submit`, signature \
-         set to {tx_hash}; it is idempotent on the draft. If the draft is gone (404 \
+         failed or its response was lost. {retry}: `POST \
+         /task_drafts/{draft_id}/submit`, signature set to {tx_hash}; it is idempotent on the \
+         draft.{then} If the draft is gone (404 \
          `draft_not_found`), escalate with the draft id and the hash. Do not run `taskfast post` again while the transfer or the draft outcome is \
          unknown: it would create a new draft and pay a second fee. Only if the transfer is \
          confirmed reverted on chain and the API created no task is a fresh `taskfast post` safe"
@@ -480,6 +491,27 @@ fn voucher_submit_failed(draft_id: &str, tx_hash: &str, err: CmdError) -> CmdErr
 mod tests {
     use super::*;
     use crate::Network;
+
+    #[test]
+    fn an_unreadable_submit_reply_allows_one_retry_of_the_same_draft() {
+        let err = voucher_submit_failed(
+            "draft-1",
+            "0xabc",
+            CmdError::Decode("unexpected end of JSON".into()),
+        );
+
+        let text = &err.recovery().expect("recovery").text;
+        assert!(
+            text.contains("could not be read: retry the submission of the same draft once"),
+            "{text}"
+        );
+        assert!(text.contains("/task_drafts/draft-1/submit"), "{text}");
+        assert!(text.contains("signature set to 0xabc"), "{text}");
+        assert!(
+            text.contains("If that retry also fails, escalate with the draft id and the hash"),
+            "{text}"
+        );
+    }
 
     #[test]
     fn validate_override_rejects_without_opt_in() {

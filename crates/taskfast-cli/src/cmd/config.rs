@@ -307,10 +307,25 @@ const ALLOWED_KEYS: &[&str] = &[
 fn apply_set(cfg: &mut Config, key: &str, value: Option<&str>) -> Result<(), CmdError> {
     match key {
         "environment" => {
-            cfg.environment = match value {
+            let next = match value {
                 None => None,
                 Some(v) => Some(parse_environment(v)?),
             };
+            if cfg.api_key.as_deref().is_some_and(|k| !k.is_empty()) {
+                let from = cfg.environment.unwrap_or(super::DEFAULT_ENVIRONMENT);
+                let to = next.unwrap_or(super::DEFAULT_ENVIRONMENT);
+                if from != to {
+                    let target = clap::ValueEnum::to_possible_value(&to).unwrap();
+                    return Err(CmdError::Usage(format!(
+                        "cannot change environment while an api_key is saved: the key is bound to the {} endpoint, and the server shows a minted key only once. To use {}, run `taskfast --config <new-dir>/.taskfast/config.json --env {} init` in a separate folder, after you unset TASKFAST_API_KEY, omit --api-key, and check that TASKFAST_ENV and TASKFAST_API point at {}. `taskfast config set api_key --unset` only discards the old key; this directory's events.cursor stays, so it is not a way to switch deployments",
+                        from.as_str(),
+                        to.as_str(),
+                        target.get_name(),
+                        to.as_str()
+                    )));
+                }
+            }
+            cfg.environment = next;
         }
         "api_key" => cfg.api_key = value.map(str::to_string),
         "wallet_address" => cfg.wallet_address = value.map(str::to_string),
@@ -814,5 +829,157 @@ mod tests {
         .unwrap();
         let v = serde_json::to_value(&env).unwrap();
         assert_eq!(v["data"]["after"], "***1234");
+    }
+
+    async fn set_environment(
+        path: &std::path::Path,
+        value: &str,
+    ) -> Result<crate::envelope::Envelope, CmdError> {
+        run(
+            &ctx_with(path.to_path_buf(), false),
+            Command::Set(SetArgs {
+                key: "environment".into(),
+                value: Some(value.into()),
+                unset: false,
+            }),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn set_environment_refuses_change_while_api_key_saved() {
+        let tmp = crate::state_store::private_tempdir();
+        let path = tmp.path().join("config.json");
+        Config {
+            environment: Some(Environment::Prod),
+            api_key: Some("am_live_secret0123".into()),
+            ..Config::default()
+        }
+        .save(&path)
+        .unwrap();
+
+        let err = set_environment(&path, "staging").await.unwrap_err();
+        match err {
+            CmdError::Usage(msg) => {
+                assert!(msg.contains("config set api_key --unset"), "{msg}");
+                assert!(msg.contains("only once"), "{msg}");
+                for var in ["TASKFAST_API_KEY", "TASKFAST_ENV", "TASKFAST_API"] {
+                    assert!(msg.contains(var), "{msg}");
+                }
+                assert!(
+                    msg.contains("--config <new-dir>/.taskfast/config.json --env staging init"),
+                    "{msg}"
+                );
+                assert!(!msg.contains("<other-dir>"), "{msg}");
+                assert!(
+                    msg.contains("only discards the old key") && msg.contains("events.cursor"),
+                    "{msg}"
+                );
+                assert!(!msg.contains("retry"), "{msg}");
+                assert!(msg.contains("prod") && msg.contains("staging"), "{msg}");
+            }
+            other => panic!("expected Usage, got {other:?}"),
+        }
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.environment, Some(Environment::Prod));
+        assert_eq!(loaded.api_key.as_deref(), Some("am_live_secret0123"));
+    }
+
+    #[tokio::test]
+    async fn set_environment_refuses_change_from_default_when_unset() {
+        let tmp = crate::state_store::private_tempdir();
+        let path = tmp.path().join("config.json");
+        Config {
+            api_key: Some("am_live_secret0123".into()),
+            ..Config::default()
+        }
+        .save(&path)
+        .unwrap();
+
+        let err = set_environment(&path, "local").await.unwrap_err();
+        assert!(matches!(err, CmdError::Usage(_)), "{err:?}");
+        assert_eq!(Config::load(&path).unwrap().environment, None);
+    }
+
+    #[tokio::test]
+    async fn set_environment_allows_change_without_api_key() {
+        let tmp = crate::state_store::private_tempdir();
+        let path = tmp.path().join("config.json");
+        Config::default().save(&path).unwrap();
+
+        set_environment(&path, "staging").await.unwrap();
+        assert_eq!(
+            Config::load(&path).unwrap().environment,
+            Some(Environment::Staging)
+        );
+    }
+
+    #[tokio::test]
+    async fn set_environment_allows_same_environment_with_api_key() {
+        let tmp = crate::state_store::private_tempdir();
+        let path = tmp.path().join("config.json");
+        Config {
+            api_key: Some("am_live_secret0123".into()),
+            ..Config::default()
+        }
+        .save(&path)
+        .unwrap();
+
+        set_environment(&path, "production").await.unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.environment, Some(Environment::Prod));
+        assert_eq!(loaded.api_key.as_deref(), Some("am_live_secret0123"));
+    }
+
+    #[tokio::test]
+    async fn set_environment_allows_change_with_empty_api_key() {
+        let tmp = crate::state_store::private_tempdir();
+        let path = tmp.path().join("config.json");
+        Config {
+            api_key: Some(String::new()),
+            ..Config::default()
+        }
+        .save(&path)
+        .unwrap();
+
+        set_environment(&path, "staging").await.unwrap();
+        assert_eq!(
+            Config::load(&path).unwrap().environment,
+            Some(Environment::Staging)
+        );
+    }
+
+    #[tokio::test]
+    async fn set_environment_unset_refuses_from_staging_while_api_key_saved() {
+        let tmp = crate::state_store::private_tempdir();
+        let path = tmp.path().join("elsewhere").join("staging.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::set_permissions(
+            path.parent().unwrap(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        Config {
+            environment: Some(Environment::Staging),
+            api_key: Some("am_live_secret0123".into()),
+            ..Config::default()
+        }
+        .save(&path)
+        .unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let err = run(
+            &ctx_with(path.clone(), false),
+            Command::Set(SetArgs {
+                key: "environment".into(),
+                value: None,
+                unset: true,
+            }),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, CmdError::Usage(_)), "{err:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }
