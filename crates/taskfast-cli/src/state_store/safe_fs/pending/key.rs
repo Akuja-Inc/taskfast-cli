@@ -14,8 +14,8 @@ use super::PENDING_DIR;
 use super::{
     create_pending, is_reservation_name, listed, located, named, open_dir, open_pending,
     open_pending_existing, os_err, publish, refusal, remove_own, rename_new, same_entry, scan,
-    store, sync_dirs, sync_plan, trusted_leaf, wait_for_lock, Destination, Pending, Point, Staged,
-    Stored, SyncDirs, VerifiedDir, ATTEMPTS_DIR, CONFIG_LOCK, KEY_PREFIX,
+    store, sync_dirs, sync_plan, trusted_leaf, unverified, wait_for_lock, Destination, Pending,
+    Point, Staged, Stored, SyncDirs, VerifiedDir, ATTEMPTS_DIR, CONFIG_LOCK, KEY_PREFIX,
 };
 use crate::state_store::KeyFields;
 
@@ -299,19 +299,11 @@ impl KeyAttempt {
                 Ok(Some(at)) => Ok(at),
                 Ok(None) => Err(io::Error::other(format!(
                     "the uncertain record was saved at {}, which is not where the next run looks",
-                    named(
-                        &self.pending.dir,
-                        &self.pending.name,
-                        Some(&self.pending.ident)
-                    )
+                    unverified(&self.pending.dir, &self.pending.name)
                 ))),
                 Err(e) => Err(io::Error::other(format!(
                     "the uncertain record is kept at {} but its location could not be checked ({e})",
-                    named(
-                        &self.pending.dir,
-                        &self.pending.name,
-                        Some(&self.pending.ident)
-                    )
+                    unverified(&self.pending.dir, &self.pending.name)
                 ))),
             },
             Err(Stored::Lost(reason)) => Err(io::Error::other(format!(

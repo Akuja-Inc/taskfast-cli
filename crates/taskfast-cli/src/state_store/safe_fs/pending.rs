@@ -300,14 +300,19 @@ fn located(dir: &VerifiedDir, name: &OsStr, ident: Option<&Stat>) -> io::Result<
     Ok((there && same_entry(&held, &now)).then(|| dir.1.join(name).display().to_string()))
 }
 
+fn unverified(dir: &VerifiedDir, name: &OsStr) -> String {
+    format!(
+        "{} (its location could not be verified; last known directory {})",
+        name.to_string_lossy(),
+        dir.1.display()
+    )
+}
+
 fn named(dir: &VerifiedDir, name: &OsStr, ident: Option<&Stat>) -> String {
-    located(dir, name, ident).ok().flatten().unwrap_or_else(|| {
-        format!(
-            "{} (its location could not be verified; last known directory {})",
-            name.to_string_lossy(),
-            dir.1.display()
-        )
-    })
+    located(dir, name, ident)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| unverified(dir, name))
 }
 
 fn ensure_ignore(dir: &VerifiedDir) -> io::Result<()> {

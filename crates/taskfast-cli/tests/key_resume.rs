@@ -1117,6 +1117,9 @@ async fn t5_a_pending_dir_renamed_during_the_mint_warns_that_a_retry_may_mint() 
 
 #[tokio::test]
 async fn t5_a_pending_dir_that_cannot_be_reopened_is_reported_as_unverified() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
     let fx = Fixture::new().await;
     let dir = fx.root.join(".taskfast-pending");
     let shut = dir.clone();
