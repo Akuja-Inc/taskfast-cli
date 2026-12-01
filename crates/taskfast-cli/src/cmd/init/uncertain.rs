@@ -6,6 +6,9 @@ use crate::bootstrap::MintError;
 use crate::cmd::CmdError;
 use crate::state_store::{endpoint_binding, FoundKey, KeyAttempt};
 
+const RETRY: &str =
+    "a retry may mint a second agent, so check your agents before you run `taskfast init` again";
+
 pub(super) fn settle(
     attempt: Option<KeyAttempt>,
     base_url: &str,
@@ -23,8 +26,8 @@ pub(super) fn settle(
             "{said}; the record {at} is kept, and `taskfast init` will not mint again for this config until you check your agents and retire it with {}",
             unset_hint(config)
         )),
-        Ok(None) => err.with_note(said),
-        Err(e) => err.with_note(&format!("{said}; {e}")),
+        Ok(None) => err.with_note(&format!("{said}; {RETRY}")),
+        Err(e) => err.with_note(&format!("{said}; {e}; {RETRY}")),
     }
 }
 

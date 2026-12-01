@@ -289,24 +289,33 @@ fn remove_own(dir: &VerifiedDir, name: &OsStr, ident: &Stat) -> io::Result<()> {
     }
 }
 
+fn located(dir: &VerifiedDir, name: &OsStr, ident: Option<&Stat>) -> io::Result<Option<String>> {
+    let held = fstat(&dir.0)?;
+    let Some(now) = open_dir(&dir.1, false)? else {
+        return Ok(None);
+    };
+    let now = fstat(&now.0)?;
+    let there = match statat(&dir.0, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(now) => ident.is_none_or(|ident| same_entry(&now, ident)),
+        Err(Errno::NOENT) => false,
+        Err(e) => return Err(e.into()),
+    };
+    Ok((there && same_entry(&held, &now)).then(|| dir.1.join(name).display().to_string()))
+}
+
+fn unverified(dir: &VerifiedDir, name: &OsStr) -> String {
+    format!(
+        "{} (its location could not be verified; last known directory {})",
+        name.to_string_lossy(),
+        dir.1.display()
+    )
+}
+
 fn named(dir: &VerifiedDir, name: &OsStr, ident: Option<&Stat>) -> String {
-    let held = fstat(&dir.0).ok();
-    let now = open_dir(&dir.1, false)
+    located(dir, name, ident)
         .ok()
         .flatten()
-        .and_then(|d| fstat(&d.0).ok());
-    let there = statat(&dir.0, name, AtFlags::SYMLINK_NOFOLLOW)
-        .is_ok_and(|now| ident.is_none_or(|ident| same_entry(&now, ident)));
-    match (held, now) {
-        (Some(held), Some(now)) if there && same_entry(&held, &now) => {
-            dir.1.join(name).display().to_string()
-        }
-        _ => format!(
-            "{} (its location could not be verified; last known directory {})",
-            name.to_string_lossy(),
-            dir.1.display()
-        ),
-    }
+        .unwrap_or_else(|| unverified(dir, name))
 }
 
 fn ensure_ignore(dir: &VerifiedDir) -> io::Result<()> {
