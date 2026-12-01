@@ -1079,6 +1079,78 @@ async fn t5_a_201_with_an_unreadable_body_keeps_an_uncertain_record() {
 }
 
 #[tokio::test]
+async fn t5_a_pending_dir_renamed_during_the_mint_warns_that_a_retry_may_mint() {
+    let fx = Fixture::new().await;
+    let from = fx.root.join(".taskfast-pending");
+    let to = fx.root.join(".taskfast-pending-moved");
+    Mock::given(method("POST"))
+        .and(path("/new"))
+        .respond_with(move |_: &Request| {
+            fs::rename(&from, &to).unwrap();
+            ResponseTemplate::new(201).set_body_string("{")
+        })
+        .up_to_n_times(1)
+        .mount(&fx.server)
+        .await;
+
+    let first = init::run(&fx.ctx("config.json"), keyless_args())
+        .await
+        .unwrap_err()
+        .to_string();
+
+    assert!(!first.contains("will not mint again"), "{first}");
+    assert!(first.contains("a retry may mint"), "{first}");
+    let moved = fs::read_dir(fx.root.join(".taskfast-pending-moved"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| fs::read_to_string(e.path()).is_ok_and(|b| b.contains(r#""kind":"uncertain""#)))
+        .count();
+    assert_eq!(moved, 1);
+
+    fx.serve_new().await;
+    fx.serve_agent().await;
+    init::run(&fx.ctx("config.json"), keyless_args())
+        .await
+        .unwrap();
+    assert_eq!(mints(&fx.server).await, 2);
+}
+
+#[tokio::test]
+async fn t5_an_uncertain_marker_does_not_block_a_sibling_config() {
+    let fx = Fixture::new().await;
+    fx.serve_new().await;
+    fx.serve_agent().await;
+    let pending = fx.root.join(".taskfast-pending");
+    fs::create_dir(&pending).unwrap();
+    fs::set_permissions(&pending, fs::Permissions::from_mode(0o700)).unwrap();
+    let record = pending.join(format!("key-{}.json", "02".repeat(16)));
+    let body = json!({
+        "kind": "uncertain",
+        "config": "config.json",
+        "config_hex": hex::encode("config.json"),
+        "created": 1,
+        "api_key": "",
+        "agent_id": "",
+        "claim_url": null,
+        "claim_expires_at": null,
+        "endpoint": hex::encode(alloy_primitives::keccak256(fx.server.uri().as_bytes())),
+        "mint": "new",
+    });
+    fs::write(&record, serde_json::to_vec(&body).unwrap()).unwrap();
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
+
+    init::run(&fx.ctx("other.json"), keyless_args())
+        .await
+        .unwrap();
+
+    assert_eq!(mints(&fx.server).await, 1);
+    assert_eq!(
+        fs::read(&record).unwrap(),
+        serde_json::to_vec(&body).unwrap()
+    );
+}
+
+#[tokio::test]
 async fn t5_a_pat_mint_201_with_no_key_keeps_an_uncertain_record() {
     let fx = Fixture::new().await;
     Mock::given(method("POST"))

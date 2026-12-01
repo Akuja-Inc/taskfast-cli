@@ -12,7 +12,7 @@ use rustix::io::Errno;
 
 use super::PENDING_DIR;
 use super::{
-    create_pending, is_reservation_name, listed, named, open_dir, open_pending,
+    create_pending, is_reservation_name, listed, located, named, open_dir, open_pending,
     open_pending_existing, os_err, publish, refusal, remove_own, rename_new, same_entry, scan,
     store, sync_dirs, sync_plan, trusted_leaf, wait_for_lock, Destination, Pending, Point, Staged,
     Stored, SyncDirs, VerifiedDir, ATTEMPTS_DIR, CONFIG_LOCK, KEY_PREFIX,
@@ -291,11 +291,21 @@ impl KeyAttempt {
             },
         )?;
         match store(&mut self.pending, &self.pending_sync, &body) {
-            Ok(()) => Ok(named(
+            Ok(()) => located(
                 &self.pending.dir,
                 &self.pending.name,
                 Some(&self.pending.ident),
-            )),
+            )
+            .ok_or_else(|| {
+                io::Error::other(format!(
+                    "the uncertain record was saved at {}, which is not where the next run looks",
+                    named(
+                        &self.pending.dir,
+                        &self.pending.name,
+                        Some(&self.pending.ident)
+                    )
+                ))
+            }),
             Err(Stored::Lost(reason)) => Err(io::Error::other(format!(
                 "the uncertain record could not be saved: {reason}"
             ))),

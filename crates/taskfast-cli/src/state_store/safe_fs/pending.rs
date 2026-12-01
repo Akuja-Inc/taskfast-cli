@@ -289,24 +289,25 @@ fn remove_own(dir: &VerifiedDir, name: &OsStr, ident: &Stat) -> io::Result<()> {
     }
 }
 
-fn named(dir: &VerifiedDir, name: &OsStr, ident: Option<&Stat>) -> String {
-    let held = fstat(&dir.0).ok();
+fn located(dir: &VerifiedDir, name: &OsStr, ident: Option<&Stat>) -> Option<String> {
+    let held = fstat(&dir.0).ok()?;
     let now = open_dir(&dir.1, false)
         .ok()
         .flatten()
-        .and_then(|d| fstat(&d.0).ok());
+        .and_then(|d| fstat(&d.0).ok())?;
     let there = statat(&dir.0, name, AtFlags::SYMLINK_NOFOLLOW)
         .is_ok_and(|now| ident.is_none_or(|ident| same_entry(&now, ident)));
-    match (held, now) {
-        (Some(held), Some(now)) if there && same_entry(&held, &now) => {
-            dir.1.join(name).display().to_string()
-        }
-        _ => format!(
+    (there && same_entry(&held, &now)).then(|| dir.1.join(name).display().to_string())
+}
+
+fn named(dir: &VerifiedDir, name: &OsStr, ident: Option<&Stat>) -> String {
+    located(dir, name, ident).unwrap_or_else(|| {
+        format!(
             "{} (its location could not be verified; last known directory {})",
             name.to_string_lossy(),
             dir.1.display()
-        ),
-    }
+        )
+    })
 }
 
 fn ensure_ignore(dir: &VerifiedDir) -> io::Result<()> {
