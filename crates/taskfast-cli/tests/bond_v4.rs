@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+//! `bond post` against a v4 stake quote.
 
 use std::path::PathBuf;
 use std::sync::Arc;
