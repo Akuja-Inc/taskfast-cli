@@ -201,7 +201,7 @@ async fn v4_dry_run_reports_the_served_contract_and_no_salt() {
     assert_eq!(d["task_bond"], PINNED_BOND);
     assert_eq!(d["task_ref"], TASK_REF);
     assert!(d.get("salt").is_none(), "{d}");
-    assert!(w.node.sent_transactions().is_empty());
+    assert_eq!(w.node.sent_transactions().len(), 0);
 }
 
 #[tokio::test]
@@ -301,7 +301,7 @@ async fn v4_bond_already_on_chain_reports_already_posted_and_sends_nothing() {
     let d = data(&env);
     assert_eq!(d["action"], "already_posted");
     assert_eq!(d["bond_status"], "posted");
-    assert!(w.node.sent_transactions().is_empty());
+    assert_eq!(w.node.sent_transactions().len(), 0);
     let reports = w
         .api
         .received_requests()
