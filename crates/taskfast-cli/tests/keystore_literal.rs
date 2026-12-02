@@ -163,15 +163,9 @@ fn literal_wallet() -> PathBuf {
 }
 
 #[tokio::test]
-async fn init_accepts_secret_named_like_the_saved_file_prefixed_keystore() {
+async fn init_accepts_a_secret_named_differently_from_both_saved_keystore_forms() {
     let cwd = PrivateCwd::enter();
-    let (res, _) = init_result(
-        &cwd,
-        "file:wallet.json",
-        Path::new("file:wallet.json"),
-        true,
-    )
-    .await;
+    let (res, _) = init_result(&cwd, "file:wallet.json", Path::new("wallet.secret"), true).await;
     assert!(res.is_ok(), "{res:?}");
 }
 
@@ -186,15 +180,9 @@ async fn init_refuses_secret_over_an_existing_literal_file_prefixed_keystore() {
 }
 
 #[tokio::test]
-async fn register_accepts_secret_named_like_the_saved_file_prefixed_keystore() {
+async fn register_accepts_a_secret_named_differently_from_both_saved_keystore_forms() {
     let cwd = PrivateCwd::enter();
-    let res = register_result(
-        &cwd,
-        "file:wallet.json",
-        Path::new("file:wallet.json"),
-        true,
-    )
-    .await;
+    let res = register_result(&cwd, "file:wallet.json", Path::new("wallet.secret"), true).await;
     assert!(res.is_ok(), "{res:?}");
 }
 
@@ -205,4 +193,33 @@ async fn register_refuses_secret_over_an_existing_literal_file_prefixed_keystore
     let res = register_result(&cwd, "file:keys/wallet.json", &wallet, false).await;
     assert!(matches!(res, Err(CmdError::Usage(_))), "{res:?}");
     assert_eq!(fs::read_to_string(&wallet).unwrap(), "keystore");
+}
+
+#[tokio::test]
+async fn init_refuses_a_missing_literal_saved_keystore_path() {
+    let cwd = PrivateCwd::enter();
+    let (res, requests) = init_result(
+        &cwd,
+        "file:wallet.json",
+        Path::new("file:wallet.json"),
+        false,
+    )
+    .await;
+    assert!(matches!(res, Err(CmdError::Usage(_))), "{res:?}");
+    assert_eq!(requests, 0);
+    assert!(!Path::new("file:wallet.json").exists());
+}
+
+#[tokio::test]
+async fn register_refuses_a_missing_literal_saved_keystore_path() {
+    let cwd = PrivateCwd::enter();
+    let res = register_result(
+        &cwd,
+        "file:wallet.json",
+        Path::new("file:wallet.json"),
+        false,
+    )
+    .await;
+    assert!(matches!(res, Err(CmdError::Usage(_))), "{res:?}");
+    assert!(!Path::new("file:wallet.json").exists());
 }

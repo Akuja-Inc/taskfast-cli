@@ -17,7 +17,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 - `webhook register --secret-file` and `init` no longer fail a save whose last pending-file lookup finds the file. A save that cannot verify the file now says it "may still be at" the last known path, not that it is kept there (#380).
 - A failed metadata read on the pending file after its sync no longer makes `init` report a recoverable key as lost and skip its recovery note (#380).
-- `init` and `webhook register` now compare a `--webhook-secret-file` / `--secret-file` against the saved keystore path with its `file:` prefix removed, as signing opens it. A secret file literally named `file:<name>` is no longer refused for a config keystore `file:<name>`, and the real keystore path behind the prefix is still refused (#379).
+- `init` and `webhook register` refuse a `--webhook-secret-file` / `--secret-file` that matches either form of the saved keystore path: the value as written (`file:keys/wallet.json`) and the path signing opens (`keys/wallet.json`). The check applies whether or not the file exists. Use a different file name for the secret (#379).
 
 ## [1.0.0] - 2026-12-02
 

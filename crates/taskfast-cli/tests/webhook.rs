@@ -498,6 +498,27 @@ mod hardening {
     }
 
     #[tokio::test]
+    async fn register_refuses_a_missing_literal_saved_keystore_path_before_any_request() {
+        let tmp = private_tempdir();
+        let literal = format!("file:{}/keys/wallet.json", tmp.path().display());
+        let server = MockServer::start().await;
+        let ctx = Ctx {
+            config_path: tmp.path().join("config.json"),
+            keystore_path: Some(literal.clone().into()),
+            ..ctx_for(&server, false)
+        };
+        let res = webhook::run(&ctx, register(std::path::Path::new(&literal))).await;
+        match res {
+            Err(taskfast_cli::cmd::CmdError::Usage(msg)) => {
+                assert!(msg.contains("name the same file"), "{msg}")
+            }
+            other => panic!("expected a same-file refusal, got {other:?}"),
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 0);
+        assert!(!std::path::Path::new(&literal).exists());
+    }
+
+    #[tokio::test]
     async fn register_refuses_symlinked_dir_alias_of_a_missing_config() {
         let tmp = private_tempdir();
         let dir = tmp.path().join("dir");

@@ -371,9 +371,7 @@ pub(crate) fn refuse_saved_keystore(
     let Some(saved) = saved else {
         return Ok(());
     };
-    if saved.exists() {
-        refuse_alias(secret, ("--keystore-path", saved))?;
-    }
+    refuse_alias(secret, ("--keystore-path", saved))?;
     if let Some(resolved) = crate::cmd::wallet_args::resolve_keystore_path(None, Some(saved)) {
         refuse_alias(secret, ("--keystore-path", &resolved))?;
     }
