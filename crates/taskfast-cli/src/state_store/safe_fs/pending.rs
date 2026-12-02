@@ -58,6 +58,8 @@ thread_local! {
     static FAIL_DIR: std::cell::RefCell<Option<OsString>> = const { std::cell::RefCell::new(None) };
     static FAIL_LIST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static VANISH_AFTER_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Try index (0-based) whose path check fails with a transient error while the file stays.
+    static CHECK_ERR_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -150,6 +152,8 @@ struct Pending {
     file: File,
     ident: Stat,
     holds: bool,
+    /// The writer gave up on this key; the file may remain, but no resume note is owed.
+    lost: bool,
     prefix: &'static str,
 }
 
@@ -474,6 +478,7 @@ fn create_pending(dir: &Arc<VerifiedDir>, prefix: &'static str) -> io::Result<Pe
                 file: File::from(fd),
                 ident,
                 holds: false,
+                lost: false,
                 prefix,
             });
         }
@@ -723,7 +728,14 @@ enum Stored {
 }
 
 fn store(pending: &mut Pending, plan: &SyncDirs, body: &[u8]) -> Result<(), Stored> {
-    for _ in 0..3 {
+    let stored = write_copies(pending, plan, body);
+    pending.lost = matches!(stored, Err(Stored::Lost(_)));
+    stored
+}
+
+fn write_copies(pending: &mut Pending, plan: &SyncDirs, body: &[u8]) -> Result<(), Stored> {
+    for try_no in 0..3 {
+        let _ = try_no; // only the test hook reads it
         recheck_dir(&pending.dir).map_err(|e| {
             Stored::Lost(format!("the pending directory is no longer trusted ({e})"))
         })?;
@@ -753,16 +765,22 @@ fn store(pending: &mut Pending, plan: &SyncDirs, body: &[u8]) -> Result<(), Stor
             .and_then(|()| sync_dirs(plan, Point::PendingDirs))
             .map_err(|e| Stored::Unsynced(e.to_string()))?;
         #[cfg(test)]
-        if VANISH_AFTER_SYNC.with(std::cell::Cell::get) {
+        let transient = CHECK_ERR_AT.with(std::cell::Cell::get) == Some(try_no);
+        #[cfg(test)]
+        if VANISH_AFTER_SYNC.with(std::cell::Cell::get) && !transient {
             let _ = unlinkat(&pending.dir.0, &pending.name, AtFlags::empty());
         }
         let mine = fstat(&pending.file).map_err(|e| Stored::Lost(e.to_string()))?;
-        if statat(&pending.dir.0, &pending.name, AtFlags::SYMLINK_NOFOLLOW)
-            .is_ok_and(|now| same_entry(&now, &mine))
+        #[cfg(test)]
+        let checked = !transient;
+        #[cfg(not(test))]
+        let checked = true;
+        if checked
+            && statat(&pending.dir.0, &pending.name, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|now| same_entry(&now, &mine))
         {
             return Ok(());
         }
-        pending.holds = false; // our copy is no longer at its name, so it is not kept
     }
     Err(Stored::Lost(
         "the pending file kept disappearing while it was written".into(),
@@ -945,6 +963,7 @@ pub(super) fn on_checked(shown: PathBuf, hook: CheckedHook) {
 /// after its sync, or the pending directory sync fails.
 #[cfg(test)]
 pub(crate) fn inject(vanish_after_sync: bool, fail_dirs_sync: bool) {
+    CHECK_ERR_AT.with(|c| c.set(None));
     VANISH_AFTER_SYNC.with(|v| v.set(vanish_after_sync));
     fail_next(fail_dirs_sync.then_some(Point::PendingDirs));
 }
@@ -1013,7 +1032,31 @@ mod tests {
             fail_next(None);
             fail_dir(None);
             LOCK_WAIT_OVERRIDE.with(|w| w.set(None));
+            VANISH_AFTER_SYNC.with(|v| v.set(false));
+            CHECK_ERR_AT.with(|c| c.set(None));
         }
+    }
+
+    #[test]
+    fn a_failed_path_check_after_two_vanished_copies_keeps_the_third() {
+        let _reset = Reset;
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        let mut attempt = key_attempt(&root, "config.json");
+        VANISH_AFTER_SYNC.with(|v| v.set(true));
+        CHECK_ERR_AT.with(|c| c.set(Some(2)));
+
+        let err = attempt.store(fields("minted-key")).unwrap_err().to_string();
+
+        assert!(err.contains("was lost"), "{err}");
+        assert!(
+            attempt.location().is_none(),
+            "a lost key gets no resume note"
+        );
+        drop(attempt);
+        let kept = key_files(&root);
+        assert_eq!(kept.len(), 1, "cleanup must not delete the last copy");
+        assert!(fs::read_to_string(&kept[0]).unwrap().contains("minted-key"));
     }
 
     #[test]

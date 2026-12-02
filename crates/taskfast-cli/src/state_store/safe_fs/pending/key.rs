@@ -247,7 +247,7 @@ fn kept(pending: &Pending, reason: &str) -> io::Error {
 
 impl KeyAttempt {
     pub(in crate::state_store) fn location(&self) -> Option<String> {
-        self.pending.holds.then(|| {
+        (self.pending.holds && !self.pending.lost).then(|| {
             named(
                 &self.pending.dir,
                 &self.pending.name,
@@ -477,6 +477,7 @@ pub(in crate::state_store) fn find_key_records(
                 file,
                 ident,
                 holds: true,
+                lost: false,
                 prefix: KEY_PREFIX,
             },
         });
