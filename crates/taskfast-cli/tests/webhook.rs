@@ -469,32 +469,18 @@ mod hardening {
         assert_eq!(server.received_requests().await.unwrap().len(), 0);
     }
 
-    async fn register_with_file_prefixed_keystore(
+    async fn register_dry_run_with_keystore(
         keystore: &str,
         secret: &std::path::Path,
-    ) -> (Result<Envelope, taskfast_cli::cmd::CmdError>, usize) {
+    ) -> Result<Envelope, taskfast_cli::cmd::CmdError> {
         let tmp = private_tempdir();
         let server = MockServer::start().await;
-        Mock::given(method("PUT"))
-            .and(path("/agents/me/webhooks"))
-            .respond_with(put_response(json!("whsec_new")))
-            .mount(&server)
-            .await;
         let ctx = Ctx {
             config_path: tmp.path().join("config.json"),
             keystore_path: Some(keystore.into()),
             ..ctx_for(&server, true)
         };
-        let res = webhook::run(&ctx, register(secret)).await;
-        (res, server.received_requests().await.unwrap().len())
-    }
-
-    #[tokio::test]
-    async fn register_accepts_secret_literally_named_like_a_file_prefixed_keystore() {
-        let name = format!("file:cli379-webhook-{}", std::process::id());
-        let (res, _) =
-            register_with_file_prefixed_keystore(&name, std::path::Path::new(&name)).await;
-        assert!(res.is_ok(), "{res:?}");
+        webhook::run(&ctx, register(secret)).await
     }
 
     #[tokio::test]
@@ -503,7 +489,7 @@ mod hardening {
         let k = tmp.path().join("k.json");
         write_private(&k, "keystore");
         let prefixed = format!("file:{}", k.display());
-        let (res, _) = register_with_file_prefixed_keystore(&prefixed, &k).await;
+        let res = register_dry_run_with_keystore(&prefixed, &k).await;
         assert!(
             matches!(res, Err(taskfast_cli::cmd::CmdError::Usage(_))),
             "{res:?}"

@@ -200,11 +200,10 @@ async fn register(ctx: &Ctx, args: RegisterArgs) -> CmdResult {
     if let Some(secret) = args.secret_file.as_deref() {
         use crate::bootstrap::refuse_alias;
         refuse_alias(("--secret-file", secret), ("--config", &ctx.config_path))?;
-        if let Some(key) =
-            crate::cmd::wallet_args::resolve_keystore_path(None, ctx.keystore_path.as_deref())
-        {
-            refuse_alias(("--secret-file", secret), ("--keystore-path", &key))?;
-        }
+        crate::bootstrap::refuse_saved_keystore(
+            ("--secret-file", secret),
+            ctx.keystore_path.as_deref(),
+        )?;
     }
     if ctx.dry_run {
         return Ok(Envelope::success(
