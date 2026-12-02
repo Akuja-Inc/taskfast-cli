@@ -46,7 +46,7 @@ use crate::tempo_session::{
 };
 
 use taskfast_agent::chain::{
-    compute_bond_id_v4, compute_task_ref, decode_bond_state, get_bond_calldata, is_bond_not_found,
+    compute_bond_id_v4, compute_task_ref, decode_bond_v4, get_bond_calldata, is_bond_not_found,
     post_calldata_v4, TaskBond,
 };
 use taskfast_agent::tempo_rpc::CallOutcome;
@@ -96,9 +96,10 @@ pub struct PostArgs {
     /// Target task UUID. The auction task whose operator bond you are posting.
     pub task_id: String,
 
-    /// TaskBond contract address (`0x`-prefixed). Defaults to the deployment's
-    /// `task_bond_contract` from `GET /config/network`; pass this only to
-    /// override (e.g. custom-endpoint development).
+    /// TaskBond contract address (`0x`-prefixed). v3 only: defaults to the
+    /// deployment's `task_bond_contract` from `GET /config/network`; pass this
+    /// only to override (e.g. custom-endpoint development). For a v4 bond omit
+    /// it; the contract comes from the stake quote and the flag is refused.
     #[arg(long, env = "BOND_ADDRESS")]
     pub task_bond: Option<String>,
 
@@ -107,9 +108,10 @@ pub struct PostArgs {
     #[arg(long)]
     pub token: Option<String>,
 
-    /// Override the posted amount (bond base units). Defaults to the quote's
-    /// `required_amount`. Must be at least the required amount — less never
-    /// verifies.
+    /// Override the posted amount (bond base units). v3 only: defaults to the
+    /// quote's `required_amount` and must be at least that — less never
+    /// verifies. For a v4 bond leave it unset; the amount comes from the
+    /// quote and any other value is refused.
     #[arg(long)]
     pub amount: Option<i64>,
 
@@ -493,7 +495,7 @@ async fn post_v4(
     }
 
     let bond_id = compute_bond_id_v4(quote_chain, task_bond, operator, task_ref);
-    let on_chain = bond_on_chain(&session, task_bond, bond_id).await?;
+    let on_chain = bond_on_chain(&session, task_bond, bond_id, token, amount).await?;
     if on_chain {
         return Ok(already_posted(
             ctx,
@@ -515,7 +517,7 @@ async fn post_v4(
     }
     let appeared = std::sync::atomic::AtomicBool::new(false);
     let recheck = || async {
-        if bond_on_chain(&session, task_bond, bond_id).await? {
+        if bond_on_chain(&session, task_bond, bond_id, token, amount).await? {
             appeared.store(true, std::sync::atomic::Ordering::SeqCst);
             return Err(CmdError::Usage("the bond is already posted".into()));
         }
@@ -604,19 +606,33 @@ async fn bond_on_chain(
     session: &TempoSession,
     task_bond: Address,
     bond_id: B256,
+    token: Address,
+    amount: U256,
 ) -> Result<bool, CmdError> {
     match session
         .eth_call_checked(task_bond, &get_bond_calldata(bond_id).into())
         .await
     {
         Ok(CallOutcome::Returned(raw)) => {
-            match decode_bond_state(&raw).map_err(|e| chain_read_err("getBond", e))? {
-                0 => Err(chain_read_err(
+            let bond = decode_bond_v4(&raw).map_err(|e| chain_read_err("getBond", e))?;
+            if bond.state == 0 {
+                return Err(chain_read_err(
                     "getBond",
                     "returned a bond with no state; its absence is not proven",
-                )),
-                _ => Ok(true),
+                ));
             }
+            if bond.token != token || bond.amount < amount {
+                return Err(CmdError::Validation {
+                    code: "bond_deposit_unverifiable".into(),
+                    message: format!(
+                        "bond id {bond_id:#x} is already taken by a deposit that cannot verify: \
+                         stored token {:#x} amount {}, expected token {token:#x} amount at least \
+                         {amount}; nothing was sent",
+                        bond.token, bond.amount
+                    ),
+                });
+            }
+            Ok(true)
         }
         Ok(CallOutcome::Reverted(data)) if is_bond_not_found(&data) => Ok(false),
         Ok(CallOutcome::Reverted(_)) => Err(chain_read_err(

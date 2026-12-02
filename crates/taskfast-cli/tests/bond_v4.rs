@@ -161,6 +161,18 @@ async fn world_with_token(quote: impl FnOnce(Address) -> Value, stablecoin: Valu
     World { api, node, keys }
 }
 
+fn bond_return(token: Address, amount: u64, state: u8) -> Vec<u8> {
+    let mut raw = vec![0u8; 160];
+    raw[44..64].copy_from_slice(token.as_slice());
+    raw[88..96].copy_from_slice(&amount.to_be_bytes());
+    raw[159] = state;
+    raw
+}
+
+fn posted_state() -> Vec<u8> {
+    bond_return(TOKEN.parse().unwrap(), REQUIRED as u64, 1)
+}
+
 fn wallet_of(addr: Address) -> Value {
     json!([format!("{addr:#x}")])
 }
@@ -329,9 +341,8 @@ async fn v4_with_an_incomplete_quote_refuses_before_sending() {
 #[tokio::test]
 async fn v4_bond_already_on_chain_reports_already_posted_and_sends_nothing() {
     let w = world(|a| v4_quote(wallet_of(a))).await;
-    let mut posted = vec![0u8; 160];
-    posted[159] = 1;
-    w.node.set_call_result(sel("getBond(bytes32)"), posted);
+    w.node
+        .set_call_result(sel("getBond(bytes32)"), posted_state());
     let mut done = v4_quote(wallet_of(w.keys.address));
     done["bond_status"] = json!("posted");
     mount_quote(&w.api, done, None).await;
@@ -356,9 +367,8 @@ async fn v4_bond_already_on_chain_reports_already_posted_and_sends_nothing() {
 #[tokio::test]
 async fn v4_looks_up_the_exact_bond_on_the_quoted_contract() {
     let w = world(|a| v4_quote(wallet_of(a))).await;
-    let mut posted = vec![0u8; 160];
-    posted[159] = 1;
-    w.node.set_call_result(sel("getBond(bytes32)"), posted);
+    w.node
+        .set_call_result(sel("getBond(bytes32)"), posted_state());
     mount_quote(&w.api, v4_quote(wallet_of(w.keys.address)), None).await;
 
     go(&w, args(&w.keys)).await.expect("already posted");
@@ -483,9 +493,10 @@ async fn v4_a_bond_not_found_revert_is_the_only_absence_that_allows_the_approve_
 async fn v4_every_nonzero_bond_state_is_present() {
     for state in [1u8, 2, 3] {
         let w = world(|a| v4_quote(wallet_of(a))).await;
-        let mut raw = vec![0u8; 160];
-        raw[159] = state;
-        w.node.set_call_result(sel("getBond(bytes32)"), raw);
+        w.node.set_call_result(
+            sel("getBond(bytes32)"),
+            bond_return(TOKEN.parse().unwrap(), REQUIRED as u64, state),
+        );
         let mut done = v4_quote(wallet_of(w.keys.address));
         done["bond_status"] = json!("posted");
         mount_quote(&w.api, done, None).await;
@@ -495,12 +506,6 @@ async fn v4_every_nonzero_bond_state_is_present() {
         assert_eq!(data(&env)["action"], "already_posted", "state {state}");
         assert!(w.node.sent_transactions().is_empty(), "state {state}");
     }
-}
-
-fn posted_state() -> Vec<u8> {
-    let mut raw = vec![0u8; 160];
-    raw[159] = 1;
-    raw
 }
 
 #[tokio::test]
@@ -524,7 +529,7 @@ async fn v4_a_bond_that_appears_before_the_approve_is_already_posted_and_sends_n
     let env = go(&w, args(&w.keys)).await.expect("already posted");
 
     assert_eq!(data(&env)["action"], "already_posted");
-    assert!(w.node.sent_transactions().is_empty());
+    assert_eq!(w.node.sent_transactions(), []);
 }
 
 #[tokio::test]
@@ -542,7 +547,7 @@ async fn v4_a_bond_that_appears_before_the_post_is_already_posted_and_sends_no_p
     let env = go(&w, args(&w.keys)).await.expect("already posted");
 
     assert_eq!(data(&env)["action"], "already_posted");
-    assert!(w.node.sent_transactions().is_empty());
+    assert_eq!(w.node.sent_transactions(), []);
 }
 
 #[tokio::test]
@@ -635,7 +640,7 @@ async fn v4_accepts_an_amount_equal_to_the_recorded_amount_and_refuses_the_requi
     a.amount = Some(REQUIRED);
     let err = go(&w, a).await.expect_err("required amount refused");
     assert!(matches!(err, CmdError::Usage(_)), "{err:?}");
-    assert!(w.node.sent_transactions().is_empty());
+    assert_eq!(w.node.sent_transactions(), []);
 }
 
 #[tokio::test]
@@ -651,5 +656,62 @@ async fn v4_without_a_default_stablecoin_names_the_network_config_and_sends_noth
         }
         other => panic!("expected Server, got {other:?}"),
     }
-    assert!(w.node.sent_transactions().is_empty());
+    assert_eq!(w.node.sent_transactions(), []);
+}
+
+#[tokio::test]
+async fn v4_an_existing_underfunded_deposit_is_not_already_posted_and_sends_nothing() {
+    let w = world(|a| v4_quote(wallet_of(a))).await;
+    w.node.set_call_result(
+        sel("getBond(bytes32)"),
+        bond_return(TOKEN.parse().unwrap(), REQUIRED as u64 - 1, 1),
+    );
+
+    let err = go(&w, args(&w.keys)).await.expect_err("underfunded");
+
+    match err {
+        CmdError::Validation { code, message } => {
+            assert_eq!(code, "bond_deposit_unverifiable");
+            assert!(message.contains(&(REQUIRED - 1).to_string()), "{message}");
+            assert!(message.contains(&REQUIRED.to_string()), "{message}");
+        }
+        other => panic!("expected Validation, got {other:?}"),
+    }
+    assert_eq!(w.node.sent_transactions(), []);
+}
+
+#[tokio::test]
+async fn v4_an_existing_wrong_token_deposit_is_not_already_posted_and_sends_nothing() {
+    let other = Address::with_last_byte(0x77);
+    let w = world(|a| v4_quote(wallet_of(a))).await;
+    w.node.set_call_result(
+        sel("getBond(bytes32)"),
+        bond_return(other, REQUIRED as u64, 1),
+    );
+
+    let err = go(&w, args(&w.keys)).await.expect_err("wrong token");
+
+    match err {
+        CmdError::Validation { code, message } => {
+            assert_eq!(code, "bond_deposit_unverifiable");
+            assert!(message.contains(&format!("{other:#x}")), "{message}");
+            assert!(message.contains(&TOKEN.to_lowercase()), "{message}");
+        }
+        other => panic!("expected Validation, got {other:?}"),
+    }
+    assert_eq!(w.node.sent_transactions(), []);
+}
+
+#[tokio::test]
+async fn v4_an_existing_larger_deposit_is_still_already_posted() {
+    let w = world(|a| v4_quote(wallet_of(a))).await;
+    w.node.set_call_result(
+        sel("getBond(bytes32)"),
+        bond_return(TOKEN.parse().unwrap(), REQUIRED as u64 + 1, 1),
+    );
+
+    let env = go(&w, args(&w.keys)).await.expect("larger deposit");
+
+    assert_eq!(data(&env)["action"], "already_posted");
+    assert_eq!(w.node.sent_transactions(), []);
 }

@@ -482,11 +482,25 @@ pub fn is_bond_not_found(revert: &[u8]) -> bool {
     revert == bond_v4_abi::BondNotFound::SELECTOR
 }
 
-pub fn decode_bond_state(data: &[u8]) -> Result<u8, String> {
+pub struct BondV4 {
+    pub token: Address,
+    pub amount: U256,
+    pub state: u8,
+}
+
+pub fn decode_bond_v4(data: &[u8]) -> Result<BondV4, String> {
     use alloy_sol_types::SolCall;
     bond_v4_abi::getBondCall::abi_decode_returns_validate(data)
-        .map(|b| b.state)
+        .map(|b| BondV4 {
+            token: b.token,
+            amount: b.amount,
+            state: b.state,
+        })
         .map_err(|e| format!("not a TaskBond.getBond return: {e}"))
+}
+
+pub fn decode_bond_state(data: &[u8]) -> Result<u8, String> {
+    decode_bond_v4(data).map(|b| b.state)
 }
 
 /// Decode a single `bytes32` return word.
