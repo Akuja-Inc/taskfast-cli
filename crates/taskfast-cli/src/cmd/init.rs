@@ -85,6 +85,8 @@ use crate::bootstrap::{
     preflight_wallet_args, unclaimed_announcement, AgentOutcome, FaucetOutcome, MintedAgent,
     PromptedWallet, WalletOutcome, WebhookOutcome,
 };
+#[cfg(doc)]
+use crate::config::Config;
 use clap::Parser;
 #[cfg(test)]
 use serde_json::json;
