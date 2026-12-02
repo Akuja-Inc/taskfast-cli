@@ -542,7 +542,7 @@ async fn init_provisions_webhook_and_subscriptions_end_to_end() {
 
     let v = envelope_value(&envelope);
     assert_eq!(v["ok"], true);
-    assert_eq!(v["data"]["webhook"]["status"], "registered");
+    assert_eq!(v["data"]["webhook"]["status"], "registered", "{v}");
     assert_eq!(v["data"]["webhook"]["secret_returned"], true);
     assert_eq!(v["data"]["webhook"]["secret_persisted"], true);
     assert_eq!(v["data"]["webhook"]["subscribed"], json!(["task_assigned"]));
@@ -2504,4 +2504,146 @@ async fn a_keystore_path_that_leaves_the_pending_dir_again_works_on_a_fresh_proj
     .await
     .expect("the path resolves outside the pending directory");
     assert!(dot.join("wallets").join("wallet.json").exists());
+}
+
+// gh#313: a secret path that is the config or a keystore is refused before
+// any request or write.
+async fn refuses_before_any_write(args: Args, cfg_path: PathBuf) {
+    let server = MockServer::start().await;
+    mount_profile_active(&server).await;
+    mount_readiness(&server, "missing", false).await;
+    for (verb, route) in [
+        ("POST", "/agents/me/wallet"),
+        ("PUT", "/agents/me/webhooks"),
+    ] {
+        Mock::given(method(verb))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "tempo_wallet_address": "0x0000000000000000000000000000000000000000",
+                "payout_method": "tempo_wallet",
+                "payment_method": "tempo",
+                "created_at": "2026-04-13T00:00:00Z",
+                "updated_at": "2026-04-13T00:00:00Z",
+                "url": "https://example.com/init-hook",
+                "events": [],
+                "secret": "whsec_new",
+            })))
+            .mount(&server)
+            .await;
+    }
+    let res = run(&ctx_for(&server, Some("test-key"), cfg_path, false), args).await;
+    assert!(matches!(res, Err(CmdError::Usage(_))), "{res:?}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn init_refuses_webhook_secret_file_equal_to_config() {
+    let tmp = private_tempdir();
+    let cfg = config_path_in(tmp.path());
+    let mut args = base_args();
+    args.skip_wallet = true;
+    args.webhook_url = Some("https://example.com/init-hook".into());
+    args.webhook_secret_file = Some(cfg.clone());
+    refuses_before_any_write(args, cfg.clone()).await;
+    assert!(!cfg.exists());
+}
+
+#[tokio::test]
+async fn init_refuses_webhook_secret_file_equal_to_keystore() {
+    let tmp = private_tempdir();
+    let k = tmp.path().join("k.json");
+    let pw = tmp.path().join("pw");
+    fs::write(&pw, "s3kret\n").unwrap();
+    let mut args = base_args();
+    args.generate_wallet = true;
+    args.wallet_password_file = Some(pw);
+    args.keystore_path = Some(k.clone());
+    args.webhook_url = Some("https://example.com/init-hook".into());
+    args.webhook_secret_file = Some(k.clone());
+    refuses_before_any_write(args, config_path_in(tmp.path())).await;
+    assert!(!k.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn init_refuses_secret_hard_linked_to_config_keystore() {
+    let tmp = private_tempdir();
+    let k = tmp.path().join("k.json");
+    fs::write(&k, "keystore").unwrap();
+    fs::set_permissions(&k, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let s = tmp.path().join("s.secret");
+    fs::hard_link(&k, &s).unwrap();
+    let cfg = config_path_in(tmp.path());
+    fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+    fs::set_permissions(
+        cfg.parent().unwrap(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    fs::write(
+        &cfg,
+        format!("{{\"keystore_path\": {:?}}}", k.display().to_string()),
+    )
+    .unwrap();
+    fs::set_permissions(&cfg, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let mut args = base_args();
+    args.skip_wallet = true;
+    args.webhook_url = Some("https://example.com/init-hook".into());
+    args.webhook_secret_file = Some(s);
+    refuses_before_any_write(args, cfg).await;
+    assert_eq!(fs::read_to_string(&k).unwrap(), "keystore");
+}
+
+async fn init_with_webhook_ok(args: Args, cfg_path: PathBuf) -> serde_json::Value {
+    let server = MockServer::start().await;
+    mount_profile_active(&server).await;
+    mount_readiness(&server, "complete", false).await;
+    Mock::given(method("PUT"))
+        .and(path("/agents/me/webhooks"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "created_at": "2026-04-13T00:00:00Z",
+            "updated_at": "2026-04-13T00:00:00Z",
+            "url": "https://example.com/init-hook",
+            "events": [],
+            "secret": "whsec_new",
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/agents/me/webhooks/subscriptions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "available_event_types": [],
+            "subscribed_event_types": [],
+        })))
+        .mount(&server)
+        .await;
+    let env = run(&ctx_for(&server, Some("test-key"), cfg_path, false), args)
+        .await
+        .expect("a step that is skipped must not trigger the alias check");
+    envelope_value(&env)
+}
+
+#[tokio::test]
+async fn init_ignores_keystore_flag_when_wallet_generation_is_off() {
+    let tmp = private_tempdir();
+    let x = tmp.path().join("x.secret");
+    let mut args = base_args();
+    args.skip_wallet = true;
+    args.keystore_path = Some(x.clone());
+    args.webhook_url = Some("https://example.com/init-hook".into());
+    args.webhook_secret_file = Some(x.clone());
+    let v = init_with_webhook_ok(args, config_path_in(tmp.path())).await;
+    assert_eq!(v["data"]["webhook"]["status"], "registered", "{v}");
+}
+
+#[tokio::test]
+async fn init_ignores_secret_path_when_webhook_url_is_blank() {
+    let tmp = private_tempdir();
+    let cfg = config_path_in(tmp.path());
+    let mut args = base_args();
+    args.skip_wallet = true;
+    args.webhook_url = Some("  ".into());
+    args.webhook_secret_file = Some(cfg.clone());
+    let v = init_with_webhook_ok(args, cfg).await;
+    assert_eq!(v["data"]["webhook"]["status"], "skipped");
 }

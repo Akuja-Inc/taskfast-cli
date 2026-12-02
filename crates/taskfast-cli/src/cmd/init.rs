@@ -84,8 +84,8 @@ pub(crate) mod uncertain;
 use super::{CmdError, CmdResult, Ctx};
 use crate::bootstrap::{
     apply_wallet_mode_prompt, check_generated_keystore, maybe_configure_webhook,
-    maybe_request_faucet, preflight_wallet_args, provision_wallet, shell_quote, warn_if_unfunded,
-    FaucetOutcome, PromptedWallet, WalletOutcome, WebhookOutcome,
+    maybe_request_faucet, preflight_wallet_args, provision_wallet, refuse_alias, shell_quote,
+    warn_if_unfunded, FaucetOutcome, PromptedWallet, WalletOutcome, WebhookOutcome,
 };
 use crate::bootstrap::{
     build_dry_run_mint_envelope, build_dry_run_resume_envelope, create_unclaimed, mint_agent,
@@ -346,6 +346,20 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
         check_generated_keystore(&args, &cfg_path)?;
     }
     let (mut cfg, baseline) = Config::load_baselined(&cfg_path)?;
+    let url_set = args
+        .webhook_url
+        .as_deref()
+        .is_some_and(|u| !u.trim().is_empty());
+    if let (true, Some(secret)) = (url_set, &args.webhook_secret_file) {
+        let flag = args
+            .keystore_path
+            .as_deref()
+            .filter(|_| args.generate_wallet && !args.skip_wallet);
+        for key in [flag, cfg.keystore_path.as_deref()].into_iter().flatten() {
+            refuse_alias(("--webhook-secret-file", secret), ("--keystore-path", key))?;
+        }
+        refuse_alias(("--webhook-secret-file", secret), ("--config", &cfg_path))?;
+    }
     // The key as it was on disk when the run started, for step 4's check
     // that a claim link saved earlier still belongs to the key in use.
     let config_api_key_on_start = cfg.api_key.clone();

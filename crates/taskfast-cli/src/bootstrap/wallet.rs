@@ -325,6 +325,45 @@ fn resolve_through(path: &Path) -> PathBuf {
     abs
 }
 
+fn same_file(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| match p.file_name() {
+        // A bare name has an empty parent: read it as ".", like "./name".
+        Some(leaf) => resolve_through(
+            p.parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        )
+        .join(leaf),
+        None => resolve_through(p),
+    };
+    #[cfg(unix)]
+    if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+        use std::os::unix::fs::MetadataExt;
+        if (x.dev(), x.ino()) == (y.dev(), y.ino()) {
+            return true;
+        }
+    }
+    norm(a) == norm(b)
+}
+
+/// Refuse two flags that name one file: through a symlinked directory, a
+/// hard link or (unix) a case alias, not just the same spelling. gh#313.
+// ponytail: two not-yet-existing names that differ only by case pass on a
+// case-insensitive filesystem; compare with eq_ignore_ascii_case there.
+pub(crate) fn refuse_alias(
+    (flag_a, a): (&str, &Path),
+    (flag_b, b): (&str, &Path),
+) -> Result<(), CmdError> {
+    if same_file(a, b) {
+        return Err(CmdError::Usage(format!(
+            "{flag_a} {} and {flag_b} {} name the same file; choose another path",
+            a.display(),
+            b.display()
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn check_generated_keystore(args: &Args, cfg_path: &Path) -> Result<(), CmdError> {
     match &args.keystore_path {
         Some(dest) if args.generate_wallet && !args.skip_wallet => {
