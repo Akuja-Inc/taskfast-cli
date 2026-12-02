@@ -121,7 +121,9 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
             .keystore_path
             .as_deref()
             .filter(|_| args.generate_wallet && !args.skip_wallet);
-        for key in [flag, cfg.keystore_path.as_deref()].into_iter().flatten() {
+        let saved =
+            crate::cmd::wallet_args::resolve_keystore_path(None, cfg.keystore_path.as_deref());
+        for key in [flag, saved.as_deref()].into_iter().flatten() {
             refuse_alias(("--webhook-secret-file", secret), ("--keystore-path", key))?;
         }
         refuse_alias(("--webhook-secret-file", secret), ("--config", &cfg_path))?;

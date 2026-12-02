@@ -2594,6 +2594,52 @@ async fn init_refuses_secret_hard_linked_to_config_keystore() {
     assert_eq!(fs::read_to_string(&k).unwrap(), "keystore");
 }
 
+fn config_with_keystore(dir: &std::path::Path, keystore: &str) -> PathBuf {
+    let cfg = config_path_in(dir);
+    fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+    fs::set_permissions(
+        cfg.parent().unwrap(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    fs::write(&cfg, format!("{{\"keystore_path\": {keystore:?}}}")).unwrap();
+    fs::set_permissions(&cfg, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    cfg
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn init_refuses_secret_that_is_the_resolved_file_prefixed_keystore() {
+    let tmp = private_tempdir();
+    let k = tmp.path().join("k.json");
+    fs::write(&k, "keystore").unwrap();
+    fs::set_permissions(&k, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let cfg = config_with_keystore(tmp.path(), &format!("file:{}", k.display()));
+    let mut args = base_args();
+    args.skip_wallet = true;
+    args.webhook_url = Some("https://example.com/init-hook".into());
+    args.webhook_secret_file = Some(k.clone());
+    refuses_before_any_write(args, cfg).await;
+    assert_eq!(fs::read_to_string(&k).unwrap(), "keystore");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn init_accepts_secret_literally_named_like_a_file_prefixed_keystore() {
+    let tmp = private_tempdir();
+    let name = format!("file:cli379-init-{}", std::process::id());
+    let cfg = config_with_keystore(tmp.path(), &name);
+    let mut args = base_args();
+    args.skip_wallet = true;
+    args.webhook_url = Some("https://example.com/init-hook".into());
+    args.webhook_secret_file = Some(PathBuf::from(&name));
+    let server = MockServer::start().await;
+    mount_profile_active(&server).await;
+    mount_readiness(&server, "complete", false).await;
+    let res = run(&ctx_for(&server, Some("test-key"), cfg, true), args).await;
+    assert!(res.is_ok(), "{res:?}");
+}
+
 async fn init_with_webhook_ok(args: Args, cfg_path: PathBuf) -> serde_json::Value {
     let server = MockServer::start().await;
     mount_profile_active(&server).await;

@@ -469,6 +469,48 @@ mod hardening {
         assert_eq!(server.received_requests().await.unwrap().len(), 0);
     }
 
+    async fn register_with_file_prefixed_keystore(
+        keystore: &str,
+        secret: &std::path::Path,
+    ) -> (Result<Envelope, taskfast_cli::cmd::CmdError>, usize) {
+        let tmp = private_tempdir();
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/agents/me/webhooks"))
+            .respond_with(put_response(json!("whsec_new")))
+            .mount(&server)
+            .await;
+        let ctx = Ctx {
+            config_path: tmp.path().join("config.json"),
+            keystore_path: Some(keystore.into()),
+            ..ctx_for(&server, true)
+        };
+        let res = webhook::run(&ctx, register(secret)).await;
+        (res, server.received_requests().await.unwrap().len())
+    }
+
+    #[tokio::test]
+    async fn register_accepts_secret_literally_named_like_a_file_prefixed_keystore() {
+        let name = format!("file:cli379-webhook-{}", std::process::id());
+        let (res, _) =
+            register_with_file_prefixed_keystore(&name, std::path::Path::new(&name)).await;
+        assert!(res.is_ok(), "{res:?}");
+    }
+
+    #[tokio::test]
+    async fn register_refuses_secret_that_is_the_resolved_file_prefixed_keystore() {
+        let tmp = private_tempdir();
+        let k = tmp.path().join("k.json");
+        write_private(&k, "keystore");
+        let prefixed = format!("file:{}", k.display());
+        let (res, _) = register_with_file_prefixed_keystore(&prefixed, &k).await;
+        assert!(
+            matches!(res, Err(taskfast_cli::cmd::CmdError::Usage(_))),
+            "{res:?}"
+        );
+        assert_eq!(fs::read_to_string(&k).unwrap(), "keystore");
+    }
+
     #[tokio::test]
     async fn register_refuses_symlinked_dir_alias_of_a_missing_config() {
         let tmp = private_tempdir();
