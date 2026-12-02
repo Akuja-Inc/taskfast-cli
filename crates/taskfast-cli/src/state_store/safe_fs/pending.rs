@@ -63,6 +63,7 @@ thread_local! {
     /// How many lookups on that try still fail.
     static CHECK_ERRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static STAT_ERR_AFTER_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static STAT_ERR_LIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -773,6 +774,8 @@ fn write_copies(pending: &mut Pending, plan: &SyncDirs, body: &[u8]) -> Result<(
             .and_then(|()| sync_dirs(plan, Point::PendingDirs))
             .map_err(|e| Stored::Unsynced(e.to_string()))?;
         #[cfg(test)]
+        STAT_ERR_LIVE.with(|c| c.set(STAT_ERR_AFTER_SYNC.with(std::cell::Cell::get)));
+        #[cfg(test)]
         let transient = CHECK_ERR_AT.with(std::cell::Cell::get) == Some(try_no);
         #[cfg(test)]
         if VANISH_AFTER_SYNC.with(std::cell::Cell::get) && !transient {
@@ -811,7 +814,7 @@ fn write_copies(pending: &mut Pending, plan: &SyncDirs, body: &[u8]) -> Result<(
 fn pending_stat(file: &File) -> Result<Stat, Errno> {
     let st = fstat(file)?;
     #[cfg(test)]
-    if STAT_ERR_AFTER_SYNC.with(std::cell::Cell::get) && st.st_size > 0 {
+    if STAT_ERR_LIVE.with(std::cell::Cell::get) {
         return Err(Errno::IO);
     }
     Ok(st)
@@ -998,8 +1001,10 @@ pub(super) fn on_checked(shown: PathBuf, hook: CheckedHook) {
 /// Test hook for callers outside this module: every pending write vanishes
 /// after its sync, or the pending directory sync fails.
 #[cfg(test)]
-pub(crate) fn inject(vanish_after_sync: bool, fail_dirs_sync: bool) {
+pub(crate) fn inject(vanish_after_sync: bool, fail_dirs_sync: bool, stat_fault_after_sync: bool) {
     CHECK_ERR_AT.with(|c| c.set(None));
+    STAT_ERR_AFTER_SYNC.with(|c| c.set(stat_fault_after_sync));
+    STAT_ERR_LIVE.with(|c| c.set(false));
     VANISH_AFTER_SYNC.with(|v| v.set(vanish_after_sync));
     fail_next(fail_dirs_sync.then_some(Point::PendingDirs));
 }
@@ -1072,6 +1077,7 @@ mod tests {
             CHECK_ERR_AT.with(|c| c.set(None));
             CHECK_ERRS.with(|c| c.set(0));
             STAT_ERR_AFTER_SYNC.with(|c| c.set(false));
+            STAT_ERR_LIVE.with(|c| c.set(false));
         }
     }
 

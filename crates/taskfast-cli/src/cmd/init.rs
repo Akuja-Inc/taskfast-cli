@@ -956,7 +956,11 @@ mod tests {
 
     /// Mint a fixture key with a PAT, then run `init` with the pending writes rigged.
     #[cfg(unix)]
-    async fn mint_with_rigged_pending(vanish: bool, fail_dirs: bool) -> (String, usize) {
+    async fn mint_with_rigged_pending(
+        vanish: bool,
+        fail_dirs: bool,
+        stat_fault: bool,
+    ) -> (String, usize) {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let server = MockServer::start().await;
@@ -977,9 +981,9 @@ mod tests {
             human_api_key: Some("tf_user_fixture".into()),
             ..base_args()
         };
-        crate::state_store::inject(vanish, fail_dirs);
+        crate::state_store::inject(vanish, fail_dirs, stat_fault);
         let outcome = run(&local_ctx(&server, tmp.path().join("config.json")), args).await;
-        crate::state_store::inject(false, false);
+        crate::state_store::inject(false, false, false);
         let msg = outcome.expect_err("the key could not be saved").to_string();
         let left = std::fs::read_dir(tmp.path().join(".taskfast-pending")).map_or(0, |d| {
             d.flatten()
@@ -992,7 +996,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_pending_key_that_vanishes_after_every_sync_is_lost_with_no_resume_note() {
-        let (msg, left) = mint_with_rigged_pending(true, false).await;
+        let (msg, left) = mint_with_rigged_pending(true, false, false).await;
 
         assert!(msg.contains("was lost and could not be saved"), "{msg}");
         assert!(!msg.contains("is kept"), "{msg}");
@@ -1003,10 +1007,21 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_pending_key_written_but_not_synced_keeps_the_resume_note() {
-        let (msg, left) = mint_with_rigged_pending(false, true).await;
+        let (msg, left) = mint_with_rigged_pending(false, true, false).await;
 
         assert!(msg.contains("written but not synced"), "{msg}");
         assert!(msg.contains("is kept; a rerun resumes it"), "{msg}");
+        assert_eq!(left, 1, "{msg}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_metadata_read_after_the_sync_keeps_the_resume_note() {
+        let (msg, left) = mint_with_rigged_pending(false, false, true).await;
+
+        assert!(msg.contains("key-"), "{msg}");
+        assert!(msg.contains("rerun"), "{msg}");
+        assert!(!msg.contains("was lost"), "{msg}");
         assert_eq!(left, 1, "{msg}");
     }
 }
