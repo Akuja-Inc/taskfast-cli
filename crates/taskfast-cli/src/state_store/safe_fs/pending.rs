@@ -724,12 +724,14 @@ fn publish(
 
 enum Stored {
     Lost(String),
+    /// The path check itself failed, so the copy may still be on disk.
+    Unverified(String),
     Unsynced(String),
 }
 
 fn store(pending: &mut Pending, plan: &SyncDirs, body: &[u8]) -> Result<(), Stored> {
     let stored = write_copies(pending, plan, body);
-    pending.lost = matches!(stored, Err(Stored::Lost(_)));
+    pending.lost = matches!(stored, Err(Stored::Lost(_) | Stored::Unverified(_)));
     stored
 }
 
@@ -772,14 +774,17 @@ fn write_copies(pending: &mut Pending, plan: &SyncDirs, body: &[u8]) -> Result<(
         }
         let mine = fstat(&pending.file).map_err(|e| Stored::Lost(e.to_string()))?;
         #[cfg(test)]
-        let checked = !transient;
+        let looked = if transient {
+            Err(Errno::IO)
+        } else {
+            statat(&pending.dir.0, &pending.name, AtFlags::SYMLINK_NOFOLLOW)
+        };
         #[cfg(not(test))]
-        let checked = true;
-        if checked
-            && statat(&pending.dir.0, &pending.name, AtFlags::SYMLINK_NOFOLLOW)
-                .is_ok_and(|now| same_entry(&now, &mine))
-        {
-            return Ok(());
+        let looked = statat(&pending.dir.0, &pending.name, AtFlags::SYMLINK_NOFOLLOW);
+        match looked {
+            Ok(now) if same_entry(&now, &mine) => return Ok(()),
+            Ok(_) | Err(Errno::NOENT) => {}
+            Err(e) => return Err(Stored::Unverified(e.to_string())),
         }
     }
     Err(Stored::Lost(
@@ -833,6 +838,12 @@ impl SecretAttempt {
         match store(&mut self.pending, &self.pending_sync, &body) {
             Ok(()) => {}
             Err(Stored::Lost(reason)) => return Err(lost(&reason)),
+            Err(Stored::Unverified(reason)) => {
+                return Err(kept(
+                    &self.pending,
+                    format!("it could not be verified ({reason})"),
+                ))
+            }
             Err(Stored::Unsynced(reason)) => {
                 return Err(kept(
                     &self.pending,
@@ -1048,7 +1059,10 @@ mod tests {
 
         let err = attempt.store(fields("minted-key")).unwrap_err().to_string();
 
-        assert!(err.contains("was lost"), "{err}");
+        assert!(err.contains("could not be verified"), "{err}");
+        assert!(err.contains(".taskfast-pending/key-"), "{err}");
+        assert!(!err.contains("rerun"), "{err}");
+        assert!(!err.contains("was lost"), "{err}");
         assert!(
             attempt.location().is_none(),
             "a lost key gets no resume note"
