@@ -411,12 +411,13 @@ mod hardening {
             .respond_with(put_response(json!("whsec_new")))
             .mount(&server)
             .await;
+        let before = fs::read_to_string(config).ok();
         let ctx = Ctx {
             config_path: config.to_path_buf(),
             ..ctx_for(&server, false)
         };
         let res = webhook::run(&ctx, register(secret)).await;
-        assert_eq!(fs::read_to_string(config).unwrap(), "keep", "{res:?}");
+        assert_eq!(fs::read_to_string(config).ok(), before, "{res:?}");
         assert!(
             matches!(res, Err(taskfast_cli::cmd::CmdError::Usage(_))),
             "{res:?}"
@@ -466,6 +467,37 @@ mod hardening {
             "{res:?}"
         );
         assert_eq!(server.received_requests().await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn register_refuses_symlinked_dir_alias_of_a_missing_config() {
+        let tmp = private_tempdir();
+        let dir = tmp.path().join("dir");
+        mkdir(&dir, 0o700);
+        symlink(&dir, tmp.path().join("link")).unwrap();
+        let cfg = dir.join("config.json");
+        refuses_alias_of_config(&cfg, &tmp.path().join("link").join("config.json")).await;
+        assert!(!cfg.exists());
+    }
+
+    #[tokio::test]
+    async fn register_dry_run_refuses_bare_and_dot_names_of_a_missing_config() {
+        let server = MockServer::start().await;
+        for (cfg, secret) in [
+            ("r3-missing.json", "./r3-missing.json"),
+            ("./r3-missing.json", "r3-missing.json"),
+        ] {
+            let ctx = Ctx {
+                config_path: cfg.into(),
+                ..ctx_for(&server, true)
+            };
+            let res = webhook::run(&ctx, register(std::path::Path::new(secret))).await;
+            assert!(
+                matches!(res, Err(taskfast_cli::cmd::CmdError::Usage(_))),
+                "{cfg} vs {secret}: {res:?}"
+            );
+        }
+        assert!(!std::path::Path::new("r3-missing.json").exists());
     }
 
     #[tokio::test]

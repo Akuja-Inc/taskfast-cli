@@ -327,7 +327,13 @@ fn resolve_through(path: &Path) -> PathBuf {
 
 fn same_file(a: &Path, b: &Path) -> bool {
     let norm = |p: &Path| match p.file_name() {
-        Some(leaf) => resolve_through(p.parent().unwrap_or(Path::new(""))).join(leaf),
+        // A bare name has an empty parent: read it as ".", like "./name".
+        Some(leaf) => resolve_through(
+            p.parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        )
+        .join(leaf),
         None => resolve_through(p),
     };
     #[cfg(unix)]
