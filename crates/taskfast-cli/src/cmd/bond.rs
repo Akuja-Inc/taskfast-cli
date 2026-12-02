@@ -398,7 +398,8 @@ async fn post_v4(
     if args.task_bond.is_some() {
         return Err(v4_refusal("--task-bond"));
     }
-    if args.amount.is_some_and(|a| a != quote.required_amount) {
+    let recorded_amount = quote.amount.unwrap_or(quote.required_amount);
+    if args.amount.is_some_and(|a| a != recorded_amount) {
         return Err(v4_refusal("--amount"));
     }
     let task_ref: B256 = served(quote.task_ref.as_ref(), "task_ref")?
@@ -409,7 +410,7 @@ async fn post_v4(
         .map_err(|e| CmdError::Server(format!("served task_bond_contract is invalid: {e}")))?;
     let quote_chain = u64::try_from(served(quote.contract_chain_id, "contract_chain_id")?)
         .map_err(|_| CmdError::Server("served contract_chain_id is negative".into()))?;
-    let amount_i64 = quote.required_amount;
+    let amount_i64 = recorded_amount;
     let amount = U256::from(
         u64::try_from(amount_i64)
             .ok()
@@ -434,7 +435,14 @@ async fn post_v4(
         )));
     }
     let rpc_url = conn.rpc_url().to_string();
-    let token: Address = served(default_stablecoin, "default_stablecoin")?
+    let token: Address = default_stablecoin
+        .ok_or_else(|| {
+            CmdError::Server(
+                "the deployment's `/config/network` does not carry `default_stablecoin`; \
+                 no transaction was sent"
+                    .into(),
+            )
+        })?
         .parse()
         .map_err(|e| CmdError::Server(format!("deployment default_stablecoin is invalid: {e}")))?;
     if let Some(t) = args.token.as_deref() {
@@ -494,6 +502,7 @@ async fn post_v4(
             args,
             bond_id,
             quote.bond_status.clone(),
+            None,
         )
         .await);
     }
@@ -528,6 +537,7 @@ async fn post_v4(
                     args,
                     bond_id,
                     quote.bond_status.clone(),
+                    None,
                 )
                 .await)
             }
@@ -553,6 +563,7 @@ async fn post_v4(
                 args,
                 bond_id,
                 quote.bond_status.clone(),
+                approval_tx_hex,
             )
             .await)
         }
@@ -623,6 +634,7 @@ async fn already_posted(
     args: &PostArgs,
     bond_id: B256,
     quoted_status: Option<String>,
+    approval_tx_hash: Option<String>,
 ) -> Envelope {
     let verify_timeout = args.verify_timeout.unwrap_or(DEFAULT_VERIFY_TIMEOUT);
     let status = poll_until_posted(client, task_id, args.source, verify_timeout)
@@ -636,6 +648,7 @@ async fn already_posted(
             "task_id": task_id.to_string(),
             "bond_status": status,
             "bond_id": format!("{bond_id:#x}"),
+            "approval_tx_hash": approval_tx_hash,
         }),
     )
 }

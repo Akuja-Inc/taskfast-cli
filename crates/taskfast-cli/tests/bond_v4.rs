@@ -113,6 +113,10 @@ async fn mount_quote(api: &MockServer, body: Value, times: Option<u64>) {
 }
 
 async fn world(quote: impl FnOnce(Address) -> Value) -> World {
+    world_with_token(quote, json!(TOKEN)).await
+}
+
+async fn world_with_token(quote: impl FnOnce(Address) -> Value, stablecoin: Value) -> World {
     let api = MockServer::start().await;
     let keys = fresh_keys();
     mount_quote(&api, quote(keys.address), Some(1)).await;
@@ -133,7 +137,7 @@ async fn world(quote: impl FnOnce(Address) -> Value) -> World {
                 "rpc_url": format!("{}/rpc/testnet", api.uri()),
                 "wss_url": null,
                 "explorer_url": null,
-                "default_stablecoin": TOKEN,
+                "default_stablecoin": stablecoin,
                 "task_bond_contract": NETWORK_BOND,
             }},
         })))
@@ -561,10 +565,17 @@ async fn v4_a_bond_that_appears_after_the_approve_sends_no_post() {
 
     let env = go(&w, args(&w.keys)).await.expect("already posted");
 
-    assert_eq!(data(&env)["action"], "already_posted");
+    let d = data(&env);
+    assert_eq!(d["action"], "already_posted");
     let sent = w.node.sent_transactions();
     assert_eq!(sent.len(), 1, "only the approve");
     assert_eq!(sent[0].1[..4], sel("approve(address,uint256)"));
+    assert!(
+        d["approval_tx_hash"]
+            .as_str()
+            .is_some_and(|h| h.len() == 66),
+        "{d}"
+    );
 }
 
 #[tokio::test]
@@ -585,4 +596,60 @@ async fn v4_already_posted_keeps_the_quoted_status_when_the_follow_up_poll_yield
     let d = data(&env);
     assert_eq!(d["action"], "already_posted");
     assert_eq!(d["bond_status"], "posting");
+}
+
+const RECORDED: i64 = 6_000_000;
+
+fn v4_quote_with_recorded_amount(wallets: Value) -> Value {
+    let mut q = v4_quote(wallets);
+    q["amount"] = json!(RECORDED);
+    q
+}
+
+#[tokio::test]
+async fn v4_signs_the_recorded_amount_when_it_exceeds_the_required_amount() {
+    let w = world(|a| v4_quote_with_recorded_amount(wallet_of(a))).await;
+
+    let env = go(&w, args(&w.keys)).await.expect("v4 post");
+
+    let sent = w.node.sent_transactions();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        U256::from_be_slice(&sent[0].1[4 + 32..4 + 64]),
+        U256::from(RECORDED as u64)
+    );
+    assert_eq!(data(&env)["amount"], RECORDED);
+}
+
+#[tokio::test]
+async fn v4_accepts_an_amount_equal_to_the_recorded_amount_and_refuses_the_required_one() {
+    let w = world(|a| v4_quote_with_recorded_amount(wallet_of(a))).await;
+    let mut a = args(&w.keys);
+    a.amount = Some(RECORDED);
+    go(&w, a).await.expect("recorded amount accepted");
+    assert_eq!(w.node.sent_transactions().len(), 1);
+
+    let w = world(|a| v4_quote_with_recorded_amount(wallet_of(a))).await;
+    let mut a = args(&w.keys);
+    a.keystore = Some("/nonexistent/wallet.json".into());
+    a.amount = Some(REQUIRED);
+    let err = go(&w, a).await.expect_err("required amount refused");
+    assert!(matches!(err, CmdError::Usage(_)), "{err:?}");
+    assert!(w.node.sent_transactions().is_empty());
+}
+
+#[tokio::test]
+async fn v4_without_a_default_stablecoin_names_the_network_config_and_sends_nothing() {
+    let w = world_with_token(|a| v4_quote(wallet_of(a)), Value::Null).await;
+
+    let err = go(&w, args(&w.keys)).await.expect_err("no stablecoin");
+
+    match err {
+        CmdError::Server(m) => {
+            assert!(m.contains("/config/network"), "{m}");
+            assert!(!m.contains("stake quote"), "{m}");
+        }
+        other => panic!("expected Server, got {other:?}"),
+    }
+    assert!(w.node.sent_transactions().is_empty());
 }
