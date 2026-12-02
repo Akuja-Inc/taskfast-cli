@@ -346,9 +346,16 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
         check_generated_keystore(&args, &cfg_path)?;
     }
     let (mut cfg, baseline) = Config::load_baselined(&cfg_path)?;
-    if let (Some(_), Some(secret)) = (&args.webhook_url, &args.webhook_secret_file) {
-        let keys = [args.keystore_path.as_deref(), cfg.keystore_path.as_deref()];
-        for key in keys.into_iter().flatten() {
+    let url_set = args
+        .webhook_url
+        .as_deref()
+        .is_some_and(|u| !u.trim().is_empty());
+    if let (true, Some(secret)) = (url_set, &args.webhook_secret_file) {
+        let flag = args
+            .keystore_path
+            .as_deref()
+            .filter(|_| args.generate_wallet && !args.skip_wallet);
+        for key in [flag, cfg.keystore_path.as_deref()].into_iter().flatten() {
             refuse_alias(("--webhook-secret-file", secret), ("--keystore-path", key))?;
         }
         refuse_alias(("--webhook-secret-file", secret), ("--config", &cfg_path))?;

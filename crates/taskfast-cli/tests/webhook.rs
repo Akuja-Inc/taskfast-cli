@@ -444,6 +444,31 @@ mod hardening {
     }
 
     #[tokio::test]
+    async fn register_refuses_secret_file_that_is_the_saved_keystore() {
+        let tmp = private_tempdir();
+        let k = tmp.path().join("k.json");
+        write_private(&k, "keystore");
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/agents/me/webhooks"))
+            .respond_with(put_response(json!("whsec_new")))
+            .mount(&server)
+            .await;
+        let ctx = Ctx {
+            config_path: tmp.path().join("config.json"),
+            keystore_path: Some(k.clone()),
+            ..ctx_for(&server, false)
+        };
+        let res = webhook::run(&ctx, register(&k)).await;
+        assert_eq!(fs::read_to_string(&k).unwrap(), "keystore", "{res:?}");
+        assert!(
+            matches!(res, Err(taskfast_cli::cmd::CmdError::Usage(_))),
+            "{res:?}"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
     async fn register_refuses_case_alias_of_config() {
         let tmp = private_tempdir();
         let cfg = tmp.path().join("config.json");
