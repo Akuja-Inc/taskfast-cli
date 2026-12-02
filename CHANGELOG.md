@@ -32,6 +32,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 - **BREAKING (Rust):** in `taskfast-cli`, `Args::inline_wallet_password` is removed, and `Prompter::pat` and `Prompter::wallet_password` now return `io::Result<Zeroizing<String>>` instead of `io::Result<String>`. A password or PAT typed at the `init` prompt now stays in `Zeroizing` until its last use and cannot appear in `{:?}` output (#272, #267).
 
+### Removed
+
+- **BREAKING (Rust):** `taskfast_agent::bootstrap::register_wallet` is removed; use `taskfast_agent::wallet::register_wallet`, which takes the address as a `&str`.
+
 ### Fixed
 
 - `init` promises that a retry will not mint only when the uncertain record is verified at the path the next run scans; when the record was saved elsewhere or no record exists, it warns that a retry may mint a second agent (#363).
