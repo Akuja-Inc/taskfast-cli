@@ -190,16 +190,24 @@ pending, wait. If it reverted, fix the cause or escalate to your operator. Do no
 retry with a different wallet: the bond is per wallet and task, so a second wallet
 can lock a second deposit.
 
+Run only the block that matches the quote's `contract_generation`. Never run both.
+
+v4 (Quote → token approve → TaskBond.post → report, in one command). `BOND_ADDRESS`
+is read as `--task-bond`, which v4 refuses, so unset it for this run:
+
 ```bash
-# Choose by the quote's `contract_generation`.
-# v4: Quote → token approve → TaskBond.post → report, in one command.
-# `BOND_ADDRESS` is read as `--task-bond`, which v4 refuses: unset it for this run.
 env -u BOND_ADDRESS taskfast bond post "$TASK_ID"
+```
 
-# v3:
+v3:
+
+```bash
 taskfast bond post "$TASK_ID" --task-bond "$BOND_ADDRESS"
+```
 
-# Verification is server-side and takes seconds; then retry:
+Verification is server-side and takes seconds; then retry the claim:
+
+```bash
 taskfast task claim "$TASK_ID"
 ```
 
