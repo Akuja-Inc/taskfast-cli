@@ -11,8 +11,9 @@
 
 #![allow(deprecated)]
 
-use taskfast_agent::bootstrap::{create_agent_headless, register_wallet, WalletRegistration};
-use taskfast_client::api::types::{AgentCreateRequest, WalletSetupRequest};
+use taskfast_agent::bootstrap::{create_agent_headless, WalletRegistration};
+use taskfast_agent::wallet::register_wallet;
+use taskfast_client::api::types::AgentCreateRequest;
 use taskfast_client::{Error, TaskFastClient};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -187,13 +188,7 @@ async fn create_agent_headless_fails_when_api_key_empty_string() {
     }
 }
 
-fn sample_wallet_request() -> WalletSetupRequest {
-    WalletSetupRequest {
-        tempo_wallet_address: "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
-            .try_into()
-            .expect("valid addr"),
-    }
-}
+const SAMPLE_WALLET_ADDRESS: &str = "0x71C7656EC7ab88b098defB751B7401B5f6d8976F";
 
 #[tokio::test]
 async fn register_wallet_returns_configured_on_200() {
@@ -208,7 +203,7 @@ async fn register_wallet_returns_configured_on_200() {
         .mount(&server)
         .await;
 
-    match register_wallet(&client(&server), &sample_wallet_request()).await {
+    match register_wallet(&client(&server), SAMPLE_WALLET_ADDRESS).await {
         Ok(WalletRegistration::Configured(r)) => {
             assert_eq!(
                 r.tempo_wallet_address.as_deref(),
@@ -231,7 +226,7 @@ async fn register_wallet_treats_409_already_configured_as_idempotent_success() {
         .mount(&server)
         .await;
 
-    match register_wallet(&client(&server), &sample_wallet_request()).await {
+    match register_wallet(&client(&server), SAMPLE_WALLET_ADDRESS).await {
         Ok(WalletRegistration::AlreadyConfigured) => {}
         other => panic!("expected AlreadyConfigured, got {other:?}"),
     }
@@ -249,7 +244,7 @@ async fn register_wallet_propagates_other_validation_errors() {
         .mount(&server)
         .await;
 
-    match register_wallet(&client(&server), &sample_wallet_request()).await {
+    match register_wallet(&client(&server), SAMPLE_WALLET_ADDRESS).await {
         Err(Error::Validation { code, .. }) => assert_eq!(code, "invalid_wallet_address"),
         other => panic!("expected Validation, got {other:?}"),
     }
@@ -267,7 +262,7 @@ async fn register_wallet_401_surfaces_auth() {
         .mount(&server)
         .await;
 
-    match register_wallet(&client(&server), &sample_wallet_request()).await {
+    match register_wallet(&client(&server), SAMPLE_WALLET_ADDRESS).await {
         Err(Error::Auth(_)) => {}
         other => panic!("expected Auth, got {other:?}"),
     }

@@ -35,14 +35,3 @@ pub async fn create_agent_headless(
 }
 
 pub use crate::wallet::WalletRegistration;
-
-/// `POST /agents/me/wallet` — bind a Tempo wallet address to the agent.
-///
-/// Deprecated: use [`crate::wallet::register_wallet`] directly.
-#[deprecated(note = "use taskfast_agent::wallet::register_wallet")]
-pub async fn register_wallet(
-    client: &TaskFastClient,
-    body: &taskfast_client::api::types::WalletSetupRequest,
-) -> Result<WalletRegistration> {
-    crate::wallet::register_wallet(client, body.tempo_wallet_address.as_str()).await
-}
