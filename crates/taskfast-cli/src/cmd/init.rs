@@ -83,8 +83,9 @@ pub(crate) mod uncertain;
 
 use super::{CmdError, CmdResult, Ctx};
 use crate::bootstrap::{
-    apply_wallet_mode_prompt, check_generated_keystore, preflight_wallet_args, provision_wallet,
-    shell_quote, PromptedWallet, WalletOutcome,
+    apply_wallet_mode_prompt, check_generated_keystore, maybe_configure_webhook,
+    maybe_request_faucet, preflight_wallet_args, provision_wallet, shell_quote, warn_if_unfunded,
+    FaucetOutcome, PromptedWallet, WalletOutcome, WebhookOutcome,
 };
 use crate::bootstrap::{
     build_dry_run_mint_envelope, build_dry_run_resume_envelope, create_unclaimed, mint_agent,
@@ -94,11 +95,8 @@ use crate::bootstrap::{
 use crate::config::Config;
 use crate::envelope::Envelope;
 
-use alloy_primitives::U256;
-use taskfast_agent::faucet::{request_testnet_funds_from, FaucetDrop, TEMPO_TESTNET_FAUCET_URL};
-use taskfast_agent::wallet;
+use taskfast_agent::faucet::TEMPO_TESTNET_FAUCET_URL;
 use taskfast_client::api::types::AgentReadiness;
-use taskfast_client::TaskFastClient;
 
 /// Wallet status string emitted by the server when the agent hasn't
 /// registered one yet. `AgentReadinessChecks.wallet.status == "complete"`
@@ -779,220 +777,6 @@ fn assert_active(profile: &taskfast_client::api::types::AgentProfile) -> Result<
     }
 }
 
-/// Envelope-friendly description of the faucet step. `Skipped` covers the
-/// common cases where no request was warranted (mainnet, BYOW, wallet
-/// already present, dry-run) — the reason is echoed so the caller can tell
-/// *why* we didn't hit the faucet.
-enum FaucetOutcome {
-    Skipped { reason: &'static str },
-    Requested { drops: Vec<FaucetDrop> },
-    Failed { error: String },
-}
-
-async fn maybe_request_faucet(
-    args: &Args,
-    network: crate::Network,
-    wallet: &WalletOutcome,
-    dry_run: bool,
-    faucet_url: &str,
-) -> FaucetOutcome {
-    if dry_run {
-        return FaucetOutcome::Skipped { reason: "dry_run" };
-    }
-    if !args.fund {
-        return FaucetOutcome::Skipped {
-            reason: "fund_flag_not_set",
-        };
-    }
-    if !matches!(network, crate::Network::Testnet) {
-        return FaucetOutcome::Skipped { reason: "mainnet" };
-    }
-    let address = match wallet {
-        WalletOutcome::Generated { address, .. } => address.clone(),
-        WalletOutcome::ByoRegistered { address } => address.clone(),
-        _ => {
-            return FaucetOutcome::Skipped {
-                reason: "no_fresh_wallet",
-            };
-        }
-    };
-    match request_testnet_funds_from(faucet_url, &address).await {
-        Ok(drops) => FaucetOutcome::Requested { drops },
-        Err(e) => FaucetOutcome::Failed {
-            error: e.to_string(),
-        },
-    }
-}
-
-/// Build the end-of-init funding warning (gh#142). Fires when the faucet
-/// step failed or the wallet balance is zero — a funding gap must not sit
-/// quietly next to a successful init, because the next on-chain command
-/// (post, escrow sign, settle) would fail. Returns `None` on healthy or
-/// unknown states so the warning never becomes noise.
-fn build_funding_warning(
-    faucet_error: Option<&str>,
-    balance_wei: Option<U256>,
-    address: &str,
-    funding_hint: Option<&str>,
-) -> Option<String> {
-    let zero_balance = balance_wei.is_some_and(|b| b.is_zero());
-    if faucet_error.is_none() && !zero_balance {
-        return None;
-    }
-    let mut lines = Vec::new();
-    match (faucet_error, zero_balance) {
-        (Some(err), _) => lines.push(format!(
-            "WARNING: testnet faucet funding failed (--fund): {err}"
-        )),
-        (None, true) => lines.push(format!(
-            "WARNING: wallet {address} balance is zero at the end of init"
-        )),
-        (None, false) => return None,
-    }
-    lines.push(
-        "  the next on-chain command will fail until the wallet is funded. \
-         manual fallback:"
-            .to_string(),
-    );
-    lines.push("  or fund at https://wallet.tempo.xyz".to_string());
-    if let Some(hint) = funding_hint {
-        lines.push(format!("  server funding hint: {hint}"));
-    }
-    Some(lines.join("\n"))
-}
-
-/// End-of-init funding sanity check (gh#142). Consults the server's
-/// balance proxy once and, when the wallet looks unfunded, prints the
-/// stderr warning with the web-wallet fallback. Best-effort: any balance
-/// lookup failure stays silent — the faucet step's own error (if any) still warns, and the
-/// envelope keeps carrying the server's `readiness.checks.funded` gate
-/// for machine consumers. Testnet only; mainnet wallets are the owning
-/// human's to fund and the envelope already points at wallet.tempo.xyz.
-async fn warn_if_unfunded(
-    client: &TaskFastClient,
-    ctx: &Ctx,
-    wallet_address: Option<&str>,
-    faucet: &FaucetOutcome,
-    readiness: &AgentReadiness,
-) {
-    if ctx.dry_run {
-        return;
-    }
-    if !matches!(ctx.environment.network(), crate::Network::Testnet) {
-        return;
-    }
-    let Some(address) = wallet_address else {
-        return;
-    };
-    let faucet_error = match faucet {
-        FaucetOutcome::Failed { error } => Some(error.as_str()),
-        _ => None,
-    };
-    let balance_wei = match client.call_ok(|c| c.get_wallet_balance()).await {
-        Some(resp) => resp
-            .available_balance
-            .as_deref()
-            .and_then(|s| wallet::decode_wei(s.trim()).ok()),
-        None => {
-            tracing::warn!("init: balance check unavailable; skipping zero-balance warning");
-            None
-        }
-    };
-    if let Some(warning) = build_funding_warning(
-        faucet_error,
-        balance_wei,
-        address,
-        readiness.checks.funded.funding_hint.as_deref(),
-    ) {
-        eprintln!("{warning}");
-    }
-}
-
-/// Outcome of the optional webhook step. `Skipped` is the default when
-/// `--webhook-url` wasn't passed; the remaining variants mirror the
-/// shell-script states (`registered`, `registered + subscribed`,
-/// `would_register`).
-#[cfg_attr(test, derive(Debug))]
-enum WebhookOutcome {
-    Skipped,
-    DryRun {
-        url: String,
-        events: Vec<String>,
-        secret_file: Option<PathBuf>,
-    },
-    Registered {
-        url: String,
-        secret_returned: bool,
-        secret_persisted: bool,
-        secret_file: Option<PathBuf>,
-        secret_pending: Option<String>,
-        subscribed: Option<Vec<String>>,
-    },
-    Failed {
-        error: String,
-    },
-}
-
-/// Resolve the final event subscription list for `taskfast init
-/// --webhook-url`. Precedence: explicit `--webhook-event` flags win
-/// outright; absent-events + `--no-default-events` yields an empty list
-/// (URL-only registration); absent-events + default path fans out to
-/// the 9-event worker default (`webhook::DEFAULT_WORKER_EVENTS`). Shared
-/// between the live subscription path and the `--dry-run` envelope so
-/// the preview never diverges from what would be pushed.
-fn resolve_webhook_events(args: &Args) -> Vec<String> {
-    if !args.webhook_events.is_empty() {
-        return args.webhook_events.clone();
-    }
-    if args.no_default_events {
-        return Vec::new();
-    }
-    crate::cmd::webhook::DEFAULT_WORKER_EVENTS
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect()
-}
-
-async fn maybe_configure_webhook(
-    client: &TaskFastClient,
-    args: &Args,
-    config_path: &Path,
-    dry_run: bool,
-) -> WebhookOutcome {
-    let Some(url) = args.webhook_url.as_deref().filter(|s| !s.trim().is_empty()) else {
-        return WebhookOutcome::Skipped;
-    };
-    let events = resolve_webhook_events(args);
-    if dry_run {
-        return WebhookOutcome::DryRun {
-            url: url.to_string(),
-            events,
-            secret_file: args.webhook_secret_file.clone(),
-        };
-    }
-    match crate::cmd::webhook::provision_webhook(
-        client,
-        url,
-        args.webhook_secret_file.as_deref(),
-        config_path,
-        &events,
-    )
-    .await
-    {
-        Ok(outcome) => WebhookOutcome::Registered {
-            url: outcome.url,
-            secret_returned: outcome.secret_returned,
-            secret_persisted: outcome.secret_persisted,
-            secret_file: outcome.secret_file,
-            secret_pending: outcome.secret_pending,
-            subscribed: outcome.subscribed,
-        },
-        Err(e) => WebhookOutcome::Failed {
-            error: e.to_string(),
-        },
-    }
-}
-
 fn build_envelope_data(
     cfg_path: &Path,
     config_written: bool,
@@ -1207,7 +991,9 @@ fn unclaimed_announcement(agent: &AgentOutcome) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bootstrap::WALLET_FLAG_HINT;
+    use crate::bootstrap::{build_funding_warning, resolve_webhook_events, WALLET_FLAG_HINT};
+    use alloy_primitives::U256;
+    use taskfast_client::TaskFastClient;
     use zeroize::Zeroizing;
 
     #[cfg(unix)]
