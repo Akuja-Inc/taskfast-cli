@@ -207,9 +207,8 @@ async fn v4_dry_run_reports_the_served_contract_and_no_salt() {
 
 #[tokio::test]
 async fn v4_refuses_overrides_before_the_wallet_opens() {
-    let cases: [(&str, Mutate); 4] = [
+    let cases: [(&str, Mutate); 3] = [
         ("--task-bond", |a| a.task_bond = Some(PINNED_BOND.into())),
-        ("--token", |a| a.token = Some(TOKEN.into())),
         ("--amount", |a| a.amount = Some(REQUIRED + 1)),
         ("--amount", |a| a.amount = Some(REQUIRED - 1)),
     ];
@@ -238,6 +237,42 @@ async fn v4_accepts_an_amount_equal_to_the_quote() {
     go(&w, a).await.expect("equal amount posts");
 
     assert_eq!(w.node.sent_transactions().len(), 1);
+}
+
+#[tokio::test]
+async fn v4_accepts_a_token_equal_to_the_resolved_token_case_insensitively() {
+    for given in [TOKEN.to_string(), TOKEN.to_lowercase()] {
+        let w = world(|a| v4_quote(wallet_of(a))).await;
+        let mut a = args(&w.keys);
+        a.token = Some(given.clone());
+
+        go(&w, a).await.unwrap_or_else(|e| panic!("{given}: {e:?}"));
+
+        let sent = w.node.sent_transactions();
+        assert_eq!(sent.len(), 1, "{given}");
+        assert_eq!(
+            sent[0].1[..4],
+            sel("post(address,uint256,bytes32)"),
+            "{given}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn v4_refuses_a_token_that_differs_from_the_resolved_token_before_any_chain_call() {
+    let other = format!("{:#x}", Address::with_last_byte(0x77));
+    let w = world(|a| v4_quote(wallet_of(a))).await;
+    let mut a = args(&w.keys);
+    a.keystore = Some("/nonexistent/wallet.json".into());
+    a.token = Some(other);
+
+    let err = go(&w, a).await.expect_err("token mismatch");
+
+    match err {
+        CmdError::Usage(m) => assert!(m.contains("--token") && m.contains("v4"), "{m}"),
+        other => panic!("expected Usage, got {other:?}"),
+    }
+    assert!(w.node.sent_transactions().is_empty());
 }
 
 #[tokio::test]

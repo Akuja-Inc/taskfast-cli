@@ -397,9 +397,6 @@ async fn post_v4(
     if args.task_bond.is_some() {
         return Err(v4_refusal("--task-bond"));
     }
-    if args.token.is_some() {
-        return Err(v4_refusal("--token"));
-    }
     if args.amount.is_some_and(|a| a != quote.required_amount) {
         return Err(v4_refusal("--amount"));
     }
@@ -439,6 +436,17 @@ async fn post_v4(
     let token: Address = served(default_stablecoin, "default_stablecoin")?
         .parse()
         .map_err(|e| CmdError::Server(format!("deployment default_stablecoin is invalid: {e}")))?;
+    if let Some(t) = args.token.as_deref() {
+        let given: Address = t.parse().map_err(|e| {
+            CmdError::Usage(format!("--token `{t}` is not a valid EVM address: {e}"))
+        })?;
+        if given != token {
+            return Err(CmdError::Usage(format!(
+                "--token {given:#x} not allowed v4 bond: the token is the deployment's \
+                 default_stablecoin {token:#x}; nothing sent"
+            )));
+        }
+    }
     let session = conn.into_session(ctx, &wallet, "bond post").await?;
 
     let operator = session.address();

@@ -15,7 +15,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Added
 
-- `bond post` posts a v4 bond with no salt when the stake quote carries `task_ref`, `task_bond_contract`, `contract_generation` and `operator_wallets`: it posts `post(token, amount, taskRef)` to the served contract, refuses `--task-bond`, `--token`, a different `--amount` and a wallet not served as the operator wallet, and reports `already_posted` when `getBond` finds the bond. v3 quotes are unchanged (taskfast#2350 slice 6b).
+- `bond post` posts a v4 bond with no salt when the stake quote carries `task_ref`, `task_bond_contract`, `contract_generation` and `operator_wallets`: it posts `post(token, amount, taskRef)` to the served contract, refuses `--task-bond`, a `--token` or `--amount` that differs from the served token (`default_stablecoin`) or quote, and a wallet not served as the operator wallet, and reports `already_posted` when `getBond` finds the bond. v3 quotes are unchanged (taskfast#2350 slice 6b).
 - `taskfast-agent::chain` gains `compute_bond_id_v4`, `post_calldata_v4`, `get_bond_calldata` and `decode_bond_state`, pinned by the shared bond id vectors, plus `is_bond_not_found`. `taskfast-agent::tempo_rpc` gains `CallOutcome` and `TempoRpcClient::eth_call_checked`, which keep a node's exact revert data; `bond post` treats only a `BondNotFound` revert as proof that no bond exists, and refuses to post on any other `getBond` outcome.
 - Vendored spec: the stake quote carries `task_ref`, `task_bond_contract`, `contract_generation`, `contract_chain_id` and `operator_wallets` (taskfast#3072).
 - **Breaking for `taskfast-client`:** `GetStakeQuoteResponse` gains five optional fields, so code that builds it by listing every field stops compiling.
