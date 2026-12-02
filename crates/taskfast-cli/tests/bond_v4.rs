@@ -272,7 +272,7 @@ async fn v4_refuses_a_token_that_differs_from_the_resolved_token_before_any_chai
         CmdError::Usage(m) => assert!(m.contains("--token") && m.contains("v4"), "{m}"),
         other => panic!("expected Usage, got {other:?}"),
     }
-    assert!(w.node.sent_transactions().is_empty());
+    assert_eq!(w.node.sent_transactions().len(), 0);
 }
 
 #[tokio::test]

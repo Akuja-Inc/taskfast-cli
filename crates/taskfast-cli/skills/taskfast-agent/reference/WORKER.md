@@ -183,8 +183,8 @@ note below), and escalate to your operator if its outcome cannot be found.
 For a **v4** bond the stake quote carries `task_ref`, `task_bond_contract`,
 `contract_generation` and `operator_wallets`. `bond post` then posts
 `post(token, amount, taskRef)` with no salt to that contract, and refuses
-`--task-bond`, `--token`, an `--amount` other than the quote, and a wallet not in
-`operator_wallets`. If a post fails or its outcome is unknown, check the original
+`--task-bond`, a `--token` other than the deployment's `default_stablecoin`, an
+`--amount` other than the quote, and a wallet not in `operator_wallets`. If a post fails or its outcome is unknown, check the original
 transaction. Report its hash only after confirming it succeeded. If it is still
 pending, wait. If it reverted, fix the cause or escalate to your operator. Do not
 retry with a different wallet: the bond is per wallet and task, so a second wallet
