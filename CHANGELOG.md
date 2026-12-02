@@ -28,6 +28,8 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Changed
 
+- `init` and `webhook register` now refuse (usage error, exit 2, nothing written, no request sent) a `--webhook-secret-file` / `--secret-file` that names the same file as `--config` or a keystore, or a `--keystore-path` that names the config: through a symlinked directory, a hard link, or a case alias on a case-insensitive filesystem (taskfast#313, part of #272). `--dry-run` refuses too. Not covered: two not-yet-existing names that differ only by case on a case-insensitive filesystem, and Windows.
+
 - **BREAKING (Rust):** in `taskfast-cli`, `Args::inline_wallet_password` is removed, and `Prompter::pat` and `Prompter::wallet_password` now return `io::Result<Zeroizing<String>>` instead of `io::Result<String>`. A password or PAT typed at the `init` prompt now stays in `Zeroizing` until its last use and cannot appear in `{:?}` output (#272, #267).
 
 ### Fixed

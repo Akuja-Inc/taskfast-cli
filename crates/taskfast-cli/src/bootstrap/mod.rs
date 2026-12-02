@@ -15,7 +15,7 @@ pub(crate) use identity::{
 pub(crate) use wallet::WALLET_FLAG_HINT;
 pub(crate) use wallet::{
     apply_wallet_mode_prompt, check_generated_keystore, preflight_wallet_args, provision_wallet,
-    shell_quote, PromptedWallet, WalletOutcome,
+    refuse_alias, shell_quote, PromptedWallet, WalletOutcome,
 };
 #[cfg(test)]
 pub(crate) use webhook::resolve_webhook_events;

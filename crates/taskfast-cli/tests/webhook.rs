@@ -399,6 +399,63 @@ mod hardening {
         }
     }
 
+    fn write_private(path: &std::path::Path, body: &str) {
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    async fn refuses_alias_of_config(config: &std::path::Path, secret: &std::path::Path) {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/agents/me/webhooks"))
+            .respond_with(put_response(json!("whsec_new")))
+            .mount(&server)
+            .await;
+        let ctx = Ctx {
+            config_path: config.to_path_buf(),
+            ..ctx_for(&server, false)
+        };
+        let res = webhook::run(&ctx, register(secret)).await;
+        assert_eq!(fs::read_to_string(config).unwrap(), "keep", "{res:?}");
+        assert!(
+            matches!(res, Err(taskfast_cli::cmd::CmdError::Usage(_))),
+            "{res:?}"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn register_refuses_secret_file_that_is_the_config() {
+        let tmp = private_tempdir();
+        let cfg = tmp.path().join("config.json");
+        write_private(&cfg, "keep");
+        refuses_alias_of_config(&cfg, &cfg).await;
+    }
+
+    #[tokio::test]
+    async fn register_refuses_secret_file_through_symlinked_dir() {
+        let tmp = private_tempdir();
+        let dir = tmp.path().join("dir");
+        mkdir(&dir, 0o700);
+        let cfg = dir.join("config.json");
+        write_private(&cfg, "keep");
+        symlink(&dir, tmp.path().join("link")).unwrap();
+        refuses_alias_of_config(&cfg, &tmp.path().join("link").join("config.json")).await;
+    }
+
+    #[tokio::test]
+    async fn register_refuses_case_alias_of_config() {
+        let tmp = private_tempdir();
+        let cfg = tmp.path().join("config.json");
+        write_private(&cfg, "keep");
+        let upper = tmp.path().join("Config.json");
+        // Case-sensitive filesystem (Linux): no alias exists, nothing to test.
+        if !upper.exists() {
+            return;
+        }
+        refuses_alias_of_config(&cfg, &upper).await;
+    }
+
     struct BlocksDestination(std::path::PathBuf);
 
     impl wiremock::Respond for BlocksDestination {
