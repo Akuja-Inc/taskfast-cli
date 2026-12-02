@@ -1,0 +1,47 @@
+{
+  "encoding": "keccak256(abi.encode(chainId, verifyingContract, operator, taskRef))",
+  "generatedBy": "cast abi-encode and cast keccak",
+  "vectorCount": 5,
+  "vectors": [
+    {
+      "bondId": "0x81073353003c3436789dd4249542d5ccea5f9d86fc78ff7a783379c2496a0283",
+      "chainId": 42431,
+      "name": "operator-a-task-1",
+      "operator": "0x00000000000000000000000000000000000A11CE",
+      "taskRef": "0x1111111111111111111111111111111111111111111111111111111111111111",
+      "verifyingContract": "0x00000000000000000000000000000000000B0001"
+    },
+    {
+      "bondId": "0x6cfb9d2afc3793b68d5349193af8085c964fc4fe0fa305172f50b65899c4fef2",
+      "chainId": 42431,
+      "name": "operator-b-same-task",
+      "operator": "0x00000000000000000000000000000000000B0B02",
+      "taskRef": "0x1111111111111111111111111111111111111111111111111111111111111111",
+      "verifyingContract": "0x00000000000000000000000000000000000B0001"
+    },
+    {
+      "bondId": "0x9939c6cf8ac6008ba8b9186b75f2269d6839189082a8d0a1b3d71859f365fe31",
+      "chainId": 42431,
+      "name": "operator-a-task-2",
+      "operator": "0x00000000000000000000000000000000000A11CE",
+      "taskRef": "0x2222222222222222222222222222222222222222222222222222222222222222",
+      "verifyingContract": "0x00000000000000000000000000000000000B0001"
+    },
+    {
+      "bondId": "0x14aba24e4de29a78ddbe88f5161bceec62898f8d252cd194bfb5e4cad433e92f",
+      "chainId": 4217,
+      "name": "other-chain",
+      "operator": "0x00000000000000000000000000000000000A11CE",
+      "taskRef": "0x1111111111111111111111111111111111111111111111111111111111111111",
+      "verifyingContract": "0x00000000000000000000000000000000000B0001"
+    },
+    {
+      "bondId": "0xe447dbeeac68358cdb0d486da6714b735430510708adc1df82bfd8531246df49",
+      "chainId": 42431,
+      "name": "other-contract",
+      "operator": "0x00000000000000000000000000000000000A11CE",
+      "taskRef": "0x1111111111111111111111111111111111111111111111111111111111111111",
+      "verifyingContract": "0x00000000000000000000000000000000000B0002"
+    }
+  ]
+}
