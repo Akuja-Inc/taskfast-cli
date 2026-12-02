@@ -310,12 +310,8 @@ impl KeyAttempt {
                 "the uncertain record could not be saved: {reason}"
             ))),
             Err(Stored::Unverified(reason)) => Err(io::Error::other(format!(
-                "the uncertain record is at {} but could not be verified ({reason})",
-                named(
-                    &self.pending.dir,
-                    &self.pending.name,
-                    Some(&self.pending.ident)
-                )
+                "the uncertain record may still be at {} but could not be verified ({reason})",
+                unverified(&self.pending.dir, &self.pending.name)
             ))),
             Err(Stored::Unsynced(reason)) => Err(io::Error::other(format!(
                 "the uncertain record is kept at {} but was not synced ({reason})",
@@ -335,10 +331,10 @@ impl KeyAttempt {
             Err(Stored::Lost(reason)) => Err(io::Error::other(format!(
                 "the new agent's key was lost and could not be saved: {reason}"
             ))),
-            Err(Stored::Unverified(reason)) => Err(kept(
-                &self.pending,
-                &format!("it could not be verified ({reason})"),
-            )),
+            Err(Stored::Unverified(reason)) => Err(io::Error::other(format!(
+                "the new agent's key may still be at {}: it could not be verified ({reason})",
+                unverified(&self.pending.dir, &self.pending.name)
+            ))),
             Err(Stored::Unsynced(reason)) => Err(kept(
                 &self.pending,
                 &format!("it was written but not synced ({reason})"),
