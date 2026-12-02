@@ -8,8 +8,9 @@ use std::path::Path;
 use super::uncertain;
 use crate::bootstrap::{
     apply_wallet_mode_prompt, check_generated_keystore, maybe_configure_webhook,
-    maybe_request_faucet, preflight_wallet_args, provision_wallet, refuse_alias, shell_quote,
-    warn_if_unfunded, FaucetOutcome, PromptedWallet, WalletOutcome, WebhookOutcome,
+    maybe_request_faucet, preflight_wallet_args, provision_wallet, refuse_alias,
+    refuse_saved_keystore, shell_quote, warn_if_unfunded, FaucetOutcome, PromptedWallet,
+    WalletOutcome, WebhookOutcome,
 };
 use crate::bootstrap::{
     build_dry_run_mint_envelope, build_dry_run_resume_envelope, create_unclaimed, mint_agent,
@@ -121,9 +122,13 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
             .keystore_path
             .as_deref()
             .filter(|_| args.generate_wallet && !args.skip_wallet);
-        for key in [flag, cfg.keystore_path.as_deref()].into_iter().flatten() {
+        if let Some(key) = flag {
             refuse_alias(("--webhook-secret-file", secret), ("--keystore-path", key))?;
         }
+        refuse_saved_keystore(
+            ("--webhook-secret-file", secret),
+            cfg.keystore_path.as_deref(),
+        )?;
         refuse_alias(("--webhook-secret-file", secret), ("--config", &cfg_path))?;
     }
     // The key as it was on disk when the run started, for step 4's check

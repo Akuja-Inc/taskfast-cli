@@ -680,3 +680,52 @@ async fn interactive_retry_with_a_keystore_path_naming_the_config_still_names_th
     assert_eq!(server.received_requests().await.unwrap().len(), 0);
     assert!(record.exists());
 }
+
+async fn refuses_saved_keystore_form_before_any_prompt(saved: &str, dest: &str) {
+    let server = MockServer::start().await;
+    mount_users_me(&server, "Alice", "alice@example.com").await;
+    mount_post_agents(&server).await;
+    mount_profile_active(&server).await;
+    mount_readiness(&server, "not_configured", false).await;
+    mount_post_wallet(&server, BYOW_ADDRESS).await;
+    let tmp = private_tempdir();
+    let cfg_path = config_path_in(tmp.path());
+    std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    std::fs::write(&cfg_path, format!("{{\"keystore_path\": {saved:?}}}")).unwrap();
+    for (p, mode) in [
+        (cfg_path.parent().unwrap(), 0o700),
+        (cfg_path.as_path(), 0o600),
+    ] {
+        std::fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+    }
+    let mut args = base_args();
+    args.keystore_path = Some(PathBuf::from(dest));
+    args.webhook_url = Some("https://example.com/init-hook".into());
+    args.webhook_secret_file = Some(PathBuf::from(dest));
+    let prompter = MockPrompter::new()
+        .with_pat("tf_user_interactive_abc")
+        .with_wallet_mode(WalletMode::Generate)
+        .with_wallet_password("s3kret");
+    let res = run_with_prompter(&ctx_for(&server, cfg_path), args, &prompter, true).await;
+    match res {
+        Err(CmdError::Usage(msg)) => assert!(msg.contains("name the same file"), "{msg}"),
+        other => panic!("expected a same-file refusal, got {other:?}"),
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 0);
+    assert!(prompter.wallet_mode.lock().unwrap().is_some());
+    assert!(!std::path::Path::new(dest).exists());
+}
+
+#[tokio::test]
+async fn interactive_generate_refuses_secret_at_the_literal_saved_keystore_path() {
+    let tmp = private_tempdir();
+    let literal = format!("file:{}/keys/wallet.json", tmp.path().display());
+    refuses_saved_keystore_form_before_any_prompt(&literal, &literal).await;
+}
+
+#[tokio::test]
+async fn interactive_generate_refuses_secret_at_the_stripped_saved_keystore_path() {
+    let tmp = private_tempdir();
+    let stripped = format!("{}/keys/wallet.json", tmp.path().display());
+    refuses_saved_keystore_form_before_any_prompt(&format!("file:{stripped}"), &stripped).await;
+}

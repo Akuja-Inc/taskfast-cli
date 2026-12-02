@@ -17,6 +17,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 - `webhook register --secret-file` and `init` no longer fail a save whose last pending-file lookup finds the file. A save that cannot verify the file now says it "may still be at" the last known path, not that it is kept there (#380).
 - A failed metadata read on the pending file after its sync no longer makes `init` report a recoverable key as lost and skip its recovery note (#380).
+- `init` and `webhook register` refuse a `--webhook-secret-file` / `--secret-file` that matches either form of the saved keystore path: the value as written (`file:keys/wallet.json`) and the path signing opens (`keys/wallet.json`). The check applies whether or not the file exists. Use a different file name for the secret (#379).
 
 ## [1.0.0] - 2026-12-02
 
@@ -39,7 +40,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Changed
 
-- `init` and `webhook register` now refuse (usage error, exit 2) a `--webhook-secret-file` / `--secret-file` that names the same file as `--config` or a keystore, through a symlinked directory, a hard link, or a case alias on a case-insensitive filesystem (taskfast#313, part of #272). This check sends no request and leaves the config, keystore and secret files untouched; `--dry-run` runs it too. `init` compares the explicit `--keystore-path` only when it generates a wallet, and only when `--webhook-url` is set. Not covered: two not-yet-existing names that differ only by case on a case-insensitive filesystem, and Windows.
+- `init` and `webhook register` now refuse (usage error, exit 2) a `--webhook-secret-file` / `--secret-file` that names the same file as `--config` or a keystore, through a symlinked directory, a hard link, or a case alias on a case-insensitive filesystem (taskfast#313, part of #272). This check sends no request and leaves the config, keystore and secret files untouched; `--dry-run` runs it too. `init` compares the explicit `--keystore-path` only when `--generate-wallet` is on the command line (a wallet chosen at the interactive prompt is not checked), and only when `--webhook-url` is set. Not covered: two not-yet-existing names that differ only by case on a case-insensitive filesystem, and Windows.
 
 - **BREAKING (Rust):** in `taskfast-cli`, `Args::inline_wallet_password` is removed, and `Prompter::pat` and `Prompter::wallet_password` now return `io::Result<Zeroizing<String>>` instead of `io::Result<String>`. A password or PAT typed at the `init` prompt now stays in `Zeroizing` until its last use and cannot appear in `{:?}` output (#272, #267).
 

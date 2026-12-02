@@ -364,6 +364,20 @@ pub(crate) fn refuse_alias(
     Ok(())
 }
 
+pub(crate) fn refuse_saved_keystore(
+    secret: (&str, &Path),
+    saved: Option<&Path>,
+) -> Result<(), CmdError> {
+    let Some(saved) = saved else {
+        return Ok(());
+    };
+    refuse_alias(secret, ("--keystore-path", saved))?;
+    if let Some(resolved) = crate::cmd::wallet_args::resolve_keystore_path(None, Some(saved)) {
+        refuse_alias(secret, ("--keystore-path", &resolved))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn check_generated_keystore(args: &Args, cfg_path: &Path) -> Result<(), CmdError> {
     match &args.keystore_path {
         Some(dest) if args.generate_wallet && !args.skip_wallet => {

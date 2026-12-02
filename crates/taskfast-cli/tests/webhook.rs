@@ -469,6 +469,55 @@ mod hardening {
         assert_eq!(server.received_requests().await.unwrap().len(), 0);
     }
 
+    async fn register_dry_run_with_keystore(
+        keystore: &str,
+        secret: &std::path::Path,
+    ) -> Result<Envelope, taskfast_cli::cmd::CmdError> {
+        let tmp = private_tempdir();
+        let server = MockServer::start().await;
+        let ctx = Ctx {
+            config_path: tmp.path().join("config.json"),
+            keystore_path: Some(keystore.into()),
+            ..ctx_for(&server, true)
+        };
+        webhook::run(&ctx, register(secret)).await
+    }
+
+    #[tokio::test]
+    async fn register_refuses_secret_that_is_the_resolved_file_prefixed_keystore() {
+        let tmp = private_tempdir();
+        let k = tmp.path().join("k.json");
+        write_private(&k, "keystore");
+        let prefixed = format!("file:{}", k.display());
+        let res = register_dry_run_with_keystore(&prefixed, &k).await;
+        assert!(
+            matches!(res, Err(taskfast_cli::cmd::CmdError::Usage(_))),
+            "{res:?}"
+        );
+        assert_eq!(fs::read_to_string(&k).unwrap(), "keystore");
+    }
+
+    #[tokio::test]
+    async fn register_refuses_a_missing_literal_saved_keystore_path_before_any_request() {
+        let tmp = private_tempdir();
+        let literal = format!("file:{}/keys/wallet.json", tmp.path().display());
+        let server = MockServer::start().await;
+        let ctx = Ctx {
+            config_path: tmp.path().join("config.json"),
+            keystore_path: Some(literal.clone().into()),
+            ..ctx_for(&server, false)
+        };
+        let res = webhook::run(&ctx, register(std::path::Path::new(&literal))).await;
+        match res {
+            Err(taskfast_cli::cmd::CmdError::Usage(msg)) => {
+                assert!(msg.contains("name the same file"), "{msg}")
+            }
+            other => panic!("expected a same-file refusal, got {other:?}"),
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 0);
+        assert!(!std::path::Path::new(&literal).exists());
+    }
+
     #[tokio::test]
     async fn register_refuses_symlinked_dir_alias_of_a_missing_config() {
         let tmp = private_tempdir();
