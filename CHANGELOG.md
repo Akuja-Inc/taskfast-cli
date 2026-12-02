@@ -13,6 +13,11 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Fixed
+
+- `webhook register --secret-file` and `init` no longer fail a save whose last pending-file lookup finds the file. A save that cannot verify the file now says it "may still be at" the last known path, not that it is kept there (#380).
+- A failed metadata read on the pending file after its sync no longer makes `init` report a recoverable key as lost and skip its recovery note (#380).
+
 ## [1.0.0] - 2026-12-02
 
 ### Added

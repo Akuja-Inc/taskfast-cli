@@ -62,6 +62,7 @@ thread_local! {
     static CHECK_ERR_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// How many lookups on that try still fail.
     static CHECK_ERRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static STAT_ERR_AFTER_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -737,8 +738,8 @@ fn store(pending: &mut Pending, plan: &SyncDirs, body: &[u8]) -> Result<(), Stor
     stored
 }
 
-/// Lookups of the pending name before a lookup error is reported as unverified.
-const LOOKUPS: usize = 3;
+/// Lookups of the pending name; the last one decides, so a lookup error on it is reported as unverified.
+const LOOKUPS: usize = 4;
 
 fn write_copies(pending: &mut Pending, plan: &SyncDirs, body: &[u8]) -> Result<(), Stored> {
     for try_no in 0..3 {
@@ -777,7 +778,6 @@ fn write_copies(pending: &mut Pending, plan: &SyncDirs, body: &[u8]) -> Result<(
         if VANISH_AFTER_SYNC.with(std::cell::Cell::get) && !transient {
             let _ = unlinkat(&pending.dir.0, &pending.name, AtFlags::empty());
         }
-        let mine = fstat(&pending.file).map_err(|e| Stored::Lost(e.to_string()))?;
         let mut failed = None;
         for _ in 0..LOOKUPS {
             #[cfg(test)]
@@ -790,7 +790,7 @@ fn write_copies(pending: &mut Pending, plan: &SyncDirs, body: &[u8]) -> Result<(
             #[cfg(not(test))]
             let looked = statat(&pending.dir.0, &pending.name, AtFlags::SYMLINK_NOFOLLOW);
             match looked {
-                Ok(now) if same_entry(&now, &mine) => return Ok(()),
+                Ok(now) if same_entry(&now, &pending.ident) => return Ok(()),
                 // only a confirmed miss or replacement earns a fresh copy
                 Ok(_) | Err(Errno::NOENT) => {
                     failed = None;
@@ -808,8 +808,17 @@ fn write_copies(pending: &mut Pending, plan: &SyncDirs, body: &[u8]) -> Result<(
     ))
 }
 
+fn pending_stat(file: &File) -> Result<Stat, Errno> {
+    let st = fstat(file)?;
+    #[cfg(test)]
+    if STAT_ERR_AFTER_SYNC.with(std::cell::Cell::get) && st.st_size > 0 {
+        return Err(Errno::IO);
+    }
+    Ok(st)
+}
+
 fn still_private_and_empty(file: &File) -> bool {
-    fstat(file).is_ok_and(|st| {
+    pending_stat(file).is_ok_and(|st| {
         st.st_nlink == 1
             && st.st_size == 0
             && st.st_uid == rustix::process::geteuid().as_raw()
@@ -855,10 +864,10 @@ impl SecretAttempt {
             Ok(()) => {}
             Err(Stored::Lost(reason)) => return Err(lost(&reason)),
             Err(Stored::Unverified(reason)) => {
-                return Err(kept(
-                    &self.pending,
-                    format!("it could not be verified ({reason})"),
-                ))
+                return Err(io::Error::other(format!(
+                    "the webhook secret may still be at {}: it could not be verified ({reason}); {use_it}, or run `taskfast webhook delete` and register again",
+                    unverified(&self.pending.dir, &self.pending.name)
+                )))
             }
             Err(Stored::Unsynced(reason)) => {
                 return Err(kept(
@@ -1062,6 +1071,7 @@ mod tests {
             VANISH_AFTER_SYNC.with(|v| v.set(false));
             CHECK_ERR_AT.with(|c| c.set(None));
             CHECK_ERRS.with(|c| c.set(0));
+            STAT_ERR_AFTER_SYNC.with(|c| c.set(false));
         }
     }
 
@@ -1087,6 +1097,36 @@ mod tests {
     }
 
     #[test]
+    fn three_failed_lookups_then_a_matching_one_still_saves_the_secret() {
+        let _reset = Reset;
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        let dest = tmp.path().join("hook.secret");
+        let attempt = reserve(&root, Some(&dest)).unwrap();
+        CHECK_ERR_AT.with(|c| c.set(Some(0)));
+        CHECK_ERRS.with(|c| c.set(3));
+
+        let saved = attempt.save("whsec_x").unwrap();
+
+        assert!(saved.persisted);
+        assert!(fs::read_to_string(&dest).unwrap().contains("whsec_x"));
+    }
+
+    #[test]
+    fn a_failed_metadata_read_after_the_sync_does_not_lose_the_key() {
+        let _reset = Reset;
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        let mut attempt = key_attempt(&root, "config.json");
+        STAT_ERR_AFTER_SYNC.with(|c| c.set(true));
+
+        attempt.store(fields("minted-key")).unwrap();
+
+        assert!(attempt.location().is_some_and(|at| at.contains("key-")));
+        assert_eq!(key_files(&root).len(), 1);
+    }
+
+    #[test]
     fn a_failed_path_check_after_two_vanished_copies_keeps_the_third() {
         let _reset = Reset;
         let tmp = private();
@@ -1099,7 +1139,9 @@ mod tests {
         let err = attempt.store(fields("minted-key")).unwrap_err().to_string();
 
         assert!(err.contains("could not be verified"), "{err}");
-        assert!(err.contains(".taskfast-pending/key-"), "{err}");
+        assert!(err.contains("key-"), "{err}");
+        assert!(err.contains("last known directory"), "{err}");
+        assert!(err.contains(".taskfast-pending"), "{err}");
         assert!(!err.contains("rerun"), "{err}");
         assert!(!err.contains("was lost"), "{err}");
         assert!(

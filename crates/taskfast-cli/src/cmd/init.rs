@@ -955,6 +955,7 @@ mod tests {
     }
 
     /// Mint a fixture key with a PAT, then run `init` with the pending writes rigged.
+    #[cfg(unix)]
     async fn mint_with_rigged_pending(vanish: bool, fail_dirs: bool) -> (String, usize) {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -988,6 +989,7 @@ mod tests {
         (msg, left)
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_pending_key_that_vanishes_after_every_sync_is_lost_with_no_resume_note() {
         let (msg, left) = mint_with_rigged_pending(true, false).await;
@@ -998,6 +1000,7 @@ mod tests {
         assert_eq!(left, 0, "{msg}");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_pending_key_written_but_not_synced_keeps_the_resume_note() {
         let (msg, left) = mint_with_rigged_pending(false, true).await;
