@@ -1021,7 +1021,7 @@ impl TempoSession {
             })
     }
 
-    async fn send_guarded_typed<F, Fut>(
+    pub(crate) async fn send_guarded_typed<F, Fut>(
         &self,
         to: Address,
         calldata: Bytes,
@@ -1684,6 +1684,7 @@ impl MockTempoRpc {
     fn apply_triggers(&self, selector: [u8; 4]) {
         if let Some(changes) = self.after_broadcast_calls.lock().unwrap().get(&selector) {
             for (sel, result) in changes {
+                self.revert_data.lock().unwrap().remove(sel);
                 self.calls.lock().unwrap().insert(*sel, Ok(result.clone()));
             }
         }

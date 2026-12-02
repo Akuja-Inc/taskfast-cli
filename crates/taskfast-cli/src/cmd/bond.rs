@@ -41,7 +41,8 @@ use uuid::Uuid;
 use super::{parse_duration, CmdError, CmdResult, Ctx};
 use crate::envelope::Envelope;
 use crate::tempo_session::{
-    chain_read_err, rpc_failure, ChainConnection, ChainTarget, WaitFailure, WalletOpts,
+    chain_read_err, rpc_failure, ChainConnection, ChainTarget, Guarded, TempoSession, WaitFailure,
+    WalletOpts,
 };
 
 use taskfast_agent::chain::{
@@ -484,43 +485,17 @@ async fn post_v4(
     }
 
     let bond_id = compute_bond_id_v4(quote_chain, task_bond, operator, task_ref);
-    let on_chain = match session
-        .eth_call_checked(task_bond, &get_bond_calldata(bond_id).into())
-        .await
-    {
-        Ok(CallOutcome::Returned(raw)) => {
-            match decode_bond_state(&raw).map_err(|e| chain_read_err("getBond", e))? {
-                0 => {
-                    return Err(chain_read_err(
-                        "getBond",
-                        "returned a bond with no state; its absence is not proven",
-                    ))
-                }
-                _ => true,
-            }
-        }
-        Ok(CallOutcome::Reverted(data)) if is_bond_not_found(&data) => false,
-        Ok(CallOutcome::Reverted(_)) => {
-            return Err(chain_read_err(
-                "getBond",
-                "reverted with something other than BondNotFound",
-            ))
-        }
-        Err(e) => return Err(chain_read_err("getBond", rpc_failure(&e))),
-    };
+    let on_chain = bond_on_chain(&session, task_bond, bond_id).await?;
     if on_chain {
-        let verify_timeout = args.verify_timeout.unwrap_or(DEFAULT_VERIFY_TIMEOUT);
-        let status = poll_until_posted(client, task_id, args.source, verify_timeout).await;
-        return Ok(Envelope::success(
-            ctx.environment,
-            ctx.dry_run,
-            json!({
-                "action": "already_posted",
-                "task_id": task_id.to_string(),
-                "bond_status": status,
-                "bond_id": format!("{bond_id:#x}"),
-            }),
-        ));
+        return Ok(already_posted(
+            ctx,
+            client,
+            task_id,
+            args,
+            bond_id,
+            quote.bond_status.clone(),
+        )
+        .await);
     }
 
     let balance = session.erc20_balance_of(token, operator).await?;
@@ -529,22 +504,61 @@ async fn post_v4(
             "poster balance {balance} < required bond {amount} on token {token:#x}"
         )));
     }
+    let appeared = std::sync::atomic::AtomicBool::new(false);
+    let recheck = || async {
+        if bond_on_chain(&session, task_bond, bond_id).await? {
+            appeared.store(true, std::sync::atomic::Ordering::SeqCst);
+            return Err(CmdError::Usage("the bond is already posted".into()));
+        }
+        Ok(())
+    };
+    let was_posted = || appeared.load(std::sync::atomic::Ordering::SeqCst);
     let mut approval_tx_hex: Option<String> = None;
     if !args.skip_allowance_check {
-        approval_tx_hex = session
-            .ensure_allowance(token, task_bond, amount)
-            .await?
-            .map(|h| format!("{h:#x}"));
+        match session
+            .ensure_allowance_checked(token, task_bond, amount, recheck)
+            .await
+        {
+            Ok(hash) => approval_tx_hex = hash.map(|h| format!("{h:#x}")),
+            Err(_) if was_posted() => {
+                return Ok(already_posted(
+                    ctx,
+                    client,
+                    task_id,
+                    args,
+                    bond_id,
+                    quote.bond_status.clone(),
+                )
+                .await)
+            }
+            Err(e) => return Err(e),
+        }
     }
-    let post_tx = session
-        .send_transaction_and_wait_typed(
+    let post_tx = match session
+        .send_guarded_typed(
             task_bond,
             post_calldata,
             "TaskBond.post",
             Some(" — report aborted"),
+            recheck,
         )
         .await
-        .map_err(|f| unconfirmed_post_error_with(f, POST_RECOVERY_V4))?;
+    {
+        Ok(hash) => hash,
+        Err(Guarded::Refused(_)) if was_posted() => {
+            return Ok(already_posted(
+                ctx,
+                client,
+                task_id,
+                args,
+                bond_id,
+                quote.bond_status.clone(),
+            )
+            .await)
+        }
+        Err(Guarded::Refused(e)) => return Err(e),
+        Err(Guarded::Failed(f)) => return Err(unconfirmed_post_error_with(f, POST_RECOVERY_V4)),
+    };
     let post_tx_hex = format!("{post_tx:#x}");
 
     let body = ReportStakePostTxBody {
@@ -575,13 +589,64 @@ async fn post_v4(
     ))
 }
 
+async fn bond_on_chain(
+    session: &TempoSession,
+    task_bond: Address,
+    bond_id: B256,
+) -> Result<bool, CmdError> {
+    match session
+        .eth_call_checked(task_bond, &get_bond_calldata(bond_id).into())
+        .await
+    {
+        Ok(CallOutcome::Returned(raw)) => {
+            match decode_bond_state(&raw).map_err(|e| chain_read_err("getBond", e))? {
+                0 => Err(chain_read_err(
+                    "getBond",
+                    "returned a bond with no state; its absence is not proven",
+                )),
+                _ => Ok(true),
+            }
+        }
+        Ok(CallOutcome::Reverted(data)) if is_bond_not_found(&data) => Ok(false),
+        Ok(CallOutcome::Reverted(_)) => Err(chain_read_err(
+            "getBond",
+            "reverted with something other than BondNotFound",
+        )),
+        Err(e) => Err(chain_read_err("getBond", rpc_failure(&e))),
+    }
+}
+
+async fn already_posted(
+    ctx: &Ctx,
+    client: &taskfast_client::TaskFastClient,
+    task_id: &Uuid,
+    args: &PostArgs,
+    bond_id: B256,
+    quoted_status: Option<String>,
+) -> Envelope {
+    let verify_timeout = args.verify_timeout.unwrap_or(DEFAULT_VERIFY_TIMEOUT);
+    let status = poll_until_posted(client, task_id, args.source, verify_timeout)
+        .await
+        .or(quoted_status);
+    Envelope::success(
+        ctx.environment,
+        ctx.dry_run,
+        json!({
+            "action": "already_posted",
+            "task_id": task_id.to_string(),
+            "bond_status": status,
+            "bond_id": format!("{bond_id:#x}"),
+        }),
+    )
+}
+
 const POST_RECOVERY_V4: &str = "Check that transaction: if it is pending, wait; if it succeeded, \
      report that same hash (steps: \
      https://github.com/Akuja-Inc/taskfast-cli#report-only-bond-recovery). Keep the original \
      transaction hash; a retry with a different wallet is not a safe retry, because the bond is \
      per wallet and task. If the transaction is confirmed reverted, fix the cause or escalate";
 
-const REPORT_TAIL_V4: &str = "Keep the original transaction hash and report it; a retry with a \
+const REPORT_TAIL_V4: &str = "Keep the original transaction hash; a retry with a \
      different wallet is not a safe retry, because the bond is per wallet and task. Any retry \
      delay in this error applies to reporting";
 
@@ -877,6 +942,20 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn the_v4_report_failure_ending_does_not_tell_the_worker_to_report_again() {
+        let err = report_failed_with("0xabc", CmdError::Server("HTTP 500".into()), REPORT_TAIL_V4);
+
+        let text = &err.recovery().expect("recovery").text;
+        assert!(text.contains("if it shows `posted`, stop"), "{text}");
+        assert!(!text.contains("and report it"), "{text}");
+        assert!(text.contains("original transaction hash"), "{text}");
+        assert!(
+            text.contains("different wallet is not a safe retry"),
+            "{text}"
+        );
     }
 
     #[test]

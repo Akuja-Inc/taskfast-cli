@@ -492,3 +492,97 @@ async fn v4_every_nonzero_bond_state_is_present() {
         assert!(w.node.sent_transactions().is_empty(), "state {state}");
     }
 }
+
+fn posted_state() -> Vec<u8> {
+    let mut raw = vec![0u8; 160];
+    raw[159] = 1;
+    raw
+}
+
+#[tokio::test]
+async fn v4_a_bond_that_appears_before_the_approve_is_already_posted_and_sends_nothing() {
+    let w = world(|a| v4_quote(wallet_of(a))).await;
+    w.node.set_allowance(
+        TOKEN.parse().unwrap(),
+        w.keys.address,
+        PINNED_BOND.parse().unwrap(),
+        U256::ZERO,
+    );
+    w.node.after_broadcast_set_call(
+        sel("allowance(address,address)"),
+        sel("getBond(bytes32)"),
+        posted_state(),
+    );
+    let mut done = v4_quote(wallet_of(w.keys.address));
+    done["bond_status"] = json!("posted");
+    mount_quote(&w.api, done, None).await;
+
+    let env = go(&w, args(&w.keys)).await.expect("already posted");
+
+    assert_eq!(data(&env)["action"], "already_posted");
+    assert!(w.node.sent_transactions().is_empty());
+}
+
+#[tokio::test]
+async fn v4_a_bond_that_appears_before_the_post_is_already_posted_and_sends_no_post() {
+    let w = world(|a| v4_quote(wallet_of(a))).await;
+    w.node.after_broadcast_set_call(
+        sel("allowance(address,address)"),
+        sel("getBond(bytes32)"),
+        posted_state(),
+    );
+    let mut done = v4_quote(wallet_of(w.keys.address));
+    done["bond_status"] = json!("posted");
+    mount_quote(&w.api, done, None).await;
+
+    let env = go(&w, args(&w.keys)).await.expect("already posted");
+
+    assert_eq!(data(&env)["action"], "already_posted");
+    assert!(w.node.sent_transactions().is_empty());
+}
+
+#[tokio::test]
+async fn v4_a_bond_that_appears_after_the_approve_sends_no_post() {
+    let w = world(|a| v4_quote(wallet_of(a))).await;
+    w.node.set_allowance(
+        TOKEN.parse().unwrap(),
+        w.keys.address,
+        PINNED_BOND.parse().unwrap(),
+        U256::ZERO,
+    );
+    w.node.after_broadcast_set_call(
+        sel("approve(address,uint256)"),
+        sel("getBond(bytes32)"),
+        posted_state(),
+    );
+    let mut done = v4_quote(wallet_of(w.keys.address));
+    done["bond_status"] = json!("posted");
+    mount_quote(&w.api, done, None).await;
+
+    let env = go(&w, args(&w.keys)).await.expect("already posted");
+
+    assert_eq!(data(&env)["action"], "already_posted");
+    let sent = w.node.sent_transactions();
+    assert_eq!(sent.len(), 1, "only the approve");
+    assert_eq!(sent[0].1[..4], sel("approve(address,uint256)"));
+}
+
+#[tokio::test]
+async fn v4_already_posted_keeps_the_quoted_status_when_the_follow_up_poll_yields_none() {
+    let w = world(|a| {
+        let mut q = v4_quote(wallet_of(a));
+        q["bond_status"] = json!("posting");
+        q
+    })
+    .await;
+    w.node
+        .set_call_result(sel("getBond(bytes32)"), posted_state());
+    let mut a = args(&w.keys);
+    a.verify_timeout = Some(std::time::Duration::ZERO);
+
+    let env = go(&w, a).await.expect("already posted");
+
+    let d = data(&env);
+    assert_eq!(d["action"], "already_posted");
+    assert_eq!(d["bond_status"], "posting");
+}
