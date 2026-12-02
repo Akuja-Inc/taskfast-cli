@@ -4383,7 +4383,7 @@ checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 
 [[package]]
 name = "taskfast-agent"
-version = "0.28.0"
+version = "1.0.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -4410,7 +4410,7 @@ dependencies = [
 
 [[package]]
 name = "taskfast-chains"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "alloy-primitives",
  "alloy-signer",
@@ -4422,7 +4422,7 @@ dependencies = [
 
 [[package]]
 name = "taskfast-cli"
-version = "0.28.0"
+version = "1.0.0"
 dependencies = [
  "alloy-consensus",
  "alloy-dyn-abi",
@@ -4462,7 +4462,7 @@ dependencies = [
 
 [[package]]
 name = "taskfast-client"
-version = "0.24.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -4491,7 +4491,7 @@ dependencies = [
 
 [[package]]
 name = "taskfast-codegen"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "serde_yaml",
@@ -5571,7 +5571,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.28.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "clap",
