@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 mod funding;
 mod identity;
+mod run;
+mod uncertain;
 mod wallet;
 mod webhook;
 
@@ -11,6 +13,9 @@ pub(crate) use identity::{
     build_dry_run_mint_envelope, build_dry_run_resume_envelope, create_unclaimed, mint_agent,
     pending_key, reserve_key_attempt, resolve_api_key, resolve_pat, resumed_agent, MintError,
 };
+pub(crate) use run::run_inner;
+#[cfg(test)]
+pub(crate) use run::{build_envelope_data, unclaimed_announcement};
 #[cfg(test)]
 pub(crate) use wallet::WALLET_FLAG_HINT;
 pub(crate) use wallet::{

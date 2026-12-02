@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 use std::path::Path;
 
-use super::unset_hint;
+use super::run::unset_hint;
 use crate::bootstrap::MintError;
 use crate::cmd::CmdError;
 use crate::state_store::{endpoint_binding, FoundKey, KeyAttempt};
