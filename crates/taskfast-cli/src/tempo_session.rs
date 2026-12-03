@@ -34,7 +34,7 @@ use taskfast_agent::chain::{decode_u256, parse_escrow_contract, parse_escrow_id,
 #[cfg(any(test, feature = "test-support"))]
 use taskfast_agent::tempo_rpc::{sign_legacy_tx, signed_tx_chain_id};
 use taskfast_agent::tempo_rpc::{
-    sign_tx_for_chain_hashed, sign_tx_hashed, RpcError, TempoRpcClient,
+    sign_tx_for_chain_hashed, sign_tx_hashed, CallOutcome, RpcError, TempoRpcClient,
 };
 use taskfast_chains::tempo::{
     is_allowed_fee_token, is_known_network, TEMPO_MAINNET_CHAIN_ID, TEMPO_TESTNET_CHAIN_ID,
@@ -218,8 +218,17 @@ const FEE_NEXT: &str = "If it succeeded, use its hash as the submission fee vouc
 
 enum BroadcastError {
     BeforeSend(RpcError),
+    Refused(CmdError),
     Unconfirmed(TxHash, Option<u16>),
 }
+
+impl From<RpcError> for BroadcastError {
+    fn from(error: RpcError) -> Self {
+        Self::BeforeSend(error)
+    }
+}
+
+type BeforeSend<'a> = &'a mut (dyn FnMut(TxHash) -> Result<(), CmdError> + Send);
 
 /// Outcome of a send that runs a guard inside the wallet lock.
 #[derive(Debug)]
@@ -757,6 +766,14 @@ impl ChainConnection {
         self.backend.eth_call(None, to, calldata).await
     }
 
+    pub async fn eth_call_checked(
+        &self,
+        to: Address,
+        calldata: &Bytes,
+    ) -> Result<CallOutcome, RpcError> {
+        self.backend.eth_call_checked(to, calldata).await
+    }
+
     /// Raw JSON-RPC passthrough.
     pub async fn raw_call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         self.backend.raw_call(method, params).await
@@ -839,6 +856,14 @@ impl TempoSession {
         self.chain.eth_call(to, calldata).await
     }
 
+    pub async fn eth_call_checked(
+        &self,
+        to: Address,
+        calldata: &Bytes,
+    ) -> Result<CallOutcome, RpcError> {
+        self.chain.eth_call_checked(to, calldata).await
+    }
+
     /// Raw JSON-RPC passthrough on the session's verified chain.
     pub async fn raw_call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         self.chain.raw_call(method, params).await
@@ -897,7 +922,7 @@ impl TempoSession {
     /// Send a mutating transaction under the exclusive wallet lock without
     /// waiting for receipt, signed for the pinned chain id.
     pub async fn send_transaction(&self, to: Address, calldata: Bytes) -> Result<TxHash, CmdError> {
-        self.send_transaction_for(self.chain.chain_id, to, calldata, "transaction", "")
+        self.send_transaction_for(self.chain.chain_id, to, calldata, "transaction", "", None)
             .await
     }
 
@@ -910,11 +935,13 @@ impl TempoSession {
         calldata: Bytes,
         operation: &str,
         next: &str,
+        before_send: Option<BeforeSend<'_>>,
     ) -> Result<TxHash, CmdError> {
         let _guard = self.acquire_lock()?;
-        self.broadcast(to, calldata, chain_id)
+        self.broadcast(to, calldata, chain_id, before_send)
             .await
             .map_err(|e| match e {
+                BroadcastError::Refused(error) => error,
                 BroadcastError::Unconfirmed(tx_hash, status) => {
                     unconfirmed_broadcast("tempo rpc", operation, tx_hash, status, next)
                 }
@@ -994,7 +1021,7 @@ impl TempoSession {
             })
     }
 
-    async fn send_guarded_typed<F, Fut>(
+    pub(crate) async fn send_guarded_typed<F, Fut>(
         &self,
         to: Address,
         calldata: Bytes,
@@ -1036,9 +1063,10 @@ impl TempoSession {
             )
         };
         let tx_hash = self
-            .broadcast(to, calldata, self.chain.chain_id)
+            .broadcast(to, calldata, self.chain.chain_id, None)
             .await
             .map_err(|e| match e {
+                BroadcastError::Refused(error) => WaitFailure::Other(error),
                 BroadcastError::Unconfirmed(tx_hash, status) => WaitFailure::BroadcastUnconfirmed {
                     tx_hash,
                     status,
@@ -1146,6 +1174,29 @@ impl TempoSession {
         calldata: Bytes,
         recovery: &str,
     ) -> Result<TxHash, CmdError> {
+        self.send_checked_fee_transfer(ctx, token_address_str, calldata, recovery, None)
+            .await
+    }
+
+    pub(crate) async fn send_fee_transfer_recorded(
+        &self,
+        ctx: &Ctx,
+        token_address_str: &str,
+        calldata: Bytes,
+        before_send: BeforeSend<'_>,
+    ) -> Result<TxHash, CmdError> {
+        self.send_checked_fee_transfer(ctx, token_address_str, calldata, "", Some(before_send))
+            .await
+    }
+
+    async fn send_checked_fee_transfer(
+        &self,
+        ctx: &Ctx,
+        token_address_str: &str,
+        calldata: Bytes,
+        recovery: &str,
+        before_send: Option<BeforeSend<'_>>,
+    ) -> Result<TxHash, CmdError> {
         let token_address: Address = token_address_str.parse().map_err(|e| {
             CmdError::Server(format!(
                 "server returned invalid token_address `{token_address_str}`: {e}"
@@ -1191,6 +1242,7 @@ impl TempoSession {
             calldata,
             "fee_transfer",
             recovery,
+            before_send,
         )
         .await
     }
@@ -1209,10 +1261,11 @@ impl TempoSession {
         to: Address,
         calldata: Bytes,
         chain_id: Option<u64>,
+        before_send: Option<BeforeSend<'_>>,
     ) -> Result<TxHash, BroadcastError> {
         self.chain
             .backend
-            .broadcast(&self.signer, to, calldata, chain_id)
+            .broadcast(&self.signer, to, calldata, chain_id, before_send)
             .await
     }
 
@@ -1312,6 +1365,18 @@ impl TempoRpcBackend {
         }
     }
 
+    async fn eth_call_checked(
+        &self,
+        to: Address,
+        calldata: &Bytes,
+    ) -> Result<CallOutcome, RpcError> {
+        match self {
+            Self::Client(client) => client.eth_call_checked(to, calldata).await,
+            #[cfg(any(test, feature = "test-support"))]
+            Self::Mock(mock) => mock.eth_call_checked(to, calldata),
+        }
+    }
+
     async fn raw_call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         match self {
             Self::Client(client) => client.raw_call(method, params).await,
@@ -1326,6 +1391,7 @@ impl TempoRpcBackend {
         to: Address,
         calldata: Bytes,
         chain_id: Option<u64>,
+        before_send: Option<BeforeSend<'_>>,
     ) -> Result<TxHash, BroadcastError> {
         match self {
             Self::Client(client) => {
@@ -1336,6 +1402,9 @@ impl TempoRpcBackend {
                     None => sign_tx_hashed(client, signer, to, calldata).await,
                 }
                 .map_err(BroadcastError::BeforeSend)?;
+                if let Some(before_send) = before_send {
+                    before_send(hash).map_err(BroadcastError::Refused)?;
+                }
                 match client.send_raw_transaction(&raw).await {
                     Ok(acknowledged) if acknowledged == hash => Ok(hash),
                     Err(RpcError::Http { status, .. }) => {
@@ -1347,9 +1416,8 @@ impl TempoRpcBackend {
             #[cfg(any(test, feature = "test-support"))]
             Self::Mock(mock) => {
                 let hash = mock
-                    .broadcast(signer, to, calldata, chain_id)
-                    .await
-                    .map_err(BroadcastError::BeforeSend)?;
+                    .broadcast(signer, to, calldata, chain_id, before_send)
+                    .await?;
                 if mock.lose_broadcast_ack.load(Ordering::SeqCst) {
                     return Err(BroadcastError::Unconfirmed(hash, Some(502)));
                 }
@@ -1440,6 +1508,8 @@ pub struct MockTempoRpc {
     /// node: `eth_call` answers by selector, and raw results by method.
     after_broadcast_calls: Mutex<HashMap<[u8; 4], Vec<CallChange>>>,
     after_broadcast_raw: Mutex<HashMap<[u8; 4], Vec<RawChange>>>,
+    revert_data: Mutex<HashMap<[u8; 4], Vec<u8>>>,
+    checked_calls: Mutex<Vec<(Address, Vec<u8>)>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1467,6 +1537,8 @@ impl Default for MockTempoRpc {
             signed_chain_ids: Mutex::new(Vec::new()),
             after_broadcast_calls: Mutex::new(HashMap::new()),
             after_broadcast_raw: Mutex::new(HashMap::new()),
+            revert_data: Mutex::new(HashMap::new()),
+            checked_calls: Mutex::new(Vec::new()),
         }
     }
 }
@@ -1511,11 +1583,21 @@ impl MockTempoRpc {
     /// Answer every `eth_call` whose calldata starts with `selector` (outside
     /// the token balance/allowance reads) with `result`.
     pub fn set_call_result(&self, selector: [u8; 4], result: Vec<u8>) {
+        self.revert_data.lock().unwrap().remove(&selector);
         self.calls.lock().unwrap().insert(selector, Ok(result));
+    }
+
+    pub fn checked_calls(&self) -> Vec<(Address, Vec<u8>)> {
+        self.checked_calls.lock().unwrap().clone()
+    }
+
+    pub fn set_call_revert_data(&self, selector: [u8; 4], data: Vec<u8>) {
+        self.revert_data.lock().unwrap().insert(selector, data);
     }
 
     /// Make every `eth_call` starting with `selector` revert.
     pub fn set_call_revert(&self, selector: [u8; 4]) {
+        self.revert_data.lock().unwrap().remove(&selector);
         self.calls
             .lock()
             .unwrap()
@@ -1602,6 +1684,7 @@ impl MockTempoRpc {
     fn apply_triggers(&self, selector: [u8; 4]) {
         if let Some(changes) = self.after_broadcast_calls.lock().unwrap().get(&selector) {
             for (sel, result) in changes {
+                self.revert_data.lock().unwrap().remove(sel);
                 self.calls.lock().unwrap().insert(*sel, Ok(result.clone()));
             }
         }
@@ -1650,6 +1733,27 @@ impl MockTempoRpc {
         Ok(vec![0u8; 32])
     }
 
+    fn eth_call_checked(&self, to: Address, calldata: &[u8]) -> Result<CallOutcome, RpcError> {
+        self.checked_calls
+            .lock()
+            .unwrap()
+            .push((to, calldata.to_vec()));
+        let reverted = self
+            .revert_data
+            .lock()
+            .unwrap()
+            .get(&selector_of(calldata))
+            .cloned();
+        match reverted {
+            Some(data) => {
+                self.touch();
+                self.apply_triggers(selector_of(calldata));
+                Ok(CallOutcome::Reverted(data))
+            }
+            None => self.eth_call(to, calldata).map(CallOutcome::Returned),
+        }
+    }
+
     fn raw_call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         self.touch();
         self.raw_calls
@@ -1672,7 +1776,8 @@ impl MockTempoRpc {
         to: Address,
         calldata: Bytes,
         chain_id: Option<u64>,
-    ) -> Result<TxHash, RpcError> {
+        before_send: Option<BeforeSend<'_>>,
+    ) -> Result<TxHash, BroadcastError> {
         self.touch();
         let from = signer.address();
         let selector = selector_of(&calldata);
@@ -1681,7 +1786,8 @@ impl MockTempoRpc {
             return Err(RpcError::Rpc {
                 code: 3,
                 message: "execution reverted".to_string(),
-            });
+            }
+            .into());
         }
         let active = self.active_broadcasts.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_concurrent_broadcasts
@@ -1691,16 +1797,17 @@ impl MockTempoRpc {
         if let Some(d) = delay {
             tokio::time::sleep(d).await;
         }
-        self.sent_transactions
-            .lock()
-            .unwrap()
-            .push((to, calldata.clone()));
         if let Some(message) = self.broadcast_rejects.lock().unwrap().get(&selector) {
+            self.sent_transactions
+                .lock()
+                .unwrap()
+                .push((to, calldata.clone()));
             self.active_broadcasts.fetch_sub(1, Ordering::SeqCst);
             return Err(RpcError::Rpc {
                 code: -32000,
                 message: message.clone(),
-            });
+            }
+            .into());
         }
         let approve = IERC20::approveCall::abi_decode(&calldata).ok();
         let nonce = self.nonce.fetch_add(1, Ordering::SeqCst);
@@ -1708,12 +1815,19 @@ impl MockTempoRpc {
         let (hash, raw) = sign_legacy_tx(
             signer,
             to,
-            calldata,
+            calldata.clone(),
             nonce,
             1_000_000_000,
             100_000,
             chain_id.unwrap_or(node_chain),
         )?;
+        if let Some(before_send) = before_send {
+            if let Err(error) = before_send(hash) {
+                self.active_broadcasts.fetch_sub(1, Ordering::SeqCst);
+                return Err(BroadcastError::Refused(error));
+            }
+        }
+        self.sent_transactions.lock().unwrap().push((to, calldata));
         self.signed_chain_ids
             .lock()
             .unwrap()

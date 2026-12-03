@@ -399,6 +399,169 @@ mod hardening {
         }
     }
 
+    fn write_private(path: &std::path::Path, body: &str) {
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    async fn refuses_alias_of_config(config: &std::path::Path, secret: &std::path::Path) {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/agents/me/webhooks"))
+            .respond_with(put_response(json!("whsec_new")))
+            .mount(&server)
+            .await;
+        let before = fs::read_to_string(config).ok();
+        let ctx = Ctx {
+            config_path: config.to_path_buf(),
+            ..ctx_for(&server, false)
+        };
+        let res = webhook::run(&ctx, register(secret)).await;
+        assert_eq!(fs::read_to_string(config).ok(), before, "{res:?}");
+        assert!(
+            matches!(res, Err(taskfast_cli::cmd::CmdError::Usage(_))),
+            "{res:?}"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn register_refuses_secret_file_that_is_the_config() {
+        let tmp = private_tempdir();
+        let cfg = tmp.path().join("config.json");
+        write_private(&cfg, "keep");
+        refuses_alias_of_config(&cfg, &cfg).await;
+    }
+
+    #[tokio::test]
+    async fn register_refuses_secret_file_through_symlinked_dir() {
+        let tmp = private_tempdir();
+        let dir = tmp.path().join("dir");
+        mkdir(&dir, 0o700);
+        let cfg = dir.join("config.json");
+        write_private(&cfg, "keep");
+        symlink(&dir, tmp.path().join("link")).unwrap();
+        refuses_alias_of_config(&cfg, &tmp.path().join("link").join("config.json")).await;
+    }
+
+    #[tokio::test]
+    async fn register_refuses_secret_file_that_is_the_saved_keystore() {
+        let tmp = private_tempdir();
+        let k = tmp.path().join("k.json");
+        write_private(&k, "keystore");
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/agents/me/webhooks"))
+            .respond_with(put_response(json!("whsec_new")))
+            .mount(&server)
+            .await;
+        let ctx = Ctx {
+            config_path: tmp.path().join("config.json"),
+            keystore_path: Some(k.clone()),
+            ..ctx_for(&server, false)
+        };
+        let res = webhook::run(&ctx, register(&k)).await;
+        assert_eq!(fs::read_to_string(&k).unwrap(), "keystore", "{res:?}");
+        assert!(
+            matches!(res, Err(taskfast_cli::cmd::CmdError::Usage(_))),
+            "{res:?}"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 0);
+    }
+
+    async fn register_dry_run_with_keystore(
+        keystore: &str,
+        secret: &std::path::Path,
+    ) -> Result<Envelope, taskfast_cli::cmd::CmdError> {
+        let tmp = private_tempdir();
+        let server = MockServer::start().await;
+        let ctx = Ctx {
+            config_path: tmp.path().join("config.json"),
+            keystore_path: Some(keystore.into()),
+            ..ctx_for(&server, true)
+        };
+        webhook::run(&ctx, register(secret)).await
+    }
+
+    #[tokio::test]
+    async fn register_refuses_secret_that_is_the_resolved_file_prefixed_keystore() {
+        let tmp = private_tempdir();
+        let k = tmp.path().join("k.json");
+        write_private(&k, "keystore");
+        let prefixed = format!("file:{}", k.display());
+        let res = register_dry_run_with_keystore(&prefixed, &k).await;
+        assert!(
+            matches!(res, Err(taskfast_cli::cmd::CmdError::Usage(_))),
+            "{res:?}"
+        );
+        assert_eq!(fs::read_to_string(&k).unwrap(), "keystore");
+    }
+
+    #[tokio::test]
+    async fn register_refuses_a_missing_literal_saved_keystore_path_before_any_request() {
+        let tmp = private_tempdir();
+        let literal = format!("file:{}/keys/wallet.json", tmp.path().display());
+        let server = MockServer::start().await;
+        let ctx = Ctx {
+            config_path: tmp.path().join("config.json"),
+            keystore_path: Some(literal.clone().into()),
+            ..ctx_for(&server, false)
+        };
+        let res = webhook::run(&ctx, register(std::path::Path::new(&literal))).await;
+        match res {
+            Err(taskfast_cli::cmd::CmdError::Usage(msg)) => {
+                assert!(msg.contains("name the same file"), "{msg}")
+            }
+            other => panic!("expected a same-file refusal, got {other:?}"),
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 0);
+        assert!(!std::path::Path::new(&literal).exists());
+    }
+
+    #[tokio::test]
+    async fn register_refuses_symlinked_dir_alias_of_a_missing_config() {
+        let tmp = private_tempdir();
+        let dir = tmp.path().join("dir");
+        mkdir(&dir, 0o700);
+        symlink(&dir, tmp.path().join("link")).unwrap();
+        let cfg = dir.join("config.json");
+        refuses_alias_of_config(&cfg, &tmp.path().join("link").join("config.json")).await;
+        assert!(!cfg.exists());
+    }
+
+    #[tokio::test]
+    async fn register_dry_run_refuses_bare_and_dot_names_of_a_missing_config() {
+        let server = MockServer::start().await;
+        for (cfg, secret) in [
+            ("r3-missing.json", "./r3-missing.json"),
+            ("./r3-missing.json", "r3-missing.json"),
+        ] {
+            let ctx = Ctx {
+                config_path: cfg.into(),
+                ..ctx_for(&server, true)
+            };
+            let res = webhook::run(&ctx, register(std::path::Path::new(secret))).await;
+            assert!(
+                matches!(res, Err(taskfast_cli::cmd::CmdError::Usage(_))),
+                "{cfg} vs {secret}: {res:?}"
+            );
+        }
+        assert!(!std::path::Path::new("r3-missing.json").exists());
+    }
+
+    #[tokio::test]
+    async fn register_refuses_case_alias_of_config() {
+        let tmp = private_tempdir();
+        let cfg = tmp.path().join("config.json");
+        write_private(&cfg, "keep");
+        let upper = tmp.path().join("Config.json");
+        // Case-sensitive filesystem (Linux): no alias exists, nothing to test.
+        if !upper.exists() {
+            return;
+        }
+        refuses_alias_of_config(&cfg, &upper).await;
+    }
+
     struct BlocksDestination(std::path::PathBuf);
 
     impl wiremock::Respond for BlocksDestination {

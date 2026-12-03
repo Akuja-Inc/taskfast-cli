@@ -197,6 +197,14 @@ async fn register(ctx: &Ctx, args: RegisterArgs) -> CmdResult {
         return Err(CmdError::Usage("--url must not be empty".into()));
     }
 
+    if let Some(secret) = args.secret_file.as_deref() {
+        use crate::bootstrap::refuse_alias;
+        refuse_alias(("--secret-file", secret), ("--config", &ctx.config_path))?;
+        crate::bootstrap::refuse_saved_keystore(
+            ("--secret-file", secret),
+            ctx.keystore_path.as_deref(),
+        )?;
+    }
     if ctx.dry_run {
         return Ok(Envelope::success(
             ctx.environment,

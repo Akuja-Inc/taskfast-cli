@@ -125,7 +125,7 @@ pub(crate) fn pending_key(
     let mut found = crate::state_store::StateStore::from_config_path(cfg_path)
         .find_key_records(cfg_path)
         .map_err(|e| CmdError::Usage(e.to_string()))?;
-    if let Some(blocked) = crate::cmd::init::uncertain::refusal(&found, cfg_path) {
+    if let Some(blocked) = super::uncertain::refusal(&found, cfg_path) {
         return Err(blocked);
     }
     match found.len() {

@@ -1,10 +1,30 @@
 // SPDX-License-Identifier: MIT
+mod funding;
 mod identity;
+mod run;
+mod uncertain;
+mod wallet;
+mod webhook;
 
+#[cfg(test)]
+pub(crate) use funding::build_funding_warning;
+pub(crate) use funding::{maybe_request_faucet, warn_if_unfunded, FaucetOutcome};
 pub(crate) use identity::{
     build_dry_run_mint_envelope, build_dry_run_resume_envelope, create_unclaimed, mint_agent,
     pending_key, reserve_key_attempt, resolve_api_key, resolve_pat, resumed_agent, MintError,
 };
+pub(crate) use run::run_inner;
+#[cfg(test)]
+pub(crate) use run::{build_envelope_data, unclaimed_announcement};
+#[cfg(test)]
+pub(crate) use wallet::WALLET_FLAG_HINT;
+pub(crate) use wallet::{
+    apply_wallet_mode_prompt, check_generated_keystore, preflight_wallet_args, provision_wallet,
+    refuse_alias, refuse_saved_keystore, shell_quote, PromptedWallet, WalletOutcome,
+};
+#[cfg(test)]
+pub(crate) use webhook::resolve_webhook_events;
+pub(crate) use webhook::{maybe_configure_webhook, WebhookOutcome};
 
 pub(crate) struct KeyIntent<'a> {
     pub(crate) human_api_key: Option<&'a str>,

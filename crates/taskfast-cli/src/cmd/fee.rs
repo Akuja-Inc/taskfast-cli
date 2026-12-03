@@ -222,6 +222,7 @@ async fn retry(ctx: &Ctx, args: RetryArgs) -> CmdResult {
                 }),
             ));
         }
+        let _run_lock = fee_ledger::hold_for_explicit(&state_store)?;
         let client = ctx.client()?;
         let body = RetrySubmissionFeeRequest {
             submission_fee_voucher: voucher.parse().map_err(|e| {
@@ -266,6 +267,8 @@ async fn retry(ctx: &Ctx, args: RetryArgs) -> CmdResult {
         }
         AutoPlan::ReuseSaved { lease, voucher } => {
             let client = ctx.client()?;
+            fee_ledger::verify_saved(ctx, &client, args.rpc_url.as_deref(), task_id, &voucher)
+                .await?;
             eprintln!(
                 "taskfast: found pending broadcast transaction {voucher} for task {task_id}; \
                  reusing to avoid double-payment"
@@ -335,11 +338,13 @@ async fn retry(ctx: &Ctx, args: RetryArgs) -> CmdResult {
                 .await?
                 .into_session(ctx, &wallet, "submission fee")
                 .await?;
+            let mut record_signed = |hash| lease.record_signed(&FeeVoucher::from(hash));
             let tx_hash = match session
-                .send_fee_transfer(
+                .send_fee_transfer_recorded(
                     ctx,
                     token_address_str,
                     alloy_primitives::Bytes::from(calldata),
+                    &mut record_signed,
                 )
                 .await
             {
@@ -347,7 +352,7 @@ async fn retry(ctx: &Ctx, args: RetryArgs) -> CmdResult {
                 Err(error) => return Err(lease.record_unconfirmed(error)),
             };
             let voucher = FeeVoucher::from(tx_hash);
-            let persist = lease.record(&voucher);
+            let persist = lease.confirmed(&voucher);
             (client, lease, voucher, persist)
         }
     };

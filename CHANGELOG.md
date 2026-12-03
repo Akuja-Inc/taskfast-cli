@@ -13,8 +13,20 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Fixed
+
+- `webhook register --secret-file` and `init` no longer fail a save whose last pending-file lookup finds the file. A save that cannot verify the file now says it "may still be at" the last known path, not that it is kept there (#380).
+- A failed metadata read on the pending file after its sync no longer makes `init` report a recoverable key as lost and skip its recovery note (#380).
+- `init` and `webhook register` refuse a `--webhook-secret-file` / `--secret-file` that matches either form of the saved keystore path: the value as written (`file:keys/wallet.json`) and the path signing opens (`keys/wallet.json`). The check applies whether or not the file exists. Use a different file name for the secret (#379).
+
+## [1.0.0] - 2026-12-02
+
 ### Added
 
+- `bond post` posts a v4 bond with no salt when the stake quote carries `task_ref`, `task_bond_contract`, `contract_generation` and `operator_wallets`: it posts `post(token, amount, taskRef)` to the served contract, refuses `--task-bond`, a `--token` or `--amount` that differs from the served token (`default_stablecoin`) or quote, and a wallet not served as the operator wallet, and reports `already_posted` when `getBond` finds the bond. v3 quotes are unchanged (taskfast#2350 slice 6b).
+- `taskfast-agent::chain` gains `compute_bond_id_v4`, `post_calldata_v4`, `get_bond_calldata` and `decode_bond_state`, pinned by the shared bond id vectors, plus `is_bond_not_found`. `taskfast-agent::tempo_rpc` gains `CallOutcome` and `TempoRpcClient::eth_call_checked`, which keep a node's exact revert data; `bond post` treats only a `BondNotFound` revert as proof that no bond exists, and refuses to post on any other `getBond` outcome.
+- Vendored spec: the stake quote carries `task_ref`, `task_bond_contract`, `contract_generation`, `contract_chain_id` and `operator_wallets` (taskfast#3072).
+- **Breaking for `taskfast-client`:** `GetStakeQuoteResponse` gains five optional fields, so code that builds it by listing every field stops compiling.
 - `escrow sign` opens a v4 escrow with the terms the server froze and no salt: it recomputes the escrow id and refuses to sign on an id or poster mismatch, checks the funding key and the block clock before `approve` and `open`, and reports `already_funded` instead of opening a second escrow. It declares `review_clock=2` and retries once with `3` on a v4 intent. `v1` to `v3` requests are unchanged (taskfast#2350 slice 6a).
 - `taskfast-agent::chain` gains `compute_escrow_id_v4`, `open_calldata_v4`, `obligation_escrow_calldata` and `decode_b256`, pinned by the shared escrow id vectors.
 - Vendored spec: `review_clock` accepts `3`; the escrow params response carries the v4 fields `poster_address`, `task_ref`, `revision`, `open_deadline` and `expected_escrow_id`; the `already_funded` error carries `escrow_id` (taskfast#2350 slice 4). Nothing reads them yet.
@@ -28,10 +40,21 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Changed
 
+- `init` and `webhook register` now refuse (usage error, exit 2) a `--webhook-secret-file` / `--secret-file` that names the same file as `--config` or a keystore, through a symlinked directory, a hard link, or a case alias on a case-insensitive filesystem (taskfast#313, part of #272). This check sends no request and leaves the config, keystore and secret files untouched; `--dry-run` runs it too. `init` compares the explicit `--keystore-path` only when `--generate-wallet` is on the command line (a wallet chosen at the interactive prompt is not checked), and only when `--webhook-url` is set. Not covered: two not-yet-existing names that differ only by case on a case-insensitive filesystem, and Windows.
+
 - **BREAKING (Rust):** in `taskfast-cli`, `Args::inline_wallet_password` is removed, and `Prompter::pat` and `Prompter::wallet_password` now return `io::Result<Zeroizing<String>>` instead of `io::Result<String>`. A password or PAT typed at the `init` prompt now stays in `Zeroizing` until its last use and cannot appear in `{:?}` output (#272, #267).
+
+### Removed
+
+- **BREAKING (Rust):** `taskfast_agent::bootstrap::register_wallet` is removed; use `taskfast_agent::wallet::register_wallet`, which takes the address as a `&str`.
 
 ### Fixed
 
+- `init` reports a pending key as lost, with no "a rerun resumes it" note, when every pending write vanishes after its sync; a copy that was written but not synced still gets the note (#358, part of #267).
+- `init` promises that a retry will not mint only when the uncertain record is verified at the path the next run scans; when the record was saved elsewhere or no record exists, it warns that a retry may mint a second agent (#363).
+- `init --generate-wallet` never replaces an existing keystore file or symlink (the default path included), and keeps the keystore when wallet registration fails with a 5xx or an unconfirmed answer, printing its address and path; it removes it only after a definite rejection (#311).
+- `fee retry` writes the fee hash to `.taskfast/fee_retries.json` after signing and before the transaction is broadcast, and sends nothing when that write fails, so a process killed during the send is resumed from the saved hash instead of paying twice. One nonblocking lock per state directory (`fee_retries.run.lock`, error `retry_in_progress`) now covers the automatic send, `--submission-fee-voucher` and `--discard-saved-voucher`; a dry run still takes none. A lost broadcast acknowledgement with a saved hash gives one instruction (repeat the command), not two, and a rerun asks the configured node about the saved hash before submitting it: only a transaction the node reports pending or successfully mined is submitted; an unknown, unusable, reverted or unreachable answer sends and submits nothing and keeps the saved hash, with no wallet unlock (#310).
+- The RPC client keeps an explicit `"result": null` apart from a response with no `result`: `taskfast cast rpc` prints `null` for an unknown transaction instead of a decode error, and `fee retry` tells the operator the node does not know a saved hash instead of saying the node could not be asked (#310).
 - `init` no longer mints a second agent after a mint request whose answer was lost: a transport error after the request was sent, a `201` with an unreadable body or a `201` with no key keeps an uncertain marker in `.taskfast-pending/`, and a rerun for that config stops with its path until `taskfast config set api_key --unset` retires it (gh#314, part of #267).
 - `config set environment` now refuses to change the effective environment while an `api_key` is saved, because a saved key is bound to its environment's endpoint. To switch deployments, run `taskfast init` with a new `--config <new-dir>/.taskfast/config.json` in a separate folder; `config set api_key --unset` only discards the old key and leaves its `events.cursor` (#316).
 - `init`: a freshly minted agent key (from a PAT or `POST /new`) is written to a private pending record before the next request and published to the config only after the profile, active and network checks pass. A failed check or a changed config keeps the record and names it in the error, and the next `init` resumes it without minting again. The early write of a `POST /new` key to `config.json` is removed (#334, #323).

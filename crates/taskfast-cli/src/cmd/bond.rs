@@ -40,9 +40,16 @@ use uuid::Uuid;
 
 use super::{parse_duration, CmdError, CmdResult, Ctx};
 use crate::envelope::Envelope;
-use crate::tempo_session::{ChainConnection, ChainTarget, WaitFailure, WalletOpts};
+use crate::tempo_session::{
+    chain_read_err, rpc_failure, ChainConnection, ChainTarget, Guarded, TempoSession, WaitFailure,
+    WalletOpts,
+};
 
-use taskfast_agent::chain::{compute_task_ref, TaskBond};
+use taskfast_agent::chain::{
+    compute_bond_id_v4, compute_task_ref, decode_bond_v4, get_bond_calldata, is_bond_not_found,
+    post_calldata_v4, TaskBond,
+};
+use taskfast_agent::tempo_rpc::CallOutcome;
 use taskfast_client::api::types::{
     GetStakeQuoteStakeSource, ReportStakePostTxBody, ReportStakePostTxBodyStakeSource,
 };
@@ -89,9 +96,10 @@ pub struct PostArgs {
     /// Target task UUID. The auction task whose operator bond you are posting.
     pub task_id: String,
 
-    /// TaskBond contract address (`0x`-prefixed). Defaults to the deployment's
-    /// `task_bond_contract` from `GET /config/network`; pass this only to
-    /// override (e.g. custom-endpoint development).
+    /// TaskBond contract address (`0x`-prefixed). v3 only: defaults to the
+    /// deployment's `task_bond_contract` from `GET /config/network`; pass this
+    /// only to override (e.g. custom-endpoint development). For a v4 bond omit
+    /// it; the contract comes from the stake quote and the flag is refused.
     #[arg(long, env = "BOND_ADDRESS")]
     pub task_bond: Option<String>,
 
@@ -100,9 +108,10 @@ pub struct PostArgs {
     #[arg(long)]
     pub token: Option<String>,
 
-    /// Override the posted amount (bond base units). Defaults to the quote's
-    /// `required_amount`. Must be at least the required amount — less never
-    /// verifies.
+    /// Override the posted amount (bond base units). v3 only: defaults to the
+    /// quote's `required_amount` and must be at least that — less never
+    /// verifies. For a v4 bond leave it unset; the amount comes from the
+    /// quote and any other value is refused.
     #[arg(long)]
     pub amount: Option<i64>,
 
@@ -174,6 +183,10 @@ async fn post(ctx: &Ctx, args: PostArgs) -> CmdResult {
                 "bond_status": "posted",
             }),
         ));
+    }
+
+    if quote.contract_generation.as_deref() == Some("v4") {
+        return post_v4(ctx, &client, &task_id, &args, &quote).await;
     }
 
     // 3. Resolve amount (base units). Default to the required amount; a smaller
@@ -362,6 +375,310 @@ async fn post(ctx: &Ctx, args: PostArgs) -> CmdResult {
     ))
 }
 
+fn v4_refusal(flag: &str) -> CmdError {
+    CmdError::Usage(format!(
+        "{flag} is not allowed for a v4 bond: the contract, token and amount come from the \
+         stake quote and the deployment; nothing was sent"
+    ))
+}
+
+fn served<T>(value: Option<T>, field: &str) -> Result<T, CmdError> {
+    value.ok_or_else(|| {
+        CmdError::Server(format!(
+            "the v4 stake quote does not carry `{field}`; no transaction was sent"
+        ))
+    })
+}
+
+async fn post_v4(
+    ctx: &Ctx,
+    client: &taskfast_client::TaskFastClient,
+    task_id: &Uuid,
+    args: &PostArgs,
+    quote: &taskfast_client::api::types::GetStakeQuoteResponse,
+) -> CmdResult {
+    if args.task_bond.is_some() {
+        return Err(v4_refusal("--task-bond"));
+    }
+    let recorded_amount = quote.amount.unwrap_or(quote.required_amount);
+    if args.amount.is_some_and(|a| a != recorded_amount) {
+        return Err(v4_refusal("--amount"));
+    }
+    let task_ref: B256 = served(quote.task_ref.as_ref(), "task_ref")?
+        .parse()
+        .map_err(|e| CmdError::Server(format!("served task_ref is not a bytes32: {e}")))?;
+    let task_bond: Address = served(quote.task_bond_contract.as_deref(), "task_bond_contract")?
+        .parse()
+        .map_err(|e| CmdError::Server(format!("served task_bond_contract is invalid: {e}")))?;
+    let quote_chain = u64::try_from(served(quote.contract_chain_id, "contract_chain_id")?)
+        .map_err(|_| CmdError::Server("served contract_chain_id is negative".into()))?;
+    let amount_i64 = recorded_amount;
+    let amount = U256::from(
+        u64::try_from(amount_i64)
+            .ok()
+            .filter(|a| *a > 0)
+            .ok_or_else(|| {
+                CmdError::Server(format!("quoted bond amount {amount_i64} is unusable"))
+            })?,
+    );
+
+    let wallet = WalletOpts {
+        keystore: args.keystore.as_deref(),
+        password_file: args.wallet_password_file.as_deref(),
+        wallet_address: args.wallet_address.as_deref(),
+        rpc_url: args.rpc_url.as_deref(),
+        receipt_timeout: args.receipt_timeout,
+    };
+    let (conn, chain_id, default_stablecoin, _) = resolve_network(ctx, client, args).await?;
+    if u64::try_from(chain_id).ok() != Some(quote_chain) {
+        return Err(CmdError::Server(format!(
+            "the quote pins chain {quote_chain} but the deployment advertises chain {chain_id}; \
+             no transaction was sent"
+        )));
+    }
+    let rpc_url = conn.rpc_url().to_string();
+    let token: Address = default_stablecoin
+        .ok_or_else(|| {
+            CmdError::Server(
+                "the deployment's `/config/network` does not carry `default_stablecoin`; \
+                 no transaction was sent"
+                    .into(),
+            )
+        })?
+        .parse()
+        .map_err(|e| CmdError::Server(format!("deployment default_stablecoin is invalid: {e}")))?;
+    if let Some(t) = args.token.as_deref() {
+        let given: Address = t.parse().map_err(|e| {
+            CmdError::Usage(format!("--token `{t}` is not a valid EVM address: {e}"))
+        })?;
+        if given != token {
+            return Err(CmdError::Usage(format!(
+                "--token {given:#x} not allowed v4 bond: the token is the deployment's \
+                 default_stablecoin {token:#x}; nothing sent"
+            )));
+        }
+    }
+    let session = conn.into_session(ctx, &wallet, "bond post").await?;
+
+    let operator = session.address();
+    let accepted = quote.operator_wallets.as_deref().is_some_and(|ws| {
+        ws.iter()
+            .any(|w| w.parse::<Address>().is_ok_and(|a| a == operator))
+    });
+    if !accepted {
+        return Err(CmdError::Validation {
+            code: "bond_wallet_mismatch".into(),
+            message: format!(
+                "the keystore wallet {operator:#x} is not an operator wallet the stake quote \
+                 accepts for this bond; nothing was sent"
+            ),
+        });
+    }
+
+    let post_calldata: Bytes = post_calldata_v4(token, amount, task_ref).into();
+    if ctx.dry_run {
+        return Ok(Envelope::success(
+            ctx.environment,
+            ctx.dry_run,
+            json!({
+                "action": "would_post_bond",
+                "task_id": task_id.to_string(),
+                "task_bond": format!("{task_bond:#x}"),
+                "token": format!("{token:#x}"),
+                "amount": amount_i64,
+                "task_ref": format!("{task_ref:#x}"),
+                "post_calldata": format!("0x{}", hex::encode(&post_calldata)),
+                "rpc_url": rpc_url,
+                "chain_id": chain_id,
+            }),
+        ));
+    }
+
+    let bond_id = compute_bond_id_v4(quote_chain, task_bond, operator, task_ref);
+    let on_chain = bond_on_chain(&session, task_bond, bond_id, token, amount).await?;
+    if on_chain {
+        return Ok(already_posted(
+            ctx,
+            client,
+            task_id,
+            args,
+            bond_id,
+            quote.bond_status.clone(),
+            None,
+        )
+        .await);
+    }
+
+    let balance = session.erc20_balance_of(token, operator).await?;
+    if balance < amount {
+        return Err(CmdError::Usage(format!(
+            "poster balance {balance} < required bond {amount} on token {token:#x}"
+        )));
+    }
+    let appeared = std::sync::atomic::AtomicBool::new(false);
+    let recheck = || async {
+        if bond_on_chain(&session, task_bond, bond_id, token, amount).await? {
+            appeared.store(true, std::sync::atomic::Ordering::SeqCst);
+            return Err(CmdError::Usage("the bond is already posted".into()));
+        }
+        Ok(())
+    };
+    let was_posted = || appeared.load(std::sync::atomic::Ordering::SeqCst);
+    let mut approval_tx_hex: Option<String> = None;
+    if !args.skip_allowance_check {
+        match session
+            .ensure_allowance_checked(token, task_bond, amount, recheck)
+            .await
+        {
+            Ok(hash) => approval_tx_hex = hash.map(|h| format!("{h:#x}")),
+            Err(_) if was_posted() => {
+                return Ok(already_posted(
+                    ctx,
+                    client,
+                    task_id,
+                    args,
+                    bond_id,
+                    quote.bond_status.clone(),
+                    None,
+                )
+                .await)
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let post_tx = match session
+        .send_guarded_typed(
+            task_bond,
+            post_calldata,
+            "TaskBond.post",
+            Some(" — report aborted"),
+            recheck,
+        )
+        .await
+    {
+        Ok(hash) => hash,
+        Err(Guarded::Refused(_)) if was_posted() => {
+            return Ok(already_posted(
+                ctx,
+                client,
+                task_id,
+                args,
+                bond_id,
+                quote.bond_status.clone(),
+                approval_tx_hex,
+            )
+            .await)
+        }
+        Err(Guarded::Refused(e)) => return Err(e),
+        Err(Guarded::Failed(f)) => return Err(unconfirmed_post_error_with(f, POST_RECOVERY_V4)),
+    };
+    let post_tx_hex = format!("{post_tx:#x}");
+
+    let body = ReportStakePostTxBody {
+        tx_hash: post_tx_hex.clone(),
+        stake_source: args.source.to_report(),
+    };
+    let report = client
+        .call(|c| c.report_stake_post_tx(task_id, &body))
+        .await
+        .map_err(|e| report_failed_with(&post_tx_hex, CmdError::from(e), REPORT_TAIL_V4))?;
+    let verify_timeout = args.verify_timeout.unwrap_or(DEFAULT_VERIFY_TIMEOUT);
+    let final_status = poll_until_posted(client, task_id, args.source, verify_timeout).await;
+
+    Ok(Envelope::success(
+        ctx.environment,
+        ctx.dry_run,
+        json!({
+            "task_id": report.task_id,
+            "status": report.status,
+            "verification": report.verification,
+            "bond_status": final_status,
+            "post_tx_hash": post_tx_hex,
+            "approval_tx_hash": approval_tx_hex,
+            "token": format!("{token:#x}"),
+            "amount": amount_i64,
+            "task_ref": format!("{task_ref:#x}"),
+        }),
+    ))
+}
+
+async fn bond_on_chain(
+    session: &TempoSession,
+    task_bond: Address,
+    bond_id: B256,
+    token: Address,
+    amount: U256,
+) -> Result<bool, CmdError> {
+    match session
+        .eth_call_checked(task_bond, &get_bond_calldata(bond_id).into())
+        .await
+    {
+        Ok(CallOutcome::Returned(raw)) => {
+            let bond = decode_bond_v4(&raw).map_err(|e| chain_read_err("getBond", e))?;
+            if bond.state == 0 {
+                return Err(chain_read_err(
+                    "getBond",
+                    "returned a bond with no state; its absence is not proven",
+                ));
+            }
+            if bond.token != token || bond.amount < amount {
+                return Err(CmdError::Validation {
+                    code: "bond_deposit_unverifiable".into(),
+                    message: format!(
+                        "bond id {bond_id:#x} is already taken by a deposit that cannot verify: \
+                         stored token {:#x} amount {}, expected token {token:#x} amount at least \
+                         {amount}; nothing was sent",
+                        bond.token, bond.amount
+                    ),
+                });
+            }
+            Ok(true)
+        }
+        Ok(CallOutcome::Reverted(data)) if is_bond_not_found(&data) => Ok(false),
+        Ok(CallOutcome::Reverted(_)) => Err(chain_read_err(
+            "getBond",
+            "reverted with something other than BondNotFound",
+        )),
+        Err(e) => Err(chain_read_err("getBond", rpc_failure(&e))),
+    }
+}
+
+async fn already_posted(
+    ctx: &Ctx,
+    client: &taskfast_client::TaskFastClient,
+    task_id: &Uuid,
+    args: &PostArgs,
+    bond_id: B256,
+    quoted_status: Option<String>,
+    approval_tx_hash: Option<String>,
+) -> Envelope {
+    let verify_timeout = args.verify_timeout.unwrap_or(DEFAULT_VERIFY_TIMEOUT);
+    let status = poll_until_posted(client, task_id, args.source, verify_timeout)
+        .await
+        .or(quoted_status);
+    Envelope::success(
+        ctx.environment,
+        ctx.dry_run,
+        json!({
+            "action": "already_posted",
+            "task_id": task_id.to_string(),
+            "bond_status": status,
+            "bond_id": format!("{bond_id:#x}"),
+            "approval_tx_hash": approval_tx_hash,
+        }),
+    )
+}
+
+const POST_RECOVERY_V4: &str = "Check that transaction: if it is pending, wait; if it succeeded, \
+     report that same hash (steps: \
+     https://github.com/Akuja-Inc/taskfast-cli#report-only-bond-recovery). Keep the original \
+     transaction hash; a retry with a different wallet is not a safe retry, because the bond is \
+     per wallet and task. If the transaction is confirmed reverted, fix the cause or escalate";
+
+const REPORT_TAIL_V4: &str = "Keep the original transaction hash; a retry with a \
+     different wallet is not a safe retry, because the bond is per wallet and task. Any retry \
+     delay in this error applies to reporting";
+
 const POST_RECOVERY: &str = "Check that transaction: if it is pending, wait; if it succeeded, \
      report that same hash (steps: \
      https://github.com/Akuja-Inc/taskfast-cli#report-only-bond-recovery). Do not run \
@@ -384,7 +701,15 @@ fn bond_recovery(
     }
 }
 
+const REPORT_TAIL_V3: &str = "Do not run \
+         `bond post` again: it would send a new transaction with a new salt. Any retry delay \
+         in this error applies to reporting, not to `bond post`";
+
 fn report_failed(tx_hash: &str, err: CmdError) -> CmdError {
+    report_failed_with(tx_hash, err, REPORT_TAIL_V3)
+}
+
+fn report_failed_with(tx_hash: &str, err: CmdError, tail: &str) -> CmdError {
     let first = if matches!(err, CmdError::Auth(_)) {
         "The API refused the credential (for example 403 `backer_auth_required`): fix the \
          credential or escalate to your operator before reporting that same hash"
@@ -395,9 +720,7 @@ fn report_failed(tx_hash: &str, err: CmdError) -> CmdError {
     };
     let note = format!(
         "TaskBond.post {tx_hash} succeeded on chain but reporting it failed. {first} (steps: \
-         https://github.com/Akuja-Inc/taskfast-cli#report-only-bond-recovery). Do not run \
-         `bond post` again: it would send a new transaction with a new salt. Any retry delay \
-         in this error applies to reporting, not to `bond post`"
+         https://github.com/Akuja-Inc/taskfast-cli#report-only-bond-recovery). {tail}"
     );
     CmdError::partial(
         err,
@@ -411,6 +734,10 @@ fn report_failed(tx_hash: &str, err: CmdError) -> CmdError {
 }
 
 fn unconfirmed_post_error(failure: WaitFailure) -> CmdError {
+    unconfirmed_post_error_with(failure, POST_RECOVERY)
+}
+
+fn unconfirmed_post_error_with(failure: WaitFailure, recovery: &str) -> CmdError {
     let (tx_hash, state, kind, status) = match failure {
         WaitFailure::ReceiptUnobserved { tx_hash, .. } => (
             tx_hash,
@@ -433,7 +760,7 @@ fn unconfirmed_post_error(failure: WaitFailure) -> CmdError {
     let summary = format!("TaskBond.post receipt for {hash}: the post transaction {state}{status}");
     CmdError::partial(
         CmdError::Server(summary.clone()),
-        bond_recovery(kind, &hash, summary, POST_RECOVERY.to_string()),
+        bond_recovery(kind, &hash, summary, recovery.to_string()),
     )
 }
 
@@ -632,6 +959,32 @@ mod tests {
         assert!(text.contains("fix the credential or escalate"), "{text}");
         assert!(text.contains("before reporting that same hash"), "{text}");
         assert!(text.contains("Do not run `bond post` again"), "{text}");
+    }
+
+    #[test]
+    fn v4_recovery_text_never_calls_a_rerun_safe_and_warns_about_other_wallets() {
+        for text in [POST_RECOVERY_V4, REPORT_TAIL_V4] {
+            assert!(!text.contains("is safe"), "{text}");
+            assert!(text.contains("original transaction hash"), "{text}");
+            assert!(
+                text.contains("different wallet is not a safe retry"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_v4_report_failure_ending_does_not_tell_the_worker_to_report_again() {
+        let err = report_failed_with("0xabc", CmdError::Server("HTTP 500".into()), REPORT_TAIL_V4);
+
+        let text = &err.recovery().expect("recovery").text;
+        assert!(text.contains("if it shows `posted`, stop"), "{text}");
+        assert!(!text.contains("and report it"), "{text}");
+        assert!(text.contains("original transaction hash"), "{text}");
+        assert!(
+            text.contains("different wallet is not a safe retry"),
+            "{text}"
+        );
     }
 
     #[test]

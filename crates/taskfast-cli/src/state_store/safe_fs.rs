@@ -19,6 +19,8 @@ use rustix::io::Errno;
 
 mod pending;
 
+#[cfg(test)]
+pub(crate) use pending::inject;
 pub(super) use pending::{
     attempt_guard, find_key_records, reserve as reserve_secret, reserve_key, resume_key,
     AttemptGuard, KeyAttempt, SecretAttempt,

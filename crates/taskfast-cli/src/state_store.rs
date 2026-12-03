@@ -93,6 +93,8 @@ pub(crate) fn endpoint_binding(base_url: &str) -> String {
     ))
 }
 
+#[cfg(all(unix, test))]
+pub(crate) use safe_fs::inject;
 #[cfg(unix)]
 pub(crate) use safe_fs::{FoundKey, Retired};
 

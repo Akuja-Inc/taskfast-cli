@@ -92,6 +92,7 @@ Each row is one test row (section 5). "Key" is `init`; "Secret" is the webhook s
 | T8 | M | Write fails (ENOSPC, EIO) | Lost | partial file removed | "lost and could not be saved"; claim link already printed |
 | T9 | M | Write succeeds, the file or a directory `fsync` fails | Kept | pending kept | path plus "written but not synced" |
 | T10 | M | Pending file removed or replaced during the request, pending pin still trusted | P | a fresh pending (`O_EXCL`), tracked as soon as it is opened | none |
+| T10b | M | As T10, but the pending file vanishes again after each of 3 writes (key or secret) | Lost | none; no copy is kept | "lost and could not be saved"; for a key, no "is kept" or "a rerun resumes it" note (test: `a_pending_key_that_vanishes_after_every_sync_is_lost_with_no_resume_note`) |
 | T11 | M | As T10, but the pending pin is no longer trusted | Lost | none | "lost" |
 | T12 | M | Crash before the write | (gone) | empty pending | the stated limit (section 2, L1) |
 | T13 | P | Key: the record's endpoint matches the effective endpoint (checked before any authenticated request), then profile, active and network check pass for E | V | as P | none |
@@ -117,6 +118,7 @@ Each row is one test row (section 5). "Key" is `init`; "Secret" is the webhook s
 | T34 | I (`config set api_key --unset`, or an empty value) | The attempt guard for this config is held | Refused | unchanged | "cannot clear api_key while `taskfast init` is minting" |
 | T35 | I (next run, key) | Normal key resolution finds no key, and an uncertain marker names this exact config path | Refused | marker kept | the marker path and "retire it with `taskfast --config <path> config set api_key --unset`"; 0 requests to `POST /new` and `POST /agents` |
 | T32 | I (`config set api_key --unset`, or an empty value) | Key records or uncertain markers name this config path | I | each renamed in place to `retired-key-<uuid>.json`, contents kept | each retired path, "kept for manual recovery; `init` will not resume it". After a retired marker, `init` may mint (T4 and a committed mint are the only other ways a run clears its own marker) |
+| T36 | after step 3, generated wallet (any key source) | `POST /agents/me/wallet` was sent and the answer is unknown: 5xx, a transport error other than a connect or build failure (the server may have registered the address and the reply was lost), or an undecodable body | Kept | keystore kept; `config.json` untouched | error names the wallet address and the absolute keystore path, says the address "may not be registered", and gives the ordered steps to check it on the agent and then record it (`config set wallet_address`, `config set keystore_path`) or rerun with `--wallet-address`. A 409 `wallet_already_configured`, any other 4xx are definite refusals, and a connect or build failure never left the machine, so they remove the keystore (test: `generate_wallet_409_already_configured_returns_validation_error_and_cleans_up`). Tests for the kept cases: `generate_wallet_keeps_the_keystore_when_registration_fails_with_a_server_error` and `generate_wallet_keeps_the_keystore_when_the_registration_reply_is_lost` |
 
 The dry run never leaves I and writes nothing (PR 307 behaviour, unchanged).
 
@@ -202,8 +204,8 @@ Each one can be checked from outside: requests seen by the mock server, bytes on
   the wallet before running them. Before the wallet is registered, the keystore file and its directory are
   synced, and so is the parent of every directory the CLI created for it, the default directories included (resolving the
   default path creates nothing); a failed sync stops the run before
-  the request. A run that registered no wallet adds nothing. This invariant does not cover a registration
-  whose reply was lost: today that path still removes the keystore, and cli#335 owns it. After the failure the pending key record is kept and its path is in the error, for a PAT mint, a `POST /new`
+  the request. A run that registered no wallet adds nothing. A registration whose reply was lost keeps
+  the keystore too (T36). After a T27 failure the pending key record is kept and its path is in the error, for a PAT mint, a `POST /new`
   mint and a resumed key. (T27; tests in `keystore_report` in `tests/credential_lifecycle.rs`, and the keystore
   unit tests)
 - **I15. No secret or endpoint in output.** No message, envelope or trace contains the key or secret bytes,
@@ -380,7 +382,7 @@ block the publish), the two-writer test. I8: T16, T17 with the destination absen
 T11, T18 (destination parent swapped, pending dir untouched). I10: T4, T19, T21, T25. I11: T32 then `init` (1 mint request, retired file unchanged), T5 and T35 (a dropped connection, a 201 with an unreadable body and a PAT 201 with no key, each rerun sends 0 mint requests; a refused connection leaves no marker), T4 (no marker, a rerun mints), T23 (two rows:
 `team/a.json` resumes its own record; a keyless `team/b.json` in the same dir mints fresh and leaves the
 `a` record untouched), T28. I12: T2 (one row each for `.taskfast-pending` and `.taskfast-config.lock`), T7. I3 also covers T22 (one
-row per prefix). I13: T14, T24, T26. I14: T27 (generated, `POST /new`, PAT, BYOW and no-wallet control rows; the PAT and `POST /new` rows also check the kept record). I15: every row greps the output for
+row per prefix). I13: T14, T24, T26. I14: T27 and T36 (T27: generated, `POST /new`, PAT, BYOW and no-wallet control rows; the PAT and `POST /new` rows also check the kept record; T36: a 503 and a dropped connection after the request, a 409 as the control). I15: every row greps the output for
 the key, the secret and the mock URL. I16: T20. I17: T19, T31 (fault hook on the directory `fsync`).
 
 **CI.** Both layers run in the existing `cargo test --workspace --locked` job on `ubuntu-22.04` and
@@ -500,5 +502,5 @@ The webhook rows (T16–T20, T24, T29 for the secret) use the same `Row` with `r
   runs `taskfast webhook delete` and registers again.
 - A command to list or discard pending files. The operator deletes them by hand.
 - Non-cooperating writers (L2), macOS ACLs (ADR 0004), and non-Unix builds.
-- Moving wallet code into `Bootstrap` (#272). This spec owns only the T27 behaviour.
+- Moving wallet code into `Bootstrap` (#272). This spec owns only the T27 and T36 behaviour.
 - Other one-time values (for example `post.rs`), and fee or trace state.
