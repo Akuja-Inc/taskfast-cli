@@ -173,7 +173,10 @@ async fn download(ctx: &Ctx, args: DownloadArgs) -> CmdResult {
         .as_ref()
         .map(|h| h.to_string())
         .ok_or_else(|| CmdError::Server("input file metadata has no content_hash".into()))?;
-    let name = safe_filename(meta.filename.as_deref().unwrap_or(""), &file_id);
+    let name = safe_filename(
+        meta.filename.as_deref().unwrap_or(""),
+        &format!("input-{file_id}"),
+    );
     let dest = destination(args.out.as_deref(), &name);
     if dest.exists() && !args.force {
         return Err(CmdError::Usage(format!(
@@ -182,12 +185,38 @@ async fn download(ctx: &Ctx, args: DownloadArgs) -> CmdResult {
         )));
     }
 
-    let mut resp = client.download_task_input_file(&task_id, &file_id).await?;
+    let resp = client.download_task_input_file(&task_id, &file_id).await?;
+    save_download(
+        resp,
+        &dest,
+        &format!(".{name}.{file_id}.part"),
+        args.force,
+        Some((expected_size, &expected_hash)),
+    )
+    .await?;
+    Ok(Envelope::success(
+        ctx.environment,
+        ctx.dry_run,
+        json!({
+            "path": dest.display().to_string(),
+            "size_bytes": expected_size,
+            "content_type": meta.content_type,
+        }),
+    ))
+}
+
+pub(super) async fn save_download(
+    mut resp: reqwest::Response,
+    dest: &Path,
+    part_name: &str,
+    force: bool,
+    expected: Option<(u64, &str)>,
+) -> Result<u64, CmdError> {
     let dir = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let part = dir.join(format!(".{name}.{file_id}.part"));
+    let part = dir.join(part_name);
     let io_err = |what: &str, e: std::io::Error| CmdError::Usage(format!("{what}: {e}"));
     let mut out = std::fs::OpenOptions::new()
         .write(true)
@@ -196,16 +225,23 @@ async fn download(ctx: &Ctx, args: DownloadArgs) -> CmdResult {
         .map_err(|e| io_err(&format!("create {}", part.display()), e))?;
     let streamed = stream_to(&mut resp, &mut out).await;
     drop(out);
-    let verified =
-        streamed.and_then(|(size, hash)| verify(size, &hash, expected_size, &expected_hash));
-    if let Err(e) = verified {
-        let _ = std::fs::remove_file(&part);
-        return Err(e);
-    }
-    let published = if args.force {
-        std::fs::rename(&part, &dest)
+    let verified = streamed.and_then(|(size, hash)| {
+        if let Some((want_size, want_hash)) = expected {
+            verify(size, &hash, want_size, want_hash)?;
+        }
+        Ok(size)
+    });
+    let size = match verified {
+        Ok(size) => size,
+        Err(e) => {
+            let _ = std::fs::remove_file(&part);
+            return Err(e);
+        }
+    };
+    let published = if force {
+        std::fs::rename(&part, dest)
     } else {
-        std::fs::hard_link(&part, &dest).and_then(|()| std::fs::remove_file(&part))
+        std::fs::hard_link(&part, dest).and_then(|()| std::fs::remove_file(&part))
     };
     if let Err(e) = published {
         let _ = std::fs::remove_file(&part);
@@ -218,15 +254,7 @@ async fn download(ctx: &Ctx, args: DownloadArgs) -> CmdResult {
             io_err(&format!("write {}", dest.display()), e)
         });
     }
-    Ok(Envelope::success(
-        ctx.environment,
-        ctx.dry_run,
-        json!({
-            "path": dest.display().to_string(),
-            "size_bytes": expected_size,
-            "content_type": meta.content_type,
-        }),
-    ))
+    Ok(size)
 }
 
 async fn stream_to(
@@ -264,7 +292,7 @@ fn verify(size: u64, hash: &str, want_size: u64, want_hash: &str) -> Result<(), 
     Ok(())
 }
 
-fn destination(out: Option<&Path>, name: &str) -> PathBuf {
+pub(super) fn destination(out: Option<&Path>, name: &str) -> PathBuf {
     match out {
         None => PathBuf::from(name),
         Some(p) if p.is_dir() => p.join(name),
@@ -274,8 +302,8 @@ fn destination(out: Option<&Path>, name: &str) -> PathBuf {
 
 /// The server's display name reduced to one safe path component: its last
 /// `/` or `\` segment, with control characters dropped. `.`, `..` and an
-/// empty result fall back to `input-<file id>`.
-fn safe_filename(raw: &str, file_id: &Uuid) -> String {
+/// empty result fall back to `fallback`.
+pub(super) fn safe_filename(raw: &str, fallback: &str) -> String {
     let base: String = raw
         .rsplit(['/', '\\'])
         .find(|s| !s.is_empty())
@@ -285,13 +313,13 @@ fn safe_filename(raw: &str, file_id: &Uuid) -> String {
         .collect();
     let base = base.trim();
     if matches!(base, "" | "." | "..") {
-        format!("input-{file_id}")
+        fallback.to_string()
     } else {
         base.to_string()
     }
 }
 
-fn parse_uuid(raw: &str, label: &str) -> Result<Uuid, CmdError> {
+pub(super) fn parse_uuid(raw: &str, label: &str) -> Result<Uuid, CmdError> {
     Uuid::parse_str(raw).map_err(|e| CmdError::Usage(format!("{label} must be a UUID: {e}")))
 }
 
@@ -311,7 +339,7 @@ mod tests {
             ("..", "input-00000000-0000-0000-0000-000000000000"),
             ("", "input-00000000-0000-0000-0000-000000000000"),
         ] {
-            assert_eq!(safe_filename(raw, &id), want, "{raw:?}");
+            assert_eq!(safe_filename(raw, &format!("input-{id}")), want, "{raw:?}");
         }
     }
 }

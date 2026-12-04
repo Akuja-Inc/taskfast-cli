@@ -240,6 +240,7 @@ async fn create_happy_path_posts_price_and_pitch() {
         task_id: TASK_ID.into(),
         price: "75.00".into(),
         pitch: Some("why me".into()),
+        ..Default::default()
     };
     let envelope = run(&ctx_for(&server, Some("test-key")), Command::Create(args))
         .await
@@ -268,6 +269,7 @@ async fn create_omits_pitch_when_none() {
         task_id: TASK_ID.into(),
         price: "10.00".into(),
         pitch: None,
+        ..Default::default()
     };
     let envelope = run(&ctx_for(&server, Some("test-key")), Command::Create(args))
         .await
@@ -284,6 +286,7 @@ async fn create_dry_run_skips_http() {
         task_id: TASK_ID.into(),
         price: "50.00".into(),
         pitch: Some("pitch".into()),
+        ..Default::default()
     };
     let envelope = run(&ctx, Command::Create(args)).await.expect("dry-run ok");
     let v = envelope_value(&envelope);
@@ -300,6 +303,7 @@ async fn create_bad_task_id_is_usage_error_without_any_http() {
         task_id: "not-a-uuid".into(),
         price: "10.00".into(),
         pitch: None,
+        ..Default::default()
     };
     let err = run(&ctx_for(&server, Some("test-key")), Command::Create(args))
         .await
@@ -314,6 +318,7 @@ async fn create_empty_price_is_usage_error_without_any_http() {
         task_id: TASK_ID.into(),
         price: "   ".into(),
         pitch: None,
+        ..Default::default()
     };
     let err = run(&ctx_for(&server, Some("test-key")), Command::Create(args))
         .await
@@ -341,6 +346,7 @@ async fn create_409_surfaces_as_validation_error() {
         task_id: TASK_ID.into(),
         price: "10.00".into(),
         pitch: None,
+        ..Default::default()
     };
     let err = run(&ctx_for(&server, Some("test-key")), Command::Create(args))
         .await
@@ -366,6 +372,7 @@ async fn create_401_surfaces_as_auth_error() {
         task_id: TASK_ID.into(),
         price: "10.00".into(),
         pitch: None,
+        ..Default::default()
     };
     let err = run(&ctx_for(&server, Some("test-key")), Command::Create(args))
         .await
@@ -380,6 +387,7 @@ async fn create_missing_api_key_errors_before_any_http() {
         task_id: TASK_ID.into(),
         price: "10.00".into(),
         pitch: None,
+        ..Default::default()
     };
     let err = run(&ctx_for(&server, None), Command::Create(args))
         .await

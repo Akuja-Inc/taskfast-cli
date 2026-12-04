@@ -244,7 +244,7 @@ pub(super) async fn upload_to<T: serde::de::DeserializeOwned>(
                 .complete_upload(target, task_id, &upload_id, expires_at)
                 .await?)
         }
-        _ if ctx.environment == Environment::Local => {
+        _ if ctx.environment == Environment::Local && target != UploadTarget::BidSample => {
             let bytes = std::fs::read(path).map_err(read_err)?;
             Ok(client
                 .upload_multipart(target, task_id, filename.into(), content_type.into(), bytes)

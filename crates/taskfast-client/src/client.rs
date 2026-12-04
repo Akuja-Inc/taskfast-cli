@@ -384,12 +384,19 @@ impl TaskFastClient {
         task_id: &uuid::Uuid,
         file_id: &uuid::Uuid,
     ) -> Result<reqwest::Response> {
-        let url = format!(
-            "{}/tasks/{}/input_files/{}/download",
-            self.inner.baseurl(),
-            task_id,
-            file_id
-        );
+        self.download_stream(&format!("tasks/{task_id}/input_files/{file_id}/download"))
+            .await
+    }
+
+    /// `GET /bid_samples/{sample_id}/download`, streamed like
+    /// [`Self::download_task_input_file`].
+    pub async fn download_bid_sample(&self, sample_id: &uuid::Uuid) -> Result<reqwest::Response> {
+        self.download_stream(&format!("bid_samples/{sample_id}/download"))
+            .await
+    }
+
+    async fn download_stream(&self, path: &str) -> Result<reqwest::Response> {
+        let url = format!("{}/{}", self.inner.baseurl(), path);
         let resp = self
             .send(
                 self.inner
@@ -598,6 +605,8 @@ pub enum UploadTarget {
     Artifact,
     /// Poster-attached input files: `input_files`.
     InputFile,
+    /// Work samples for a bid: `bid_samples`.
+    BidSample,
 }
 
 impl UploadTarget {
@@ -605,6 +614,7 @@ impl UploadTarget {
         match self {
             Self::Artifact => "artifacts",
             Self::InputFile => "input_files",
+            Self::BidSample => "bid_samples",
         }
     }
 }
