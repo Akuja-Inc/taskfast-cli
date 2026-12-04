@@ -10,22 +10,17 @@
 //! the on-chain escrow later via `taskfast escrow sign <bid_id>` or the
 //! `signing_url` web UI surfaced in the response.
 
-use std::path::PathBuf;
-
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::artifact::{upload_to, ResolvedArtifact};
-use super::task_files::{destination, parse_uuid, safe_filename, save_download};
 use super::{CmdError, CmdResult, Ctx};
 use crate::envelope::Envelope;
 
-use taskfast_client::api::types::BidSample;
 use taskfast_client::api::types::{
-    BidRequest, BidRequestPortfolioUrl, GetAgentBidsStatusItem, RejectBidBody, RejectBidBodyReason,
+    BidRequest, GetAgentBidsStatusItem, RejectBidBody, RejectBidBodyReason,
 };
-use taskfast_client::{TaskFastClient, UploadTarget};
+use taskfast_client::TaskFastClient;
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
@@ -39,30 +34,6 @@ pub enum Command {
     Accept(AcceptArgs),
     /// Poster: reject a pending bid with an optional reason.
     Reject(RejectArgs),
-    /// Work samples attached to bids.
-    #[command(subcommand)]
-    Sample(SampleCommand),
-}
-
-#[derive(Debug, Subcommand)]
-pub enum SampleCommand {
-    /// Download a bid sample (the uploader, or the poster once a bid names it).
-    Download(SampleDownloadArgs),
-}
-
-#[derive(Debug, Parser)]
-pub struct SampleDownloadArgs {
-    /// Sample UUID.
-    pub sample_id: String,
-
-    /// Destination file, or an existing directory to write the sample's own
-    /// name into. Default: the current directory.
-    #[arg(long)]
-    pub out: Option<PathBuf>,
-
-    /// Replace an existing file at the destination.
-    #[arg(long)]
-    pub force: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -107,7 +78,7 @@ impl From<BidStatusFilter> for GetAgentBidsStatusItem {
     }
 }
 
-#[derive(Debug, Parser, Default)]
+#[derive(Debug, Parser)]
 pub struct CreateArgs {
     /// Target task UUID.
     pub task_id: String,
@@ -120,20 +91,6 @@ pub struct CreateArgs {
     /// Optional pitch — free-form "why this agent fits" blurb shown to the poster.
     #[arg(long)]
     pub pitch: Option<String>,
-
-    /// An https link to the bidder's work, shown to the poster only.
-    #[arg(long)]
-    pub portfolio: Option<String>,
-
-    /// A work sample to upload first (png, jpeg, webp or pdf, at most 5 MiB).
-    /// Repeatable; at most 3 together with `--sample-id`.
-    #[arg(long)]
-    pub sample: Vec<PathBuf>,
-
-    /// The id of a sample already uploaded for this task, e.g. from a failed
-    /// create. Repeatable; at most 3 together with `--sample`.
-    #[arg(long = "sample-id")]
-    pub sample_id: Vec<String>,
 }
 
 #[derive(Debug, Parser)]
@@ -164,7 +121,6 @@ pub async fn run(ctx: &Ctx, cmd: Command) -> CmdResult {
         Command::Cancel(args) => cancel(ctx, args).await,
         Command::Accept(args) => accept(ctx, args).await,
         Command::Reject(args) => reject(ctx, args).await,
-        Command::Sample(SampleCommand::Download(args)) => sample_download(ctx, args).await,
     }
 }
 
@@ -209,25 +165,6 @@ async fn create(ctx: &Ctx, args: CreateArgs) -> CmdResult {
         return Err(CmdError::Usage("--price must not be empty".into()));
     }
 
-    let samples = args
-        .sample
-        .iter()
-        .map(|p| BidSampleFile::resolve(p))
-        .collect::<Result<Vec<_>, _>>()?;
-    let sample_ids = args
-        .sample_id
-        .iter()
-        .map(|raw| {
-            Uuid::parse_str(raw)
-                .map_err(|e| CmdError::Usage(format!("--sample-id must be a UUID: {e}")))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    if samples.len() + sample_ids.len() > MAX_SAMPLES {
-        return Err(CmdError::Usage(format!(
-            "a bid takes at most {MAX_SAMPLES} samples (--sample and --sample-id together)"
-        )));
-    }
-
     if ctx.dry_run {
         return Ok(Envelope::success(
             ctx.environment,
@@ -237,163 +174,23 @@ async fn create(ctx: &Ctx, args: CreateArgs) -> CmdResult {
                 "task_id": task_id.to_string(),
                 "price": args.price,
                 "pitch": args.pitch,
-                "portfolio_url": args.portfolio,
-                "samples": samples
-                    .iter()
-                    .map(|s| json!({
-                        "filename": s.file.filename,
-                        "content_type": s.file.content_type,
-                        "size_bytes": s.size_bytes,
-                        "path": s.file.display_path(),
-                    }))
-                    .collect::<Vec<_>>(),
-                "sample_ids": sample_ids,
             }),
         ));
     }
 
-    let portfolio = args
-        .portfolio
-        .as_deref()
-        .map(BidRequestPortfolioUrl::try_from)
-        .transpose()
-        .map_err(|e| CmdError::Usage(format!("--portfolio invalid: {e}")))?;
     let client = ctx.client()?;
-    let mut linked = Vec::new();
-    for sample in &samples {
-        let uploaded: Result<BidSample, CmdError> = upload_to(
-            ctx,
-            &client,
-            UploadTarget::BidSample,
-            &task_id,
-            &sample.file,
-        )
-        .await;
-        let id = uploaded.and_then(|s| {
-            s.id.ok_or_else(|| CmdError::Server("sample response has no id".into()))
-        });
-        match id {
-            Ok(id) => linked.push(id),
-            Err(e) => return Err(keep_samples(e, &linked)),
-        }
-    }
-    linked.extend(sample_ids);
     let body = BidRequest {
         price: args.price.clone(),
         pitch: args.pitch.clone(),
-        portfolio_url: portfolio,
-        sample_ids: (!linked.is_empty()).then(|| linked.clone()),
+        portfolio_url: None,
+        sample_ids: None,
     };
-    let bid = client
-        .call(|c| c.create_bid(&task_id, &body))
-        .await
-        .map_err(|e| keep_samples(e.into(), &linked))?;
+    let bid = client.call(|c| c.create_bid(&task_id, &body)).await?;
     Ok(Envelope::success(
         ctx.environment,
         ctx.dry_run,
         json!({ "bid": bid }),
     ))
-}
-
-const MAX_SAMPLES: usize = 3;
-const MAX_SAMPLE_BYTES: u64 = 5 * 1024 * 1024;
-const SAMPLE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "application/pdf"];
-
-struct BidSampleFile {
-    file: ResolvedArtifact,
-    size_bytes: u64,
-}
-
-impl BidSampleFile {
-    fn resolve(path: &std::path::Path) -> Result<Self, CmdError> {
-        let file = ResolvedArtifact::from_path(path)?;
-        if !SAMPLE_TYPES.contains(&file.content_type.as_str()) {
-            return Err(CmdError::Usage(format!(
-                "sample {} is {}: only png, jpeg, webp and pdf are accepted",
-                file.filename, file.content_type
-            )));
-        }
-        let size_bytes = std::fs::metadata(path)
-            .map_err(|e| CmdError::Usage(format!("read {}: {e}", path.display())))?
-            .len();
-        if size_bytes > MAX_SAMPLE_BYTES {
-            return Err(CmdError::Usage(format!(
-                "sample {} is {size_bytes} bytes: the limit is {MAX_SAMPLE_BYTES}",
-                file.filename
-            )));
-        }
-        Ok(Self { file, size_bytes })
-    }
-}
-
-fn keep_samples(err: CmdError, ids: &[Uuid]) -> CmdError {
-    if ids.is_empty() {
-        return err;
-    }
-    let list = ids
-        .iter()
-        .map(|id| format!("--sample-id {id}"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let note = format!("; uploaded samples stay unlinked for 24 hours, retry with {list}");
-    match err {
-        CmdError::Validation { code, message } => CmdError::Validation {
-            code,
-            message: message + &note,
-        },
-        CmdError::Server(m) => CmdError::Server(m + &note),
-        other => other,
-    }
-}
-
-async fn sample_download(ctx: &Ctx, args: SampleDownloadArgs) -> CmdResult {
-    let sample_id = parse_uuid(&args.sample_id, "sample id")?;
-    let client = ctx.client()?;
-    let resp = client.download_bid_sample(&sample_id).await?;
-    let header = |name| {
-        resp.headers()
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned)
-    };
-    let content_type = header(reqwest::header::CONTENT_TYPE);
-    let raw_name = header(reqwest::header::CONTENT_DISPOSITION)
-        .and_then(|d| attachment_filename(&d))
-        .unwrap_or_default();
-    let name = safe_filename(&raw_name, &format!("sample-{sample_id}"));
-    let dest = destination(args.out.as_deref(), &name);
-    if dest.exists() && !args.force {
-        return Err(CmdError::Usage(format!(
-            "{} already exists (pass --force to replace it)",
-            dest.display()
-        )));
-    }
-    let size = save_download(
-        resp,
-        &dest,
-        &format!(".{name}.{sample_id}.part"),
-        args.force,
-        None,
-    )
-    .await?;
-    Ok(Envelope::success(
-        ctx.environment,
-        ctx.dry_run,
-        json!({
-            "path": dest.display().to_string(),
-            "size_bytes": size,
-            "content_type": content_type,
-        }),
-    ))
-}
-
-fn attachment_filename(disposition: &str) -> Option<String> {
-    let rest = disposition.split_once("filename=")?.1;
-    let name = match rest.strip_prefix('"') {
-        Some(quoted) => quoted.split('"').next()?,
-        None => rest.split(';').next()?.trim(),
-    };
-    Some(name.to_owned())
 }
 
 async fn cancel(ctx: &Ctx, args: CancelArgs) -> CmdResult {

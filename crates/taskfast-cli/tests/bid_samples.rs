@@ -8,7 +8,10 @@ use serde_json::json;
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use taskfast_cli::cmd::bid::{run, Command, CreateArgs, SampleCommand, SampleDownloadArgs};
+use taskfast_cli::cmd::bid::CreateArgs;
+use taskfast_cli::cmd::bid_samples::{
+    run, BidCommand, CreateWithSamplesArgs, SampleCommand, SampleDownloadArgs,
+};
 use taskfast_cli::cmd::{CmdError, Ctx};
 use taskfast_cli::{Envelope, Environment};
 
@@ -44,11 +47,13 @@ fn value(e: &Envelope) -> serde_json::Value {
     serde_json::to_value(e).unwrap()
 }
 
-fn create_args(portfolio: Option<&str>, samples: &[&Path], ids: &[&str]) -> CreateArgs {
-    CreateArgs {
-        task_id: TASK.into(),
-        price: "75.00".into(),
-        pitch: None,
+fn create_args(portfolio: Option<&str>, samples: &[&Path], ids: &[&str]) -> CreateWithSamplesArgs {
+    CreateWithSamplesArgs {
+        base: CreateArgs {
+            task_id: TASK.into(),
+            price: "75.00".into(),
+            pitch: None,
+        },
         portfolio: portfolio.map(Into::into),
         sample: samples.iter().map(|p| p.to_path_buf()).collect(),
         sample_id: ids.iter().map(|s| (*s).into()).collect(),
@@ -144,7 +149,7 @@ async fn portfolio_only_creates_without_uploads() {
     let v = value(
         &run(
             &ctx_for(&server),
-            Command::Create(create_args(Some("https://example.com/me"), &[], &[])),
+            BidCommand::Create(create_args(Some("https://example.com/me"), &[], &[])),
         )
         .await
         .expect("create ok"),
@@ -174,7 +179,7 @@ async fn two_samples_upload_then_create_names_both_in_order() {
     let v = value(
         &run(
             &staging(&server),
-            Command::Create(create_args(None, &[&a, &b], &[])),
+            BidCommand::Create(create_args(None, &[&a, &b], &[])),
         )
         .await
         .expect("create ok"),
@@ -204,7 +209,7 @@ async fn non_r2_upload_url_is_refused_before_the_put() {
     };
     let dir = tempfile::tempdir().unwrap();
     let a = file(dir.path(), "a.png", PNG);
-    let err = run(&ctx, Command::Create(create_args(None, &[&a], &[])))
+    let err = run(&ctx, BidCommand::Create(create_args(None, &[&a], &[])))
         .await
         .expect_err("non-R2 host");
     assert!(matches!(err, CmdError::Usage(_)), "got {err:?}");
@@ -217,6 +222,7 @@ async fn too_many_samples_or_a_bad_file_fail_before_any_request() {
     let dir = tempfile::tempdir().unwrap();
     let png = file(dir.path(), "a.png", PNG);
     let svg = file(dir.path(), "a.svg", b"<svg/>");
+    let empty = file(dir.path(), "empty.png", b"");
     let big = file(dir.path(), "big.png", &vec![0u8; 5 * 1024 * 1024 + 1]);
     let ids = [SAMPLE_A, SAMPLE_B];
     for args in [
@@ -224,9 +230,10 @@ async fn too_many_samples_or_a_bad_file_fail_before_any_request() {
         create_args(None, &[&png, &png], &ids),
         create_args(None, &[&svg], &[]),
         create_args(None, &[&big], &[]),
+        create_args(None, &[&png, &empty], &[]),
         create_args(None, &[&dir.path().join("missing.png")], &[]),
     ] {
-        let err = run(&ctx_for(&server), Command::Create(args))
+        let err = run(&ctx_for(&server), BidCommand::Create(args))
             .await
             .expect_err("refused locally");
         assert!(matches!(err, CmdError::Usage(_)), "got {err:?}");
@@ -249,7 +256,7 @@ async fn initiate_413_and_415_map_to_validation() {
             .await;
         let err = run(
             &ctx_for(&server),
-            Command::Create(create_args(None, &[&a], &[])),
+            BidCommand::Create(create_args(None, &[&a], &[])),
         )
         .await
         .expect_err("refused");
@@ -277,7 +284,7 @@ async fn create_failure_after_uploads_lists_the_sample_ids() {
     let a = file(dir.path(), "a.png", PNG);
     let err = run(
         &ctx_for(&server),
-        Command::Create(create_args(None, &[&a], &[])),
+        BidCommand::Create(create_args(None, &[&a], &[])),
     )
     .await
     .expect_err("create refused");
@@ -299,7 +306,7 @@ async fn sample_id_passes_straight_through() {
         .await;
     run(
         &ctx_for(&server),
-        Command::Create(create_args(None, &[], &[SAMPLE_A])),
+        BidCommand::Create(create_args(None, &[], &[SAMPLE_A])),
     )
     .await
     .expect("create ok");
@@ -326,7 +333,7 @@ async fn direct_upload_unavailable_fails_cleanly_even_on_local() {
     let a = file(dir.path(), "a.png", PNG);
     let err = run(
         &ctx_for(&server),
-        Command::Create(create_args(None, &[&a], &[])),
+        BidCommand::Create(create_args(None, &[&a], &[])),
     )
     .await
     .expect_err("503");
@@ -346,7 +353,7 @@ async fn dry_run_describes_the_samples_and_sends_nothing() {
     let v = value(
         &run(
             &ctx,
-            Command::Create(create_args(
+            BidCommand::Create(create_args(
                 Some("https://example.com/me"),
                 &[&a],
                 &[SAMPLE_B],
@@ -363,8 +370,8 @@ async fn dry_run_describes_the_samples_and_sends_nothing() {
     assert_eq!(v["data"]["sample_ids"][0], SAMPLE_B);
 }
 
-fn download(out: &Path, force: bool) -> Command {
-    Command::Sample(SampleCommand::Download(SampleDownloadArgs {
+fn download(out: &Path, force: bool) -> BidCommand {
+    BidCommand::Sample(SampleCommand::Download(SampleDownloadArgs {
         sample_id: SAMPLE_A.into(),
         out: Some(out.to_path_buf()),
         force,
@@ -414,4 +421,180 @@ async fn download_writes_exact_bytes_and_refuses_to_clobber() {
         .collect();
     left.sort();
     assert_eq!(left, ["logo.png"]);
+}
+
+fn ticket_expiring(upload: &str, url: String, expires: jiff::Timestamp) -> serde_json::Value {
+    json!({
+        "upload_id": upload, "method": "put", "url": url,
+        "headers": {"content-type": "image/png"},
+        "expires_at": expires.to_string(),
+    })
+}
+
+#[tokio::test]
+async fn dry_run_download_with_force_leaves_an_existing_file_alone() {
+    let server = MockServer::start().await;
+    mount_download(&server, PNG).await;
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("logo.png");
+    std::fs::write(&dest, b"keep me").unwrap();
+    let ctx = Ctx {
+        dry_run: true,
+        ..ctx_for(&server)
+    };
+    let v = value(
+        &run(&ctx, download(dir.path(), true))
+            .await
+            .expect("dry run ok"),
+    );
+    assert_eq!(v["data"]["action"], "would_download_bid_sample");
+    assert_eq!(v["data"]["path"], dest.display().to_string());
+    assert_eq!(std::fs::read(&dest).unwrap(), b"keep me");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_later_upload_keeps_the_completed_sample_id() {
+    let server = MockServer::start().await;
+    mount_sample_flow(&server, UPLOAD_A, SAMPLE_A, "a.png").await;
+    Mock::given(method("POST"))
+        .and(path(format!("/tasks/{TASK}/bid_samples/uploads")))
+        .and(body_partial_json(json!({ "filename": "b.png" })))
+        .respond_with(
+            ResponseTemplate::new(201)
+                .set_body_json(ticket(UPLOAD_B, "http://127.0.0.1:1/put".into())),
+        )
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (
+        file(dir.path(), "a.png", PNG),
+        file(dir.path(), "b.png", PNG),
+    );
+    let err = run(
+        &ctx_for(&server),
+        BidCommand::Create(create_args(None, &[&a, &b], &[])),
+    )
+    .await
+    .expect_err("second PUT cannot connect");
+    assert!(matches!(err, CmdError::Network(_)), "got {err:?}");
+    let msg = err.to_string();
+    assert!(msg.contains(&format!("--sample-id {SAMPLE_A}")), "{msg}");
+}
+
+#[tokio::test]
+async fn a_404_on_initiate_is_not_found_not_missing_upload_support() {
+    for env in [Environment::Local, Environment::Staging] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("/tasks/{TASK}/bid_samples/uploads")))
+            .respond_with(
+                ResponseTemplate::new(404)
+                    .set_body_json(json!({ "error": "not_found", "message": "no such task" })),
+            )
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let a = file(dir.path(), "a.png", PNG);
+        let ctx = Ctx {
+            environment: env,
+            ..ctx_for(&server)
+        };
+        let err = run(&ctx, BidCommand::Create(create_args(None, &[&a], &[])))
+            .await
+            .expect_err("404");
+        let msg = err.to_string();
+        assert!(msg.contains("no such task"), "{env:?}: {msg}");
+        assert!(!msg.contains("direct uploads"), "{env:?}: {msg}");
+    }
+}
+
+#[tokio::test]
+async fn complete_retries_a_503_past_the_link_expiry() {
+    let server = MockServer::start().await;
+    let expired = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
+    Mock::given(method("POST"))
+        .and(path(format!("/tasks/{TASK}/bid_samples/uploads")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(ticket_expiring(
+            UPLOAD_A,
+            format!("{}/put/{UPLOAD_A}", server.uri()),
+            expired,
+        )))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let complete = format!("/tasks/{TASK}/bid_samples/uploads/{UPLOAD_A}/complete");
+    Mock::given(method("POST"))
+        .and(path(complete.clone()))
+        .respond_with(
+            ResponseTemplate::new(503)
+                .set_body_json(json!({ "error": "ingest_unavailable", "message": "try again" })),
+        )
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(complete))
+        .respond_with(ResponseTemplate::new(201).set_body_json(sample_body(SAMPLE_A, "a.png")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("/tasks/{TASK}/bids")))
+        .and(body_partial_json(json!({ "sample_ids": [SAMPLE_A] })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(bid_body()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let a = file(dir.path(), "a.png", PNG);
+    run(
+        &ctx_for(&server),
+        BidCommand::Create(create_args(None, &[&a], &[])),
+    )
+    .await
+    .expect("complete retried past expiry");
+}
+
+#[tokio::test]
+async fn complete_stops_on_upload_expired() {
+    let server = MockServer::start().await;
+    let expired = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
+    Mock::given(method("POST"))
+        .and(path(format!("/tasks/{TASK}/bid_samples/uploads")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(ticket_expiring(
+            UPLOAD_A,
+            format!("{}/put/{UPLOAD_A}", server.uri()),
+            expired,
+        )))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/tasks/{TASK}/bid_samples/uploads/{UPLOAD_A}/complete"
+        )))
+        .respond_with(
+            ResponseTemplate::new(409)
+                .set_body_json(json!({ "error": "upload_expired", "message": "upload expired" })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let a = file(dir.path(), "a.png", PNG);
+    let err = run(
+        &ctx_for(&server),
+        BidCommand::Create(create_args(None, &[&a], &[])),
+    )
+    .await
+    .expect_err("expired");
+    assert!(err.to_string().contains("upload expired"), "{err}");
 }

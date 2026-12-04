@@ -30,6 +30,7 @@ use taskfast_client::{Error as ClientError, TaskFastClient};
 pub mod agent;
 pub mod artifact;
 pub mod bid;
+pub mod bid_samples;
 pub mod bond;
 pub mod cast;
 pub mod config;

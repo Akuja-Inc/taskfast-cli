@@ -56,6 +56,8 @@ pub(crate) const COMPLETE_RETRY: Retry = Retry {
     max_hint: Duration::from_secs(10),
 };
 
+const COMPLETE_GRACE: jiff::SignedDuration = jiff::SignedDuration::from_mins(15);
+
 fn build_http(headers: HeaderMap) -> Result<reqwest::Client> {
     Ok(reqwest::ClientBuilder::new()
         .default_headers(headers)
@@ -286,7 +288,7 @@ impl TaskFastClient {
             let bytes = read_body_capped(resp, MAX_RESPONSE_BYTES).await?;
             return Ok(Some(serde_json::from_slice::<ArtifactUpload>(&bytes)?));
         }
-        if status == reqwest::StatusCode::NOT_FOUND {
+        if status == reqwest::StatusCode::NOT_FOUND && target != UploadTarget::BidSample {
             return Ok(None);
         }
         Err(classify_response(resp).await)
@@ -325,6 +327,10 @@ impl TaskFastClient {
             target.segment(),
             upload_id
         );
+        let expires_at = match target {
+            UploadTarget::BidSample => expires_at + COMPLETE_GRACE,
+            _ => expires_at,
+        };
         let remaining = jiff::Timestamp::now()
             .duration_until(expires_at)
             .max(jiff::SignedDuration::ZERO)
