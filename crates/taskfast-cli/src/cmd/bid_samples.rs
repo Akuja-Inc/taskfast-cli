@@ -236,14 +236,10 @@ fn keep_samples(err: CmdError, ids: &[Uuid]) -> CmdError {
     if ids.is_empty() {
         return err;
     }
-    let list = ids
-        .iter()
-        .map(|id| format!("--sample-id {id}"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    err.with_note(&format!(
-        "uploaded samples stay unlinked for 24 hours, retry with {list}"
-    ))
+    CmdError::UnlinkedSamples {
+        source: Box::new(err),
+        sample_ids: ids.to_vec(),
+    }
 }
 
 async fn sample_download(ctx: &Ctx, args: SampleDownloadArgs) -> CmdResult {

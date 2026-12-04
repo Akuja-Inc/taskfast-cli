@@ -411,6 +411,24 @@ pub enum CmdError {
     /// retry delay are the underlying error's.
     #[error("{}", .0.message())]
     Partial(Box<crate::partial::PartialError>),
+
+    /// A `bid create` failed after uploading samples. The underlying error
+    /// keeps its code, exit code and retry delay; the ids ride in
+    /// `error.sample_ids` and the text so a retry passes them as `--sample-id`.
+    #[error("{}", unlinked_message(.source, .sample_ids))]
+    UnlinkedSamples {
+        source: Box<CmdError>,
+        sample_ids: Vec<uuid::Uuid>,
+    },
+}
+
+fn unlinked_message(source: &CmdError, ids: &[uuid::Uuid]) -> String {
+    let flags = ids
+        .iter()
+        .map(|id| format!("--sample-id {id}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("{source}; uploaded samples stay unlinked for 24 hours, retry with {flags}")
 }
 
 impl CmdError {
@@ -463,6 +481,7 @@ impl CmdError {
             Self::Unimplemented(_) => "unimplemented",
             Self::Config(_) => "config",
             Self::Partial(p) => p.source.code(),
+            Self::UnlinkedSamples { source, .. } => source.code(),
         }
     }
 
@@ -479,6 +498,7 @@ impl CmdError {
             Self::ApprovedPayoutNotSigned(_) => ExitCode::ApprovedPayoutNotSigned,
             Self::Unimplemented(_) => ExitCode::Unimplemented,
             Self::Partial(p) => p.source.exit_code(),
+            Self::UnlinkedSamples { source, .. } => source.exit_code(),
         }
     }
 
@@ -492,6 +512,7 @@ impl CmdError {
         match self {
             Self::RateLimited { retry_after } => Some(*retry_after),
             Self::Partial(p) => p.source.retry_after(),
+            Self::UnlinkedSamples { source, .. } => source.retry_after(),
             _ => None,
         }
     }
@@ -499,6 +520,14 @@ impl CmdError {
     /// Wrap `source` with the recovery facts of an unconfirmed signed transaction.
     pub fn partial(source: CmdError, recovery: crate::partial::Recovery) -> Self {
         Self::Partial(Box::new(crate::partial::PartialError { source, recovery }))
+    }
+
+    /// Sample ids already uploaded when this error happened, if any.
+    pub fn unlinked_samples(&self) -> &[uuid::Uuid] {
+        match self {
+            Self::UnlinkedSamples { sample_ids, .. } => sample_ids,
+            _ => &[],
+        }
     }
 
     /// The recovery facts, if this error carries them.

@@ -122,15 +122,21 @@ impl Envelope {
     /// failure carries recovery facts. The JSON field is added here so the
     /// public [`ErrorPayload`] Rust shape is unchanged.
     pub fn emit_error(&self, err: &CmdError) {
-        if err.recovery().is_none() {
-            return self.emit();
-        }
+        let _ = serde_json::to_writer(std::io::stdout().lock(), &self.error_json(err));
+        println!();
+    }
+
+    /// The JSON [`Self::emit_error`] writes: this envelope plus the fields a
+    /// failure adds beyond [`ErrorPayload`].
+    pub fn error_json(&self, err: &CmdError) -> serde_json::Value {
         let mut value = serde_json::to_value(self).unwrap_or(serde_json::Value::Null);
         if let (Some(recovery), Some(error)) = (err.recovery(), value.get_mut("error")) {
             error["partial"] = serde_json::to_value(recovery).unwrap_or(serde_json::Value::Null);
         }
-        let _ = serde_json::to_writer(std::io::stdout().lock(), &value);
-        println!();
+        if let (ids @ [_, ..], Some(error)) = (err.unlinked_samples(), value.get_mut("error")) {
+            error["sample_ids"] = serde_json::json!(ids);
+        }
+        value
     }
 
     pub fn emit(&self) {

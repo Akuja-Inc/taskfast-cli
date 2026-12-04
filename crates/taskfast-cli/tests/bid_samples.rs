@@ -478,7 +478,8 @@ async fn a_failed_later_upload_keeps_the_completed_sample_id() {
     )
     .await
     .expect_err("second PUT cannot connect");
-    assert!(matches!(err, CmdError::Network(_)), "got {err:?}");
+    assert_eq!(err.code(), "network");
+    assert_eq!(err.unlinked_samples().len(), 1);
     let msg = err.to_string();
     assert!(msg.contains(&format!("--sample-id {SAMPLE_A}")), "{msg}");
 }
@@ -656,4 +657,31 @@ async fn an_out_of_range_ticket_expiry_is_an_error_not_a_panic() {
     .await
     .expect_err("bad ticket");
     assert!(matches!(err, CmdError::Server(_)), "got {err:?}");
+}
+
+#[tokio::test]
+async fn a_429_after_uploads_carries_the_sample_ids_in_the_json_error() {
+    let server = MockServer::start().await;
+    mount_sample_flow(&server, UPLOAD_A, SAMPLE_A, "a.png").await;
+    Mock::given(method("POST"))
+        .and(path(format!("/tasks/{TASK}/bids")))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "30")
+                .set_body_json(json!({ "error": "rate_limited", "message": "slow down" })),
+        )
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let a = file(dir.path(), "a.png", PNG);
+    let ctx = ctx_for(&server);
+    let err = run(&ctx, BidCommand::Create(create_args(None, &[&a], &[])))
+        .await
+        .expect_err("429");
+    let v = Envelope::error(ctx.environment, false, &err).error_json(&err);
+    assert_eq!(v["error"]["code"], "rate_limited");
+    assert_eq!(v["error"]["retry_after_seconds"], 30);
+    assert_eq!(v["error"]["sample_ids"], json!([SAMPLE_A]));
+    assert!(v["error"].get("partial").is_none());
+    assert_eq!(err.exit_code(), taskfast_cli::exit::ExitCode::RateLimited);
 }
