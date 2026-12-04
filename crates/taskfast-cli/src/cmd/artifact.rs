@@ -29,7 +29,7 @@ use taskfast_client::api::types::{
     Artifact, SubmitArtifactCidBody, UpdateArtifactCidStatusBody,
     UpdateArtifactCidStatusBodyCidStatus,
 };
-use taskfast_client::{put_presigned_upload, ArtifactUpload, TaskFastClient};
+use taskfast_client::{put_presigned_upload, ArtifactUpload, TaskFastClient, UploadTarget};
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
@@ -208,6 +208,18 @@ pub(super) async fn upload_file(
     task_id: &Uuid,
     artifact: &ResolvedArtifact,
 ) -> Result<Artifact, CmdError> {
+    upload_to(ctx, client, UploadTarget::Artifact, task_id, artifact).await
+}
+
+/// [`upload_file`] for any [`UploadTarget`]: the same initiate, R2-pinned
+/// PUT, complete and Local multipart fallback, decoded as `T`.
+pub(super) async fn upload_to<T: serde::de::DeserializeOwned>(
+    ctx: &Ctx,
+    client: &TaskFastClient,
+    target: UploadTarget,
+    task_id: &Uuid,
+    artifact: &ResolvedArtifact,
+) -> Result<T, CmdError> {
     let ResolvedArtifact {
         path,
         filename,
@@ -217,7 +229,7 @@ pub(super) async fn upload_file(
     let file = std::fs::File::open(path).map_err(read_err)?;
     let size_bytes = file.metadata().map_err(read_err)?.len();
     match client
-        .initiate_artifact_upload(task_id, filename, content_type, size_bytes)
+        .initiate_upload(target, task_id, filename, content_type, size_bytes)
         .await?
     {
         Some(ArtifactUpload::Put {
@@ -229,13 +241,13 @@ pub(super) async fn upload_file(
             check_upload_url(&url, ctx.allow_custom_endpoints)?;
             put_presigned_upload(&url, &headers, file, size_bytes).await?;
             Ok(client
-                .complete_artifact_upload(task_id, &upload_id, expires_at)
+                .complete_upload(target, task_id, &upload_id, expires_at)
                 .await?)
         }
         _ if ctx.environment == Environment::Local => {
             let bytes = std::fs::read(path).map_err(read_err)?;
             Ok(client
-                .upload_artifact(task_id, filename.into(), content_type.into(), bytes)
+                .upload_multipart(target, task_id, filename.into(), content_type.into(), bytes)
                 .await?)
         }
         _ => Err(CmdError::Server(
@@ -248,8 +260,8 @@ pub(super) async fn upload_file(
 /// Parsed upfront so a missing file fails before any network I/O.
 pub(super) struct ResolvedArtifact {
     path: PathBuf,
-    filename: String,
-    content_type: String,
+    pub(super) filename: String,
+    pub(super) content_type: String,
 }
 
 impl ResolvedArtifact {

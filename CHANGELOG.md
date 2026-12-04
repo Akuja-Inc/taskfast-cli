@@ -13,6 +13,19 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Added
+
+- `task files <task_id>` lists the input files a poster attached to a task. `task file download <task_id> <file_id> [--out <path>] [--force]` streams one to disk with no 16 MiB cap: it writes only the basename of the server's filename, refuses to replace an existing file without `--force`, and keeps no file when the byte count or keccak-256 differs from the metadata. `task file add <task_id> <path>` attaches a file through the same direct upload as `artifact upload` (R2 host pin included), and `task file delete <task_id> <file_id>` removes one. Add and delete work only until the first bid. Both honor `--dry-run` (taskfast#3119).
+- `taskfast-client` gains `UploadTarget`, `TaskFastClient::{initiate_upload, complete_upload, upload_multipart}` and `TaskFastClient::download_task_input_file`. The artifact upload methods call them.
+
+### Removed
+
+- `backer list/add/revoke` and `taskfast_cli::cmd::backer`: the server removed Operator backers (taskfast#3015), and the vendored spec no longer has their endpoints.
+
+### Changed
+
+- Vendored spec re-synced from staging: bids accept an optional `portfolio_url` (the CLI sends none), and the input file operations are added.
+
 ### Fixed
 
 - `webhook register --secret-file` and `init` no longer fail a save whose last pending-file lookup finds the file. A save that cannot verify the file now says it "may still be at" the last known path, not that it is kept there (#380).

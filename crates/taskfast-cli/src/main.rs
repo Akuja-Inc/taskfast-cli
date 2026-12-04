@@ -128,9 +128,6 @@ enum Command {
     /// Operator: post the on-chain bond for an auction task (quote, approve, post, report).
     #[command(subcommand)]
     Bond(cmd::bond::Command),
-    /// Operator: manage the external-backer allowlist (owning-user PAT).
-    #[command(subcommand)]
-    Backer(cmd::backer::Command),
     /// Generic contract interaction: eth_call / send tx / raw JSON-RPC
     /// (foundry-cast replacement).
     #[command(subcommand)]
@@ -292,7 +289,6 @@ async fn main() -> std::process::ExitCode {
         Command::Post(a) => cmd::post::run(&ctx, a).await,
         Command::Settle(a) => cmd::settle::run(&ctx, a).await,
         Command::Bond(c) => cmd::bond::run(&ctx, c).await,
-        Command::Backer(c) => cmd::backer::run(&ctx, c).await,
         Command::Cast(c) => cmd::cast::run(&ctx, c).await,
         Command::Escrow(c) => cmd::escrow::run(&ctx, c).await,
         Command::Escalate(c) => cmd::escalate::run(&ctx, c).await,

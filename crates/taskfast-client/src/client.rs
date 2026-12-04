@@ -45,6 +45,8 @@ const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// Per-request timeout for upload complete: the server waits on its ingest
 /// Worker hashing the whole object, which can outlast the default 30s.
 const COMPLETE_REQUEST_TIMEOUT: Duration = Duration::from_mins(5);
+/// Total time allowed for one streamed file download.
+const DOWNLOAD_REQUEST_TIMEOUT: Duration = Duration::from_mins(10);
 /// Upload complete: 500 ms doubling to 10 s, bounded by the ticket expiry.
 /// It ignores `Retry-After` and does not retry a 429.
 pub(crate) const COMPLETE_RETRY: Retry = Retry {
@@ -192,7 +194,31 @@ impl TaskFastClient {
         content_type: String,
         bytes: Vec<u8>,
     ) -> Result<api::types::Artifact> {
-        let url = format!("{}/tasks/{}/artifacts", self.inner.baseurl(), task_id);
+        self.upload_multipart(
+            UploadTarget::Artifact,
+            task_id,
+            filename,
+            content_type,
+            bytes,
+        )
+        .await
+    }
+
+    /// Multipart form upload to `POST /tasks/{task_id}/{target}`, decoded as `T`.
+    pub async fn upload_multipart<T: serde::de::DeserializeOwned>(
+        &self,
+        target: UploadTarget,
+        task_id: &uuid::Uuid,
+        filename: String,
+        content_type: String,
+        bytes: Vec<u8>,
+    ) -> Result<T> {
+        let url = format!(
+            "{}/tasks/{}/{}",
+            self.inner.baseurl(),
+            task_id,
+            target.segment()
+        );
         let part = reqwest::multipart::Part::bytes(bytes)
             .file_name(filename)
             .mime_str(&content_type)
@@ -203,7 +229,7 @@ impl TaskFastClient {
             .await?;
         if resp.status().is_success() {
             let bytes = read_body_capped(resp, MAX_RESPONSE_BYTES).await?;
-            Ok(serde_json::from_slice::<api::types::Artifact>(&bytes)?)
+            Ok(serde_json::from_slice::<T>(&bytes)?)
         } else {
             Err(classify_response(resp).await)
         }
@@ -224,10 +250,30 @@ impl TaskFastClient {
         content_type: &str,
         size_bytes: u64,
     ) -> Result<Option<ArtifactUpload>> {
+        self.initiate_upload(
+            UploadTarget::Artifact,
+            task_id,
+            filename,
+            content_type,
+            size_bytes,
+        )
+        .await
+    }
+
+    /// Direct-upload ticket for `target`: `POST /tasks/{task_id}/{target}/uploads`.
+    pub async fn initiate_upload(
+        &self,
+        target: UploadTarget,
+        task_id: &uuid::Uuid,
+        filename: &str,
+        content_type: &str,
+        size_bytes: u64,
+    ) -> Result<Option<ArtifactUpload>> {
         let url = format!(
-            "{}/tasks/{}/artifacts/uploads",
+            "{}/tasks/{}/{}/uploads",
             self.inner.baseurl(),
-            task_id
+            task_id,
+            target.segment()
         );
         let body = serde_json::json!({
             "filename": filename,
@@ -259,10 +305,24 @@ impl TaskFastClient {
         upload_id: &uuid::Uuid,
         expires_at: jiff::Timestamp,
     ) -> Result<api::types::Artifact> {
+        self.complete_upload(UploadTarget::Artifact, task_id, upload_id, expires_at)
+            .await
+    }
+
+    /// Complete a direct upload for `target`, decoded as `T`; retries as
+    /// [`Self::complete_artifact_upload`] does.
+    pub async fn complete_upload<T: serde::de::DeserializeOwned>(
+        &self,
+        target: UploadTarget,
+        task_id: &uuid::Uuid,
+        upload_id: &uuid::Uuid,
+        expires_at: jiff::Timestamp,
+    ) -> Result<T> {
         let url = format!(
-            "{}/tasks/{}/artifacts/uploads/{}/complete",
+            "{}/tasks/{}/{}/uploads/{}/complete",
             self.inner.baseurl(),
             task_id,
+            target.segment(),
             upload_id
         );
         let remaining = jiff::Timestamp::now()
@@ -313,6 +373,36 @@ impl TaskFastClient {
                 },
             )
             .await
+    }
+
+    /// `GET /tasks/{task_id}/input_files/{file_id}/download` as a live
+    /// response, so the caller streams the body in chunks: the 16 MiB
+    /// response cap does not apply to file bytes. A non-2xx answer is
+    /// classified like every other call.
+    pub async fn download_task_input_file(
+        &self,
+        task_id: &uuid::Uuid,
+        file_id: &uuid::Uuid,
+    ) -> Result<reqwest::Response> {
+        let url = format!(
+            "{}/tasks/{}/input_files/{}/download",
+            self.inner.baseurl(),
+            task_id,
+            file_id
+        );
+        let resp = self
+            .send(
+                self.inner
+                    .client()
+                    .get(url)
+                    .timeout(DOWNLOAD_REQUEST_TIMEOUT),
+            )
+            .await?;
+        if resp.status().is_success() {
+            Ok(resp)
+        } else {
+            Err(classify_response(resp).await)
+        }
     }
 
     /// `GET /config/network` — per-network chain metadata.
@@ -498,6 +588,25 @@ pub async fn put_presigned_upload<S: std::hash::BuildHasher>(
         status.as_u16(),
         String::from_utf8_lossy(&body).trim()
     )))
+}
+
+/// Which task collection a direct upload belongs to; it names the path
+/// segment after `/tasks/{task_id}/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadTarget {
+    /// Delivery artifacts: `artifacts`.
+    Artifact,
+    /// Poster-attached input files: `input_files`.
+    InputFile,
+}
+
+impl UploadTarget {
+    fn segment(self) -> &'static str {
+        match self {
+            Self::Artifact => "artifacts",
+            Self::InputFile => "input_files",
+        }
+    }
 }
 
 /// Answer to `POST /tasks/{task_id}/artifacts/uploads`. Lives alongside the

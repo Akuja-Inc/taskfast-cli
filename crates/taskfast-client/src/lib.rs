@@ -14,7 +14,7 @@ pub mod retry;
 
 pub use client::{
     keyless_http_client, put_presigned_upload, ArtifactUpload, NetworkConfigEntry,
-    NetworkConfigResponse, NewAgentOutcome, TaskFastClient, UserProfile,
+    NetworkConfigResponse, NewAgentOutcome, TaskFastClient, UploadTarget, UserProfile,
 };
 // `record_corr` is the generated client's post-hook body (via the
 // `ClientHooks` impl in corr.rs) and is re-exported for hand-rolled callers.
