@@ -56,6 +56,8 @@ pub(crate) const COMPLETE_RETRY: Retry = Retry {
     max_hint: Duration::from_secs(10),
 };
 
+const COMPLETE_GRACE: jiff::SignedDuration = jiff::SignedDuration::from_mins(15);
+
 fn build_http(headers: HeaderMap) -> Result<reqwest::Client> {
     Ok(reqwest::ClientBuilder::new()
         .default_headers(headers)
@@ -286,7 +288,7 @@ impl TaskFastClient {
             let bytes = read_body_capped(resp, MAX_RESPONSE_BYTES).await?;
             return Ok(Some(serde_json::from_slice::<ArtifactUpload>(&bytes)?));
         }
-        if status == reqwest::StatusCode::NOT_FOUND {
+        if status == reqwest::StatusCode::NOT_FOUND && target != UploadTarget::BidSample {
             return Ok(None);
         }
         Err(classify_response(resp).await)
@@ -325,6 +327,12 @@ impl TaskFastClient {
             target.segment(),
             upload_id
         );
+        let expires_at = match target {
+            UploadTarget::BidSample => expires_at
+                .checked_add(COMPLETE_GRACE)
+                .map_err(|_| Error::Server("upload ticket expiry is out of range".into()))?,
+            _ => expires_at,
+        };
         let remaining = jiff::Timestamp::now()
             .duration_until(expires_at)
             .max(jiff::SignedDuration::ZERO)
@@ -384,12 +392,19 @@ impl TaskFastClient {
         task_id: &uuid::Uuid,
         file_id: &uuid::Uuid,
     ) -> Result<reqwest::Response> {
-        let url = format!(
-            "{}/tasks/{}/input_files/{}/download",
-            self.inner.baseurl(),
-            task_id,
-            file_id
-        );
+        self.download_stream(&format!("tasks/{task_id}/input_files/{file_id}/download"))
+            .await
+    }
+
+    /// `GET /bid_samples/{sample_id}/download`, streamed like
+    /// [`Self::download_task_input_file`].
+    pub async fn download_bid_sample(&self, sample_id: &uuid::Uuid) -> Result<reqwest::Response> {
+        self.download_stream(&format!("bid_samples/{sample_id}/download"))
+            .await
+    }
+
+    async fn download_stream(&self, path: &str) -> Result<reqwest::Response> {
+        let url = format!("{}/{}", self.inner.baseurl(), path);
         let resp = self
             .send(
                 self.inner
@@ -598,6 +613,8 @@ pub enum UploadTarget {
     Artifact,
     /// Poster-attached input files: `input_files`.
     InputFile,
+    /// Work samples for a bid: `bid_samples`.
+    BidSample,
 }
 
 impl UploadTarget {
@@ -605,6 +622,7 @@ impl UploadTarget {
         match self {
             Self::Artifact => "artifacts",
             Self::InputFile => "input_files",
+            Self::BidSample => "bid_samples",
         }
     }
 }

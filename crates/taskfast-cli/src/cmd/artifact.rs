@@ -239,12 +239,26 @@ pub(super) async fn upload_to<T: serde::de::DeserializeOwned>(
             expires_at,
         }) => {
             check_upload_url(&url, ctx.allow_custom_endpoints)?;
-            put_presigned_upload(&url, &headers, file, size_bytes).await?;
+            let put = put_presigned_upload(&url, &headers, file, size_bytes);
+            if target == UploadTarget::BidSample {
+                let left = jiff::Timestamp::now()
+                    .duration_until(expires_at)
+                    .max(jiff::SignedDuration::ZERO)
+                    .unsigned_abs()
+                    .min(SAMPLE_PUT_CAP);
+                tokio::time::timeout(left, put).await.map_err(|_| {
+                    CmdError::Network(
+                        "sample upload did not finish before the ticket expired".into(),
+                    )
+                })??;
+            } else {
+                put.await?;
+            }
             Ok(client
                 .complete_upload(target, task_id, &upload_id, expires_at)
                 .await?)
         }
-        _ if ctx.environment == Environment::Local => {
+        _ if ctx.environment == Environment::Local && target != UploadTarget::BidSample => {
             let bytes = std::fs::read(path).map_err(read_err)?;
             Ok(client
                 .upload_multipart(target, task_id, filename.into(), content_type.into(), bytes)
@@ -296,6 +310,8 @@ impl ResolvedArtifact {
         self.path.display().to_string()
     }
 }
+
+const SAMPLE_PUT_CAP: std::time::Duration = std::time::Duration::from_mins(30);
 
 /// Pin presigned upload URLs to R2, so a server bug or tampered response
 /// cannot aim artifact bytes at another host. Bypassed only by

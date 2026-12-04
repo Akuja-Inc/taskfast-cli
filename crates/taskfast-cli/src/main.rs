@@ -120,7 +120,7 @@ enum Command {
     Task(cmd::task::Command),
     /// Bid operations (list, create, cancel, accept, reject).
     #[command(subcommand)]
-    Bid(cmd::bid::Command),
+    Bid(cmd::bid_samples::BidCommand),
     /// Poster: create a task (two-phase draft + sign + submit).
     Post(cmd::post::Args),
     /// Poster: sign a DistributionApproval and settle a task.
@@ -285,7 +285,7 @@ async fn main() -> std::process::ExitCode {
         Command::Me(a) => cmd::me::run(&ctx, a).await,
         Command::Ping(a) => cmd::ping::run(&ctx, a).await,
         Command::Task(c) => cmd::task::run(&ctx, c).await,
-        Command::Bid(c) => cmd::bid::run(&ctx, c).await,
+        Command::Bid(c) => cmd::bid_samples::run(&ctx, c).await,
         Command::Post(a) => cmd::post::run(&ctx, a).await,
         Command::Settle(a) => cmd::settle::run(&ctx, a).await,
         Command::Bond(c) => cmd::bond::run(&ctx, c).await,
