@@ -73,6 +73,11 @@ pub enum Command {
     RetryFee(IdOnlyArgs),
     /// Poster: edit task metadata (title/description/budget/windows).
     Edit(EditArgs),
+    /// List the input files the poster attached to a task.
+    Files(super::task_files::FilesArgs),
+    /// Download, add or delete a task input file.
+    #[command(subcommand)]
+    File(super::task_files::FileCommand),
 }
 
 #[derive(Debug, Parser)]
@@ -286,6 +291,8 @@ pub async fn run(ctx: &Ctx, cmd: Command) -> CmdResult {
         Command::Open(args) => open(ctx, args).await,
         Command::RetryFee(args) => retry_fee(&args),
         Command::Edit(args) => edit(ctx, args).await,
+        Command::Files(args) => super::task_files::list(ctx, args).await,
+        Command::File(cmd) => super::task_files::run(ctx, cmd).await,
     }
 }
 
