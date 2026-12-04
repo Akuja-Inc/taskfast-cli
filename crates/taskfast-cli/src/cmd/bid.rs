@@ -182,6 +182,7 @@ async fn create(ctx: &Ctx, args: CreateArgs) -> CmdResult {
     let body = BidRequest {
         price: args.price.clone(),
         pitch: args.pitch.clone(),
+        portfolio_url: None,
     };
     let bid = client.call(|c| c.create_bid(&task_id, &body)).await?;
     Ok(Envelope::success(

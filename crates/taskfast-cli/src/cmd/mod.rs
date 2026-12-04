@@ -29,7 +29,6 @@ use taskfast_client::{Error as ClientError, TaskFastClient};
 
 pub mod agent;
 pub mod artifact;
-pub mod backer;
 pub mod bid;
 pub mod bond;
 pub mod cast;
@@ -255,19 +254,6 @@ impl Ctx {
         }
         Ok(())
     }
-}
-
-/// Trim and validate a user-supplied EVM wallet address, returning the
-/// trimmed form to forward to the server. Mirrors the `--wallet-address`
-/// preflight in `post`/`escrow`/`settle`: a malformed address is a
-/// never-retry [`CmdError::Usage`], and trimming keeps a copy-pasted
-/// trailing newline/space from turning into a server-side 422.
-pub(crate) fn parse_wallet_address(raw: &str) -> Result<String, CmdError> {
-    let trimmed = raw.trim();
-    let _: alloy_primitives::Address = trimmed
-        .parse()
-        .map_err(|e| CmdError::Usage(format!("--wallet is not a valid EVM address: {e}")))?;
-    Ok(trimmed.to_string())
 }
 
 /// F2 endpoint-override guard. Refuses to run when the effective
