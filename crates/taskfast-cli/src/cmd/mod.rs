@@ -415,20 +415,27 @@ pub enum CmdError {
     /// A `bid create` failed after uploading samples. The underlying error
     /// keeps its code, exit code and retry delay; the ids ride in
     /// `error.sample_ids` and the text so a retry passes them as `--sample-id`.
-    #[error("{}", unlinked_message(.source, .sample_ids))]
+    #[error("{}", unlinked_message(.source, .sample_ids, *.bid_may_exist))]
     UnlinkedSamples {
         source: Box<CmdError>,
         sample_ids: Vec<uuid::Uuid>,
+        bid_may_exist: bool,
     },
 }
 
-fn unlinked_message(source: &CmdError, ids: &[uuid::Uuid]) -> String {
+fn unlinked_message(source: &CmdError, ids: &[uuid::Uuid], bid_may_exist: bool) -> String {
     let flags = ids
         .iter()
         .map(|id| format!("--sample-id {id}"))
         .collect::<Vec<_>>()
         .join(" ");
-    format!("{source}; uploaded samples stay unlinked for 24 hours, retry with {flags}")
+    if bid_may_exist {
+        format!(
+            "{source}; the bid may already exist: run `taskfast bid list` before retrying, and only if it is missing retry with {flags} (unlinked samples expire after 24 hours)"
+        )
+    } else {
+        format!("{source}; uploaded samples stay unlinked for 24 hours, retry with {flags}")
+    }
 }
 
 impl CmdError {

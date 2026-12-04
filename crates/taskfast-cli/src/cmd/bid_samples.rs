@@ -104,6 +104,11 @@ async fn create(ctx: &Ctx, full: CreateWithSamplesArgs) -> CmdResult {
         return Err(CmdError::Usage("--price must not be empty".into()));
     }
 
+    let portfolio = portfolio
+        .as_deref()
+        .map(BidRequestPortfolioUrl::try_from)
+        .transpose()
+        .map_err(|e| CmdError::Usage(format!("--portfolio invalid: {e}")))?;
     let samples = sample
         .iter()
         .map(|p| BidSampleFile::resolve(p))
@@ -153,11 +158,6 @@ async fn create(ctx: &Ctx, full: CreateWithSamplesArgs) -> CmdResult {
         ));
     }
 
-    let portfolio = portfolio
-        .as_deref()
-        .map(BidRequestPortfolioUrl::try_from)
-        .transpose()
-        .map_err(|e| CmdError::Usage(format!("--portfolio invalid: {e}")))?;
     let client = ctx.client()?;
     let mut linked = Vec::new();
     for sample in &samples {
@@ -174,7 +174,7 @@ async fn create(ctx: &Ctx, full: CreateWithSamplesArgs) -> CmdResult {
         });
         match id {
             Ok(id) => linked.push(id),
-            Err(e) => return Err(keep_samples(e, &linked)),
+            Err(e) => return Err(keep_samples(e, &linked, false)),
         }
     }
     linked.extend(sample_ids);
@@ -187,7 +187,7 @@ async fn create(ctx: &Ctx, full: CreateWithSamplesArgs) -> CmdResult {
     let bid = client
         .call(|c| c.create_bid(&task_id, &body))
         .await
-        .map_err(|e| keep_samples(e.into(), &linked))?;
+        .map_err(|e| keep_samples(e.into(), &linked, true))?;
     Ok(Envelope::success(
         ctx.environment,
         ctx.dry_run,
@@ -232,13 +232,19 @@ impl BidSampleFile {
     }
 }
 
-fn keep_samples(err: CmdError, ids: &[Uuid]) -> CmdError {
+fn keep_samples(err: CmdError, ids: &[Uuid], bid_sent: bool) -> CmdError {
     if ids.is_empty() {
         return err;
     }
+    let bid_may_exist = bid_sent
+        && matches!(
+            err,
+            CmdError::Network(_) | CmdError::Decode(_) | CmdError::Server(_)
+        );
     CmdError::UnlinkedSamples {
         source: Box::new(err),
         sample_ids: ids.to_vec(),
+        bid_may_exist,
     }
 }
 
@@ -276,14 +282,7 @@ async fn sample_download(ctx: &Ctx, args: SampleDownloadArgs) -> CmdResult {
             }),
         ));
     }
-    let size = save_download(
-        resp,
-        &dest,
-        &format!(".{name}.{sample_id}.part"),
-        args.force,
-        None,
-    )
-    .await?;
+    let size = save_download(resp, &dest, args.force, None).await?;
     Ok(Envelope::success(
         ctx.environment,
         ctx.dry_run,

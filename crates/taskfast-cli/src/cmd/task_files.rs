@@ -189,7 +189,6 @@ async fn download(ctx: &Ctx, args: DownloadArgs) -> CmdResult {
     save_download(
         resp,
         &dest,
-        &format!(".{name}.{file_id}.part"),
         args.force,
         Some((expected_size, &expected_hash)),
     )
@@ -208,7 +207,6 @@ async fn download(ctx: &Ctx, args: DownloadArgs) -> CmdResult {
 pub(super) async fn save_download(
     mut resp: reqwest::Response,
     dest: &Path,
-    part_name: &str,
     force: bool,
     expected: Option<(u64, &str)>,
 ) -> Result<u64, CmdError> {
@@ -216,7 +214,12 @@ pub(super) async fn save_download(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let part = dir.join(part_name);
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let part = dir.join(format!(
+        ".taskfast-{}-{}.part",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let io_err = |what: &str, e: std::io::Error| CmdError::Usage(format!("{what}: {e}"));
     let mut out = std::fs::OpenOptions::new()
         .write(true)

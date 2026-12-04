@@ -165,7 +165,7 @@ async fn two_samples_upload_then_create_names_both_in_order() {
     Mock::given(method("POST"))
         .and(path(format!("/tasks/{TASK}/bids")))
         .and(body_partial_json(
-            json!({ "sample_ids": [SAMPLE_A, SAMPLE_B] }),
+            json!({ "pitch": "why me", "sample_ids": [SAMPLE_A, SAMPLE_B] }),
         ))
         .respond_with(ResponseTemplate::new(201).set_body_json(bid_body()))
         .expect(1)
@@ -176,13 +176,12 @@ async fn two_samples_upload_then_create_names_both_in_order() {
         file(dir.path(), "a.png", PNG),
         file(dir.path(), "b.png", PNG),
     );
+    let mut args = create_args(None, &[&a, &b], &[]);
+    args.base.pitch = Some("why me".into());
     let v = value(
-        &run(
-            &staging(&server),
-            BidCommand::Create(create_args(None, &[&a, &b], &[])),
-        )
-        .await
-        .expect("create ok"),
+        &run(&staging(&server), BidCommand::Create(args))
+            .await
+            .expect("create ok"),
     );
     assert_eq!(v["data"]["bid"]["id"], BID);
 }
@@ -293,6 +292,7 @@ async fn create_failure_after_uploads_lists_the_sample_ids() {
     assert!(msg.contains("task is closed"), "{msg}");
     assert!(msg.contains(SAMPLE_A), "{msg}");
     assert!(msg.contains("--sample-id"), "{msg}");
+    assert!(!msg.contains("bid list"), "{msg}");
 }
 
 #[tokio::test]
@@ -684,4 +684,129 @@ async fn a_429_after_uploads_carries_the_sample_ids_in_the_json_error() {
     assert_eq!(v["error"]["sample_ids"], json!([SAMPLE_A]));
     assert!(v["error"].get("partial").is_none());
     assert_eq!(err.exit_code(), taskfast_cli::exit::ExitCode::RateLimited);
+}
+
+#[tokio::test]
+async fn an_uncertain_create_failure_says_to_check_bid_list_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = file(dir.path(), "a.png", PNG);
+    let server = MockServer::start().await;
+    mount_sample_flow(&server, UPLOAD_A, SAMPLE_A, "a.png").await;
+    Mock::given(method("POST"))
+        .and(path(format!("/tasks/{TASK}/bids")))
+        .respond_with(
+            ResponseTemplate::new(503)
+                .set_body_json(json!({ "error": "unavailable", "message": "try later" })),
+        )
+        .mount(&server)
+        .await;
+    let err = run(
+        &ctx_for(&server),
+        BidCommand::Create(create_args(None, &[&a], &[])),
+    )
+    .await
+    .expect_err("5xx");
+    let msg = err.to_string();
+    assert!(msg.contains("bid list"), "{msg}");
+    assert!(msg.contains("may already exist"), "{msg}");
+    assert!(!msg.contains("stay unlinked"), "{msg}");
+    assert_eq!(err.unlinked_samples().len(), 1);
+
+    let server = MockServer::start().await;
+    mount_sample_flow(&server, UPLOAD_A, SAMPLE_A, "a.png").await;
+    Mock::given(method("POST"))
+        .and(path(format!("/tasks/{TASK}/bids")))
+        .respond_with(ResponseTemplate::new(200).set_body_string("not json"))
+        .mount(&server)
+        .await;
+    let err = run(
+        &ctx_for(&server),
+        BidCommand::Create(create_args(None, &[&a], &[])),
+    )
+    .await
+    .expect_err("unreadable answer");
+    assert!(err.to_string().contains("bid list"), "{err}");
+}
+
+#[tokio::test]
+async fn a_failed_upload_before_any_bid_still_gets_direct_retry_advice() {
+    let server = MockServer::start().await;
+    mount_sample_flow(&server, UPLOAD_A, SAMPLE_A, "a.png").await;
+    Mock::given(method("POST"))
+        .and(path(format!("/tasks/{TASK}/bid_samples/uploads")))
+        .and(body_partial_json(json!({ "filename": "b.png" })))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (
+        file(dir.path(), "a.png", PNG),
+        file(dir.path(), "b.png", PNG),
+    );
+    let err = run(
+        &ctx_for(&server),
+        BidCommand::Create(create_args(None, &[&a, &b], &[])),
+    )
+    .await
+    .expect_err("second initiate fails");
+    let msg = err.to_string();
+    assert!(msg.contains(&format!("--sample-id {SAMPLE_A}")), "{msg}");
+    assert!(!msg.contains("bid list"), "{msg}");
+}
+
+#[tokio::test]
+async fn dry_run_refuses_a_portfolio_link_the_real_command_would_refuse() {
+    let server = MockServer::start().await;
+    mount_no_requests(&server).await;
+    let ctx = Ctx {
+        dry_run: true,
+        ..ctx_for(&server)
+    };
+    let long = format!("https://example.com/{}", "a".repeat(2048));
+    let err = run(&ctx, BidCommand::Create(create_args(Some(&long), &[], &[])))
+        .await
+        .expect_err("too long");
+    assert!(matches!(err, CmdError::Usage(_)), "got {err:?}");
+}
+
+#[tokio::test]
+async fn concurrent_downloads_and_a_long_display_name_do_not_collide() {
+    let server = MockServer::start().await;
+    let long = format!("{}.png", "n".repeat(220));
+    assert_eq!(long.len(), 224);
+    Mock::given(method("GET"))
+        .and(path(format!("/bid_samples/{SAMPLE_A}/download")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_millis(300))
+                .insert_header("content-type", "image/png")
+                .insert_header(
+                    "content-disposition",
+                    format!("attachment; filename=\"{long}\""),
+                )
+                .set_body_bytes(PNG.to_vec()),
+        )
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let (one, two) = (
+        dir.path().join("review.png"),
+        dir.path().join("archive.png"),
+    );
+    let ctx = ctx_for(&server);
+    let (r1, r2) = tokio::join!(
+        run(&ctx, download(&one, false)),
+        run(&ctx, download(&two, false))
+    );
+    r1.expect("first download");
+    r2.expect("second download");
+    assert_eq!(std::fs::read(&one).unwrap(), PNG);
+    assert_eq!(std::fs::read(&two).unwrap(), PNG);
+
+    let into_dir = tempfile::tempdir().unwrap();
+    run(&ctx, download(into_dir.path(), false))
+        .await
+        .expect("224-byte name into a directory");
+    assert_eq!(std::fs::read(into_dir.path().join(&long)).unwrap(), PNG);
+    assert_eq!(std::fs::read_dir(into_dir.path()).unwrap().count(), 1);
 }
