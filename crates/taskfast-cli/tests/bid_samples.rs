@@ -810,3 +810,104 @@ async fn concurrent_downloads_and_a_long_display_name_do_not_collide() {
     assert_eq!(std::fs::read(into_dir.path().join(&long)).unwrap(), PNG);
     assert_eq!(std::fs::read_dir(into_dir.path()).unwrap().count(), 1);
 }
+
+#[tokio::test]
+async fn retry_advice_offers_only_the_newly_uploaded_ids() {
+    let server = MockServer::start().await;
+    mount_sample_flow(&server, UPLOAD_A, SAMPLE_A, "a.png").await;
+    Mock::given(method("POST"))
+        .and(path(format!("/tasks/{TASK}/bids")))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": "bad_request",
+            "message": format!("sample {SAMPLE_B} is not an unlinked sample of yours on this task"),
+        })))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let a = file(dir.path(), "a.png", PNG);
+    let ctx = ctx_for(&server);
+    let err = run(
+        &ctx,
+        BidCommand::Create(create_args(None, &[&a], &[SAMPLE_B])),
+    )
+    .await
+    .expect_err("expired sample id refused");
+    let msg = err.to_string();
+    assert!(
+        msg.contains(&format!("sample {SAMPLE_B} is not an unlinked")),
+        "{msg}"
+    );
+    assert!(msg.contains(&format!("--sample-id {SAMPLE_A}")), "{msg}");
+    assert!(!msg.contains(&format!("--sample-id {SAMPLE_B}")), "{msg}");
+    let v = Envelope::error(ctx.environment, false, &err).error_json(&err);
+    assert_eq!(v["error"]["sample_ids"], json!([SAMPLE_A]));
+}
+
+#[tokio::test]
+async fn a_non_https_portfolio_is_refused_before_any_upload_and_in_dry_run() {
+    let server = MockServer::start().await;
+    mount_no_requests(&server).await;
+    let dir = tempfile::tempdir().unwrap();
+    let a = file(dir.path(), "a.png", PNG);
+    for dry_run in [true, false] {
+        let ctx = Ctx {
+            dry_run,
+            ..ctx_for(&server)
+        };
+        let err = run(
+            &ctx,
+            BidCommand::Create(create_args(Some("http://example.com/work"), &[&a], &[])),
+        )
+        .await
+        .expect_err("http refused");
+        assert!(
+            matches!(err, CmdError::Usage(_)),
+            "dry_run={dry_run}: {err:?}"
+        );
+    }
+}
+
+async fn download_named(disposition: &str) -> (tempfile::TempDir, serde_json::Value) {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/bid_samples/{SAMPLE_A}/download")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "image/png")
+                .insert_header("content-disposition", disposition)
+                .set_body_bytes(PNG.to_vec()),
+        )
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let v = value(
+        &run(&ctx_for(&server), download(dir.path(), false))
+            .await
+            .expect("download ok"),
+    );
+    (dir, v)
+}
+
+#[tokio::test]
+async fn utf8_download_names_are_kept() {
+    let (dir, _) = download_named("attachment; filename=\"café.png\"").await;
+    assert_eq!(std::fs::read(dir.path().join("café.png")).unwrap(), PNG);
+    let (dir, _) =
+        download_named("attachment; filename=\"cafe.png\"; filename*=UTF-8''%63af%C3%A9.png").await;
+    assert_eq!(std::fs::read(dir.path().join("café.png")).unwrap(), PNG);
+}
+
+#[tokio::test]
+async fn temp_names_do_not_depend_on_the_process_id_and_a_counter() {
+    let server = MockServer::start().await;
+    mount_download(&server, PNG).await;
+    let dir = tempfile::tempdir().unwrap();
+    let pid = std::process::id();
+    for n in 0..500 {
+        std::fs::write(dir.path().join(format!(".taskfast-{pid}-{n}.part")), b"x").unwrap();
+    }
+    run(&ctx_for(&server), download(dir.path(), false))
+        .await
+        .expect("download beside another process's temp files");
+    assert_eq!(std::fs::read(dir.path().join("logo.png")).unwrap(), PNG);
+}

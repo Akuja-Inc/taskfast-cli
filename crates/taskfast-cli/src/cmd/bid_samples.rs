@@ -109,6 +109,14 @@ async fn create(ctx: &Ctx, full: CreateWithSamplesArgs) -> CmdResult {
         .map(BidRequestPortfolioUrl::try_from)
         .transpose()
         .map_err(|e| CmdError::Usage(format!("--portfolio invalid: {e}")))?;
+    if portfolio
+        .as_ref()
+        .is_some_and(|u| !u.to_string().to_ascii_lowercase().starts_with("https://"))
+    {
+        return Err(CmdError::Usage(
+            "--portfolio must be an https:// link".into(),
+        ));
+    }
     let samples = sample
         .iter()
         .map(|p| BidSampleFile::resolve(p))
@@ -159,7 +167,7 @@ async fn create(ctx: &Ctx, full: CreateWithSamplesArgs) -> CmdResult {
     }
 
     let client = ctx.client()?;
-    let mut linked = Vec::new();
+    let mut uploaded_ids = Vec::new();
     for sample in &samples {
         let uploaded: Result<BidSample, CmdError> = upload_to(
             ctx,
@@ -173,11 +181,11 @@ async fn create(ctx: &Ctx, full: CreateWithSamplesArgs) -> CmdResult {
             s.id.ok_or_else(|| CmdError::Server("sample response has no id".into()))
         });
         match id {
-            Ok(id) => linked.push(id),
-            Err(e) => return Err(keep_samples(e, &linked, false)),
+            Ok(id) => uploaded_ids.push(id),
+            Err(e) => return Err(keep_samples(e, &uploaded_ids, false)),
         }
     }
-    linked.extend(sample_ids);
+    let linked: Vec<Uuid> = uploaded_ids.iter().copied().chain(sample_ids).collect();
     let body = BidRequest {
         price: args.price.clone(),
         pitch: args.pitch.clone(),
@@ -187,7 +195,7 @@ async fn create(ctx: &Ctx, full: CreateWithSamplesArgs) -> CmdResult {
     let bid = client
         .call(|c| c.create_bid(&task_id, &body))
         .await
-        .map_err(|e| keep_samples(e.into(), &linked, true))?;
+        .map_err(|e| keep_samples(e.into(), &uploaded_ids, true))?;
     Ok(Envelope::success(
         ctx.environment,
         ctx.dry_run,
@@ -252,15 +260,16 @@ async fn sample_download(ctx: &Ctx, args: SampleDownloadArgs) -> CmdResult {
     let sample_id = parse_uuid(&args.sample_id, "sample id")?;
     let client = ctx.client()?;
     let resp = client.download_bid_sample(&sample_id).await?;
-    let header = |name| {
-        resp.headers()
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned)
-    };
-    let content_type = header(reqwest::header::CONTENT_TYPE);
-    let raw_name = header(reqwest::header::CONTENT_DISPOSITION)
-        .and_then(|d| attachment_filename(&d))
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let raw_name = resp
+        .headers()
+        .get(reqwest::header::CONTENT_DISPOSITION)
+        .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
+        .and_then(attachment_filename)
         .unwrap_or_default();
     let name = safe_filename(&raw_name, &format!("sample-{sample_id}"));
     let dest = destination(args.out.as_deref(), &name);
@@ -295,10 +304,36 @@ async fn sample_download(ctx: &Ctx, args: SampleDownloadArgs) -> CmdResult {
 }
 
 fn attachment_filename(disposition: &str) -> Option<String> {
+    if let Some(rest) = disposition.split_once("filename*=").map(|(_, r)| r) {
+        let encoded = rest.split(';').next()?.trim();
+        let value = encoded
+            .strip_prefix("UTF-8''")
+            .or_else(|| encoded.strip_prefix("utf-8''"));
+        if let Some(name) = value.and_then(percent_decode) {
+            return Some(name);
+        }
+    }
     let rest = disposition.split_once("filename=")?.1;
     let name = match rest.strip_prefix('"') {
         Some(quoted) => quoted.split('"').next()?,
         None => rest.split(';').next()?.trim(),
     };
     Some(name.to_owned())
+}
+
+fn percent_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = s.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }

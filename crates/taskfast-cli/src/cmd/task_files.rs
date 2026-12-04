@@ -214,12 +214,7 @@ pub(super) async fn save_download(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let part = dir.join(format!(
-        ".taskfast-{}-{}.part",
-        std::process::id(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
+    let part = dir.join(format!(".taskfast-{}.part", Uuid::new_v4().simple()));
     let io_err = |what: &str, e: std::io::Error| CmdError::Usage(format!("{what}: {e}"));
     let mut out = std::fs::OpenOptions::new()
         .write(true)
