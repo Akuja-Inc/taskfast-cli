@@ -115,6 +115,14 @@ async fn create(ctx: &Ctx, full: CreateWithSamplesArgs) -> CmdResult {
                 .map_err(|e| CmdError::Usage(format!("--sample-id must be a UUID: {e}")))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let mut distinct = sample_ids.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    if distinct.len() != sample_ids.len() {
+        return Err(CmdError::Usage(
+            "--sample-id must not repeat the same id".into(),
+        ));
+    }
     if samples.len() + sample_ids.len() > MAX_SAMPLES {
         return Err(CmdError::Usage(format!(
             "a bid takes at most {MAX_SAMPLES} samples (--sample and --sample-id together)"

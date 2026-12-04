@@ -328,7 +328,9 @@ impl TaskFastClient {
             upload_id
         );
         let expires_at = match target {
-            UploadTarget::BidSample => expires_at + COMPLETE_GRACE,
+            UploadTarget::BidSample => expires_at
+                .checked_add(COMPLETE_GRACE)
+                .map_err(|_| Error::Server("upload ticket expiry is out of range".into()))?,
             _ => expires_at,
         };
         let remaining = jiff::Timestamp::now()

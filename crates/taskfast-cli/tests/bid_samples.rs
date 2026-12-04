@@ -231,6 +231,7 @@ async fn too_many_samples_or_a_bad_file_fail_before_any_request() {
         create_args(None, &[&svg], &[]),
         create_args(None, &[&big], &[]),
         create_args(None, &[&png, &empty], &[]),
+        create_args(None, &[&png], &[SAMPLE_A, SAMPLE_A]),
         create_args(None, &[&dir.path().join("missing.png")], &[]),
     ] {
         let err = run(&ctx_for(&server), BidCommand::Create(args))
@@ -512,7 +513,7 @@ async fn a_404_on_initiate_is_not_found_not_missing_upload_support() {
 #[tokio::test]
 async fn complete_retries_a_503_past_the_link_expiry() {
     let server = MockServer::start().await;
-    let expired = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
+    let expired = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(1);
     Mock::given(method("POST"))
         .and(path(format!("/tasks/{TASK}/bid_samples/uploads")))
         .respond_with(ResponseTemplate::new(201).set_body_json(ticket_expiring(
@@ -533,8 +534,8 @@ async fn complete_retries_a_503_past_the_link_expiry() {
             ResponseTemplate::new(503)
                 .set_body_json(json!({ "error": "ingest_unavailable", "message": "try again" })),
         )
-        .up_to_n_times(1)
-        .expect(1)
+        .up_to_n_times(3)
+        .expect(3)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -563,7 +564,7 @@ async fn complete_retries_a_503_past_the_link_expiry() {
 #[tokio::test]
 async fn complete_stops_on_upload_expired() {
     let server = MockServer::start().await;
-    let expired = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
+    let expired = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(1);
     Mock::given(method("POST"))
         .and(path(format!("/tasks/{TASK}/bid_samples/uploads")))
         .respond_with(ResponseTemplate::new(201).set_body_json(ticket_expiring(
@@ -597,4 +598,62 @@ async fn complete_stops_on_upload_expired() {
     .await
     .expect_err("expired");
     assert!(err.to_string().contains("upload expired"), "{err}");
+}
+
+#[tokio::test]
+async fn a_stalled_put_fails_at_the_ticket_expiry() {
+    let server = MockServer::start().await;
+    let expires = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(1);
+    Mock::given(method("POST"))
+        .and(path(format!("/tasks/{TASK}/bid_samples/uploads")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(ticket_expiring(
+            UPLOAD_A,
+            format!("{}/put/{UPLOAD_A}", server.uri()),
+            expires,
+        )))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(8)))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let a = file(dir.path(), "a.png", PNG);
+    let started = std::time::Instant::now();
+    let err = run(
+        &ctx_for(&server),
+        BidCommand::Create(create_args(None, &[&a], &[])),
+    )
+    .await
+    .expect_err("stalled PUT");
+    assert!(matches!(err, CmdError::Network(_)), "got {err:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(6));
+}
+
+#[tokio::test]
+async fn an_out_of_range_ticket_expiry_is_an_error_not_a_panic() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(format!("/tasks/{TASK}/bid_samples/uploads")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "upload_id": UPLOAD_A, "method": "put",
+            "url": format!("{}/put/{UPLOAD_A}", server.uri()),
+            "headers": {"content-type": "image/png"},
+            "expires_at": "9999-12-30T22:00:00Z",
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let a = file(dir.path(), "a.png", PNG);
+    let err = run(
+        &ctx_for(&server),
+        BidCommand::Create(create_args(None, &[&a], &[])),
+    )
+    .await
+    .expect_err("bad ticket");
+    assert!(matches!(err, CmdError::Server(_)), "got {err:?}");
 }
