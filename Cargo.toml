@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "2.0.0"
 edition = "2021"
 license = "MIT"
 authors = ["Akuja Inc. <onyekwelu+taskfast@obukwelu.com>"]
@@ -52,10 +52,10 @@ jiff = { version = "1.0.1", default-features = false, features = ["std", "serde"
 toml_edit = "0.25.15"
 rust_decimal = { version = "1.43.0", default-features = false, features = ["std"] }
 
-taskfast-codegen = { path = "crates/taskfast-codegen", version = "1.0.0" }
-taskfast-client = { path = "crates/taskfast-client", version = "1.0.0" }
-taskfast-chains = { path = "crates/taskfast-chains", version = "1.0.0", default-features = false }
-taskfast-agent = { path = "crates/taskfast-agent", version = "1.0.0" }
+taskfast-codegen = { path = "crates/taskfast-codegen", version = "2.0.0" }
+taskfast-client = { path = "crates/taskfast-client", version = "2.0.0" }
+taskfast-chains = { path = "crates/taskfast-chains", version = "2.0.0", default-features = false }
+taskfast-agent = { path = "crates/taskfast-agent", version = "2.0.0" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

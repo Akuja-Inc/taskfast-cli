@@ -13,6 +13,8 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+## [2.0.0] - 2026-12-04
+
 ### Added
 
 - `task files <task_id>` lists the input files a poster attached to a task. `task file download <task_id> <file_id> [--out <path>] [--force]` streams one to disk with no 16 MiB cap: it writes only the basename of the server's filename, refuses to replace an existing file without `--force`, and keeps no file when the byte count or keccak-256 differs from the metadata. `task file add <task_id> <path>` attaches a file through the same direct upload as `artifact upload` (R2 host pin included), and `task file delete <task_id> <file_id>` removes one. Add and delete work only until the first bid. Both honor `--dry-run` (taskfast#3119).
