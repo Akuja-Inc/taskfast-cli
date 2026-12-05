@@ -465,7 +465,7 @@ mod tests {
         let res = save_signer(&PrivateKeySigner::random(), &path, "pw");
         FAIL_SYNC.with(|f| f.set(false));
         assert!(res.is_err());
-        assert!(dir_names(dir.path()).is_empty());
+        assert_eq!(dir_names(dir.path()), Vec::<String>::new());
     }
 
     #[test]
