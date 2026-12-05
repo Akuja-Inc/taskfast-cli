@@ -62,15 +62,6 @@ pub enum KeystoreError {
     BareFileName(PathBuf),
     #[error("a file already exists at {0}; a keystore is never replaced")]
     Exists(PathBuf),
-    #[error(
-        "keystore written to {path} but not confirmed durable ({source}); the wallet was not \
-         registered. Check the file, then rerun init with a new --keystore-path or remove it"
-    )]
-    NotDurable {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
     #[error("signer/keystore error: {0}")]
     Signer(String),
     #[error("I/O error: {0}")]
@@ -189,10 +180,12 @@ pub fn save_signer(
     staged?;
     match sync_to_disk(&written, parent, &created) {
         Ok(()) => Ok(written),
-        Err(KeystoreError::Io(source)) => Err(KeystoreError::NotDurable {
-            path: written,
-            source,
-        }),
+        Err(KeystoreError::Io(source)) => Err(std::io::Error::other(format!(
+            "keystore written to {} but not confirmed durable ({source}); the wallet was not \
+             registered. Check the file, then rerun init with a new --keystore-path or remove it",
+            written.display()
+        ))
+        .into()),
         Err(e) => Err(e),
     }
 }
@@ -493,7 +486,7 @@ mod tests {
         FAIL_SYNC.with(|f| f.set(false));
         SKIP_SYNCS.with(|c| c.set(0));
         let err = res.expect_err("sync fails after the link");
-        assert!(matches!(&err, KeystoreError::NotDurable { path: p, .. } if *p == path));
+        assert!(matches!(err, KeystoreError::Io(_)), "{err:?}");
         let msg = err.to_string();
         assert!(msg.contains("not confirmed durable"), "{msg}");
         assert!(msg.contains("not registered"), "{msg}");
