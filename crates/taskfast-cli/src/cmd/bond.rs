@@ -510,11 +510,6 @@ async fn post_v4(
     }
 
     let balance = session.erc20_balance_of(token, operator).await?;
-    if balance < amount {
-        return Err(CmdError::Usage(format!(
-            "poster balance {balance} < required bond {amount} on token {token:#x}"
-        )));
-    }
     let appeared = std::sync::atomic::AtomicBool::new(false);
     let recheck = || async {
         if bond_on_chain(&session, task_bond, bond_id, token, amount).await? {
@@ -524,14 +519,40 @@ async fn post_v4(
         Ok(())
     };
     let was_posted = || appeared.load(std::sync::atomic::Ordering::SeqCst);
+    if balance < amount {
+        let _ = recheck().await;
+        if was_posted() {
+            return Ok(already_posted(
+                ctx,
+                client,
+                task_id,
+                args,
+                bond_id,
+                quote.bond_status.clone(),
+                None,
+            )
+            .await);
+        }
+        return Err(CmdError::Usage(format!(
+            "poster balance {balance} < required bond {amount} on token {token:#x}"
+        )));
+    }
     let mut approval_tx_hex: Option<String> = None;
     if !args.skip_allowance_check {
-        match session
-            .ensure_allowance_checked(token, task_bond, amount, recheck)
-            .await
-        {
-            Ok(hash) => approval_tx_hex = hash.map(|h| format!("{h:#x}")),
-            Err(_) if was_posted() => {
+        let mut approved = None;
+        let outcome = session
+            .ensure_allowance_recording(token, task_bond, amount, recheck, &mut approved)
+            .await;
+        approval_tx_hex = approved.map(|h| format!("{h:#x}"));
+        match outcome {
+            Ok(_) => {}
+            Err(e) => {
+                if !was_posted() && approved.is_some() {
+                    let _ = recheck().await;
+                }
+                if !was_posted() {
+                    return Err(e);
+                }
                 return Ok(already_posted(
                     ctx,
                     client,
@@ -539,11 +560,10 @@ async fn post_v4(
                     args,
                     bond_id,
                     quote.bond_status.clone(),
-                    None,
+                    approval_tx_hex,
                 )
-                .await)
+                .await);
             }
-            Err(e) => return Err(e),
         }
     }
     let post_tx = match session
