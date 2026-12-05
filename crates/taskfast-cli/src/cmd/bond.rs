@@ -547,7 +547,7 @@ async fn post_v4(
         match outcome {
             Ok(_) => {}
             Err(e) => {
-                if !was_posted() {
+                if !was_posted() && approved.is_some() {
                     let _ = recheck().await;
                 }
                 if !was_posted() {

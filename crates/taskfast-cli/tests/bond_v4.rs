@@ -487,6 +487,20 @@ async fn v4_a_bond_not_found_revert_is_the_only_absence_that_allows_the_approve_
     assert_eq!(sent[0].1[..4], sel("approve(address,uint256)"));
     assert_eq!(sent[1].0, PINNED_BOND.parse::<Address>().unwrap());
     assert_eq!(sent[1].1[..4], sel("post(address,uint256,bytes32)"));
+    let hashes = w.node.tx_hashes();
+    let post_hash = format!("{:#x}", hashes[1]);
+    assert_ne!(hashes[0], hashes[1]);
+    let reports: Vec<Value> = w
+        .api
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path().ends_with("/stake/report"))
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0]["tx_hash"], post_hash);
 }
 
 #[tokio::test]
@@ -616,25 +630,49 @@ async fn v4_a_bond_posted_by_another_worker_after_the_approve_is_already_posted_
 }
 
 #[tokio::test]
-async fn v4_happy_path_sends_one_report_carrying_the_bond_post_hash() {
+async fn v4_an_approve_without_a_receipt_is_not_hidden_by_a_bond_that_appears() {
     let w = world(|a| v4_quote(wallet_of(a))).await;
+    w.node.set_allowance(
+        TOKEN.parse().unwrap(),
+        w.keys.address,
+        PINNED_BOND.parse().unwrap(),
+        U256::ZERO,
+    );
+    w.node.lose_broadcast_ack();
+    w.node.after_broadcast_set_call(
+        sel("approve(address,uint256)"),
+        sel("getBond(bytes32)"),
+        posted_state(),
+    );
 
-    let env = go(&w, args(&w.keys)).await.expect("v4 post");
+    let err = go(&w, args(&w.keys)).await.expect_err("unresolved approve");
 
-    let d = data(&env);
-    let post_hash = format!("{:#x}", w.node.tx_hashes().last().unwrap());
-    assert_eq!(d["post_tx_hash"], post_hash);
-    let reports: Vec<Value> = w
-        .api
-        .received_requests()
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|r| r.url.path().ends_with("/stake/report"))
-        .map(|r| serde_json::from_slice(&r.body).unwrap())
-        .collect();
-    assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0]["tx_hash"], post_hash);
+    let approve_hash = format!("{:#x}", w.node.tx_hashes()[0]);
+    assert!(format!("{err:?}").contains(&approve_hash), "{err:?}");
+    assert_eq!(w.node.sent_transactions().len(), 1);
+}
+
+#[tokio::test]
+async fn v4_a_bond_posted_by_another_worker_during_the_balance_read_is_already_posted() {
+    let w = world(|a| v4_quote(wallet_of(a))).await;
+    w.node.set_balance(
+        TOKEN.parse().unwrap(),
+        w.keys.address,
+        U256::from(REQUIRED as u64 - 1),
+    );
+    w.node.after_broadcast_set_call(
+        sel("balanceOf(address)"),
+        sel("getBond(bytes32)"),
+        posted_state(),
+    );
+    let mut done = v4_quote(wallet_of(w.keys.address));
+    done["bond_status"] = json!("posted");
+    mount_quote(&w.api, done, None).await;
+
+    let env = go(&w, args(&w.keys)).await.expect("already posted");
+
+    assert_eq!(data(&env)["action"], "already_posted");
+    assert_eq!(w.node.sent_transactions(), []);
 }
 
 #[tokio::test]
