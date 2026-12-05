@@ -160,6 +160,7 @@ pub fn save_signer(
     let temp_name = format!(".tmp.{}", uuid::Uuid::new_v4().simple());
     let temp = parent.join(&temp_name);
 
+    let dir = fs::File::open(parent)?;
     let mut open = fs::OpenOptions::new();
     open.write(true).create_new(true);
     #[cfg(unix)]
@@ -176,7 +177,7 @@ pub fn save_signer(
             }
             Err(e) => Err(e.into()),
         });
-    let _ = fs::remove_file(&temp);
+    remove_temp(&dir, &temp, &temp_name);
     staged?;
     match sync_to_disk(&written, parent, &created) {
         Ok(()) => Ok(written),
@@ -187,6 +188,19 @@ pub fn save_signer(
         ))
         .into()),
         Err(e) => Err(e),
+    }
+}
+
+fn remove_temp(dir: &fs::File, temp: &Path, name: &str) {
+    #[cfg(unix)]
+    {
+        let _ = temp;
+        let _ = rustix::fs::unlinkat(dir, name, rustix::fs::AtFlags::empty());
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (dir, name);
+        let _ = fs::remove_file(temp);
     }
 }
 
@@ -415,6 +429,7 @@ mod tests {
         FAIL_SYNC.with(|f| f.set(false));
         assert!(matches!(res, Err(KeystoreError::Io(_))), "{res:?}");
         assert!(!path.exists());
+        assert_eq!(dir_names(dir.path()), Vec::<String>::new());
         assert!(save_signer(&PrivateKeySigner::random(), &path, "pw").is_ok());
     }
 
@@ -425,17 +440,6 @@ mod tests {
             .collect();
         names.sort();
         names
-    }
-
-    #[test]
-    fn a_failed_save_leaves_an_existing_file_untouched_and_no_temp_file() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("k.json");
-        fs::write(&path, b"old").unwrap();
-        let res = save_signer(&PrivateKeySigner::random(), &path, "pw");
-        assert!(matches!(res, Err(KeystoreError::Exists(_))), "{res:?}");
-        assert_eq!(fs::read(&path).unwrap(), b"old");
-        assert_eq!(dir_names(dir.path()), ["k.json"]);
     }
 
     #[cfg(unix)]
@@ -464,6 +468,15 @@ mod tests {
         assert!(res.is_err(), "{res:?}");
         assert_eq!(fs::read(&other).unwrap(), b"other");
         assert_eq!(dir_names(&second), ["k.json"]);
+        assert_eq!(dir_names(&first), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_successful_save_leaves_only_the_final_file() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("k.json");
+        save_signer(&PrivateKeySigner::random(), &path, "pw").unwrap();
+        assert_eq!(dir_names(dir.path()), ["k.json"]);
     }
 
     #[test]
@@ -507,25 +520,6 @@ mod tests {
         assert_eq!(fs::read(&other).unwrap(), b"other");
         assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
         assert_eq!(dir_names(dir.path()), ["k.json", "other.json"]);
-    }
-
-    #[test]
-    fn a_successful_save_leaves_only_the_final_file() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("k.json");
-        save_signer(&PrivateKeySigner::random(), &path, "pw").unwrap();
-        assert_eq!(dir_names(dir.path()), ["k.json"]);
-    }
-
-    #[test]
-    fn a_failed_sync_leaves_no_file_behind() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("k.json");
-        FAIL_SYNC.with(|f| f.set(true));
-        let res = save_signer(&PrivateKeySigner::random(), &path, "pw");
-        FAIL_SYNC.with(|f| f.set(false));
-        assert!(res.is_err());
-        assert_eq!(dir_names(dir.path()), Vec::<String>::new());
     }
 
     #[test]
@@ -604,6 +598,7 @@ mod tests {
 
         assert!(matches!(res, Err(KeystoreError::Exists(_))), "{res:?}");
         assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(dir_names(tmp.path()), ["wallet.json"]);
     }
 
     #[cfg(unix)]
