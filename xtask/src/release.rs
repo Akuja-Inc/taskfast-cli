@@ -454,12 +454,24 @@ fn release_files(lock: bool) -> Vec<&'static str> {
     files.into_iter().collect()
 }
 
-fn ensure_single_destination(root: &Path) -> Result<()> {
+fn ensure_single_destination(root: &Path) -> Result<String> {
     let fetch = git(root, &["remote", "get-url", "origin"])?;
     let push = git(root, &["remote", "get-url", "--push", "--all", "origin"])?;
     let pushes: Vec<&str> = push.lines().collect();
     if pushes.len() != 1 || pushes[0] != fetch {
-        bail!("origin must have one push URL equal to its fetch URL, found push URLs [{push}] and fetch URL {fetch}");
+        bail!("origin must have one push URL equal to its fetch URL; the URLs are not shown because they may contain credentials");
+    }
+    Ok(fetch)
+}
+
+fn check_tag_object(root: &Path, tag_object: &str, sha: &str) -> Result<()> {
+    let kind = git(root, &["cat-file", "-t", tag_object])?;
+    if kind != "tag" {
+        bail!("release tag object {tag_object} is a {kind}, not an annotated tag");
+    }
+    let target = git(root, &["rev-parse", &format!("{tag_object}^{{commit}}")])?;
+    if target != sha {
+        bail!("release tag object {tag_object} points to {target}, not the verified commit {sha}");
     }
     Ok(())
 }
@@ -488,12 +500,12 @@ fn ensure_clean(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn check_release_preconditions(root: &Path) -> Result<String> {
+fn check_release_preconditions(root: &Path) -> Result<(String, String)> {
     let head_ref = git(root, &["symbolic-ref", "HEAD"]).context("HEAD is not on a branch")?;
     if head_ref != "refs/heads/main" {
         bail!("release must run on main, HEAD is {head_ref}");
     }
-    ensure_single_destination(root)?;
+    let destination = ensure_single_destination(root)?;
     ensure_visible_release_paths(root)?;
     ensure_clean(root)?;
     git(
@@ -514,7 +526,7 @@ fn check_release_preconditions(root: &Path) -> Result<String> {
     if head != remote {
         bail!("main ({head}) is not at origin/main ({remote})");
     }
-    Ok(head)
+    Ok((head, destination))
 }
 
 fn ensure_main_at(root: &Path, tip: &str) -> Result<()> {
@@ -625,7 +637,7 @@ pub(crate) fn release(
     push: bool,
     verify: &mut dyn FnMut(&str) -> Result<String>,
 ) -> Result<ReleaseOutcome> {
-    let orig_head = check_release_preconditions(root)?;
+    let (orig_head, destination) = check_release_preconditions(root)?;
     let files = release_files(lock);
     let mut release_commit: Option<String> = None;
     let mut tagged: Option<String> = None;
@@ -662,7 +674,11 @@ pub(crate) fn release(
         )?;
         tagged = Some(version.clone());
         let tag_object = git(root, &["rev-parse", &format!("refs/tags/{tag}")])?;
+        check_tag_object(root, &tag_object, &sha)?;
         if push {
+            if ensure_single_destination(root)? != destination {
+                bail!("origin changed since the preflight check; refusing to push to a destination that was not checked");
+            }
             let args = push_args(&sha, &tag_object, &version);
             push_attempt = Some((sha.clone(), tag.clone(), args.join(" ")));
             git(root, &args.iter().map(String::as_str).collect::<Vec<_>>())
@@ -699,7 +715,7 @@ pub(crate) fn release(
         eprintln!("release: pushed main and taskfast-cli-v{version}");
     } else {
         eprintln!(
-            "release: committed and tagged taskfast-cli-v{version} locally. To publish: git {}",
+            "release: committed and tagged taskfast-cli-v{version} locally. To publish, first confirm origin still has the one push URL the preflight checked (git remote get-url --push --all origin), then run: git {}",
             push_args(&sha, &tag_object, &version).join(" ")
         );
     }
@@ -1946,14 +1962,95 @@ mod tests {
             }
             let before = snapshot(&repo.work);
             let err = run(&repo.work, false, &mut || panic!("verify must not run")).unwrap_err();
-            assert!(
-                format!("{err:#}").contains("one push URL"),
-                "{label}: {err:#}"
-            );
+            let msg = format!("{err:#}");
+            assert!(msg.contains("one push URL"), "{label}: {msg}");
+            for url in [
+                repo.origin.to_str().unwrap(),
+                "/elsewhere.git",
+                "/one.git",
+                "/two.git",
+            ] {
+                assert!(!msg.contains(url), "{label}: {msg}");
+            }
             assert_eq!(snapshot(&repo.work), before, "{label}");
         }
         let repo = release_repo();
         ensure_single_destination(&repo.work).unwrap();
+    }
+
+    #[test]
+    fn a_push_url_changed_after_preflight_stops_the_push() {
+        let repo = release_repo();
+        let origin_head = git(&repo.origin, &["rev-parse", "main"]).unwrap();
+        let elsewhere = repo.work.with_file_name("elsewhere.git");
+        git(&repo.work, &["init", "--bare", elsewhere.to_str().unwrap()]).unwrap();
+        let err = run(&repo.work, true, &mut || {
+            git(
+                &repo.work,
+                &["remote", "set-url", "origin", elsewhere.to_str().unwrap()],
+            )
+            .map(|_| ())
+        })
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("origin changed since the preflight"), "{msg}");
+        assert!(!msg.contains(elsewhere.to_str().unwrap()), "{msg}");
+        assert!(!msg.contains("may have accepted"), "{msg}");
+        assert_eq!(git(&elsewhere, &["branch", "--list"]).unwrap(), "");
+        assert_eq!(git(&elsewhere, &["tag", "--list"]).unwrap(), "");
+        assert_eq!(git(&repo.origin, &["tag", "--list"]).unwrap(), "");
+        assert_eq!(
+            git(&repo.origin, &["rev-parse", "main"]).unwrap(),
+            origin_head
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tag_ref_replaced_before_push_stops_the_push() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for (label, replace) in [
+            ("lightweight tag", "git update-ref \"$ref\" \"$(git rev-parse HEAD)\""),
+            (
+                "annotated tag on another commit",
+                "git -c core.hooksPath=/dev/null tag -f -a -m swapped \"${ref#refs/tags/}\" \"HEAD~1\"",
+            ),
+        ] {
+            let repo = release_repo();
+            let origin_head = git(&repo.origin, &["rev-parse", "main"]).unwrap();
+            let hooks = repo.work.with_file_name("hooks");
+            std::fs::create_dir_all(&hooks).unwrap();
+            let hook = hooks.join("reference-transaction");
+            std::fs::write(
+                &hook,
+                format!(
+                    "#!/bin/sh\n[ \"$1\" = committed ] || exit 0\nwhile read old new ref; do\ncase \"$ref\" in refs/tags/taskfast-cli-v*)\n[ -e \"{m}\" ] && exit 0\ntouch \"{m}\"\n{replace}\n;;\nesac\ndone\n",
+                    m = hooks.join("done").display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            git(
+                &repo.work,
+                &["config", "core.hooksPath", hooks.to_str().unwrap()],
+            )
+            .unwrap();
+            let err = run(&repo.work, true, &mut || Ok(())).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(hooks.join("done").exists(), "{label}: hook did not run");
+            assert!(
+                msg.contains("annotated tag") || msg.contains("verified commit"),
+                "{label}: {msg}"
+            );
+            assert!(!msg.contains("may have accepted"), "{label}: {msg}");
+            assert_eq!(git(&repo.origin, &["tag", "--list"]).unwrap(), "", "{label}");
+            assert_eq!(
+                git(&repo.origin, &["rev-parse", "main"]).unwrap(),
+                origin_head,
+                "{label}"
+            );
+        }
     }
 
     #[test]
