@@ -169,7 +169,7 @@ pub fn save_signer(
 
     let staged = owner_only(&file)
         .and_then(|()| write_keystore(signer, parent, &temp_name, &temp, password))
-        .and_then(|()| sync_to_disk(&temp, parent, &created))
+        .and_then(|()| sync_to_disk(&file, &dir, parent, &created))
         .and_then(|()| match fs::hard_link(&temp, &written) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -179,15 +179,39 @@ pub fn save_signer(
         });
     remove_temp(&dir, &temp, &temp_name);
     staged?;
-    match sync_to_disk(&written, parent, &created) {
+    match sync_to_disk(&file, &dir, parent, &created) {
         Ok(()) => Ok(written),
-        Err(KeystoreError::Io(source)) => Err(std::io::Error::other(format!(
-            "keystore written to {} but not confirmed durable ({source}); the wallet was not \
-             registered. Check the file, then rerun init with a new --keystore-path or remove it",
-            written.display()
-        ))
-        .into()),
+        Err(KeystoreError::Io(source)) => {
+            let located = if names_file(&written, &file) {
+                format!("keystore written to {}", written.display())
+            } else {
+                "the saved keystore could not be identified because the wallet folder changed; \
+                 no path is named and none should be deleted on this message's advice"
+                    .to_owned()
+            };
+            Err(std::io::Error::other(format!(
+                "{located}, but not confirmed durable ({source}); the wallet was not registered. \
+                 Check the wallet folder, then rerun init with a new --keystore-path"
+            ))
+            .into())
+        }
         Err(e) => Err(e),
+    }
+}
+
+fn names_file(path: &Path, file: &fs::File) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (fs::symlink_metadata(path), file.metadata()) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, file);
+        true
     }
 }
 
@@ -242,10 +266,15 @@ fn write_keystore(
 /// The caller registers the wallet's address with the server right after
 /// this returns, so the key file and its directory entry must be durable
 /// first: a crash after the registration must not lose the only copy.
-fn sync_to_disk(file: &Path, dir: &Path, created: &[PathBuf]) -> Result<(), KeystoreError> {
+fn sync_to_disk(
+    file: &fs::File,
+    dir: &fs::File,
+    dir_path: &Path,
+    created: &[PathBuf],
+) -> Result<(), KeystoreError> {
     #[cfg(test)]
     {
-        if let Some(hook) = tests::ON_SYNC.with(|h| h.borrow_mut().take()) {
+        if let Some(hook) = tests::ON_SYNC.with(|h| h.borrow_mut().pop_front()) {
             hook();
         }
         if tests::FAIL_SYNC.with(std::cell::Cell::get) {
@@ -264,8 +293,12 @@ fn sync_to_disk(file: &Path, dir: &Path, created: &[PathBuf]) -> Result<(), Keys
         let _ = p;
         Ok(())
     };
-    fs::File::open(file)?.sync_all()?;
-    sync(dir)?;
+    file.sync_all()?;
+    #[cfg(test)]
+    tests::SYNCED.with(|v| v.borrow_mut().push(dir_path.to_path_buf()));
+    #[cfg(not(test))]
+    let _ = dir_path;
+    dir.sync_all()?;
     for made in created {
         if let Some(parent) = made.parent() {
             sync(parent)?;
@@ -333,7 +366,7 @@ mod tests {
 
     thread_local! {
         pub(super) static SYNCED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
-        pub(super) static ON_SYNC: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+        pub(super) static ON_SYNC: std::cell::RefCell<std::collections::VecDeque<Box<dyn FnOnce()>>> = std::cell::RefCell::new(std::collections::VecDeque::new());
         pub(super) static SKIP_SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         pub(super) static FAIL_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
@@ -463,7 +496,7 @@ mod tests {
                 std::os::unix::fs::symlink(&second, &link).unwrap();
             }
         };
-        ON_SYNC.with(|h| *h.borrow_mut() = Some(Box::new(swap)));
+        ON_SYNC.with(|h| h.borrow_mut().push_back(Box::new(swap)));
         let res = save_signer(&PrivateKeySigner::random(), &link.join("k.json"), "pw");
         assert!(res.is_err(), "{res:?}");
         assert_eq!(fs::read(&other).unwrap(), b"other");
@@ -504,7 +537,46 @@ mod tests {
         assert!(msg.contains("not confirmed durable"), "{msg}");
         assert!(msg.contains("not registered"), "{msg}");
         assert!(msg.contains(path.to_str().unwrap()), "{msg}");
+        assert!(!msg.contains("remove"), "{msg}");
         assert_eq!(dir_names(dir.path()), ["k.json"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_sync_failure_after_a_folder_switch_names_no_path_and_advises_no_deletion() {
+        let tmp = TempDir::new().unwrap();
+        let first = tmp.path().join("first");
+        let second = tmp.path().join("second");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        fs::write(second.join("k.json"), b"other").unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&first, &link).unwrap();
+        let swap = {
+            let (link, second) = (link.clone(), second.clone());
+            move || {
+                fs::remove_file(&link).unwrap();
+                std::os::unix::fs::symlink(&second, &link).unwrap();
+            }
+        };
+        ON_SYNC.with(|h| {
+            let mut q = h.borrow_mut();
+            q.push_back(Box::new(|| {}));
+            q.push_back(Box::new(swap));
+        });
+        SKIP_SYNCS.with(|c| c.set(1));
+        FAIL_SYNC.with(|f| f.set(true));
+        let res = save_signer(&PrivateKeySigner::random(), &link.join("k.json"), "pw");
+        FAIL_SYNC.with(|f| f.set(false));
+        SKIP_SYNCS.with(|c| c.set(0));
+        let err = res.expect_err("sync fails after the link");
+        assert!(matches!(err, KeystoreError::Io(_)), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("could not be identified"), "{msg}");
+        assert!(msg.contains("not registered"), "{msg}");
+        assert!(!msg.contains(link.to_str().unwrap()), "{msg}");
+        assert!(!msg.contains("remove"), "{msg}");
+        assert_eq!(fs::read(second.join("k.json")).unwrap(), b"other");
     }
 
     #[cfg(unix)]
