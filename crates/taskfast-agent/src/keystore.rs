@@ -62,6 +62,15 @@ pub enum KeystoreError {
     BareFileName(PathBuf),
     #[error("a file already exists at {0}; a keystore is never replaced")]
     Exists(PathBuf),
+    #[error(
+        "keystore written to {path} but not confirmed durable ({source}); the wallet was not \
+         registered. Check the file, then rerun init with a new --keystore-path or remove it"
+    )]
+    NotDurable {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("signer/keystore error: {0}")]
     Signer(String),
     #[error("I/O error: {0}")]
@@ -157,7 +166,7 @@ pub fn save_signer(
     let created = ensure_dir(parent)?;
 
     let written = parent.join(file_name);
-    let temp_name = format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4().simple());
+    let temp_name = format!(".tmp.{}", uuid::Uuid::new_v4().simple());
     let temp = parent.join(&temp_name);
 
     let mut open = fs::OpenOptions::new();
@@ -178,8 +187,14 @@ pub fn save_signer(
         });
     let _ = fs::remove_file(&temp);
     staged?;
-    sync_to_disk(&written, parent, &created)?;
-    Ok(written)
+    match sync_to_disk(&written, parent, &created) {
+        Ok(()) => Ok(written),
+        Err(KeystoreError::Io(source)) => Err(KeystoreError::NotDurable {
+            path: written,
+            source,
+        }),
+        Err(e) => Err(e),
+    }
 }
 
 fn owner_only(file: &fs::File) -> Result<(), KeystoreError> {
@@ -222,8 +237,16 @@ fn write_keystore(
 /// first: a crash after the registration must not lose the only copy.
 fn sync_to_disk(file: &Path, dir: &Path, created: &[PathBuf]) -> Result<(), KeystoreError> {
     #[cfg(test)]
-    if tests::FAIL_SYNC.with(std::cell::Cell::get) {
-        return Err(std::io::Error::other("injected sync failure").into());
+    {
+        if let Some(hook) = tests::ON_SYNC.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
+        if tests::FAIL_SYNC.with(std::cell::Cell::get) {
+            if tests::SKIP_SYNCS.with(std::cell::Cell::get) == 0 {
+                return Err(std::io::Error::other("injected sync failure").into());
+            }
+            tests::SKIP_SYNCS.with(|c| c.set(c.get() - 1));
+        }
     }
     let sync = |p: &Path| -> Result<(), KeystoreError> {
         #[cfg(test)]
@@ -303,6 +326,8 @@ mod tests {
 
     thread_local! {
         pub(super) static SYNCED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+        pub(super) static ON_SYNC: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+        pub(super) static SKIP_SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         pub(super) static FAIL_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
@@ -422,15 +447,57 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_read_only_keystore_at_the_final_path_survives_a_refused_save() {
+    fn a_redirected_parent_never_costs_the_keystore_in_the_other_directory() {
         use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let first = tmp.path().join("first");
+        let second = tmp.path().join("second");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        let other = second.join("k.json");
+        fs::write(&other, b"other").unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o400)).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&first, &link).unwrap();
+        let swap = {
+            let (link, second) = (link.clone(), second.clone());
+            move || {
+                fs::remove_file(&link).unwrap();
+                std::os::unix::fs::symlink(&second, &link).unwrap();
+            }
+        };
+        ON_SYNC.with(|h| *h.borrow_mut() = Some(Box::new(swap)));
+        let res = save_signer(&PrivateKeySigner::random(), &link.join("k.json"), "pw");
+        assert!(res.is_err(), "{res:?}");
+        assert_eq!(fs::read(&other).unwrap(), b"other");
+        assert_eq!(dir_names(&second), ["k.json"]);
+    }
+
+    #[test]
+    fn a_250_byte_file_name_is_saved() {
+        let dir = TempDir::new().unwrap();
+        let name = format!("{}.json", "a".repeat(245));
+        assert_eq!(name.len(), 250);
+        let path = dir.path().join(&name);
+        save_signer(&PrivateKeySigner::random(), &path, "pw").unwrap();
+        assert_eq!(dir_names(dir.path()), [name]);
+    }
+
+    #[test]
+    fn a_sync_failure_after_the_link_names_the_kept_file() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("k.json");
-        fs::write(&path, b"old").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        SKIP_SYNCS.with(|c| c.set(1));
+        FAIL_SYNC.with(|f| f.set(true));
         let res = save_signer(&PrivateKeySigner::random(), &path, "pw");
-        assert!(matches!(res, Err(KeystoreError::Exists(_))), "{res:?}");
-        assert_eq!(fs::read(&path).unwrap(), b"old");
+        FAIL_SYNC.with(|f| f.set(false));
+        SKIP_SYNCS.with(|c| c.set(0));
+        let err = res.expect_err("sync fails after the link");
+        assert!(matches!(&err, KeystoreError::NotDurable { path: p, .. } if *p == path));
+        let msg = err.to_string();
+        assert!(msg.contains("not confirmed durable"), "{msg}");
+        assert!(msg.contains("not registered"), "{msg}");
+        assert!(msg.contains(path.to_str().unwrap()), "{msg}");
         assert_eq!(dir_names(dir.path()), ["k.json"]);
     }
 
