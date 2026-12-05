@@ -412,14 +412,18 @@ fn local_env_vars() -> &'static [String] {
     })
 }
 
-fn git_raw(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+fn git_command(root: &Path, args: &[&str]) -> Command {
     let mut command = Command::new("git");
     command.args(args).current_dir(root);
     for var in local_env_vars() {
         command.env_remove(var);
     }
     command.env("GIT_NO_REPLACE_OBJECTS", "1");
-    let output = command
+    command
+}
+
+fn git_raw(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let output = git_command(root, args)
         .output()
         .with_context(|| format!("spawn git {}", args.join(" ")))?;
     if !output.status.success() {
@@ -454,12 +458,45 @@ fn release_files(lock: bool) -> Vec<&'static str> {
     files.into_iter().collect()
 }
 
-fn ensure_single_destination(root: &Path) -> Result<()> {
-    let fetch = git(root, &["remote", "get-url", "origin"])?;
-    let push = git(root, &["remote", "get-url", "--push", "--all", "origin"])?;
-    let pushes: Vec<&str> = push.lines().collect();
-    if pushes.len() != 1 || pushes[0] != fetch {
-        bail!("origin must have one push URL equal to its fetch URL, found push URLs [{push}] and fetch URL {fetch}");
+fn ensure_single_destination(root: &Path) -> Result<String> {
+    let fetch = git_raw(root, &["remote", "get-url", "origin"])?;
+    let push = git_raw(root, &["remote", "get-url", "--push", "--all", "origin"])?;
+    if push != fetch
+        || push
+            .strip_suffix(b"\n")
+            .is_none_or(|url| url.contains(&b'\n'))
+    {
+        bail!("origin must have one push URL equal to its fetch URL; the URLs are not shown because they may contain credentials");
+    }
+    fingerprint(root, &push)
+}
+
+fn fingerprint(root: &Path, bytes: &[u8]) -> Result<String> {
+    let mut child = git_command(root, &["hash-object", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .context("spawn git hash-object")?;
+    child
+        .stdin
+        .take()
+        .context("git hash-object stdin")?
+        .write_all(bytes)?;
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        bail!("git hash-object failed");
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+fn check_tag_object(root: &Path, tag_object: &str, sha: &str) -> Result<()> {
+    let kind = git(root, &["cat-file", "-t", tag_object])?;
+    if kind != "tag" {
+        bail!("release tag object {tag_object} is a {kind}, not an annotated tag");
+    }
+    let target = git(root, &["rev-parse", &format!("{tag_object}^{{commit}}")])?;
+    if target != sha {
+        bail!("release tag object {tag_object} points to {target}, not the verified commit {sha}");
     }
     Ok(())
 }
@@ -488,12 +525,12 @@ fn ensure_clean(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn check_release_preconditions(root: &Path) -> Result<String> {
+fn check_release_preconditions(root: &Path) -> Result<(String, String)> {
     let head_ref = git(root, &["symbolic-ref", "HEAD"]).context("HEAD is not on a branch")?;
     if head_ref != "refs/heads/main" {
         bail!("release must run on main, HEAD is {head_ref}");
     }
-    ensure_single_destination(root)?;
+    let destination = ensure_single_destination(root)?;
     ensure_visible_release_paths(root)?;
     ensure_clean(root)?;
     git(
@@ -514,7 +551,7 @@ fn check_release_preconditions(root: &Path) -> Result<String> {
     if head != remote {
         bail!("main ({head}) is not at origin/main ({remote})");
     }
-    Ok(head)
+    Ok((head, destination))
 }
 
 fn ensure_main_at(root: &Path, tip: &str) -> Result<()> {
@@ -566,6 +603,13 @@ fn push_args(sha: &str, tag_object: &str, version: &str) -> Vec<String> {
         format!("{tag_object}:refs/tags/taskfast-cli-v{version}"),
     ]
     .to_vec()
+}
+
+fn publish_instructions(sha: &str, tag_object: &str, version: &str, destination: &str) -> String {
+    format!(
+        "To publish, run this guard, which pushes only if origin still has the push URL the preflight checked: [ \"$(git remote get-url --push --all origin | git hash-object --stdin)\" = {destination} ] && git {}",
+        push_args(sha, tag_object, version).join(" ")
+    )
 }
 
 fn commit_release(root: &Path, files: &[&str], version: &str) -> Result<()> {
@@ -625,11 +669,12 @@ pub(crate) fn release(
     push: bool,
     verify: &mut dyn FnMut(&str) -> Result<String>,
 ) -> Result<ReleaseOutcome> {
-    let orig_head = check_release_preconditions(root)?;
+    let (orig_head, destination) = check_release_preconditions(root)?;
     let files = release_files(lock);
     let mut release_commit: Option<String> = None;
     let mut tagged: Option<String> = None;
     let mut unexpected_commit = false;
+    let mut tag_rejected = false;
     let mut push_attempt: Option<(String, String, String)> = None;
 
     let outcome = (|| -> Result<(String, String, String)> {
@@ -662,7 +707,14 @@ pub(crate) fn release(
         )?;
         tagged = Some(version.clone());
         let tag_object = git(root, &["rev-parse", &format!("refs/tags/{tag}")])?;
+        if let Err(err) = check_tag_object(root, &tag_object, &sha) {
+            tag_rejected = true;
+            return Err(err);
+        }
         if push {
+            if ensure_single_destination(root)? != destination {
+                bail!("origin changed since the preflight check; refusing to push to a destination that was not checked");
+            }
             let args = push_args(&sha, &tag_object, &version);
             push_attempt = Some((sha.clone(), tag.clone(), args.join(" ")));
             git(root, &args.iter().map(String::as_str).collect::<Vec<_>>())
@@ -680,6 +732,10 @@ pub(crate) fn release(
             } else if let (Some(sha), true) = (&release_commit, unexpected_commit) {
                 format!(
                     "nothing was verified, tagged, pushed, reset or restored.\nInspect the release commit before doing anything else: git show --stat {sha}\nStarting commit: {orig_head}."
+                )
+            } else if let (Some(version), true) = (&tagged, tag_rejected) {
+                format!(
+                    "the release tag taskfast-cli-v{version} failed validation. Another operation may own it, so it was left in place and nothing was pushed, reset or restored.\nInspect it before doing anything else: git show refs/tags/taskfast-cli-v{version}\nStarting commit: {orig_head}."
                 )
             } else if release_commit.is_none() && ensure_main_at(root, &orig_head).is_err() {
                 moved_head_hint(root, &orig_head)
@@ -699,8 +755,8 @@ pub(crate) fn release(
         eprintln!("release: pushed main and taskfast-cli-v{version}");
     } else {
         eprintln!(
-            "release: committed and tagged taskfast-cli-v{version} locally. To publish: git {}",
-            push_args(&sha, &tag_object, &version).join(" ")
+            "release: committed and tagged taskfast-cli-v{version} locally. {}",
+            publish_instructions(&sha, &tag_object, &version, &destination)
         );
     }
     Ok(ReleaseOutcome {
@@ -1946,14 +2002,194 @@ mod tests {
             }
             let before = snapshot(&repo.work);
             let err = run(&repo.work, false, &mut || panic!("verify must not run")).unwrap_err();
-            assert!(
-                format!("{err:#}").contains("one push URL"),
-                "{label}: {err:#}"
-            );
+            let msg = format!("{err:#}");
+            assert!(msg.contains("one push URL"), "{label}: {msg}");
+            for url in [
+                repo.origin.to_str().unwrap(),
+                "/elsewhere.git",
+                "/one.git",
+                "/two.git",
+            ] {
+                assert!(!msg.contains(url), "{label}: {msg}");
+            }
             assert_eq!(snapshot(&repo.work), before, "{label}");
         }
         let repo = release_repo();
         ensure_single_destination(&repo.work).unwrap();
+    }
+
+    #[test]
+    fn the_publish_instructions_hold_no_url_and_the_guard_matches_git() {
+        let repo = release_repo();
+        let url = "https://user:s3cret-token@example.invalid/org/repo.git";
+        git(&repo.work, &["remote", "set-url", "origin", url]).unwrap();
+        let destination = ensure_single_destination(&repo.work).unwrap();
+        let text = publish_instructions("abc", "def", "1.2.3", &destination);
+        for banned in ["s3cret-token", "example.invalid", "https://"] {
+            assert!(!text.contains(banned), "{text}");
+        }
+        assert!(text.contains(&destination), "{text}");
+        let mut sh = std::process::Command::new("sh");
+        sh.current_dir(&repo.work).args([
+            "-c",
+            "git remote get-url --push --all origin | git hash-object --stdin",
+        ]);
+        for var in local_env_vars() {
+            sh.env_remove(var);
+        }
+        let shell = sh.output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&shell.stdout).trim(), destination);
+        git(
+            &repo.work,
+            &["remote", "set-url", "--push", "origin", "/x.git"],
+        )
+        .unwrap();
+        assert!(ensure_single_destination(&repo.work).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_printed_command_publishes_to_the_checked_origin_and_refuses_after_it_changes() {
+        let repo = release_repo();
+        let spaced = repo.work.with_file_name("origin copy ");
+        std::fs::rename(&repo.origin, &spaced).unwrap();
+        let set_origin = |url: &Path| {
+            git(
+                &repo.work,
+                &["remote", "set-url", "origin", url.to_str().unwrap()],
+            )
+            .unwrap();
+        };
+        set_origin(&spaced);
+        let destination = ensure_single_destination(&repo.work).unwrap();
+        let version = next_version(&repo.work);
+        let outcome = release(&repo.work, BumpLevel::Patch, false, false, &mut |_| {
+            Ok(version.clone())
+        })
+        .unwrap();
+        let command = publish_instructions(
+            &outcome.sha,
+            &outcome.tag_object,
+            &outcome.version,
+            &destination,
+        );
+        let command = command.split_once("checked: ").unwrap().1.to_owned();
+        let run_command = || {
+            let mut sh = std::process::Command::new("sh");
+            sh.current_dir(&repo.work).args(["-c", &command]);
+            for var in local_env_vars() {
+                sh.env_remove(var);
+            }
+            sh.output().unwrap().status.success()
+        };
+        let elsewhere = repo.work.with_file_name("elsewhere.git");
+        git(&repo.work, &["init", "--bare", elsewhere.to_str().unwrap()]).unwrap();
+        set_origin(&elsewhere);
+        assert!(!run_command());
+        assert_eq!(git(&elsewhere, &["branch", "--list"]).unwrap(), "");
+        assert_eq!(git(&elsewhere, &["tag", "--list"]).unwrap(), "");
+        set_origin(&spaced);
+        assert!(run_command());
+        assert_eq!(git(&spaced, &["rev-parse", "main"]).unwrap(), outcome.sha);
+        assert_eq!(
+            git(&spaced, &["tag", "--list"]).unwrap(),
+            format!("taskfast-cli-v{}", outcome.version)
+        );
+        set_origin(Path::new(spaced.to_str().unwrap().trim_end()));
+        assert_ne!(ensure_single_destination(&repo.work).unwrap(), destination);
+    }
+
+    #[test]
+    fn the_fingerprint_ignores_git_overrides_inherited_from_the_caller() {
+        let repo = release_repo();
+        let linked = repo.work.with_file_name("linked");
+        git(
+            &repo.work,
+            &["worktree", "add", "--detach", linked.to_str().unwrap()],
+        )
+        .unwrap();
+        local_env_vars();
+        std::env::set_var("GIT_COMMON_DIR", ".git");
+        let result = ensure_single_destination(&linked);
+        std::env::remove_var("GIT_COMMON_DIR");
+        result.unwrap();
+    }
+
+    #[test]
+    fn a_push_url_changed_after_preflight_stops_the_push() {
+        let repo = release_repo();
+        let origin_head = git(&repo.origin, &["rev-parse", "main"]).unwrap();
+        let elsewhere = repo.work.with_file_name("elsewhere.git");
+        git(&repo.work, &["init", "--bare", elsewhere.to_str().unwrap()]).unwrap();
+        let err = run(&repo.work, true, &mut || {
+            git(
+                &repo.work,
+                &["remote", "set-url", "origin", elsewhere.to_str().unwrap()],
+            )
+            .map(|_| ())
+        })
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("origin changed since the preflight"), "{msg}");
+        assert!(!msg.contains(elsewhere.to_str().unwrap()), "{msg}");
+        assert!(!msg.contains("may have accepted"), "{msg}");
+        assert_eq!(git(&elsewhere, &["branch", "--list"]).unwrap(), "");
+        assert_eq!(git(&elsewhere, &["tag", "--list"]).unwrap(), "");
+        assert_eq!(git(&repo.origin, &["tag", "--list"]).unwrap(), "");
+        assert_eq!(
+            git(&repo.origin, &["rev-parse", "main"]).unwrap(),
+            origin_head
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tag_ref_replaced_before_push_stops_the_push() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for (label, replace) in [
+            ("lightweight tag", "git update-ref \"$ref\" \"$(git rev-parse HEAD)\""),
+            (
+                "annotated tag on another commit",
+                "git -c core.hooksPath=/dev/null tag -f -a -m swapped \"${ref#refs/tags/}\" \"HEAD~1\"",
+            ),
+        ] {
+            let repo = release_repo();
+            let origin_head = git(&repo.origin, &["rev-parse", "main"]).unwrap();
+            let hooks = repo.work.with_file_name("hooks");
+            std::fs::create_dir_all(&hooks).unwrap();
+            let hook = hooks.join("reference-transaction");
+            std::fs::write(
+                &hook,
+                format!(
+                    "#!/bin/sh\n[ \"$1\" = committed ] || exit 0\nwhile read old new ref; do\ncase \"$ref\" in refs/tags/taskfast-cli-v*)\n[ -e \"{m}\" ] && exit 0\ntouch \"{m}\"\n{replace}\n;;\nesac\ndone\n",
+                    m = hooks.join("done").display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            git(
+                &repo.work,
+                &["config", "core.hooksPath", hooks.to_str().unwrap()],
+            )
+            .unwrap();
+            let err = run(&repo.work, true, &mut || Ok(())).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(hooks.join("done").exists(), "{label}: hook did not run");
+            assert!(
+                msg.contains("annotated tag") || msg.contains("verified commit"),
+                "{label}: {msg}"
+            );
+            assert!(!msg.contains("may have accepted"), "{label}: {msg}");
+            assert!(!msg.contains("tag -d"), "{label}: {msg}");
+            assert!(msg.contains("git show refs/tags/taskfast-cli-v"), "{label}: {msg}");
+            assert_eq!(git(&repo.origin, &["tag", "--list"]).unwrap(), "", "{label}");
+            assert_eq!(
+                git(&repo.origin, &["rev-parse", "main"]).unwrap(),
+                origin_head,
+                "{label}"
+            );
+        }
     }
 
     #[test]
