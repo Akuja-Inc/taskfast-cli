@@ -461,7 +461,27 @@ fn ensure_single_destination(root: &Path) -> Result<String> {
     if pushes.len() != 1 || pushes[0] != fetch {
         bail!("origin must have one push URL equal to its fetch URL; the URLs are not shown because they may contain credentials");
     }
-    Ok(fetch)
+    fingerprint(root, &format!("{push}\n"))
+}
+
+fn fingerprint(root: &Path, text: &str) -> Result<String> {
+    let mut child = Command::new("git")
+        .args(["hash-object", "--stdin"])
+        .current_dir(root)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .context("spawn git hash-object")?;
+    child
+        .stdin
+        .take()
+        .context("git hash-object stdin")?
+        .write_all(text.as_bytes())?;
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        bail!("git hash-object failed");
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 fn check_tag_object(root: &Path, tag_object: &str, sha: &str) -> Result<()> {
@@ -580,6 +600,13 @@ fn push_args(sha: &str, tag_object: &str, version: &str) -> Vec<String> {
     .to_vec()
 }
 
+fn publish_instructions(sha: &str, tag_object: &str, version: &str, destination: &str) -> String {
+    format!(
+        "To publish, run this guard, which pushes only if origin still has the push URL the preflight checked: [ \"$(git remote get-url --push --all origin | git hash-object --stdin)\" = {destination} ] && git {}",
+        push_args(sha, tag_object, version).join(" ")
+    )
+}
+
 fn commit_release(root: &Path, files: &[&str], version: &str) -> Result<()> {
     let message = format!("chore(release): v{version}");
     let mut args = vec!["commit", "-m", &message, "--"];
@@ -642,6 +669,7 @@ pub(crate) fn release(
     let mut release_commit: Option<String> = None;
     let mut tagged: Option<String> = None;
     let mut unexpected_commit = false;
+    let mut tag_rejected = false;
     let mut push_attempt: Option<(String, String, String)> = None;
 
     let outcome = (|| -> Result<(String, String, String)> {
@@ -674,7 +702,10 @@ pub(crate) fn release(
         )?;
         tagged = Some(version.clone());
         let tag_object = git(root, &["rev-parse", &format!("refs/tags/{tag}")])?;
-        check_tag_object(root, &tag_object, &sha)?;
+        if let Err(err) = check_tag_object(root, &tag_object, &sha) {
+            tag_rejected = true;
+            return Err(err);
+        }
         if push {
             if ensure_single_destination(root)? != destination {
                 bail!("origin changed since the preflight check; refusing to push to a destination that was not checked");
@@ -697,6 +728,10 @@ pub(crate) fn release(
                 format!(
                     "nothing was verified, tagged, pushed, reset or restored.\nInspect the release commit before doing anything else: git show --stat {sha}\nStarting commit: {orig_head}."
                 )
+            } else if let (Some(version), true) = (&tagged, tag_rejected) {
+                format!(
+                    "the release tag taskfast-cli-v{version} failed validation. Another operation may own it, so it was left in place and nothing was pushed, reset or restored.\nInspect it before doing anything else: git show refs/tags/taskfast-cli-v{version}\nStarting commit: {orig_head}."
+                )
             } else if release_commit.is_none() && ensure_main_at(root, &orig_head).is_err() {
                 moved_head_hint(root, &orig_head)
             } else {
@@ -715,8 +750,8 @@ pub(crate) fn release(
         eprintln!("release: pushed main and taskfast-cli-v{version}");
     } else {
         eprintln!(
-            "release: committed and tagged taskfast-cli-v{version} locally. To publish, first confirm origin still has the one push URL the preflight checked (git remote get-url --push --all origin), then run: git {}",
-            push_args(&sha, &tag_object, &version).join(" ")
+            "release: committed and tagged taskfast-cli-v{version} locally. {}",
+            publish_instructions(&sha, &tag_object, &version, &destination)
         );
     }
     Ok(ReleaseOutcome {
@@ -1979,6 +2014,34 @@ mod tests {
     }
 
     #[test]
+    fn the_publish_instructions_hold_no_url_and_the_guard_matches_git() {
+        let repo = release_repo();
+        let url = "https://user:s3cret-token@example.invalid/org/repo.git";
+        git(&repo.work, &["remote", "set-url", "origin", url]).unwrap();
+        let destination = ensure_single_destination(&repo.work).unwrap();
+        let text = publish_instructions("abc", "def", "1.2.3", &destination);
+        for banned in ["s3cret-token", "example.invalid", "https://"] {
+            assert!(!text.contains(banned), "{text}");
+        }
+        assert!(text.contains(&destination), "{text}");
+        let shell = std::process::Command::new("sh")
+            .current_dir(&repo.work)
+            .args([
+                "-c",
+                "git remote get-url --push --all origin | git hash-object --stdin",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&shell.stdout).trim(), destination);
+        git(
+            &repo.work,
+            &["remote", "set-url", "--push", "origin", "/x.git"],
+        )
+        .unwrap();
+        assert!(ensure_single_destination(&repo.work).is_err());
+    }
+
+    #[test]
     fn a_push_url_changed_after_preflight_stops_the_push() {
         let repo = release_repo();
         let origin_head = git(&repo.origin, &["rev-parse", "main"]).unwrap();
@@ -2044,6 +2107,8 @@ mod tests {
                 "{label}: {msg}"
             );
             assert!(!msg.contains("may have accepted"), "{label}: {msg}");
+            assert!(!msg.contains("tag -d"), "{label}: {msg}");
+            assert!(msg.contains("git show refs/tags/taskfast-cli-v"), "{label}: {msg}");
             assert_eq!(git(&repo.origin, &["tag", "--list"]).unwrap(), "", "{label}");
             assert_eq!(
                 git(&repo.origin, &["rev-parse", "main"]).unwrap(),
