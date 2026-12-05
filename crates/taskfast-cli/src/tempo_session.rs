@@ -2958,6 +2958,37 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn an_approve_without_a_receipt_leaves_the_recorded_hash_unset() {
+        let node = spawn_node(|method, _| match method {
+            "eth_sendRawTransaction" => Reply::Ack(None),
+            "eth_getTransactionReceipt" => Reply::Receipt(None),
+            other => chain_script(other).unwrap(),
+        })
+        .await;
+        let ctx = upstream_ctx();
+        let session = upstream_session(&ctx, &node.url, Duration::from_secs(10));
+        let mut approved = None;
+
+        let err = drive(session.ensure_allowance_recording(
+            Address::repeat_byte(0x33),
+            Address::repeat_byte(0x44),
+            U256::from(5u64),
+            || async { Ok(()) },
+            &mut approved,
+        ))
+        .await
+        .expect_err("no receipt, no confirmed approval");
+
+        assert_eq!(approved, None);
+        let message = err.to_string();
+        assert!(message.contains(&node.sent_tx_hashes()[0]), "{message}");
+        assert!(
+            message.contains("its receipt was not observed"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn the_receipt_wait_ends_at_the_receipt_timeout_even_with_a_stalled_request() {
         let node = spawn_node(|method, _| match method {
             "eth_sendRawTransaction" => Reply::Ack(None),
