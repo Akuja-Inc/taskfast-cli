@@ -412,14 +412,18 @@ fn local_env_vars() -> &'static [String] {
     })
 }
 
-fn git_raw(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+fn git_command(root: &Path, args: &[&str]) -> Command {
     let mut command = Command::new("git");
     command.args(args).current_dir(root);
     for var in local_env_vars() {
         command.env_remove(var);
     }
     command.env("GIT_NO_REPLACE_OBJECTS", "1");
-    let output = command
+    command
+}
+
+fn git_raw(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let output = git_command(root, args)
         .output()
         .with_context(|| format!("spawn git {}", args.join(" ")))?;
     if !output.status.success() {
@@ -468,9 +472,7 @@ fn ensure_single_destination(root: &Path) -> Result<String> {
 }
 
 fn fingerprint(root: &Path, bytes: &[u8]) -> Result<String> {
-    let mut child = Command::new("git")
-        .args(["hash-object", "--stdin"])
-        .current_dir(root)
+    let mut child = git_command(root, &["hash-object", "--stdin"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -2047,43 +2049,70 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn the_printed_guard_accepts_an_unchanged_origin_that_ends_in_a_space() {
+    fn the_printed_command_publishes_to_the_checked_origin_and_refuses_after_it_changes() {
         let repo = release_repo();
         let spaced = repo.work.with_file_name("origin copy ");
         std::fs::rename(&repo.origin, &spaced).unwrap();
-        git(
-            &repo.work,
-            &["remote", "set-url", "origin", spaced.to_str().unwrap()],
-        )
-        .unwrap();
-        let destination = ensure_single_destination(&repo.work).unwrap();
-        let text = publish_instructions("abc", "def", "1.2.3", &destination);
-        let guard = text
-            .split_once(
-                "guard, which pushes only if origin still has the push URL the preflight checked: ",
+        let set_origin = |url: &Path| {
+            git(
+                &repo.work,
+                &["remote", "set-url", "origin", url.to_str().unwrap()],
             )
-            .unwrap()
-            .1
-            .split_once(" && ")
-            .unwrap()
-            .0;
-        let mut sh = std::process::Command::new("sh");
-        sh.current_dir(&repo.work).args(["-c", guard]);
-        for var in local_env_vars() {
-            sh.env_remove(var);
-        }
-        assert!(sh.status().unwrap().success(), "{guard}");
+            .unwrap();
+        };
+        set_origin(&spaced);
+        let destination = ensure_single_destination(&repo.work).unwrap();
+        let version = next_version(&repo.work);
+        let outcome = release(&repo.work, BumpLevel::Patch, false, false, &mut |_| {
+            Ok(version.clone())
+        })
+        .unwrap();
+        let command = publish_instructions(
+            &outcome.sha,
+            &outcome.tag_object,
+            &outcome.version,
+            &destination,
+        );
+        let command = command.split_once("checked: ").unwrap().1.to_owned();
+        let run_command = || {
+            let mut sh = std::process::Command::new("sh");
+            sh.current_dir(&repo.work).args(["-c", &command]);
+            for var in local_env_vars() {
+                sh.env_remove(var);
+            }
+            sh.output().unwrap().status.success()
+        };
+        let elsewhere = repo.work.with_file_name("elsewhere.git");
+        git(&repo.work, &["init", "--bare", elsewhere.to_str().unwrap()]).unwrap();
+        set_origin(&elsewhere);
+        assert!(!run_command());
+        assert_eq!(git(&elsewhere, &["branch", "--list"]).unwrap(), "");
+        assert_eq!(git(&elsewhere, &["tag", "--list"]).unwrap(), "");
+        set_origin(&spaced);
+        assert!(run_command());
+        assert_eq!(git(&spaced, &["rev-parse", "main"]).unwrap(), outcome.sha);
+        assert_eq!(
+            git(&spaced, &["tag", "--list"]).unwrap(),
+            format!("taskfast-cli-v{}", outcome.version)
+        );
+        set_origin(Path::new(spaced.to_str().unwrap().trim_end()));
+        assert_ne!(ensure_single_destination(&repo.work).unwrap(), destination);
+    }
+
+    #[test]
+    fn the_fingerprint_ignores_git_overrides_inherited_from_the_caller() {
+        let repo = release_repo();
+        let linked = repo.work.with_file_name("linked");
         git(
             &repo.work,
-            &[
-                "remote",
-                "set-url",
-                "origin",
-                spaced.to_str().unwrap().trim_end(),
-            ],
+            &["worktree", "add", "--detach", linked.to_str().unwrap()],
         )
         .unwrap();
-        assert_ne!(ensure_single_destination(&repo.work).unwrap(), destination);
+        local_env_vars();
+        std::env::set_var("GIT_COMMON_DIR", ".git");
+        let result = ensure_single_destination(&linked);
+        std::env::remove_var("GIT_COMMON_DIR");
+        result.unwrap();
     }
 
     #[test]
