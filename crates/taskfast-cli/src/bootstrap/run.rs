@@ -483,16 +483,15 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
 
 fn block_agent(data: &mut serde_json::Value, refusal: Option<&str>) {
     if let (Some(msg), Some(agent)) = (refusal, data.get_mut("agent")) {
-        let was = agent["action"].take();
-        *agent = json!({ "action": "blocked", "would_have": was, "reason": msg });
+        agent["would_have"] = agent["action"].take();
+        agent["action"] = json!("blocked");
+        agent["reason"] = json!(msg);
     }
 }
 
 fn dry_run_envelope(ctx: &Ctx, mut data: serde_json::Value, refusal: Option<&str>) -> Envelope {
     mark_save_refused(&mut data, refusal);
-    let mut env = Envelope::success(ctx.environment, ctx.dry_run, data);
-    env.ok = refusal.is_none();
-    env
+    Envelope::success(ctx.environment, ctx.dry_run, data)
 }
 
 fn mark_save_refused(data: &mut serde_json::Value, refusal: Option<&str>) {

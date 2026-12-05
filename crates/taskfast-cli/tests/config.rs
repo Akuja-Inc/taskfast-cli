@@ -455,7 +455,7 @@ async fn init_dry_run_on_newer_schema_config_keeps_read_checks_and_reports_refus
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");
     let v: serde_json::Value = serde_json::from_str(&stdout).expect(&stdout);
-    assert_eq!(v["ok"], false, "{stdout}");
+    assert_eq!(v["ok"], true, "{stdout}");
     assert_eq!(v["data"]["config_file"]["would_write"], false, "{stdout}");
     assert!(
         v["data"]["config_file"]["save_error"]
@@ -492,8 +492,9 @@ async fn init_dry_run_without_a_key_on_newer_schema_config_blocks_the_agent_acti
     .await
     .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
     let v: serde_json::Value = serde_json::from_str(&stdout).expect(&stdout);
-    assert_eq!(v["ok"], false, "{stdout}");
+    assert_eq!(v["ok"], true, "{stdout}");
     assert_eq!(v["data"]["agent"]["action"], "blocked", "{stdout}");
     assert!(
         v["data"]["agent"]["reason"]
