@@ -134,7 +134,9 @@ pub fn default_keyfile_path(address: Address) -> Result<PathBuf, KeystoreError> 
 /// directories as needed. Never replaces anything: an existing entry at the
 /// path, a symlink included, fails with [`KeystoreError::Exists`].
 ///
-/// On unix the final file is chmod'd to `0600`. Returns the absolute path
+/// The ciphertext is written to a private temporary file beside `path` and
+/// published with a hard link, so a failed save removes only its own
+/// temporary file. On unix the file is `0600`. Returns the absolute path
 /// actually written.
 pub fn save_signer(
     signer: &PrivateKeySigner,
@@ -155,32 +157,75 @@ pub fn save_signer(
     let created = ensure_dir(parent)?;
 
     let written = parent.join(file_name);
+    let temp_name = format!(".tmp.{}", uuid::Uuid::new_v4().simple());
+    let temp = parent.join(&temp_name);
 
-    // Pre-create the target at `0600` *before* eth-keystore writes the
-    // ciphertext. eth-keystore (0.5.0) writes via `File::create(dir/name)`,
-    // whose `0o666` mode is honored only when the inode is *created* — so it
-    // reopens this existing `0600` inode and rewrites without widening the
-    // mode. See gh#78.
+    let dir = fs::File::open(parent)?;
     let mut open = fs::OpenOptions::new();
     open.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
-    let file = match open.open(&written) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Err(KeystoreError::Exists(written));
-        }
-        Err(e) => return Err(e.into()),
-    };
+    let file = open.open(&temp)?;
 
-    let saved = owner_only(&file)
-        .and_then(|()| write_keystore(signer, parent, file_name, &written, password))
-        .and_then(|()| sync_to_disk(&written, parent, &created));
-    if let Err(e) = saved {
-        let _ = fs::remove_file(&written);
-        return Err(e);
+    let staged = owner_only(&file)
+        .and_then(|()| write_keystore(signer, parent, &temp_name, &temp, password))
+        .and_then(|()| sync_to_disk(&file, &dir, parent, &created))
+        .and_then(|()| match fs::hard_link(&temp, &written) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(KeystoreError::Exists(written.clone()))
+            }
+            Err(e) => Err(e.into()),
+        });
+    remove_temp(&dir, &temp, &temp_name);
+    staged?;
+    match sync_to_disk(&file, &dir, parent, &created) {
+        Ok(()) => Ok(written),
+        Err(KeystoreError::Io(source)) => {
+            let located = if names_file(&written, &file) {
+                format!("keystore written to {}", written.display())
+            } else {
+                "the saved keystore could not be identified because the wallet folder changed; \
+                 no path is named and none should be deleted on this message's advice"
+                    .to_owned()
+            };
+            Err(std::io::Error::other(format!(
+                "{located}, but not confirmed durable ({source}); the wallet was not registered. \
+                 Check the wallet folder, then rerun init with a new --keystore-path"
+            ))
+            .into())
+        }
+        Err(e) => Err(e),
     }
-    Ok(written)
+}
+
+fn names_file(path: &Path, file: &fs::File) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (fs::symlink_metadata(path), file.metadata()) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, file);
+        true
+    }
+}
+
+fn remove_temp(dir: &fs::File, temp: &Path, name: &str) {
+    #[cfg(unix)]
+    {
+        let _ = temp;
+        let _ = rustix::fs::unlinkat(dir, name, rustix::fs::AtFlags::empty());
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (dir, name);
+        let _ = fs::remove_file(temp);
+    }
 }
 
 fn owner_only(file: &fs::File) -> Result<(), KeystoreError> {
@@ -221,10 +266,23 @@ fn write_keystore(
 /// The caller registers the wallet's address with the server right after
 /// this returns, so the key file and its directory entry must be durable
 /// first: a crash after the registration must not lose the only copy.
-fn sync_to_disk(file: &Path, dir: &Path, created: &[PathBuf]) -> Result<(), KeystoreError> {
+fn sync_to_disk(
+    file: &fs::File,
+    dir: &fs::File,
+    dir_path: &Path,
+    created: &[PathBuf],
+) -> Result<(), KeystoreError> {
     #[cfg(test)]
-    if tests::FAIL_SYNC.with(std::cell::Cell::get) {
-        return Err(std::io::Error::other("injected sync failure").into());
+    {
+        if let Some(hook) = tests::ON_SYNC.with(|h| h.borrow_mut().pop_front()) {
+            hook();
+        }
+        if tests::FAIL_SYNC.with(std::cell::Cell::get) {
+            if tests::SKIP_SYNCS.with(std::cell::Cell::get) == 0 {
+                return Err(std::io::Error::other("injected sync failure").into());
+            }
+            tests::SKIP_SYNCS.with(|c| c.set(c.get() - 1));
+        }
     }
     let sync = |p: &Path| -> Result<(), KeystoreError> {
         #[cfg(test)]
@@ -235,8 +293,12 @@ fn sync_to_disk(file: &Path, dir: &Path, created: &[PathBuf]) -> Result<(), Keys
         let _ = p;
         Ok(())
     };
-    fs::File::open(file)?.sync_all()?;
-    sync(dir)?;
+    file.sync_all()?;
+    #[cfg(test)]
+    tests::SYNCED.with(|v| v.borrow_mut().push(dir_path.to_path_buf()));
+    #[cfg(not(test))]
+    let _ = dir_path;
+    dir.sync_all()?;
     for made in created {
         if let Some(parent) = made.parent() {
             sync(parent)?;
@@ -304,6 +366,8 @@ mod tests {
 
     thread_local! {
         pub(super) static SYNCED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+        pub(super) static ON_SYNC: std::cell::RefCell<std::collections::VecDeque<Box<dyn FnOnce()>>> = std::cell::RefCell::new(std::collections::VecDeque::new());
+        pub(super) static SKIP_SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         pub(super) static FAIL_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
@@ -398,7 +462,136 @@ mod tests {
         FAIL_SYNC.with(|f| f.set(false));
         assert!(matches!(res, Err(KeystoreError::Io(_))), "{res:?}");
         assert!(!path.exists());
+        assert_eq!(dir_names(dir.path()), Vec::<String>::new());
         assert!(save_signer(&PrivateKeySigner::random(), &path, "pw").is_ok());
+    }
+
+    fn dir_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_redirected_parent_never_costs_the_keystore_in_the_other_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let first = tmp.path().join("first");
+        let second = tmp.path().join("second");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        let other = second.join("k.json");
+        fs::write(&other, b"other").unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o400)).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&first, &link).unwrap();
+        let swap = {
+            let (link, second) = (link.clone(), second.clone());
+            move || {
+                fs::remove_file(&link).unwrap();
+                std::os::unix::fs::symlink(&second, &link).unwrap();
+            }
+        };
+        ON_SYNC.with(|h| h.borrow_mut().push_back(Box::new(swap)));
+        let res = save_signer(&PrivateKeySigner::random(), &link.join("k.json"), "pw");
+        assert!(res.is_err(), "{res:?}");
+        assert_eq!(fs::read(&other).unwrap(), b"other");
+        assert_eq!(dir_names(&second), ["k.json"]);
+        assert_eq!(dir_names(&first), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_successful_save_leaves_only_the_final_file() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("k.json");
+        save_signer(&PrivateKeySigner::random(), &path, "pw").unwrap();
+        assert_eq!(dir_names(dir.path()), ["k.json"]);
+    }
+
+    #[test]
+    fn a_250_byte_file_name_is_saved() {
+        let dir = TempDir::new().unwrap();
+        let name = format!("{}.json", "a".repeat(245));
+        assert_eq!(name.len(), 250);
+        let path = dir.path().join(&name);
+        save_signer(&PrivateKeySigner::random(), &path, "pw").unwrap();
+        assert_eq!(dir_names(dir.path()), [name]);
+    }
+
+    #[test]
+    fn a_sync_failure_after_the_link_names_the_kept_file() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("k.json");
+        SKIP_SYNCS.with(|c| c.set(1));
+        FAIL_SYNC.with(|f| f.set(true));
+        let res = save_signer(&PrivateKeySigner::random(), &path, "pw");
+        FAIL_SYNC.with(|f| f.set(false));
+        SKIP_SYNCS.with(|c| c.set(0));
+        let err = res.expect_err("sync fails after the link");
+        assert!(matches!(err, KeystoreError::Io(_)), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("not confirmed durable"), "{msg}");
+        assert!(msg.contains("not registered"), "{msg}");
+        assert!(msg.contains(path.to_str().unwrap()), "{msg}");
+        assert!(!msg.contains("remove"), "{msg}");
+        assert_eq!(dir_names(dir.path()), ["k.json"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_sync_failure_after_a_folder_switch_names_no_path_and_advises_no_deletion() {
+        let tmp = TempDir::new().unwrap();
+        let first = tmp.path().join("first");
+        let second = tmp.path().join("second");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        fs::write(second.join("k.json"), b"other").unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&first, &link).unwrap();
+        let swap = {
+            let (link, second) = (link.clone(), second.clone());
+            move || {
+                fs::remove_file(&link).unwrap();
+                std::os::unix::fs::symlink(&second, &link).unwrap();
+            }
+        };
+        ON_SYNC.with(|h| {
+            let mut q = h.borrow_mut();
+            q.push_back(Box::new(|| {}));
+            q.push_back(Box::new(swap));
+        });
+        SKIP_SYNCS.with(|c| c.set(1));
+        FAIL_SYNC.with(|f| f.set(true));
+        let res = save_signer(&PrivateKeySigner::random(), &link.join("k.json"), "pw");
+        FAIL_SYNC.with(|f| f.set(false));
+        SKIP_SYNCS.with(|c| c.set(0));
+        let err = res.expect_err("sync fails after the link");
+        assert!(matches!(err, KeystoreError::Io(_)), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("could not be identified"), "{msg}");
+        assert!(msg.contains("not registered"), "{msg}");
+        assert!(!msg.contains(link.to_str().unwrap()), "{msg}");
+        assert!(!msg.contains("remove"), "{msg}");
+        assert_eq!(fs::read(second.join("k.json")).unwrap(), b"other");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_to_a_keystore_at_the_final_path_is_never_replaced() {
+        let dir = TempDir::new().unwrap();
+        let other = dir.path().join("other.json");
+        let path = dir.path().join("k.json");
+        fs::write(&other, b"other").unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        let res = save_signer(&PrivateKeySigner::random(), &path, "pw");
+        assert!(matches!(res, Err(KeystoreError::Exists(_))), "{res:?}");
+        assert_eq!(fs::read(&other).unwrap(), b"other");
+        assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+        assert_eq!(dir_names(dir.path()), ["k.json", "other.json"]);
     }
 
     #[test]
@@ -477,6 +670,7 @@ mod tests {
 
         assert!(matches!(res, Err(KeystoreError::Exists(_))), "{res:?}");
         assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(dir_names(tmp.path()), ["wallet.json"]);
     }
 
     #[cfg(unix)]
