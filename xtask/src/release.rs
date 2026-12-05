@@ -455,16 +455,19 @@ fn release_files(lock: bool) -> Vec<&'static str> {
 }
 
 fn ensure_single_destination(root: &Path) -> Result<String> {
-    let fetch = git(root, &["remote", "get-url", "origin"])?;
-    let push = git(root, &["remote", "get-url", "--push", "--all", "origin"])?;
-    let pushes: Vec<&str> = push.lines().collect();
-    if pushes.len() != 1 || pushes[0] != fetch {
+    let fetch = git_raw(root, &["remote", "get-url", "origin"])?;
+    let push = git_raw(root, &["remote", "get-url", "--push", "--all", "origin"])?;
+    if push != fetch
+        || push
+            .strip_suffix(b"\n")
+            .is_none_or(|url| url.contains(&b'\n'))
+    {
         bail!("origin must have one push URL equal to its fetch URL; the URLs are not shown because they may contain credentials");
     }
-    fingerprint(root, &format!("{push}\n"))
+    fingerprint(root, &push)
 }
 
-fn fingerprint(root: &Path, text: &str) -> Result<String> {
+fn fingerprint(root: &Path, bytes: &[u8]) -> Result<String> {
     let mut child = Command::new("git")
         .args(["hash-object", "--stdin"])
         .current_dir(root)
@@ -476,7 +479,7 @@ fn fingerprint(root: &Path, text: &str) -> Result<String> {
         .stdin
         .take()
         .context("git hash-object stdin")?
-        .write_all(text.as_bytes())?;
+        .write_all(bytes)?;
     let output = child.wait_with_output()?;
     if !output.status.success() {
         bail!("git hash-object failed");
@@ -2040,6 +2043,47 @@ mod tests {
         )
         .unwrap();
         assert!(ensure_single_destination(&repo.work).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_printed_guard_accepts_an_unchanged_origin_that_ends_in_a_space() {
+        let repo = release_repo();
+        let spaced = repo.work.with_file_name("origin copy ");
+        std::fs::rename(&repo.origin, &spaced).unwrap();
+        git(
+            &repo.work,
+            &["remote", "set-url", "origin", spaced.to_str().unwrap()],
+        )
+        .unwrap();
+        let destination = ensure_single_destination(&repo.work).unwrap();
+        let text = publish_instructions("abc", "def", "1.2.3", &destination);
+        let guard = text
+            .split_once(
+                "guard, which pushes only if origin still has the push URL the preflight checked: ",
+            )
+            .unwrap()
+            .1
+            .split_once(" && ")
+            .unwrap()
+            .0;
+        let mut sh = std::process::Command::new("sh");
+        sh.current_dir(&repo.work).args(["-c", guard]);
+        for var in local_env_vars() {
+            sh.env_remove(var);
+        }
+        assert!(sh.status().unwrap().success(), "{guard}");
+        git(
+            &repo.work,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                spaced.to_str().unwrap().trim_end(),
+            ],
+        )
+        .unwrap();
+        assert_ne!(ensure_single_destination(&repo.work).unwrap(), destination);
     }
 
     #[test]
