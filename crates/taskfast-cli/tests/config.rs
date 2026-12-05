@@ -334,3 +334,38 @@ fn config_migrate_refuses_to_replace_a_config_that_changed_after_it_was_read() {
     assert!(migrate_with(&ctx_for(path.clone()), input).is_err());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
 }
+
+#[tokio::test]
+async fn set_refuses_newer_schema_config_and_leaves_it_unchanged() {
+    let tmp = private_tempdir();
+    let path = tmp.path().join(".taskfast").join("config.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let src = r#"{"schema_version":99,"wallet_address":"0xabc","future_field":true}"#;
+    std::fs::write(&path, src).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(
+            path.parent().unwrap(),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+    }
+    let ctx = ctx_for(path.clone());
+
+    let err = run(
+        &ctx,
+        Command::Set(SetArgs {
+            key: "wallet_address".into(),
+            value: Some("0xfeed".into()),
+            unset: false,
+        }),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+
+    assert!(err.contains("schema_version 99"), "{err}");
+    assert!(err.contains("Upgrade"), "{err}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), src);
+}
