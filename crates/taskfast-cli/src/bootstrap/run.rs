@@ -163,8 +163,8 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
             let found = pending_key(ctx, &cfg_path)?;
             if let (true, Some(found)) = (ctx.dry_run, &found) {
                 let mut data = build_dry_run_resume_envelope(&cfg_path, found);
-                mark_save_refused(&mut data, save_refusal.as_deref());
-                return Ok(Envelope::success(ctx.environment, ctx.dry_run, data));
+                block_agent(&mut data, save_refusal.as_deref());
+                return Ok(dry_run_envelope(ctx, data, save_refusal.as_deref()));
             }
             let resumed_agent = match found {
                 Some(found) => {
@@ -229,8 +229,8 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
             match minted {
                 MintedAgent::DryRun { ref intent } => {
                     let mut data = build_dry_run_mint_envelope(&cfg_path, intent);
-                    mark_save_refused(&mut data, save_refusal.as_deref());
-                    return Ok(Envelope::success(ctx.environment, ctx.dry_run, data));
+                    block_agent(&mut data, save_refusal.as_deref());
+                    return Ok(dry_run_envelope(ctx, data, save_refusal.as_deref()));
                 }
                 MintedAgent::Live { ref api_key, .. } => {
                     (api_key.clone(), AgentOutcome::Minted(minted))
@@ -468,7 +468,7 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
     )
     .await;
 
-    let mut data = build_envelope_data(
+    let data = build_envelope_data(
         &cfg_path,
         config_written,
         &wallet_outcome,
@@ -478,8 +478,21 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
         &webhook_outcome,
         ctx.dry_run,
     );
-    mark_save_refused(&mut data, save_refusal.as_deref());
-    Ok(Envelope::success(ctx.environment, ctx.dry_run, data))
+    Ok(dry_run_envelope(ctx, data, save_refusal.as_deref()))
+}
+
+fn block_agent(data: &mut serde_json::Value, refusal: Option<&str>) {
+    if let (Some(msg), Some(agent)) = (refusal, data.get_mut("agent")) {
+        let was = agent["action"].take();
+        *agent = json!({ "action": "blocked", "would_have": was, "reason": msg });
+    }
+}
+
+fn dry_run_envelope(ctx: &Ctx, mut data: serde_json::Value, refusal: Option<&str>) -> Envelope {
+    mark_save_refused(&mut data, refusal);
+    let mut env = Envelope::success(ctx.environment, ctx.dry_run, data);
+    env.ok = refusal.is_none();
+    env
 }
 
 fn mark_save_refused(data: &mut serde_json::Value, refusal: Option<&str>) {

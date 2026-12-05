@@ -370,41 +370,35 @@ async fn init_refuses_newer_schema_config_before_any_request_or_keystore() {
     let server = wiremock::MockServer::start().await;
     let dir = tmp.path().to_path_buf();
     let base = server.uri();
-    for dry_run in [false] {
-        let (run_dir, base) = (dir.clone(), base.clone());
-        let out = tokio::task::spawn_blocking(move || {
-            let dir = run_dir;
-            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"));
-            cmd.current_dir(&dir)
-                .env_clear()
-                .args(["--env", "local", "--allow-custom-endpoints", "--no-trace"])
-                .args(["--api-base", &base, "--api-key", "k"])
-                .args(["--config", ".taskfast/config.json"]);
-            if dry_run {
-                cmd.arg("--dry-run");
-            }
-            std::fs::write(dir.join("pw"), "pw").unwrap();
-            cmd.args(["init", "--generate-wallet", "--no-interactive"])
-                .args(["--wallet-password-file", "pw", "--keystore-path"])
-                .arg(dir.join("ks.json"))
-                .output()
-                .unwrap()
-        })
-        .await
-        .unwrap();
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(!out.status.success(), "{text}");
-        assert!(text.contains("schema_version 99"), "{text}");
-        assert!(!dir.join("ks.json").exists());
-        assert_eq!(
-            std::fs::read_to_string(dir.join(".taskfast/config.json")).unwrap(),
-            src
-        );
-    }
+    let (run_dir, base) = (dir.clone(), base.clone());
+    let out = tokio::task::spawn_blocking(move || {
+        let dir = run_dir;
+        std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
+            .current_dir(&dir)
+            .env_clear()
+            .args(["--env", "local", "--allow-custom-endpoints", "--no-trace"])
+            .args(["--api-base", &base, "--api-key", "k"])
+            .args(["--config", ".taskfast/config.json"])
+            .args(["init", "--generate-wallet", "--no-interactive"])
+            .args(["--wallet-password-file", "pw", "--keystore-path"])
+            .arg(dir.join("ks.json"))
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!out.status.success(), "{text}");
+    assert!(text.contains("schema_version 99"), "{text}");
+    assert!(!dir.join("ks.json").exists());
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".taskfast/config.json")).unwrap(),
+        src
+    );
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 
@@ -461,6 +455,7 @@ async fn init_dry_run_on_newer_schema_config_keeps_read_checks_and_reports_refus
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");
     let v: serde_json::Value = serde_json::from_str(&stdout).expect(&stdout);
+    assert_eq!(v["ok"], false, "{stdout}");
     assert_eq!(v["data"]["config_file"]["would_write"], false, "{stdout}");
     assert!(
         v["data"]["config_file"]["save_error"]
@@ -471,6 +466,47 @@ async fn init_dry_run_on_newer_schema_config_keeps_read_checks_and_reports_refus
     );
     assert!(v["data"]["readiness"].is_object(), "{stdout}");
     assert!(!server.received_requests().await.unwrap().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join(".taskfast/config.json")).unwrap(),
+        src
+    );
+}
+
+#[tokio::test]
+async fn init_dry_run_without_a_key_on_newer_schema_config_blocks_the_agent_action() {
+    let tmp = private_tempdir();
+    let src = r#"{"schema_version":99,"future_field":true}"#;
+    write_config(tmp.path(), src);
+    let (dir, base) = (tmp.path().to_path_buf(), "http://127.0.0.1:9".to_string());
+    let out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
+            .current_dir(&dir)
+            .env_clear()
+            .args(["--env", "local", "--allow-custom-endpoints", "--no-trace"])
+            .args(["--api-base", &base, "--dry-run"])
+            .args(["--config", ".taskfast/config.json"])
+            .args(["init", "--skip-wallet", "--no-interactive"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let v: serde_json::Value = serde_json::from_str(&stdout).expect(&stdout);
+    assert_eq!(v["ok"], false, "{stdout}");
+    assert_eq!(v["data"]["agent"]["action"], "blocked", "{stdout}");
+    assert!(
+        v["data"]["agent"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("schema_version 99"),
+        "{stdout}"
+    );
+    assert_eq!(v["data"]["config_file"]["would_write"], false, "{stdout}");
+    assert!(
+        v["data"]["config_file"]["save_error"].is_string(),
+        "{stdout}"
+    );
     assert_eq!(
         std::fs::read_to_string(tmp.path().join(".taskfast/config.json")).unwrap(),
         src
