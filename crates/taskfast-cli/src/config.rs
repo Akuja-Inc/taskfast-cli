@@ -319,7 +319,28 @@ impl Config {
         self.commit_staged(Self::stage(path)?.with_baseline(baseline))
     }
 
+    pub(crate) fn ensure_writable(&self, path: &Path) -> Result<(), ConfigError> {
+        if self.schema_version > CURRENT_SCHEMA_VERSION {
+            return Err(ConfigError::Io {
+                path: path.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "config {} has schema_version {}, newer than this CLI's {}; refusing \
+                         to save because it would drop fields this CLI does not know. Upgrade \
+                         taskfast-cli and re-run.",
+                        path.display(),
+                        self.schema_version,
+                        CURRENT_SCHEMA_VERSION
+                    ),
+                ),
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn body(&self, path: &Path) -> Result<Vec<u8>, ConfigError> {
+        self.ensure_writable(path)?;
         let mut to_write = self.clone();
         if to_write.schema_version == 0 {
             to_write.schema_version = CURRENT_SCHEMA_VERSION;
@@ -468,6 +489,51 @@ mod tests {
             log_format: Some("json".into()),
             receipt_timeout: Some("3min".into()),
         }
+    }
+
+    #[test]
+    fn save_refuses_newer_schema_and_leaves_file_untouched() {
+        let tmp = crate::state_store::private_tempdir();
+        let path = tmp.path().join("config.json");
+        let src = format!(
+            "{{\"schema_version\":{},\"wallet_address\":\"0xabc\",\"future_field\":{{\"a\":1}}}}",
+            CURRENT_SCHEMA_VERSION + 1
+        );
+        fs::write(&path, &src).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let mut cfg = Config::load(&path).expect("newer schema still loads");
+        cfg.wallet_address = Some("0xdef".into());
+        let err = cfg.save(&path).unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::Io { source, .. } if source.kind() == std::io::ErrorKind::InvalidInput),
+            "{err}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains(&path.display().to_string()), "{msg}");
+        assert!(
+            msg.contains(&(CURRENT_SCHEMA_VERSION + 1).to_string()),
+            "{msg}"
+        );
+        assert!(msg.contains("Upgrade"), "{msg}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), src);
+    }
+
+    #[test]
+    fn save_current_schema_still_overwrites() {
+        let tmp = crate::state_store::private_tempdir();
+        let path = tmp.path().join("config.json");
+        sample().save(&path).unwrap();
+        let mut cfg = Config::load(&path).unwrap();
+        cfg.wallet_address = Some("0xdef".into());
+        cfg.save(&path).unwrap();
+        assert_eq!(
+            Config::load(&path).unwrap().wallet_address.as_deref(),
+            Some("0xdef")
+        );
     }
 
     #[test]

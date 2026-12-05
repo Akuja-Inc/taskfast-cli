@@ -15,6 +15,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
+- `init` and `config set` now refuse to save a config whose `schema_version` is newer than the CLI supports, instead of rewriting it without the fields this CLI does not know. The error names the file and both versions and tells you to upgrade; the file is left untouched. `init` refuses before it stages files, creates a keystore or sends a request. With `--dry-run`, `config set` fails the same way, and `init` still runs its read checks and reports `would_write: false` with a `save_error` (gh#312).
 - Saving a keystore writes the ciphertext to a private temporary file beside the target and publishes it with a hard link, so a failed save removes only its own temporary file and never another keystore at the final path (gh#369).
 - `bond post` (v4) reports `already_posted` instead of a funding error when another worker sharing the wallet posts the same bond after this run's approval confirms and spends the allowance or balance. The check is the existing exact-bond lookup, and the confirmed approval hash stays in the result (gh#383).
 

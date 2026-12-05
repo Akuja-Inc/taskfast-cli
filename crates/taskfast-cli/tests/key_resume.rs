@@ -437,6 +437,28 @@ async fn a_dry_run_with_a_record_reports_it_and_writes_nothing() {
     assert!(!v.to_string().contains(KEY), "{v}");
     assert_eq!(requests(&fx.server).await, Vec::new());
     assert_eq!(tree(&fx.root), before);
+
+    let newer = fx.config("config.json");
+    fs::write(&newer, r#"{"schema_version":99}"#).unwrap();
+    fs::set_permissions(&newer, fs::Permissions::from_mode(0o600)).unwrap();
+    let before = tree(&fx.root);
+    let env = init::run(
+        &ctx_for(&fx.server, fx.config("config.json"), true),
+        keyless_args(),
+    )
+    .await
+    .unwrap();
+    let v = serde_json::to_value(&env).unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["data"]["agent"]["action"], "blocked");
+    assert_eq!(v["data"]["agent"]["would_have"], "would_resume");
+    assert_eq!(v["data"]["agent"]["pending_key"], shown(&record));
+    assert_eq!(v["data"]["config_file"]["would_write"], false);
+    assert!(v["data"]["config_file"]["save_error"]
+        .as_str()
+        .unwrap()
+        .contains("schema_version 99"));
+    assert_eq!(tree(&fx.root), before);
 }
 
 #[tokio::test]
