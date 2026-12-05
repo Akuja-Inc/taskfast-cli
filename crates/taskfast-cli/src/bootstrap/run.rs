@@ -113,7 +113,11 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
         check_generated_keystore(&args, &cfg_path)?;
     }
     let (mut cfg, baseline) = Config::load_baselined(&cfg_path)?;
-    cfg.ensure_writable(&cfg_path)?;
+    let save_refusal = match cfg.ensure_writable(&cfg_path) {
+        Err(e) if ctx.dry_run => Some(e.to_string()),
+        Err(e) => return Err(e.into()),
+        Ok(()) => None,
+    };
     let url_set = args
         .webhook_url
         .as_deref()
@@ -158,11 +162,9 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
         Err(CmdError::MissingApiKey) => {
             let found = pending_key(ctx, &cfg_path)?;
             if let (true, Some(found)) = (ctx.dry_run, &found) {
-                return Ok(Envelope::success(
-                    ctx.environment,
-                    ctx.dry_run,
-                    build_dry_run_resume_envelope(&cfg_path, found),
-                ));
+                let mut data = build_dry_run_resume_envelope(&cfg_path, found);
+                mark_save_refused(&mut data, save_refusal.as_deref());
+                return Ok(Envelope::success(ctx.environment, ctx.dry_run, data));
             }
             let resumed_agent = match found {
                 Some(found) => {
@@ -226,11 +228,9 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
             };
             match minted {
                 MintedAgent::DryRun { ref intent } => {
-                    return Ok(Envelope::success(
-                        ctx.environment,
-                        ctx.dry_run,
-                        build_dry_run_mint_envelope(&cfg_path, intent),
-                    ));
+                    let mut data = build_dry_run_mint_envelope(&cfg_path, intent);
+                    mark_save_refused(&mut data, save_refusal.as_deref());
+                    return Ok(Envelope::success(ctx.environment, ctx.dry_run, data));
                 }
                 MintedAgent::Live { ref api_key, .. } => {
                     (api_key.clone(), AgentOutcome::Minted(minted))
@@ -468,7 +468,7 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
     )
     .await;
 
-    let data = build_envelope_data(
+    let mut data = build_envelope_data(
         &cfg_path,
         config_written,
         &wallet_outcome,
@@ -478,7 +478,15 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
         &webhook_outcome,
         ctx.dry_run,
     );
+    mark_save_refused(&mut data, save_refusal.as_deref());
     Ok(Envelope::success(ctx.environment, ctx.dry_run, data))
+}
+
+fn mark_save_refused(data: &mut serde_json::Value, refusal: Option<&str>) {
+    if let (Some(msg), Some(file)) = (refusal, data.get_mut("config_file")) {
+        file["would_write"] = json!(false);
+        file["save_error"] = json!(msg);
+    }
 }
 
 /// Build a remediation hint for the common "stale config" failure: the agent
