@@ -1120,6 +1120,24 @@ impl TempoSession {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<(), CmdError>>,
     {
+        self.ensure_allowance_recording(token, spender, required, before_approve, &mut None)
+            .await
+    }
+
+    /// [`Self::ensure_allowance_checked`] that records the confirmed `approve`
+    /// hash in `approved` even when the allowance read-back then fails.
+    pub async fn ensure_allowance_recording<F, Fut>(
+        &self,
+        token: Address,
+        spender: Address,
+        required: U256,
+        before_approve: F,
+        approved: &mut Option<TxHash>,
+    ) -> Result<Option<TxHash>, CmdError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), CmdError>>,
+    {
         let current_allowance = self.erc20_allowance(token, self.address(), spender).await?;
         if current_allowance >= required {
             return Ok(None);
@@ -1140,6 +1158,7 @@ impl TempoSession {
             )
             .await
             .map_err(Guarded::into_error)?;
+        *approved = Some(approve_hash);
         let new_allowance = self.erc20_allowance(token, self.address(), spender).await?;
         if new_allowance < required {
             return Err(CmdError::Server(format!(
@@ -1504,6 +1523,7 @@ pub struct MockTempoRpc {
     /// (`None` = pre-EIP-155), aligned with `sent_transactions`.
     signed_chain_ids: Mutex<Vec<Option<u64>>>,
     lose_broadcast_ack: std::sync::atomic::AtomicBool,
+    approve_leaves_allowance: std::sync::atomic::AtomicBool,
     /// World changes applied when a tx with the trigger selector reaches the
     /// node: `eth_call` answers by selector, and raw results by method.
     after_broadcast_calls: Mutex<HashMap<[u8; 4], Vec<CallChange>>>,
@@ -1534,6 +1554,7 @@ impl Default for MockTempoRpc {
             tx_hashes: Mutex::new(Vec::new()),
             raw_calls: Mutex::new(Vec::new()),
             lose_broadcast_ack: std::sync::atomic::AtomicBool::new(false),
+            approve_leaves_allowance: std::sync::atomic::AtomicBool::new(false),
             signed_chain_ids: Mutex::new(Vec::new()),
             after_broadcast_calls: Mutex::new(HashMap::new()),
             after_broadcast_raw: Mutex::new(HashMap::new()),
@@ -1569,6 +1590,10 @@ impl MockTempoRpc {
             .lock()
             .unwrap()
             .insert((token, owner, spender), allowance);
+    }
+
+    pub fn spend_allowance_on_approve(&self) {
+        self.approve_leaves_allowance.store(true, Ordering::SeqCst);
     }
 
     pub fn lose_broadcast_ack(&self) {
@@ -1837,7 +1862,7 @@ impl MockTempoRpc {
         self.receipts.lock().unwrap().insert(hash, !reverted);
         // An approve only takes effect if it mined; a reverted one changes
         // nothing.
-        if !reverted {
+        if !reverted && !self.approve_leaves_allowance.load(Ordering::SeqCst) {
             if let Some(call) = approve {
                 self.allowances
                     .lock()

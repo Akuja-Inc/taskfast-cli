@@ -13,6 +13,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Fixed
+
+- `bond post` (v4) reports `already_posted` instead of a funding error when another worker sharing the wallet posts the same bond after this run's approval confirms and spends the allowance or balance. The check is the existing exact-bond lookup, and the confirmed approval hash stays in the result (gh#383).
+
 ## [2.0.0] - 2026-12-04
 
 ### Added
