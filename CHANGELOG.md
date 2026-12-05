@@ -13,6 +13,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Fixed
+
+- Saving a keystore writes the ciphertext to a private temporary file beside the target and publishes it with a hard link, so a failed save removes only its own temporary file and never another keystore at the final path (gh#369).
+
 ## [2.0.0] - 2026-12-04
 
 ### Added
