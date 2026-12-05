@@ -2024,14 +2024,15 @@ mod tests {
             assert!(!text.contains(banned), "{text}");
         }
         assert!(text.contains(&destination), "{text}");
-        let shell = std::process::Command::new("sh")
-            .current_dir(&repo.work)
-            .args([
-                "-c",
-                "git remote get-url --push --all origin | git hash-object --stdin",
-            ])
-            .output()
-            .unwrap();
+        let mut sh = std::process::Command::new("sh");
+        sh.current_dir(&repo.work).args([
+            "-c",
+            "git remote get-url --push --all origin | git hash-object --stdin",
+        ]);
+        for var in local_env_vars() {
+            sh.env_remove(var);
+        }
+        let shell = sh.output().unwrap();
         assert_eq!(String::from_utf8_lossy(&shell.stdout).trim(), destination);
         git(
             &repo.work,
