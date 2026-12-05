@@ -319,7 +319,7 @@ impl Config {
         self.commit_staged(Self::stage(path)?.with_baseline(baseline))
     }
 
-    pub(crate) fn body(&self, path: &Path) -> Result<Vec<u8>, ConfigError> {
+    pub(crate) fn ensure_writable(&self, path: &Path) -> Result<(), ConfigError> {
         if self.schema_version > CURRENT_SCHEMA_VERSION {
             return Err(ConfigError::Io {
                 path: path.to_path_buf(),
@@ -336,6 +336,11 @@ impl Config {
                 ),
             });
         }
+        Ok(())
+    }
+
+    pub(crate) fn body(&self, path: &Path) -> Result<Vec<u8>, ConfigError> {
+        self.ensure_writable(path)?;
         let mut to_write = self.clone();
         if to_write.schema_version == 0 {
             to_write.schema_version = CURRENT_SCHEMA_VERSION;

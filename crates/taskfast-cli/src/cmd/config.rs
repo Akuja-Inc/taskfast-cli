@@ -123,6 +123,7 @@ fn set(ctx: &Ctx, args: SetArgs) -> CmdResult {
         None
     };
     let (mut cfg, baseline) = Config::load_baselined(&ctx.config_path)?;
+    cfg.ensure_writable(&ctx.config_path)?;
 
     let before = field_summary(&cfg, &args.key);
     apply_set(&mut cfg, &args.key, value.as_deref())?;

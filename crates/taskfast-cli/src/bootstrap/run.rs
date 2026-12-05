@@ -113,6 +113,7 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
         check_generated_keystore(&args, &cfg_path)?;
     }
     let (mut cfg, baseline) = Config::load_baselined(&cfg_path)?;
+    cfg.ensure_writable(&cfg_path)?;
     let url_set = args
         .webhook_url
         .as_deref()

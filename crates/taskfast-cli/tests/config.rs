@@ -338,34 +338,72 @@ fn config_migrate_refuses_to_replace_a_config_that_changed_after_it_was_read() {
 #[tokio::test]
 async fn set_refuses_newer_schema_config_and_leaves_it_unchanged() {
     let tmp = private_tempdir();
-    let path = tmp.path().join(".taskfast").join("config.json");
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let src = r#"{"schema_version":99,"wallet_address":"0xabc","future_field":true}"#;
-    std::fs::write(&path, src).unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        std::fs::set_permissions(
-            path.parent().unwrap(),
-            std::fs::Permissions::from_mode(0o700),
+    let path = write_config(tmp.path(), src);
+
+    for dry_run in [false, true] {
+        let mut ctx = ctx_for(path.clone());
+        ctx.dry_run = dry_run;
+        let err = run(
+            &ctx,
+            Command::Set(SetArgs {
+                key: "wallet_address".into(),
+                value: Some("0xfeed".into()),
+                unset: false,
+            }),
         )
-        .unwrap();
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert!(err.contains("schema_version 99"), "{err}");
+        assert!(err.contains("Upgrade"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), src);
     }
-    let ctx = ctx_for(path.clone());
+}
 
-    let err = run(
-        &ctx,
-        Command::Set(SetArgs {
-            key: "wallet_address".into(),
-            value: Some("0xfeed".into()),
-            unset: false,
-        }),
-    )
-    .await
-    .unwrap_err()
-    .to_string();
-
-    assert!(err.contains("schema_version 99"), "{err}");
-    assert!(err.contains("Upgrade"), "{err}");
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), src);
+#[tokio::test]
+async fn init_refuses_newer_schema_config_before_any_request_or_keystore() {
+    let tmp = private_tempdir();
+    let src = r#"{"schema_version":99,"future_field":true}"#;
+    write_config(tmp.path(), src);
+    let server = wiremock::MockServer::start().await;
+    let dir = tmp.path().to_path_buf();
+    let base = server.uri();
+    for dry_run in [false, true] {
+        let (run_dir, base) = (dir.clone(), base.clone());
+        let out = tokio::task::spawn_blocking(move || {
+            let dir = run_dir;
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"));
+            cmd.current_dir(&dir)
+                .env_clear()
+                .args(["--env", "local", "--allow-custom-endpoints", "--no-trace"])
+                .args(["--api-base", &base, "--api-key", "k"])
+                .args(["--config", ".taskfast/config.json"]);
+            if dry_run {
+                cmd.arg("--dry-run");
+            }
+            std::fs::write(dir.join("pw"), "pw").unwrap();
+            cmd.args(["init", "--generate-wallet", "--no-interactive"])
+                .args(["--wallet-password-file", "pw", "--keystore-path"])
+                .arg(dir.join("ks.json"))
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!out.status.success(), "{text}");
+        assert!(text.contains("schema_version 99"), "{text}");
+        assert!(!dir.join("ks.json").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".taskfast/config.json")).unwrap(),
+            src
+        );
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
 }
