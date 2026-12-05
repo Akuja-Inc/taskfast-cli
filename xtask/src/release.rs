@@ -675,7 +675,7 @@ pub(crate) fn release(
     let mut tagged: Option<String> = None;
     let mut unexpected_commit = false;
     let mut tag_rejected = false;
-    let mut destination_changed = false;
+    let mut destination_changed: Option<String> = None;
     let mut push_attempt: Option<(String, String, String)> = None;
 
     let outcome = (|| -> Result<(String, String, String)> {
@@ -714,7 +714,7 @@ pub(crate) fn release(
         }
         if push {
             if ensure_single_destination(root)? != destination {
-                destination_changed = true;
+                destination_changed = Some(tag_object.clone());
                 bail!("origin changed since the preflight check; refusing to push to a destination that was not checked");
             }
             let args = push_args(&sha, &tag_object, &version);
@@ -739,11 +739,12 @@ pub(crate) fn release(
                 format!(
                     "the release tag taskfast-cli-v{version} failed validation. Another operation may own it, so it was left in place and nothing was pushed, reset or restored.\nInspect it before doing anything else: git show refs/tags/taskfast-cli-v{version}\nStarting commit: {orig_head}."
                 )
-            } else if let (Some(sha), Some(version), true) =
-                (&release_commit, &tagged, destination_changed)
+            } else if let (Some(sha), Some(version), Some(tag_object)) =
+                (&release_commit, &tagged, &destination_changed)
             {
                 format!(
-                    "origin changed before the push, so nothing was pushed, reset or restored.\nThe local release commit {sha} and tag taskfast-cli-v{version} were left in place; a signing tool may have replaced the tag.\nInspect the tag first: git show refs/tags/taskfast-cli-v{version}\nThen restore the origin that was checked at the start (git remote -v shows the current one) and run the release command's publish step again.\nStarting commit: {orig_head}."
+                    "origin changed before the push, so nothing was pushed, reset or restored.\nThe local release commit {sha} and tag taskfast-cli-v{version} were left in place; a signing tool may have replaced the tag.\nInspect the tag first: git show refs/tags/taskfast-cli-v{version}\nRestore the origin that was checked at the start (git remote -v shows the current one). Run the command below only after that, and only if the tag you inspected is object {tag_object}, the one it pushes.\n{}\nStarting commit: {orig_head}.",
+                    publish_instructions(sha, tag_object, version, &destination)
                 )
             } else if release_commit.is_none() && ensure_main_at(root, &orig_head).is_err() {
                 moved_head_hint(root, &orig_head)
@@ -2090,29 +2091,6 @@ mod tests {
     }
 
     #[test]
-    fn a_destination_mismatch_prints_no_tag_deletion_or_reset() {
-        let repo = release_repo();
-        let elsewhere = repo.work.with_file_name("elsewhere.git");
-        git(&repo.work, &["init", "--bare", elsewhere.to_str().unwrap()]).unwrap();
-        let work = repo.work.clone();
-        let target = elsewhere.to_str().unwrap().to_owned();
-        let version = next_version(&repo.work);
-        let err = release(&repo.work, BumpLevel::Patch, false, true, &mut |_| {
-            git(&work, &["remote", "set-url", "origin", &target]).unwrap();
-            Ok(version.clone())
-        })
-        .unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(msg.contains("origin changed"), "{msg}");
-        assert!(msg.contains("git show refs/tags/taskfast-cli-v"), "{msg}");
-        for banned in ["tag -d", "tag --delete", "git reset", "git restore"] {
-            assert!(!msg.contains(banned), "{banned}: {msg}");
-        }
-        assert_eq!(git(&elsewhere, &["tag", "--list"]).unwrap(), "");
-        assert_eq!(git(&repo.origin, &["tag", "--list"]).unwrap(), "");
-    }
-
-    #[test]
     fn the_fingerprint_ignores_git_overrides_inherited_from_the_caller() {
         let repo = release_repo();
         let linked = repo.work.with_file_name("linked");
@@ -2146,6 +2124,18 @@ mod tests {
         assert!(msg.contains("origin changed since the preflight"), "{msg}");
         assert!(!msg.contains(elsewhere.to_str().unwrap()), "{msg}");
         assert!(!msg.contains("may have accepted"), "{msg}");
+        assert!(msg.contains("git show refs/tags/taskfast-cli-v"), "{msg}");
+        assert!(
+            msg.contains("git remote get-url --push --all origin"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("git push --atomic --no-follow-tags origin"),
+            "{msg}"
+        );
+        for banned in ["tag -d", "tag --delete", "git reset", "git restore"] {
+            assert!(!msg.contains(banned), "{banned}: {msg}");
+        }
         assert_eq!(git(&elsewhere, &["branch", "--list"]).unwrap(), "");
         assert_eq!(git(&elsewhere, &["tag", "--list"]).unwrap(), "");
         assert_eq!(git(&repo.origin, &["tag", "--list"]).unwrap(), "");
