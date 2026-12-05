@@ -584,6 +584,60 @@ async fn v4_a_bond_that_appears_after_the_approve_sends_no_post() {
 }
 
 #[tokio::test]
+async fn v4_a_bond_posted_by_another_worker_after_the_approve_is_already_posted_not_a_funding_error(
+) {
+    let w = world(|a| v4_quote(wallet_of(a))).await;
+    w.node.set_allowance(
+        TOKEN.parse().unwrap(),
+        w.keys.address,
+        PINNED_BOND.parse().unwrap(),
+        U256::ZERO,
+    );
+    w.node.spend_allowance_on_approve();
+    w.node.after_broadcast_set_call(
+        sel("approve(address,uint256)"),
+        sel("getBond(bytes32)"),
+        posted_state(),
+    );
+    let mut done = v4_quote(wallet_of(w.keys.address));
+    done["bond_status"] = json!("posted");
+    mount_quote(&w.api, done, None).await;
+
+    let env = go(&w, args(&w.keys)).await.expect("already posted");
+
+    let d = data(&env);
+    assert_eq!(d["action"], "already_posted");
+    let sent = w.node.sent_transactions();
+    assert_eq!(sent.len(), 1, "only the approve");
+    assert_eq!(
+        d["approval_tx_hash"],
+        format!("{:#x}", w.node.tx_hashes()[0])
+    );
+}
+
+#[tokio::test]
+async fn v4_happy_path_sends_one_report_carrying_the_bond_post_hash() {
+    let w = world(|a| v4_quote(wallet_of(a))).await;
+
+    let env = go(&w, args(&w.keys)).await.expect("v4 post");
+
+    let d = data(&env);
+    let post_hash = format!("{:#x}", w.node.tx_hashes().last().unwrap());
+    assert_eq!(d["post_tx_hash"], post_hash);
+    let reports: Vec<Value> = w
+        .api
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path().ends_with("/stake/report"))
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0]["tx_hash"], post_hash);
+}
+
+#[tokio::test]
 async fn v4_already_posted_keeps_the_quoted_status_when_the_follow_up_poll_yields_none() {
     let w = world(|a| {
         let mut q = v4_quote(wallet_of(a));
