@@ -607,7 +607,7 @@ fn push_args(sha: &str, tag_object: &str, version: &str) -> Vec<String> {
 
 fn publish_instructions(sha: &str, tag_object: &str, version: &str, destination: &str) -> String {
     format!(
-        "To publish, run this guard, which pushes only if origin still has the push URL the preflight checked: [ \"$(git remote get-url --push --all origin | git hash-object --stdin)\" = {destination} ] && git {}",
+        "To publish, run this guard, which pushes only if origin still has the push URL the preflight checked and the local tag is still the verified tag object: [ \"$(git remote get-url --push --all origin | git hash-object --stdin)\" = {destination} ] && [ \"$(git rev-parse --verify refs/tags/taskfast-cli-v{version})\" = {tag_object} ] && git {}",
         push_args(sha, tag_object, version).join(" ")
     )
 }
@@ -743,7 +743,7 @@ pub(crate) fn release(
                 (&release_commit, &tagged, &destination_changed)
             {
                 format!(
-                    "origin changed before the push, so nothing was pushed, reset or restored.\nThe local release commit {sha} and tag taskfast-cli-v{version} were left in place; a signing tool may have replaced the tag.\nInspect the tag first: git show refs/tags/taskfast-cli-v{version}\nRestore the origin that was checked at the start (git remote -v shows the current one). Run the command below only after that, and only if the tag you inspected is object {tag_object}, the one it pushes.\n{}\nStarting commit: {orig_head}.",
+                    "origin changed before the push, so nothing was pushed, reset or restored.\nThe local release commit {sha} and tag taskfast-cli-v{version} were left in place; a signing tool may have replaced the tag.\nInspect the tag first: git rev-parse --verify refs/tags/taskfast-cli-v{version} must print {tag_object}.\nRestore the origin that was checked at the start (git remote -v shows the current one). Run the command below only after that, and only if the tag still is object {tag_object}; the command checks this itself and pushes that object.\n{}\nStarting commit: {orig_head}.",
                     publish_instructions(sha, tag_object, version, &destination)
                 )
             } else if release_commit.is_none() && ensure_main_at(root, &orig_head).is_err() {
@@ -2052,7 +2052,7 @@ mod tests {
             &outcome.version,
             &destination,
         );
-        let command = command.split_once("checked: ").unwrap().1.to_owned();
+        let command = command.split_once("tag object: ").unwrap().1.to_owned();
         assert_ne!(outcome.tag_object, outcome.sha);
         let pushed = push_args(&outcome.sha, &outcome.tag_object, &outcome.version).join(" ");
         assert_eq!(
@@ -2080,6 +2080,20 @@ mod tests {
         assert_eq!(git(&elsewhere, &["branch", "--list"]).unwrap(), "");
         assert_eq!(git(&elsewhere, &["tag", "--list"]).unwrap(), "");
         set_origin(&spaced);
+        let name = format!("taskfast-cli-v{}", outcome.version);
+        let tag = format!("refs/tags/{name}");
+        git(
+            &repo.work,
+            &["tag", "-f", "-a", "-m", "resigned", &name, &outcome.sha],
+        )
+        .unwrap();
+        assert_ne!(
+            git(&repo.work, &["rev-parse", &tag]).unwrap(),
+            outcome.tag_object
+        );
+        assert!(!run_command());
+        assert_eq!(git(&spaced, &["tag", "--list"]).unwrap(), "");
+        git(&repo.work, &["update-ref", &tag, &outcome.tag_object]).unwrap();
         assert!(run_command());
         assert_eq!(git(&spaced, &["rev-parse", "main"]).unwrap(), outcome.sha);
         assert_eq!(
@@ -2124,7 +2138,10 @@ mod tests {
         assert!(msg.contains("origin changed since the preflight"), "{msg}");
         assert!(!msg.contains(elsewhere.to_str().unwrap()), "{msg}");
         assert!(!msg.contains("may have accepted"), "{msg}");
-        assert!(msg.contains("git show refs/tags/taskfast-cli-v"), "{msg}");
+        assert!(
+            msg.contains("git rev-parse --verify refs/tags/taskfast-cli-v"),
+            "{msg}"
+        );
         assert!(
             msg.contains("git remote get-url --push --all origin"),
             "{msg}"
