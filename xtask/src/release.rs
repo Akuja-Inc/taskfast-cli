@@ -607,7 +607,7 @@ fn push_args(sha: &str, tag_object: &str, version: &str) -> Vec<String> {
 
 fn publish_instructions(sha: &str, tag_object: &str, version: &str, destination: &str) -> String {
     format!(
-        "To publish, run this guard, which pushes only if origin still has the push URL the preflight checked: [ \"$(git remote get-url --push --all origin | git hash-object --stdin)\" = {destination} ] && git {}",
+        "To publish, run this guard, which pushes only if origin still has the push URL the preflight checked and the local tag is still the verified tag object: [ \"$(git remote get-url --push --all origin | git hash-object --stdin)\" = {destination} ] && [ \"$(git rev-parse --verify refs/tags/taskfast-cli-v{version})\" = {tag_object} ] && git {}",
         push_args(sha, tag_object, version).join(" ")
     )
 }
@@ -675,6 +675,7 @@ pub(crate) fn release(
     let mut tagged: Option<String> = None;
     let mut unexpected_commit = false;
     let mut tag_rejected = false;
+    let mut destination_changed: Option<String> = None;
     let mut push_attempt: Option<(String, String, String)> = None;
 
     let outcome = (|| -> Result<(String, String, String)> {
@@ -713,6 +714,7 @@ pub(crate) fn release(
         }
         if push {
             if ensure_single_destination(root)? != destination {
+                destination_changed = Some(tag_object.clone());
                 bail!("origin changed since the preflight check; refusing to push to a destination that was not checked");
             }
             let args = push_args(&sha, &tag_object, &version);
@@ -736,6 +738,13 @@ pub(crate) fn release(
             } else if let (Some(version), true) = (&tagged, tag_rejected) {
                 format!(
                     "the release tag taskfast-cli-v{version} failed validation. Another operation may own it, so it was left in place and nothing was pushed, reset or restored.\nInspect it before doing anything else: git show refs/tags/taskfast-cli-v{version}\nStarting commit: {orig_head}."
+                )
+            } else if let (Some(sha), Some(version), Some(tag_object)) =
+                (&release_commit, &tagged, &destination_changed)
+            {
+                format!(
+                    "origin changed before the push, so nothing was pushed, reset or restored.\nThe local release commit {sha} and tag taskfast-cli-v{version} were left in place; a signing tool may have replaced the tag.\nInspect the tag first: git rev-parse --verify refs/tags/taskfast-cli-v{version} must print {tag_object}.\nRestore the origin that was checked at the start (git remote -v shows the current one). Run the command below only after that, and only if the tag still is object {tag_object}; the command checks this itself and pushes that object.\n{}\nStarting commit: {orig_head}.",
+                    publish_instructions(sha, tag_object, version, &destination)
                 )
             } else if release_commit.is_none() && ensure_main_at(root, &orig_head).is_err() {
                 moved_head_hint(root, &orig_head)
@@ -1902,36 +1911,6 @@ mod tests {
     }
 
     #[test]
-    fn the_printed_push_command_publishes_the_release_just_made() {
-        let repo = release_repo();
-        let version = run(&repo.work, false, &mut || Ok(())).unwrap();
-        let sha = git(&repo.work, &["rev-parse", "HEAD"]).unwrap();
-        let tag_object = git(
-            &repo.work,
-            &["rev-parse", &format!("refs/tags/taskfast-cli-v{version}")],
-        )
-        .unwrap();
-        assert_ne!(tag_object, sha);
-        let args = push_args(&sha, &tag_object, &version);
-        assert_eq!(
-            args.join(" "),
-            format!(
-                "push --atomic --no-follow-tags origin {sha}:refs/heads/main {tag_object}:refs/tags/taskfast-cli-v{version}"
-            )
-        );
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        git(&repo.work, &refs).unwrap();
-        assert_eq!(
-            git(&repo.origin, &["rev-parse", "refs/heads/main"]).unwrap(),
-            git(&repo.work, &["rev-parse", "HEAD"]).unwrap()
-        );
-        assert_eq!(
-            git(&repo.origin, &["tag", "--list"]).unwrap(),
-            format!("taskfast-cli-v{version}")
-        );
-    }
-
-    #[test]
     fn hidden_release_path_edits_block_the_release_and_stay_untouched() {
         for flag in ["--assume-unchanged", "--skip-worktree"] {
             let repo = release_repo();
@@ -2073,7 +2052,19 @@ mod tests {
             &outcome.version,
             &destination,
         );
-        let command = command.split_once("checked: ").unwrap().1.to_owned();
+        let command = command.split_once("tag object: ").unwrap().1.to_owned();
+        assert_ne!(outcome.tag_object, outcome.sha);
+        let pushed = push_args(&outcome.sha, &outcome.tag_object, &outcome.version).join(" ");
+        assert_eq!(
+            pushed,
+            format!(
+                "push --atomic --no-follow-tags origin {sha}:refs/heads/main {tag_object}:refs/tags/taskfast-cli-v{version}",
+                sha = outcome.sha,
+                tag_object = outcome.tag_object,
+                version = outcome.version
+            )
+        );
+        assert!(command.contains(&pushed), "{command}");
         let run_command = || {
             let mut sh = std::process::Command::new("sh");
             sh.current_dir(&repo.work).args(["-c", &command]);
@@ -2089,6 +2080,20 @@ mod tests {
         assert_eq!(git(&elsewhere, &["branch", "--list"]).unwrap(), "");
         assert_eq!(git(&elsewhere, &["tag", "--list"]).unwrap(), "");
         set_origin(&spaced);
+        let name = format!("taskfast-cli-v{}", outcome.version);
+        let tag = format!("refs/tags/{name}");
+        git(
+            &repo.work,
+            &["tag", "-f", "-a", "-m", "resigned", &name, &outcome.sha],
+        )
+        .unwrap();
+        assert_ne!(
+            git(&repo.work, &["rev-parse", &tag]).unwrap(),
+            outcome.tag_object
+        );
+        assert!(!run_command());
+        assert_eq!(git(&spaced, &["tag", "--list"]).unwrap(), "");
+        git(&repo.work, &["update-ref", &tag, &outcome.tag_object]).unwrap();
         assert!(run_command());
         assert_eq!(git(&spaced, &["rev-parse", "main"]).unwrap(), outcome.sha);
         assert_eq!(
@@ -2133,6 +2138,21 @@ mod tests {
         assert!(msg.contains("origin changed since the preflight"), "{msg}");
         assert!(!msg.contains(elsewhere.to_str().unwrap()), "{msg}");
         assert!(!msg.contains("may have accepted"), "{msg}");
+        assert!(
+            msg.contains("git rev-parse --verify refs/tags/taskfast-cli-v"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("git remote get-url --push --all origin"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("git push --atomic --no-follow-tags origin"),
+            "{msg}"
+        );
+        for banned in ["tag -d", "tag --delete", "git reset", "git restore"] {
+            assert!(!msg.contains(banned), "{banned}: {msg}");
+        }
         assert_eq!(git(&elsewhere, &["branch", "--list"]).unwrap(), "");
         assert_eq!(git(&elsewhere, &["tag", "--list"]).unwrap(), "");
         assert_eq!(git(&repo.origin, &["tag", "--list"]).unwrap(), "");
