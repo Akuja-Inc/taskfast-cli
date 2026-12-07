@@ -13,6 +13,11 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Changed
+
+- **Re-vendored the OpenAPI spec** (fetched 2026-12-07). No operations added
+  or removed.
+
 ### Fixed
 
 - `init` and `config set` now refuse to save a config whose `schema_version` is newer than the CLI supports, instead of rewriting it without the fields this CLI does not know. The error names the file and both versions and tells you to upgrade; the file is left untouched. `init` refuses before it stages files, creates a keystore or sends a request. With `--dry-run`, `config set` fails the same way, and `init` still runs its read checks and reports `would_write: false` with a `save_error` (gh#312).
