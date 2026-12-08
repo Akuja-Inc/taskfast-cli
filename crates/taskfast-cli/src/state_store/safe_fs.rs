@@ -84,6 +84,7 @@ pub(super) struct Staged {
     ident: Stat,
     done: bool,
     lock: Option<OwnedFd>,
+    origin: Option<PathBuf>,
 }
 
 struct Who {
@@ -416,14 +417,16 @@ pub(super) fn open_dir(dir: &Path, create: bool) -> io::Result<Option<VerifiedDi
 }
 
 fn open_dir_with(dir: &Path, create: bool, retain: bool) -> io::Result<Option<VerifiedDir>> {
-    let anchor = if dir.is_relative() {
-        let fd = rustix::fs::open(".", search_flags(), Mode::empty())
-            .map_err(|e| os_err(Path::new("."), e))?;
-        Some((fd, std::env::current_dir()?))
-    } else {
-        None
-    };
-    walk_dir(dir, create, retain, anchor)
+    walk_dir(dir, create, retain, cwd_anchor(dir)?)
+}
+
+fn cwd_anchor(dir: &Path) -> io::Result<Option<(OwnedFd, PathBuf)>> {
+    if dir.is_absolute() {
+        return Ok(None);
+    }
+    let fd = rustix::fs::open(".", search_flags(), Mode::empty())
+        .map_err(|e| os_err(Path::new("."), e))?;
+    Ok(Some((fd, std::env::current_dir()?)))
 }
 
 fn walk_dir(
@@ -850,6 +853,25 @@ pub(super) fn shown_in(dir_fd: &VerifiedDir) -> &Path {
     &dir_fd.1
 }
 
+pub(super) fn recheck_origin(dir: &VerifiedDir, origin: Option<&Path>) -> io::Result<()> {
+    let Some(origin) = origin else {
+        return Ok(());
+    };
+    let held = fstat(&dir.0).map_err(|e| os_err(&dir.1, e))?;
+    let same = match open_dir(origin, false)? {
+        Some(now) => same_entry(&fstat(&now.0).map_err(|e| os_err(origin, e))?, &held),
+        None => false,
+    };
+    if same {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "the config directory {} moved (it no longer leads to {})",
+        origin.display(),
+        dir.1.display()
+    )))
+}
+
 pub(super) fn recheck_dir(dir_fd: &VerifiedDir) -> io::Result<()> {
     if let Some(chain) = &dir_fd.2 {
         let mut all: Vec<(&OwnedFd, &PathBuf)> = chain.held.iter().map(|(f, p)| (f, p)).collect();
@@ -894,24 +916,39 @@ fn leaf_of(path: &Path) -> io::Result<&OsStr> {
 }
 
 pub(super) fn stage_config(path: &Path) -> io::Result<Staged> {
-    let mut staged = stage(path)?;
+    let (mut staged, origin) = stage_anchored(path)?;
     staged.lock = Some(pending::open_config_lock(&staged.dir)?);
+    staged.origin = Some(origin);
     Ok(staged)
 }
 
 pub(super) fn stage(path: &Path) -> io::Result<Staged> {
+    stage_anchored(path).map(|(staged, _)| staged)
+}
+
+fn stage_anchored(path: &Path) -> io::Result<(Staged, PathBuf)> {
     let leaf = leaf_of(path)?;
     if pending::is_reserved_name(leaf) {
         return Err(refusal(path, "that file name is reserved by the CLI"));
     }
-    let dir = open_dir_pinned(path.parent().unwrap_or(Path::new("")))?;
+    let parent = path.parent().unwrap_or(Path::new(""));
+    let anchor = cwd_anchor(parent)?;
+    let origin = match &anchor {
+        Some((_, cwd)) if parent.as_os_str().is_empty() => cwd.clone(),
+        Some((_, cwd)) => cwd.join(parent),
+        None => parent.to_path_buf(),
+    };
+    let dir = walk_dir(parent, true, true, anchor)?
+        .ok_or_else(|| refusal(parent, "directory vanished"))?;
+    #[cfg(test)]
+    pending::run_staged_hook();
     if pending::is_inside_pending(&dir) {
         return Err(refusal(
             path,
             "that path is inside a pending directory, which holds one-time credentials",
         ));
     }
-    stage_in(Arc::new(dir), leaf)
+    Ok((stage_in(Arc::new(dir), leaf)?, origin))
 }
 
 pub(super) fn stage_in(dir: Arc<VerifiedDir>, leaf: &OsStr) -> io::Result<Staged> {
@@ -941,6 +978,7 @@ pub(super) fn stage_in(dir: Arc<VerifiedDir>, leaf: &OsStr) -> io::Result<Staged
         ident: staged,
         done: false,
         lock: None,
+        origin: None,
     })
 }
 

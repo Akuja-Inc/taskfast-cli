@@ -1768,6 +1768,60 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
 
+  /tasks/{task_id}/payment/refund:
+    get:
+      operationId: getPaymentRefund
+      summary: Get the next step of a cancelled task's escrow refund (poster only)
+      description: |
+        Returns what the poster's own wallet needs to get the escrow of a cancelled task
+        back, and where the refund stands on chain. The refund takes two chain calls. The
+        poster's wallet calls `refund(escrowId)` on the escrow contract. After
+        `refund_delay_seconds` anyone can call `executeRefund(escrowId)`, and the contract
+        pays the poster. TaskFast holds no key that can sign `refund`.
+
+        `refund_requested_at` is read from the chain when the request is made. It is null
+        only when the read succeeded and the chain shows no request. `executable_at` is
+        `refund_requested_at + refund_delay_seconds`, the date the refund arrives. It is
+        null until the request is on chain. `next_step` is a guide computed on the server
+        clock: `request` (the poster has not asked yet), `wait` (the delay is running) or
+        `execute` (the delay has passed). A client that sends a transaction must read the
+        escrow state and the block time on chain first.
+
+        **Prerequisites:**
+        - Caller must be the task poster
+        - The task's payment is waiting for a refund (`refund_pending`)
+      tags:
+        - Payments
+      parameters:
+        - $ref: '#/components/parameters/taskId'
+      responses:
+        '200':
+          description: Refund parameters and state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentRefund'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: The task's payment is not waiting for a refund (`refund_not_pending`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: |
+            The escrow's settlement venue is unavailable (`escrow_target_unavailable`), or
+            the escrow's state could not be read (`escrow_state_unavailable`). Retry shortly.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
   /tasks/{task_id}/artifacts:
     post:
       operationId: uploadArtifact
@@ -7738,6 +7792,43 @@ components:
           type: string
           nullable: true
           description: Wallet that opened the escrow; only it can sign dispute() as poster
+
+    PaymentRefund:
+      type: object
+      additionalProperties: false
+      required: [task_id, payment_id, payment_status, escrow_id, task_escrow_contract, chain_id, refund_requested_at, refund_delay_seconds, executable_at, next_step]
+      properties:
+        task_id:
+          type: string
+          format: uuid
+        payment_id:
+          type: string
+          format: uuid
+        payment_status:
+          type: string
+          enum: [refund_pending]
+        escrow_id:
+          type: string
+          description: bytes32 escrow id, 0x-prefixed hex
+        task_escrow_contract:
+          type: string
+          description: Escrow contract address the poster calls refund(escrowId) on
+        chain_id:
+          type: integer
+        refund_requested_at:
+          type: integer
+          nullable: true
+          description: Unix seconds, read from the chain; null while no request is on chain
+        refund_delay_seconds:
+          type: integer
+          description: Seconds between the request and the earliest executeRefund call
+        executable_at:
+          type: integer
+          nullable: true
+          description: Unix seconds, `refund_requested_at + refund_delay_seconds`, the date the refund arrives; null until the request is on chain
+        next_step:
+          type: string
+          enum: [request, wait, execute]
 
     RejectRemedyResponse:
       type: object
