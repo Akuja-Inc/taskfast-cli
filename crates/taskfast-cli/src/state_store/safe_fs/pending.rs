@@ -20,8 +20,8 @@ use rustix::io::Errno;
 
 use super::{
     dir_flags, file_mode, leaf_of, open_dir, open_dir_pinned, open_dir_pinned_existing, os_err,
-    owned_single_regular, provision_gitignore, recheck_dir, refusal, same_entry, stage_in,
-    sync_plan, trusted_leaf, trusted_state_dir, Staged, SyncDirs, VerifiedDir,
+    owned_single_regular, provision_gitignore, recheck_dir, recheck_origin, refusal, same_entry,
+    stage_in, sync_plan, trusted_leaf, trusted_state_dir, Staged, SyncDirs, VerifiedDir,
 };
 
 const PENDING_DIR: &str = ".taskfast-pending";
@@ -703,20 +703,7 @@ fn publish(
         None => Some(Locked::acquire(&dir.0, &dir.1)?),
     };
     recheck_dir(&dir)?;
-    if let Some(origin) = &staged.origin {
-        let at_origin = open_dir(origin, false)
-            .ok()
-            .flatten()
-            .and_then(|d| fstat(&d.0).ok());
-        let held = fstat(&dir.0).map_err(|e| os_err(&dir.1, e))?;
-        if !at_origin.is_some_and(|now| same_entry(&now, &held)) {
-            return Err(io::Error::other(format!(
-                "the config directory {} moved while the command ran (it no longer leads to {}), so the config was not written",
-                origin.display(),
-                dir.1.display()
-            )));
-        }
-    }
+    recheck_origin(&dir, staged.origin.as_deref())?;
     staged.write_contents(contents)?;
     #[cfg(test)]
     run_synced_hook();
@@ -730,6 +717,7 @@ fn publish(
     recheck_dir(&dir)?;
     #[cfg(test)]
     run_checked_hook(&staged.shown);
+    recheck_origin(&dir, staged.origin.as_deref())?;
     match baseline {
         None => rename_new(&dir.0, &staged.tmp, &staged.dest)?,
         Some(_) => {
@@ -993,6 +981,20 @@ fn run_synced_hook() {
 }
 
 #[cfg(test)]
+thread_local! {
+    static PUBLISHED_HOOK: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_published_hook() {
+    PUBLISHED_HOOK.with(|h| {
+        if let Some(hook) = h.borrow().as_ref() {
+            hook();
+        }
+    });
+}
+
+#[cfg(test)]
 type CheckedHook = Box<dyn Fn() + Send + Sync>;
 
 #[cfg(test)]
@@ -1092,6 +1094,7 @@ mod tests {
             CHECK_ERRS.with(|c| c.set(0));
             STAT_ERR_AFTER_SYNC.with(|c| c.set(false));
             STAT_ERR_LIVE.with(|c| c.set(false));
+            PUBLISHED_HOOK.with(|h| *h.borrow_mut() = None);
         }
     }
 
@@ -2147,6 +2150,59 @@ mod tests {
         assert!(err.contains("final copy may not be durable"), "{err}");
         assert_eq!(fs::read_to_string(root.join("config.json")).unwrap(), "{}");
         assert_eq!(key_files(&root).len(), 1);
+    }
+
+    fn linked_attempt(tmp: &Path) -> (PathBuf, PathBuf, PathBuf, KeyAttempt) {
+        let a = root_in(tmp, "a");
+        let b = root_in(tmp, "b");
+        let cur = tmp.join("cur");
+        std::os::unix::fs::symlink(&a, &cur).unwrap();
+        let staged = super::super::stage_config(&cur.join("config.json")).unwrap();
+        let mut attempt = reserve_key(&cur, staged, None).unwrap();
+        attempt.store(fields("minted-key")).unwrap();
+        (a, b, cur, attempt)
+    }
+
+    fn switch_link(cur: &Path, to: &Path) -> impl Fn() + Send + Sync + 'static {
+        let (cur, to) = (cur.to_path_buf(), to.to_path_buf());
+        move || {
+            fs::remove_file(&cur).unwrap();
+            std::os::unix::fs::symlink(&to, &cur).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_config_link_switched_just_before_the_rename_keeps_the_key_record() {
+        let tmp = private();
+        let (a, b, cur, attempt) = linked_attempt(tmp.path());
+        let switch = switch_link(&cur, &b);
+        on_checked(a.join("config.json"), Box::new(switch));
+
+        let err = attempt.activate(b"{}").unwrap_err().to_string();
+
+        assert!(err.contains("moved"), "{err}");
+        assert!(err.contains("is kept at"), "{err}");
+        assert_eq!(key_files(&a).len(), 1);
+        assert!(!a.join("config.json").exists());
+        assert!(!b.join("config.json").exists());
+    }
+
+    #[test]
+    fn a_config_link_switched_after_the_publish_keeps_the_key_record() {
+        let _reset = Reset;
+        let tmp = private();
+        let (a, b, cur, attempt) = linked_attempt(tmp.path());
+        let switch = switch_link(&cur, &b);
+        PUBLISHED_HOOK.with(|h| *h.borrow_mut() = Some(Box::new(switch)));
+
+        let err = attempt.activate(b"{}").unwrap_err().to_string();
+
+        assert!(err.contains("published in"), "{err}");
+        assert!(err.contains("not verified at the requested path"), "{err}");
+        assert!(err.contains("is kept at"), "{err}");
+        assert_eq!(key_files(&a).len(), 1);
+        assert_eq!(fs::read_to_string(a.join("config.json")).unwrap(), "{}");
+        assert!(!b.join("config.json").exists());
     }
 
     #[test]

@@ -851,6 +851,25 @@ pub(super) fn shown_in(dir_fd: &VerifiedDir) -> &Path {
     &dir_fd.1
 }
 
+pub(super) fn recheck_origin(dir: &VerifiedDir, origin: Option<&Path>) -> io::Result<()> {
+    let Some(origin) = origin else {
+        return Ok(());
+    };
+    let held = fstat(&dir.0).map_err(|e| os_err(&dir.1, e))?;
+    let same = match open_dir(origin, false)? {
+        Some(now) => same_entry(&fstat(&now.0).map_err(|e| os_err(origin, e))?, &held),
+        None => false,
+    };
+    if same {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "the config directory {} moved (it no longer leads to {})",
+        origin.display(),
+        dir.1.display()
+    )))
+}
+
 pub(super) fn recheck_dir(dir_fd: &VerifiedDir) -> io::Result<()> {
     if let Some(chain) = &dir_fd.2 {
         let mut all: Vec<(&OwnedFd, &PathBuf)> = chain.held.iter().map(|(f, p)| (f, p)).collect();
@@ -897,7 +916,14 @@ fn leaf_of(path: &Path) -> io::Result<&OsStr> {
 pub(super) fn stage_config(path: &Path) -> io::Result<Staged> {
     let mut staged = stage(path)?;
     staged.lock = Some(pending::open_config_lock(&staged.dir)?);
-    staged.origin = Some(path.parent().unwrap_or(Path::new("")).to_path_buf());
+    let parent = path.parent().unwrap_or(Path::new(""));
+    staged.origin = Some(if parent.is_absolute() {
+        parent.to_path_buf()
+    } else if parent.as_os_str().is_empty() {
+        std::env::current_dir()?
+    } else {
+        std::env::current_dir()?.join(parent)
+    });
     Ok(staged)
 }
 

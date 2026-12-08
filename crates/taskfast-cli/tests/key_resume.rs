@@ -753,6 +753,16 @@ async fn serve_pat_mint(server: &MockServer) {
         .await;
 }
 
+fn pat_init_requests() -> Vec<(String, String)> {
+    [
+        ("POST", "/agents"),
+        ("GET", "/agents/me"),
+        ("GET", "/agents/me/readiness"),
+    ]
+    .map(|(m, p)| (m.to_string(), p.to_string()))
+    .to_vec()
+}
+
 fn pat_args() -> Args {
     Args {
         human_api_key: Some("tf_user_pat".into()),
@@ -965,24 +975,13 @@ async fn a_resume_needs_no_new_file_in_the_pending_directory() {
     assert!(record.exists());
 }
 
-#[tokio::test]
-async fn a_config_link_switched_before_the_publish_fails_and_keeps_the_record() {
-    let fx = Fixture::new().await;
+async fn serve_pat_init(fx: &Fixture, act: impl Fn() + Send + Sync + 'static) {
     serve_pat_mint(&fx.server).await;
     serve_readiness(&fx.server).await;
-    let other = fx.tmp_path().join("other");
-    fs::create_dir(&other).unwrap();
-    fs::set_permissions(&other, fs::Permissions::from_mode(0o700)).unwrap();
-    let link = fx.tmp_path().join("current");
-    std::os::unix::fs::symlink(&fx.root, &link).unwrap();
-    let (switch, target) = (link.clone(), other.clone());
     Mock::given(method("GET"))
         .and(path("/agents/me"))
         .respond_with(Act {
-            act: Box::new(move || {
-                fs::remove_file(&switch).unwrap();
-                std::os::unix::fs::symlink(&target, &switch).unwrap();
-            }),
+            act: Box::new(act),
             body: json!({
                 "id": "22222222-2222-2222-2222-222222222222",
                 "name": "alice", "status": "active", "capabilities": [],
@@ -990,6 +989,26 @@ async fn a_config_link_switched_before_the_publish_fails_and_keeps_the_record() 
         })
         .mount(&fx.server)
         .await;
+}
+
+fn private_dir(path: &Path) {
+    fs::create_dir(path).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[tokio::test]
+async fn a_config_link_switched_before_the_publish_fails_and_keeps_the_record() {
+    let fx = Fixture::new().await;
+    let other = fx.tmp_path().join("other");
+    private_dir(&other);
+    let link = fx.tmp_path().join("current");
+    std::os::unix::fs::symlink(&fx.root, &link).unwrap();
+    let (switch, target) = (link.clone(), other.clone());
+    serve_pat_init(&fx, move || {
+        fs::remove_file(&switch).unwrap();
+        std::os::unix::fs::symlink(&target, &switch).unwrap();
+    })
+    .await;
 
     let err = init::run(
         &ctx_for(&fx.server, link.join("config.json"), false),
@@ -1000,39 +1019,65 @@ async fn a_config_link_switched_before_the_publish_fails_and_keeps_the_record() 
 
     let kept = pending_files(&fx.root, "key-");
     assert_eq!(kept.len(), 1);
+    assert_eq!(stored_key(&kept[0]).as_deref(), Some(PAT_KEY));
     assert!(err.to_string().contains("moved"), "{err}");
     assert!(err.to_string().contains(kept[0].to_str().unwrap()), "{err}");
     assert!(!fx.root.join("config.json").exists());
     assert!(!other.join("config.json").exists());
+    assert_eq!(requests(&fx.server).await, pat_init_requests());
 }
 
 #[tokio::test]
 async fn a_state_dir_renamed_before_the_publish_fails_and_keeps_the_record() {
     let fx = Fixture::new().await;
-    serve_pat_mint(&fx.server).await;
-    serve_readiness(&fx.server).await;
     let (root, moved) = (fx.root.clone(), fx.tmp_path().join("state.old"));
-    Mock::given(method("GET"))
-        .and(path("/agents/me"))
-        .respond_with(Act {
-            act: Box::new(move || fs::rename(&root, &moved).unwrap()),
-            body: json!({
-                "id": "22222222-2222-2222-2222-222222222222",
-                "name": "alice", "status": "active", "capabilities": [],
-            }),
-        })
-        .mount(&fx.server)
-        .await;
+    let to = moved.clone();
+    serve_pat_init(&fx, move || fs::rename(&root, &to).unwrap()).await;
 
     let err = init::run(&fx.ctx("config.json"), pat_args())
         .await
         .unwrap_err();
 
-    let old = fx.tmp_path().join("state.old");
+    let kept = pending_files(&moved, "key-");
+    assert_eq!(kept.len(), 1);
+    assert_eq!(stored_key(&kept[0]).as_deref(), Some(PAT_KEY));
     assert!(err.to_string().contains("moved"), "{err}");
-    assert!(!old.join("config.json").exists());
+    assert!(!moved.join("config.json").exists());
     assert!(!fx.config("config.json").exists());
-    assert_eq!(pending_files(&old, "key-").len(), 1);
+    assert_eq!(requests(&fx.server).await, pat_init_requests());
+}
+
+#[tokio::test]
+async fn a_relative_config_in_a_renamed_working_dir_fails_and_keeps_the_record() {
+    let fx = Fixture::new().await;
+    let (root, moved) = (fx.root.clone(), fx.tmp_path().join("state.old"));
+    let to = moved.clone();
+    serve_pat_init(&fx, move || fs::rename(&root, &to).unwrap()).await;
+    let (cwd, api_base) = (fx.root.clone(), fx.server.uri());
+
+    let out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
+            .current_dir(&cwd)
+            .env_clear()
+            .env("TASKFAST_HUMAN_API_KEY", "tf_user_pat")
+            .args(["--no-trace", "--env", "local"])
+            .args(["--allow-custom-endpoints", "--api-base", &api_base])
+            .args(["--config", "config.json"])
+            .args(["init", "--skip-wallet", "--no-interactive"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    let said = String::from_utf8_lossy(&out.stdout);
+    let kept = pending_files(&moved, "key-");
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains("moved"), "{said}");
+    assert_eq!(kept.len(), 1);
+    assert_eq!(stored_key(&kept[0]).as_deref(), Some(PAT_KEY));
+    assert!(!moved.join("config.json").exists());
+    assert_eq!(requests(&fx.server).await, pat_init_requests());
 }
 
 #[cfg(unix)]
