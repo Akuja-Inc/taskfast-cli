@@ -41,10 +41,12 @@ pub enum ExitCode {
     HandedInClockNotStarted = 8,
     /// `task approve` succeeded on the server; the payout approval failed. Retry `escrow payout-approval`.
     ApprovedPayoutNotSigned = 9,
-    /// `task cancel` succeeded on the server; the poster wallet's `refund` request failed or
-    /// was not sent, so the escrow is still held. Do not cancel again. If
-    /// `error.partial.signed_tx_hash` is present, check only that transaction: wait if it is
-    /// pending, stop if it succeeded. Otherwise fix the cause and retry `escrow refund`.
+    /// `task cancel` succeeded on the server; the poster wallet's `refund` request is not
+    /// confirmed, so the escrow may still be held. Do not cancel again. If
+    /// `error.partial.signed_tx_hash` is present a transaction was signed and its outcome is
+    /// unknown: check only that transaction, wait if it is pending, stop if it succeeded.
+    /// Otherwise fix the cause, honour `error.retry_after_seconds` if present, and retry
+    /// `escrow refund`.
     CancelledRefundNotRequested = 10,
     Unimplemented = 70,
 }

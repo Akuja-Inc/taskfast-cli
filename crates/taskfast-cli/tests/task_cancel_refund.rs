@@ -27,6 +27,7 @@ const DELAY: u64 = 604_800;
 const NOW: u64 = 1_800_000_000;
 
 const OPEN: u8 = 1;
+const PENDING_REFUND: u8 = 2;
 
 fn escrow_id() -> B256 {
     ESCROW_ID.parse().unwrap()
@@ -256,12 +257,157 @@ async fn cancel_of_an_unfunded_task_sends_nothing_and_needs_no_wallet() {
 }
 
 #[tokio::test]
-async fn cancel_against_a_server_without_the_refund_route_is_skipped() {
+async fn cancel_followed_by_an_unmatched_refund_route_exits_10() {
     let server = MockServer::start().await;
     mount_cancel(&server).await;
+    let err = cancel(&server, None, false).await.unwrap_err();
+    assert!(
+        matches!(&err, CmdError::CancelledRefundNotRequested { message, .. }
+            if message.contains(&format!("taskfast escrow refund {TASK_ID}"))),
+        "{err:?}"
+    );
+    assert_eq!(err.exit_code(), ExitCode::CancelledRefundNotRequested);
+}
+
+#[tokio::test]
+async fn cancel_followed_by_the_servers_404_not_found_exits_10() {
+    let server = MockServer::start().await;
+    mount_cancel(&server).await;
+    let node = serve(
+        &server,
+        error_body(404, "not_found"),
+        Chain {
+            poster: Address::repeat_byte(7),
+            state: OPEN,
+            requested_at: 0,
+        },
+    )
+    .await;
+    let err = cancel(&server, None, false).await.unwrap_err();
+    assert_eq!(err.exit_code(), ExitCode::CancelledRefundNotRequested);
+    assert!(err
+        .to_string()
+        .contains(&format!("taskfast escrow refund {TASK_ID}")));
+    assert_eq!(posts_to(&server, "/cancel").await, 1);
+    assert_eq!(sent(&node), vec![]);
+}
+
+#[tokio::test]
+async fn cancel_with_a_rate_limited_refund_lookup_keeps_the_retry_delay() {
+    let server = MockServer::start().await;
+    mount_cancel(&server).await;
+    mount_api(
+        &server,
+        ResponseTemplate::new(429)
+            .insert_header("Retry-After", "17")
+            .set_body_json(json!({"error": "rate_limited", "message": "slow down"})),
+    )
+    .await;
+    let err = cancel(&server, None, false).await.unwrap_err();
+    assert_eq!(err.exit_code(), ExitCode::CancelledRefundNotRequested);
+    assert_eq!(err.retry_after(), Some(std::time::Duration::from_secs(17)));
+    let envelope = Envelope::error(Environment::Local, false, &err);
+    let json = envelope.error_json(&err);
+    assert_eq!(json["error"]["code"], "cancelled_refund_not_requested");
+    assert_eq!(json["error"]["retry_after_seconds"], 17);
+}
+
+#[tokio::test]
+async fn cancel_with_a_lost_broadcast_ack_says_unconfirmed_and_keeps_the_hash() {
+    let server = MockServer::start().await;
+    let keys = fresh_keys();
+    mount_cancel(&server).await;
+    let node = serve(
+        &server,
+        plan("request"),
+        Chain {
+            poster: keys.address,
+            state: OPEN,
+            requested_at: 0,
+        },
+    )
+    .await;
+    node.lose_broadcast_ack();
+    let err = cancel(&server, Some(&keys), false).await.unwrap_err();
+    assert_eq!(err.exit_code(), ExitCode::CancelledRefundNotRequested);
+    let message = err.to_string();
+    assert!(message.contains("UNCONFIRMED"), "{message}");
+    assert!(!message.contains("was NOT requested"), "{message}");
+    assert!(
+        message.contains(&format!("taskfast escrow refund {TASK_ID}")),
+        "{message}"
+    );
+    let recovery = err.recovery().expect("signed hash kept");
+    assert!(recovery.signed_tx_hash.starts_with("0x"));
+    let json = Envelope::error(Environment::Local, false, &err).error_json(&err);
+    assert_eq!(json["error"]["code"], "cancelled_refund_not_requested");
+    assert_eq!(
+        json["error"]["partial"]["signed_tx_hash"],
+        recovery.signed_tx_hash
+    );
+    let notice = recovery.notice();
+    assert!(notice.contains(&recovery.signed_tx_hash), "{notice}");
+    assert!(notice.contains("check only that transaction"), "{notice}");
+    assert!(
+        notice.contains(&format!("taskfast escrow refund {TASK_ID}")),
+        "{notice}"
+    );
+}
+
+#[tokio::test]
+async fn cancel_with_the_refund_already_requested_and_due_reports_it_and_sends_nothing() {
+    let server = MockServer::start().await;
+    let keys = fresh_keys();
+    mount_cancel(&server).await;
+    let node = serve(
+        &server,
+        plan("execute"),
+        Chain {
+            poster: keys.address,
+            state: PENDING_REFUND,
+            requested_at: NOW - DELAY,
+        },
+    )
+    .await;
+    let v = val(&cancel(&server, Some(&keys), false)
+        .await
+        .expect("cancel ok"));
+    assert_eq!(v["data"]["refund"]["action"], "refund_already_requested");
+    assert_eq!(v["data"]["refund"]["executable_at"], NOW);
+    assert_eq!(v["data"]["refund"]["seconds_left"], 0);
+    assert_eq!(sent(&node), vec![]);
+}
+
+#[tokio::test]
+async fn cancel_with_the_refund_already_requested_needs_no_wallet() {
+    let server = MockServer::start().await;
+    mount_cancel(&server).await;
+    let node = serve(
+        &server,
+        plan("wait"),
+        Chain {
+            poster: Address::repeat_byte(7),
+            state: PENDING_REFUND,
+            requested_at: NOW - 100,
+        },
+    )
+    .await;
     let v = val(&cancel(&server, None, false).await.expect("cancel ok"));
-    assert_eq!(v["data"]["status"], "cancelled");
-    assert_eq!(v["data"]["refund"]["action"], "skipped");
+    assert_eq!(v["data"]["refund"]["action"], "refund_already_requested");
+    assert_eq!(v["data"]["refund"]["seconds_left"], DELAY - 100);
+    assert_eq!(sent(&node), vec![]);
+}
+
+#[tokio::test]
+async fn cancel_with_an_out_of_range_receipt_timeout_is_refused_before_the_cancel() {
+    let server = MockServer::start().await;
+    let mut args = cancel_args(None);
+    args.receipt_timeout = Some(std::time::Duration::MAX);
+    let err = task::run(&ctx_for(&server), task::Command::Cancel(args))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CmdError::Usage(_)), "{err:?}");
+    assert_eq!(posts_to(&server, "/cancel").await, 0);
 }
 
 #[tokio::test]
@@ -280,8 +426,8 @@ async fn cancel_without_a_wallet_exits_10_and_names_the_retry() {
     .await;
     let err = cancel(&server, None, false).await.unwrap_err();
     assert!(
-        matches!(&err, CmdError::CancelledRefundNotRequested(m)
-            if m.contains(&format!("taskfast escrow refund {TASK_ID}"))),
+        matches!(&err, CmdError::CancelledRefundNotRequested { message, .. }
+            if message.contains(&format!("taskfast escrow refund {TASK_ID}"))),
         "{err:?}"
     );
     assert_eq!(err.exit_code(), ExitCode::CancelledRefundNotRequested);
@@ -307,7 +453,7 @@ async fn cancel_with_a_wallet_that_is_not_the_poster_exits_10_and_sends_nothing(
     .await;
     let err = cancel(&server, Some(&keys), false).await.unwrap_err();
     assert!(
-        matches!(&err, CmdError::CancelledRefundNotRequested(m) if m.contains("not_escrow_poster")),
+        matches!(&err, CmdError::CancelledRefundNotRequested { message, .. } if message.contains("not_escrow_poster")),
         "{err:?}"
     );
     assert_eq!(sent(&node), vec![]);

@@ -393,7 +393,6 @@ impl TempoRpcClient {
         timeout: std::time::Duration,
         interval: std::time::Duration,
     ) -> Result<bool, RpcError> {
-        let deadline = tokio::time::Instant::now() + timeout;
         let poll = async {
             loop {
                 match self.transaction_receipt_status(tx_hash).await {
@@ -405,13 +404,16 @@ impl TempoRpcClient {
                 tokio::time::sleep(interval).await;
             }
         };
-        tokio::time::timeout_at(deadline, poll)
-            .await
-            .unwrap_or_else(|_| {
-                Err(RpcError::Decode(format!(
-                    "receipt for {tx_hash:#x} not observed before the {timeout:?} deadline; check the transaction before retrying"
-                )))
-            })
+        match tokio::time::Instant::now().checked_add(timeout) {
+            Some(deadline) => tokio::time::timeout_at(deadline, poll)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(RpcError::Decode(format!(
+                        "receipt for {tx_hash:#x} not observed before the {timeout:?} deadline; check the transaction before retrying"
+                    )))
+                }),
+            None => poll.await,
+        }
     }
 
     /// `eth_sendRawTransaction(0x<rlp>)` → tx hash.
@@ -1051,6 +1053,30 @@ mod tests {
                 assert_eq!(result.unwrap(), Some(expected), "{receipt}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn an_unbounded_receipt_timeout_waits_without_overflowing_the_deadline() {
+        let hash = TxHash::repeat_byte(0x11);
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .respond_with(rpc_ok(
+                json!({"transactionHash": format!("{hash:#x}"), "status": "0x1"}),
+            ))
+            .mount(&server)
+            .await;
+        let rpc = TempoRpcClient::with_default_client(server.uri());
+
+        let mined = rpc
+            .wait_for_receipt(
+                hash,
+                std::time::Duration::MAX,
+                std::time::Duration::from_millis(10),
+            )
+            .await;
+
+        assert!(matches!(mined, Ok(true)), "{mined:?}");
     }
 
     #[tokio::test]
