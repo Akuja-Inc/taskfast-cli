@@ -298,7 +298,7 @@ async fn get_refund_pending_task_shows_the_refund_next_step() {
 
 #[tokio::test]
 async fn get_refund_pending_task_with_a_route_error_shows_only_the_command() {
-    for status in [403u16, 404, 409, 503] {
+    for status in [404u16, 409, 503] {
         let server = MockServer::start().await;
         mount_task_with_payment(&server, Some("refund_pending")).await;
         Mock::given(method("GET"))
@@ -320,6 +320,26 @@ async fn get_refund_pending_task_with_a_route_error_shows_only_the_command() {
             "{status}"
         );
     }
+}
+
+#[tokio::test]
+async fn get_refund_pending_task_where_the_refund_route_answers_403_has_no_refund_hint() {
+    let server = MockServer::start().await;
+    mount_task_with_payment(&server, Some("refund_pending")).await;
+    Mock::given(method("GET"))
+        .and(path(format!("/tasks/{TASK_ID}/payment/refund")))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "error": "forbidden",
+            "message": "only the poster can refund",
+        })))
+        .mount(&server)
+        .await;
+
+    let v = get_task(&server).await;
+
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["data"]["task"]["id"], TASK_ID);
+    assert!(v["data"].get("refund").is_none(), "{v}");
 }
 
 #[tokio::test]

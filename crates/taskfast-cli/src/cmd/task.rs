@@ -895,22 +895,31 @@ async fn get(ctx: &Ctx, args: GetArgs) -> CmdResult {
         .is_some_and(|s| s.payment_status.as_deref() == Some("refund_pending"));
     let mut data = json!({ "task": task });
     if refund_pending {
-        data["refund"] = refund_hint(&client, &id).await;
+        if let Some(hint) = refund_hint(&client, &id).await {
+            data["refund"] = hint;
+        }
     }
     Ok(Envelope::success(ctx.environment, ctx.dry_run, data))
 }
 
-async fn refund_hint(client: &taskfast_client::TaskFastClient, id: &Uuid) -> serde_json::Value {
+async fn refund_hint(
+    client: &taskfast_client::TaskFastClient,
+    id: &Uuid,
+) -> Option<serde_json::Value> {
     let command = format!("taskfast escrow refund {id}");
     match client.call(|c| c.get_payment_refund(id)).await {
-        Ok(plan) => json!({
+        Ok(plan) => Some(json!({
             "command": command,
             "next_step": plan.next_step,
             "refund_requested_at": plan.refund_requested_at,
             "refund_delay_seconds": plan.refund_delay_seconds,
             "executable_at": plan.executable_at,
-        }),
-        Err(_) => json!({ "command": command }),
+        })),
+        // 403: this caller is not the poster, so the command always fails for them.
+        // ponytail: `Error::Auth(String)` has no status field (401 and 403 both land there), so this
+        // matches the `HTTP 403` prefix `format_status` writes; switch to the status if the client adds one.
+        Err(taskfast_client::Error::Auth(m)) if m.starts_with("HTTP 403") => None,
+        Err(_) => Some(json!({ "command": command })),
     }
 }
 

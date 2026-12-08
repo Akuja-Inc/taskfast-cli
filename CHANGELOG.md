@@ -22,6 +22,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
+- `task get` adds no `data.refund` when the refund route answers 403 (the caller is not the poster, so `escrow refund` always fails for them). Other route errors still show only the command (gh#403).
 - `escrow refund` keeps `refund_submitted` and the confirmed transaction hash when the time read back after the receipt fails or reads zero: `executable_at` is `null` and `data.warning` says so. It refuses a refund plan for another task or with a negative `refund_delay_seconds` (`refund_plan_invalid`) before any chain call, and re-reads the escrow state under the wallet lock before sending: a refund the keeper already paid reports `already_refunded`, a refund request another run made first is reported as `refund_already_requested` with its time (null with a warning when the read fails), and a request replaced under the lock stops the execute send; any other change returns `escrow_state_changed` with nothing sent (gh#3218).
 - A `--receipt-timeout` too large to add to the clock no longer panics the receipt wait after a transaction was sent; the wait ends with a receipt error that keeps the signed hash instead of looping with the wallet lock held.
 - Updated `serde_json` from 1.0.154 to 1.0.157 in `Cargo.lock` to take the fixes for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659, which `cargo audit` and `cargo deny` reported.
