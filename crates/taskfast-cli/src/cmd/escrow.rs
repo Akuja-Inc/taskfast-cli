@@ -196,7 +196,7 @@ pub async fn run(ctx: &Ctx, cmd: Command) -> CmdResult {
             };
             let task_id = Uuid::parse_str(&a.task_id)
                 .map_err(|e| CmdError::Usage(format!("task id must be a UUID: {e}")))?;
-            let data = refund(ctx, &task_id, &opts).await?;
+            let data = refund(ctx, &task_id, &opts, false).await?;
             Ok(Envelope::success(ctx.environment, ctx.dry_run, data))
         }
         Command::SubmitWork(a) => {
@@ -933,6 +933,7 @@ pub(super) async fn refund(
     ctx: &Ctx,
     task_id: &Uuid,
     opts: &WalletOpts<'_>,
+    request_only: bool,
 ) -> Result<serde_json::Value, CmdError> {
     let client = ctx.client()?;
     let plan = match client.call(|c| c.get_payment_refund(task_id)).await {
@@ -994,6 +995,16 @@ pub(super) async fn refund(
             "refund_submitted",
         ),
         ESCROW_STATE_PENDING_REFUND => {
+            if request_only {
+                let requested_at = refund_requested_at(&conn, contract, escrow_id).await.ok();
+                let now = conn.latest_block_timestamp().await.ok();
+                return Ok(already_requested(
+                    common("refund_already_requested"),
+                    requested_at,
+                    now,
+                    delay,
+                ));
+            }
             let requested_at = refund_requested_at(&conn, contract, escrow_id).await?;
             let executable_at = requested_at.saturating_add(delay);
             let now = conn.latest_block_timestamp().await?;
@@ -1060,6 +1071,85 @@ pub(super) async fn refund(
         );
     }
     Ok(data)
+}
+
+/// `data` for a refund request that is already on chain. The times are best
+/// effort: a failed or zero read leaves `executable_at` null with a warning.
+fn already_requested(
+    mut data: serde_json::Value,
+    requested_at: Option<U256>,
+    now: Option<U256>,
+    delay: U256,
+) -> serde_json::Value {
+    let executable_at = requested_at
+        .filter(|t| !t.is_zero())
+        .map(|t| t.saturating_add(delay));
+    data["executable_at"] = json!(executable_at.and_then(|t| u64::try_from(t).ok()));
+    match (executable_at, now) {
+        (Some(executable_at), Some(now)) => {
+            data["seconds_left"] = json!(u64::try_from(executable_at.saturating_sub(now)).ok());
+            if now >= executable_at {
+                data["note"] = json!(
+                    "the delay has passed; TaskFast sends executeRefund, or run `taskfast escrow refund` to send it"
+                );
+            }
+        }
+        _ => {
+            data["warning"] = json!(
+                "a refund request is on chain but its time could not be read; run `taskfast escrow refund` to see when it can be executed"
+            );
+        }
+    }
+    data
+}
+
+/// Refund request after a server-accepted cancel (`task cancel`). Request-only:
+/// an existing request is reported, never executed. Any failure is NOT a failed
+/// cancel and becomes [`CmdError::CancelledRefundNotRequested`].
+pub(super) async fn refund_after_cancel(
+    ctx: &Ctx,
+    task_id: &Uuid,
+    opts: &WalletOpts<'_>,
+) -> Result<serde_json::Value, CmdError> {
+    refund(ctx, task_id, opts, true)
+        .await
+        .map_err(|e| refund_not_requested(task_id, e))
+}
+
+fn refund_not_requested(task_id: &Uuid, e: CmdError) -> CmdError {
+    let command = format!("`taskfast escrow refund {task_id}`");
+    match e.recovery() {
+        Some(recovery) => {
+            let summary = format!(
+                "task {task_id} IS cancelled (the server accepted it), but the refund request is \
+                 UNCONFIRMED: a transaction was signed. Do not cancel again; check that \
+                 transaction before any retry of {command}"
+            );
+            let mut recovery = recovery.clone();
+            recovery.text = format!(
+                "{}. Do not cancel again. If `error.partial.signed_tx_hash` names a transaction \
+                 hash, check only that transaction on chain: if it is pending, wait; if it \
+                 succeeded, stop. Retry {command} only after you confirm it did not take effect",
+                recovery.notice()
+            );
+            recovery.summary.clone_from(&summary);
+            CmdError::partial(
+                CmdError::CancelledRefundNotRequested {
+                    message: summary,
+                    retry_after: None,
+                },
+                recovery,
+            )
+        }
+        None => CmdError::CancelledRefundNotRequested {
+            message: format!(
+                "task {task_id} IS cancelled (the server accepted it), but the refund was NOT \
+                 requested: {e}. Do not cancel again. Retry only this step: {command} (safe to \
+                 run more than once)"
+            ),
+            retry_after: e.retry_after(),
+        },
+    }
 }
 
 #[derive(Debug, Parser)]

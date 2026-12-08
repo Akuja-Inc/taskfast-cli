@@ -189,10 +189,35 @@ pub struct DisputeArgs {
     pub reason: String,
 }
 
-#[derive(Debug, Parser)]
+#[derive(Debug, Default, Parser)]
 pub struct CancelArgs {
     /// Task UUID. Allowed from open/bidding/assigned/unassigned/abandoned.
     pub id: String,
+
+    /// Keystore reference for the `refund` request sent after the cancel of a
+    /// funded task (same form as `taskfast escrow sign`).
+    #[arg(long, env = "TEMPO_KEY_SOURCE")]
+    pub keystore: Option<String>,
+
+    /// Path to keystore password file.
+    #[arg(long, env = "TASKFAST_WALLET_PASSWORD_FILE")]
+    pub wallet_password_file: Option<PathBuf>,
+
+    /// Wallet address preflight (0x-prefixed): fail if the keystore differs.
+    #[arg(long, env = "TEMPO_WALLET_ADDRESS")]
+    pub wallet_address: Option<String>,
+
+    /// Tempo RPC override. Defaults to the deployment's authenticated proxy.
+    #[arg(long, env = "TEMPO_RPC_URL")]
+    pub rpc_url: Option<String>,
+
+    /// Receipt-polling ceiling — human duration (`3min`, `90s`).
+    #[arg(
+        long,
+        env = "TASKFAST_RECEIPT_TIMEOUT",
+        value_parser = super::parse_duration,
+    )]
+    pub receipt_timeout: Option<std::time::Duration>,
 }
 
 #[derive(Debug, Default, Parser)]
@@ -386,6 +411,14 @@ async fn dispute(ctx: &Ctx, args: DisputeArgs) -> CmdResult {
 async fn cancel(ctx: &Ctx, args: CancelArgs) -> CmdResult {
     let task_id = Uuid::parse_str(&args.id)
         .map_err(|e| CmdError::Usage(format!("task id must be a UUID: {e}")))?;
+    if let Some(timeout) = args.receipt_timeout.or(ctx.receipt_timeout) {
+        if std::time::Instant::now().checked_add(timeout).is_none() {
+            return Err(CmdError::Usage(
+                "the receipt timeout (--receipt-timeout or the configured one) is too large for this clock"
+                    .into(),
+            ));
+        }
+    }
     if ctx.dry_run {
         return Ok(Envelope::success(
             ctx.environment,
@@ -398,12 +431,25 @@ async fn cancel(ctx: &Ctx, args: CancelArgs) -> CmdResult {
     }
     let client = ctx.client()?;
     let resp = client.call(|c| c.cancel_task(&task_id)).await?;
+    let refund = super::escrow::refund_after_cancel(
+        ctx,
+        &task_id,
+        &crate::tempo_session::WalletOpts {
+            keystore: args.keystore.as_deref(),
+            password_file: args.wallet_password_file.as_deref(),
+            wallet_address: args.wallet_address.as_deref(),
+            rpc_url: args.rpc_url.as_deref(),
+            receipt_timeout: args.receipt_timeout,
+        },
+    )
+    .await?;
     Ok(Envelope::success(
         ctx.environment,
         ctx.dry_run,
         json!({
             "id": resp.id,
             "status": resp.status,
+            "refund": refund,
         }),
     ))
 }

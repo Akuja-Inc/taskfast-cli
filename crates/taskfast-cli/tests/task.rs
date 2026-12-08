@@ -875,6 +875,14 @@ async fn dispute_401_surfaces_as_auth() {
 #[tokio::test]
 async fn cancel_happy_path_returns_id_and_status() {
     let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/tasks/{TASK_ID}/payment/refund")))
+        .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+            "error": "refund_not_pending",
+            "message": "not waiting for a refund",
+        })))
+        .mount(&server)
+        .await;
     Mock::given(method("POST"))
         .and(path(format!("/tasks/{TASK_ID}/cancel")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -885,7 +893,10 @@ async fn cancel_happy_path_returns_id_and_status() {
         .await;
     let envelope = run(
         &ctx_for(&server, Some("test-key")),
-        Command::Cancel(CancelArgs { id: TASK_ID.into() }),
+        Command::Cancel(CancelArgs {
+            id: TASK_ID.into(),
+            ..Default::default()
+        }),
     )
     .await
     .expect("cancel ok");
@@ -900,9 +911,15 @@ async fn cancel_dry_run_skips_http() {
     let server = MockServer::start().await;
     let mut ctx = ctx_for(&server, Some("test-key"));
     ctx.dry_run = true;
-    let envelope = run(&ctx, Command::Cancel(CancelArgs { id: TASK_ID.into() }))
-        .await
-        .expect("dry-run ok");
+    let envelope = run(
+        &ctx,
+        Command::Cancel(CancelArgs {
+            id: TASK_ID.into(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .expect("dry-run ok");
     let v = envelope_value(&envelope);
     assert_eq!(v["dry_run"], true);
     assert_eq!(v["data"]["action"], "would_cancel");
@@ -914,7 +931,10 @@ async fn cancel_bad_uuid_is_usage_error_without_any_http() {
     let server = MockServer::start().await;
     let err = run(
         &ctx_for(&server, Some("test-key")),
-        Command::Cancel(CancelArgs { id: "bad".into() }),
+        Command::Cancel(CancelArgs {
+            id: "bad".into(),
+            ..Default::default()
+        }),
     )
     .await
     .expect_err("bad UUID");
@@ -934,7 +954,10 @@ async fn cancel_409_surfaces_non_cancellable_state() {
         .await;
     let err = run(
         &ctx_for(&server, Some("test-key")),
-        Command::Cancel(CancelArgs { id: TASK_ID.into() }),
+        Command::Cancel(CancelArgs {
+            id: TASK_ID.into(),
+            ..Default::default()
+        }),
     )
     .await
     .expect_err("409 must surface");
@@ -957,7 +980,10 @@ async fn cancel_401_surfaces_as_auth() {
         .await;
     let err = run(
         &ctx_for(&server, Some("test-key")),
-        Command::Cancel(CancelArgs { id: TASK_ID.into() }),
+        Command::Cancel(CancelArgs {
+            id: TASK_ID.into(),
+            ..Default::default()
+        }),
     )
     .await
     .expect_err("401");
