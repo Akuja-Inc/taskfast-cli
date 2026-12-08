@@ -1065,8 +1065,10 @@ pub(super) async fn refund(
         return Ok(data);
     }
 
-    let changed_to = std::cell::Cell::new(None);
-    let tx = match session
+    let mut changed_to: Option<u8> = None;
+    let seen = &mut changed_to;
+    let checker = &session;
+    let sent = session
         .send_transaction_and_wait_guarded(
             contract,
             calldata,
@@ -1074,14 +1076,14 @@ pub(super) async fn refund(
             Some(
                 " (InvalidState: escrow not Open/PendingRefund; Unauthorized: not the poster wallet; RefundNotReady: the delay has not passed)",
             ),
-            || async {
-                let raw = session
+            move || async move {
+                let raw = checker
                     .eth_call(contract, &get_escrow_calldata(escrow_id).into())
                     .await
                     .map_err(|e| chain_read_err("getEscrow", rpc_failure(&e)))?;
                 let now = decode_escrow_state(&raw).map_err(|e| chain_read_err("getEscrow", e))?;
                 if now != state {
-                    changed_to.set(Some(now));
+                    *seen = Some(now);
                     return Err(CmdError::Validation {
                         code: "escrow_state_changed".into(),
                         message: format!(
@@ -1093,7 +1095,7 @@ pub(super) async fn refund(
                 let Some(planned) = planned_requested_at else {
                     return Ok(());
                 };
-                let raw = session
+                let raw = checker
                     .eth_call(contract, &refund_requested_at_calldata(escrow_id).into())
                     .await
                     .map_err(|e| chain_read_err("refundRequestedAt", rpc_failure(&e)))?;
@@ -1111,15 +1113,13 @@ pub(super) async fn refund(
                 })
             },
         )
-        .await
-    {
+        .await;
+    let tx = match sent {
         Ok(tx) => tx,
-        Err(Guarded::Refused(_)) if changed_to.get() == Some(ESCROW_STATE_REFUNDED) => {
+        Err(Guarded::Refused(_)) if changed_to == Some(ESCROW_STATE_REFUNDED) => {
             return Ok(common("already_refunded"));
         }
-        Err(Guarded::Refused(_))
-            if request && changed_to.get() == Some(ESCROW_STATE_PENDING_REFUND) =>
-        {
+        Err(Guarded::Refused(_)) if request && changed_to == Some(ESCROW_STATE_PENDING_REFUND) => {
             let requested_at = session
                 .eth_call(contract, &refund_requested_at_calldata(escrow_id).into())
                 .await
