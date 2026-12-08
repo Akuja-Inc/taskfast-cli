@@ -1098,7 +1098,7 @@ fn refund_not_requested(task_id: &Uuid, e: CmdError) -> CmdError {
                  transaction on chain: if it is pending, wait; if it succeeded, stop. {retry}",
                 recovery.notice()
             );
-            recovery.summary = summary.clone();
+            recovery.summary.clone_from(&summary);
             CmdError::partial(CmdError::CancelledRefundNotRequested(summary), recovery)
         }
         None => CmdError::CancelledRefundNotRequested(format!("{summary}: {e}. {retry}")),
