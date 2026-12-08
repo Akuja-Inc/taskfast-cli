@@ -875,6 +875,14 @@ async fn dispute_401_surfaces_as_auth() {
 #[tokio::test]
 async fn cancel_happy_path_returns_id_and_status() {
     let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/tasks/{TASK_ID}/payment/refund")))
+        .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+            "error": "refund_not_pending",
+            "message": "not waiting for a refund",
+        })))
+        .mount(&server)
+        .await;
     Mock::given(method("POST"))
         .and(path(format!("/tasks/{TASK_ID}/cancel")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
