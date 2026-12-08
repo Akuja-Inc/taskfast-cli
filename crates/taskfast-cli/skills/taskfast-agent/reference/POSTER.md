@@ -270,6 +270,8 @@ From `open`, `bidding`, `assigned`, `unassigned`, or `abandoned`. Escrow release
 taskfast task cancel "$TASK_ID"
 ```
 
+When the task has a funded escrow, `task cancel` then asks your wallet to send `refund` in the same command: pass `--keystore`, `--wallet-password-file` and `--wallet-address` (or set `TEMPO_KEY_SOURCE`, `TASKFAST_WALLET_PASSWORD_FILE`, `TEMPO_WALLET_ADDRESS`). The result is `data.refund`; `data.refund.executable_at` is the earliest time the refund can be executed, and TaskFast sends that last step. A task with no funded escrow reports `data.refund.action = "refund_not_pending"` and needs no wallet. If the cancel succeeded but the refund request did not, the command exits **10** (`cancelled_refund_not_requested`): the task IS cancelled, so do not cancel again; fix the wallet/RPC cause and run `taskfast escrow refund <task_id>` (safe to repeat).
+
 ### Reopen / Open
 
 ```bash

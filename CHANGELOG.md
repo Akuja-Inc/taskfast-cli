@@ -15,6 +15,8 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Added
 
+- `task cancel` now asks the poster wallet to send `refund` after the server accepts the cancel of a funded task, and reports it as `data.refund` (new flags `--keystore`, `--wallet-password-file`, `--wallet-address`, `--rpc-url`, `--receipt-timeout`, as `task approve`). A task with no funded escrow, or a server without the refund route, sends nothing and needs no wallet. If the refund request fails the cancel stands and the command exits **10** (`cancelled_refund_not_requested`), naming `taskfast escrow refund <task-id>` as the retry (Refs Akuja-Inc/taskfast#3218).
+
 - `escrow refund <task-id>` gets the escrow of a cancelled task back from the poster wallet, one step per run chosen from chain state: `refund` when no request is on chain, nothing (with the time left) while the 7-day delay runs, `executeRefund` once it has passed. It is safe to repeat and sends nothing once the refund is paid. Vendors the refund route from the server spec (Refs Akuja-Inc/taskfast#3218).
 
 ### Fixed

@@ -1062,6 +1062,49 @@ pub(super) async fn refund(
     Ok(data)
 }
 
+/// Refund request after a server-accepted cancel (`task cancel`). A server
+/// without the refund route has nothing to ask for; any other failure is NOT a
+/// failed cancel and becomes [`CmdError::CancelledRefundNotRequested`].
+pub(super) async fn refund_after_cancel(
+    ctx: &Ctx,
+    task_id: &Uuid,
+    opts: &WalletOpts<'_>,
+) -> Result<serde_json::Value, CmdError> {
+    match refund(ctx, task_id, opts).await {
+        Err(CmdError::Validation { code, .. }) if code == "not_found" || code == "404" => {
+            Ok(json!({
+                "action": "skipped",
+                "reason": "the server has no refund route; nothing to request",
+            }))
+        }
+        Err(e) => Err(refund_not_requested(task_id, e)),
+        Ok(data) => Ok(data),
+    }
+}
+
+fn refund_not_requested(task_id: &Uuid, e: CmdError) -> CmdError {
+    let summary = format!(
+        "task {task_id} IS cancelled (the server accepted it), but the refund was NOT requested"
+    );
+    let retry = format!(
+        "Do not cancel again. Retry only this step: `taskfast escrow refund {task_id}` (safe to \
+         run more than once)"
+    );
+    match e.recovery() {
+        Some(recovery) => {
+            let mut recovery = recovery.clone();
+            recovery.text = format!(
+                "{}. If `error.partial.signed_tx_hash` names a transaction hash, check only that \
+                 transaction on chain: if it is pending, wait; if it succeeded, stop. {retry}",
+                recovery.notice()
+            );
+            recovery.summary = summary.clone();
+            CmdError::partial(CmdError::CancelledRefundNotRequested(summary), recovery)
+        }
+        None => CmdError::CancelledRefundNotRequested(format!("{summary}: {e}. {retry}")),
+    }
+}
+
 #[derive(Debug, Parser)]
 pub struct PayoutApprovalArgs {
     /// Task UUID. Must be approved (`complete` or `disbursement_pending`) and posted by this agent.

@@ -19,6 +19,7 @@
 //! | 7    | validation (422, 4xx other)                 |
 //! | 8    | work handed in, on-chain review clock unconfirmed; check a named transaction before retrying |
 //! | 9    | task approved, payout approval not recorded |
+//! | 10   | task cancelled, refund not requested        |
 //! | 70   | unimplemented (transitional, scaffold-only) |
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +41,11 @@ pub enum ExitCode {
     HandedInClockNotStarted = 8,
     /// `task approve` succeeded on the server; the payout approval failed. Retry `escrow payout-approval`.
     ApprovedPayoutNotSigned = 9,
+    /// `task cancel` succeeded on the server; the poster wallet's `refund` request failed or
+    /// was not sent, so the escrow is still held. Do not cancel again. If
+    /// `error.partial.signed_tx_hash` is present, check only that transaction: wait if it is
+    /// pending, stop if it succeeded. Otherwise fix the cause and retry `escrow refund`.
+    CancelledRefundNotRequested = 10,
     Unimplemented = 70,
 }
 
