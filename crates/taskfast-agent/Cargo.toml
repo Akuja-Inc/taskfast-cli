@@ -34,6 +34,9 @@ sha2 = { workspace = true }
 hex = { workspace = true }
 jiff = { workspace = true }
 uuid.workspace = true
+scrypt = { version = "0.10", default-features = false }
+aes = "0.8"
+ctr = "0.9"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }

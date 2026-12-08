@@ -982,6 +982,20 @@ fn run_synced_hook() {
 
 #[cfg(test)]
 thread_local! {
+    static STAGED_HOOK: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn run_staged_hook() {
+    STAGED_HOOK.with(|h| {
+        if let Some(hook) = h.borrow().as_ref() {
+            hook();
+        }
+    });
+}
+
+#[cfg(test)]
+thread_local! {
     static PUBLISHED_HOOK: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -1095,6 +1109,7 @@ mod tests {
             STAT_ERR_AFTER_SYNC.with(|c| c.set(false));
             STAT_ERR_LIVE.with(|c| c.set(false));
             PUBLISHED_HOOK.with(|h| *h.borrow_mut() = None);
+            STAGED_HOOK.with(|h| *h.borrow_mut() = None);
         }
     }
 
@@ -2152,15 +2167,16 @@ mod tests {
         assert_eq!(key_files(&root).len(), 1);
     }
 
-    fn linked_attempt(tmp: &Path) -> (PathBuf, PathBuf, PathBuf, KeyAttempt) {
+    fn linked_attempt(tmp: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf, KeyAttempt) {
         let a = root_in(tmp, "a");
         let b = root_in(tmp, "b");
         let cur = tmp.join("cur");
         std::os::unix::fs::symlink(&a, &cur).unwrap();
         let staged = super::super::stage_config(&cur.join("config.json")).unwrap();
+        let shown = staged.shown.clone();
         let mut attempt = reserve_key(&cur, staged, None).unwrap();
         attempt.store(fields("minted-key")).unwrap();
-        (a, b, cur, attempt)
+        (a, b, cur, shown, attempt)
     }
 
     fn switch_link(cur: &Path, to: &Path) -> impl Fn() + Send + Sync + 'static {
@@ -2174,9 +2190,9 @@ mod tests {
     #[test]
     fn a_config_link_switched_just_before_the_rename_keeps_the_key_record() {
         let tmp = private();
-        let (a, b, cur, attempt) = linked_attempt(tmp.path());
+        let (a, b, cur, shown, attempt) = linked_attempt(tmp.path());
         let switch = switch_link(&cur, &b);
-        on_checked(a.join("config.json"), Box::new(switch));
+        on_checked(shown, Box::new(switch));
 
         let err = attempt.activate(b"{}").unwrap_err().to_string();
 
@@ -2191,7 +2207,7 @@ mod tests {
     fn a_config_link_switched_after_the_publish_keeps_the_key_record() {
         let _reset = Reset;
         let tmp = private();
-        let (a, b, cur, attempt) = linked_attempt(tmp.path());
+        let (a, b, cur, _, attempt) = linked_attempt(tmp.path());
         let switch = switch_link(&cur, &b);
         PUBLISHED_HOOK.with(|h| *h.borrow_mut() = Some(Box::new(switch)));
 
@@ -2203,6 +2219,41 @@ mod tests {
         assert_eq!(key_files(&a).len(), 1);
         assert_eq!(fs::read_to_string(a.join("config.json")).unwrap(), "{}");
         assert!(!b.join("config.json").exists());
+    }
+
+    #[test]
+    fn a_working_dir_renamed_while_a_relative_config_is_staged_is_refused_at_publish() {
+        static CWD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        struct Back(PathBuf);
+        impl Drop for Back {
+            fn drop(&mut self) {
+                std::env::set_current_dir(&self.0).unwrap();
+            }
+        }
+        let _reset = Reset;
+        let _only = CWD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = private();
+        let work = root_in(tmp.path(), "work");
+        let moved = tmp.path().join("work.old");
+        root_in(&work, "settings");
+        let (from, to) = (work.clone(), moved.clone());
+        STAGED_HOOK
+            .with(|h| *h.borrow_mut() = Some(Box::new(move || fs::rename(&from, &to).unwrap())));
+        let _back = Back(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&work).unwrap();
+        let staged = super::super::stage_config(Path::new("settings/config.json")).unwrap();
+        let root = moved.join("settings");
+        let mut attempt = reserve_key(&root, staged, None).unwrap();
+        attempt.store(fields("minted-key")).unwrap();
+
+        let err = attempt.activate(b"{}").unwrap_err().to_string();
+
+        assert!(err.contains("moved"), "{err}");
+        assert!(err.contains("is kept at"), "{err}");
+        assert_eq!(key_files(&root).len(), 1);
+        assert!(!root.join("config.json").exists());
     }
 
     #[test]

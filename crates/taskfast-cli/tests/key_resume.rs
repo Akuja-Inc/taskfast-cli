@@ -1021,7 +1021,7 @@ async fn a_config_link_switched_before_the_publish_fails_and_keeps_the_record() 
     assert_eq!(kept.len(), 1);
     assert_eq!(stored_key(&kept[0]).as_deref(), Some(PAT_KEY));
     assert!(err.to_string().contains("moved"), "{err}");
-    assert!(err.to_string().contains(kept[0].to_str().unwrap()), "{err}");
+    assert!(err.to_string().contains(&shown(&kept[0])), "{err}");
     assert!(!fx.root.join("config.json").exists());
     assert!(!other.join("config.json").exists());
     assert_eq!(requests(&fx.server).await, pat_init_requests());
