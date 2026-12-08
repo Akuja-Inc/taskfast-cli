@@ -20,6 +20,10 @@ workspace = true
 # release builds.
 test-support = []
 
+[package.metadata.cargo-semver-checks.lints]
+enum_variant_added = "warn"
+constructible_struct_adds_field = "warn"
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]

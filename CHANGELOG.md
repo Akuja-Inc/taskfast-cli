@@ -13,6 +13,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Added
+
+- `escrow refund <task-id>` gets the escrow of a cancelled task back from the poster wallet, one step per run chosen from chain state: `refund` when no request is on chain, nothing (with the time left) while the 7-day delay runs, `executeRefund` once it has passed. It is safe to repeat and sends nothing once the refund is paid. Vendors the refund route from the server spec (Refs Akuja-Inc/taskfast#3218).
+
 ### Fixed
 
 - `init` and `config set` now refuse to save a config whose `schema_version` is newer than the CLI supports, instead of rewriting it without the fields this CLI does not know. The error names the file and both versions and tells you to upgrade; the file is left untouched. `init` refuses before it stages files, creates a keystore or sends a request. With `--dry-run`, `config set` fails the same way, and `init` still runs its read checks and reports `would_write: false` with a `save_error` (gh#312).
