@@ -231,7 +231,7 @@ async fn requested_before_the_delay_sends_nothing_and_reports_time_left() {
     assert_eq!(v["data"]["action"], "waiting");
     assert_eq!(v["data"]["executable_at"], NOW - 100 + DELAY);
     assert_eq!(v["data"]["seconds_left"], DELAY - 100);
-    assert!(sent(&node).is_empty());
+    assert_eq!(sent(&node), vec![]);
 }
 
 #[tokio::test]
@@ -277,7 +277,7 @@ async fn server_next_step_is_only_a_hint_chain_state_wins() {
     .await;
     let v = val(&run(&server, None, false).await.unwrap());
     assert_eq!(v["data"]["action"], "waiting");
-    assert!(sent(&node).is_empty());
+    assert_eq!(sent(&node), vec![]);
 }
 
 #[tokio::test]
@@ -297,7 +297,7 @@ async fn second_run_after_the_refund_sends_no_tx_and_needs_no_wallet() {
         .await
         .expect("nothing to do is success"));
     assert_eq!(v["data"]["action"], "refund_not_pending");
-    assert!(sent(&node).is_empty());
+    assert_eq!(sent(&node), vec![]);
 }
 
 #[tokio::test]
@@ -315,7 +315,7 @@ async fn refunded_on_chain_while_server_lags_sends_nothing() {
     .await;
     let v = val(&run(&server, None, false).await.unwrap());
     assert_eq!(v["data"]["action"], "already_refunded");
-    assert!(sent(&node).is_empty());
+    assert_eq!(sent(&node), vec![]);
 }
 
 #[tokio::test]
@@ -334,8 +334,8 @@ async fn non_poster_is_refused_by_the_server_before_any_chain_touch() {
     .await;
     let err = run(&server, Some(&keys), false).await.unwrap_err();
     assert!(matches!(err, CmdError::Auth(_)), "{err:?}");
-    assert!(sent(&node).is_empty());
-    assert!(node.raw_calls().is_empty());
+    assert_eq!(sent(&node), vec![]);
+    assert_eq!(node.raw_calls(), vec![]);
 }
 
 #[tokio::test]
@@ -357,7 +357,7 @@ async fn wallet_that_is_not_the_escrow_poster_sends_nothing() {
         CmdError::Validation { code, .. } => assert_eq!(code, "not_escrow_poster"),
         other => panic!("expected Validation, got {other:?}"),
     }
-    assert!(sent(&node).is_empty());
+    assert_eq!(sent(&node), vec![]);
 }
 
 #[tokio::test]
@@ -379,7 +379,7 @@ async fn escrow_in_another_state_is_refused() {
         CmdError::Validation { code, .. } => assert_eq!(code, "escrow_not_refundable"),
         other => panic!("expected Validation, got {other:?}"),
     }
-    assert!(sent(&node).is_empty());
+    assert_eq!(sent(&node), vec![]);
 }
 
 #[tokio::test]
@@ -402,5 +402,5 @@ async fn dry_run_builds_the_refund_call_and_sends_nothing() {
         v["data"]["calldata"],
         format!("0x{}", hex::encode(refund_calldata(escrow_id())))
     );
-    assert!(sent(&node).is_empty());
+    assert_eq!(sent(&node), vec![]);
 }
