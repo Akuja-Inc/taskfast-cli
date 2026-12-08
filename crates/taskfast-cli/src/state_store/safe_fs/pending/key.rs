@@ -13,9 +13,10 @@ use rustix::io::Errno;
 use super::PENDING_DIR;
 use super::{
     create_pending, is_reservation_name, listed, located, named, open_dir, open_pending,
-    open_pending_existing, os_err, publish, refusal, remove_own, rename_new, same_entry, scan,
-    store, sync_dirs, sync_plan, trusted_leaf, unverified, wait_for_lock, Destination, Pending,
-    Point, Staged, Stored, SyncDirs, VerifiedDir, ATTEMPTS_DIR, CONFIG_LOCK, KEY_PREFIX,
+    open_pending_existing, os_err, publish, recheck_origin, refusal, remove_own, rename_new,
+    same_entry, scan, store, sync_dirs, sync_plan, trusted_leaf, unverified, wait_for_lock,
+    Destination, Pending, Point, Staged, Stored, SyncDirs, VerifiedDir, ATTEMPTS_DIR, CONFIG_LOCK,
+    KEY_PREFIX,
 };
 use crate::state_store::KeyFields;
 
@@ -231,15 +232,6 @@ fn same_file(dir: &VerifiedDir, a: &OsStr, b: &OsStr) -> bool {
     matches!((open(a), open(b)), (Some(a), Some(b)) if same_entry(&a, &b))
 }
 
-fn at_its_path(dir: &VerifiedDir) -> bool {
-    let held = fstat(&dir.0).ok();
-    let now = open_dir(&dir.1, false)
-        .ok()
-        .flatten()
-        .and_then(|d| fstat(&d.0).ok());
-    matches!((held, now), (Some(held), Some(now)) if same_entry(&held, &now))
-}
-
 fn kept(pending: &Pending, reason: &str) -> io::Error {
     let at = named(&pending.dir, &pending.name, Some(&pending.ident));
     io::Error::other(format!("the new agent's key is kept at {at}: {reason}"))
@@ -348,21 +340,24 @@ impl KeyAttempt {
             baseline,
             sync,
         } = self.destination;
-        if !at_its_path(&staged.dir) {
-            return Err(kept(
-                &self.pending,
-                &format!(
-                    "the state directory {} moved while the command ran, so the config was not written",
-                    staged.dir.1.display()
-                ),
-            ));
-        }
+        let (dir, origin) = (staged.dir.clone(), staged.origin.clone());
         publish(staged, baseline, body, Some(CONFIG_LOCK))
             .map_err(|e| kept(&self.pending, &format!("it could not be published ({e})")))?;
         sync_dirs(&sync, Point::DestinationDirs).map_err(|e| {
             kept(
                 &self.pending,
                 &format!("it was published but the final copy may not be durable ({e})"),
+            )
+        })?;
+        #[cfg(test)]
+        super::run_published_hook();
+        recheck_origin(&dir, origin.as_deref()).map_err(|e| {
+            kept(
+                &self.pending,
+                &format!(
+                    "the config was published in {} but not verified at the requested path ({e})",
+                    dir.1.display()
+                ),
             )
         })?;
         let mut warnings = Vec::new();
