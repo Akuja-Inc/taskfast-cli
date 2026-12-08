@@ -526,3 +526,79 @@ async fn a_valid_receipt_timeout_flag_wins_over_an_overflowing_configured_one() 
     assert_eq!(v["data"]["status"], "cancelled");
     assert_eq!(posts_to(&server, "/cancel").await, 1);
 }
+
+#[tokio::test]
+async fn cancel_that_loses_the_race_to_another_request_reports_it_and_sends_nothing() {
+    let server = MockServer::start().await;
+    let keys = fresh_keys();
+    mount_cancel(&server).await;
+    let node = serve(
+        &server,
+        plan("request"),
+        Chain {
+            poster: keys.address,
+            state: PENDING_REFUND,
+            requested_at: NOW - 100,
+        },
+    )
+    .await;
+    node.queue_call_results(
+        sel(get_escrow_calldata(escrow_id())),
+        [OPEN, PENDING_REFUND]
+            .iter()
+            .map(|state| {
+                let mut raw = addr_word(keys.address);
+                for _ in 0..6 {
+                    raw.extend(word(0));
+                }
+                raw.extend(word(u64::from(*state)));
+                raw
+            })
+            .collect(),
+    );
+    let v = val(&cancel(&server, Some(&keys), false)
+        .await
+        .expect("cancel ok"));
+    assert_eq!(v["data"]["refund"]["action"], "refund_already_requested");
+    assert_eq!(v["data"]["refund"]["executable_at"], NOW - 100 + DELAY);
+    assert_eq!(sent(&node), vec![]);
+}
+
+#[tokio::test]
+async fn cancel_that_loses_the_race_and_cannot_read_the_time_still_reports_the_request() {
+    let server = MockServer::start().await;
+    let keys = fresh_keys();
+    mount_cancel(&server).await;
+    let node = serve(
+        &server,
+        plan("request"),
+        Chain {
+            poster: keys.address,
+            state: PENDING_REFUND,
+            requested_at: NOW - 100,
+        },
+    )
+    .await;
+    node.queue_call_results(
+        sel(get_escrow_calldata(escrow_id())),
+        [OPEN, PENDING_REFUND]
+            .iter()
+            .map(|state| {
+                let mut raw = addr_word(keys.address);
+                for _ in 0..6 {
+                    raw.extend(word(0));
+                }
+                raw.extend(word(u64::from(*state)));
+                raw
+            })
+            .collect(),
+    );
+    node.set_call_revert(sel(refund_requested_at_calldata(escrow_id())));
+    let v = val(&cancel(&server, Some(&keys), false)
+        .await
+        .expect("cancel ok"));
+    assert_eq!(v["data"]["refund"]["action"], "refund_already_requested");
+    assert_eq!(v["data"]["refund"]["executable_at"], Value::Null);
+    assert!(v["data"]["refund"]["warning"].is_string());
+    assert_eq!(sent(&node), vec![]);
+}
