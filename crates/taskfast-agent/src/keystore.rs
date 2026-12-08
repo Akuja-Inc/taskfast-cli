@@ -170,6 +170,7 @@ impl Dir {
 }
 
 struct Created {
+    #[cfg_attr(not(test), allow(dead_code))]
     parent_path: PathBuf,
     #[cfg(unix)]
     parent: fs::File,
@@ -598,7 +599,7 @@ mod tests {
                 first,
                 second,
                 link,
-                ran: Default::default(),
+                ran: std::rc::Rc::default(),
             }
         }
 
