@@ -19,6 +19,12 @@ These look like violations of the above but are intentional — don't "fix" them
 ## Guidance
 
 - Apply Red Green Refactor TDD
+- Tests for a written rule (from Akuja-Inc/taskfast-agent-coordinator#423):
+  - Before you write a test for a rule, read the code against the rule text and note each mismatch. A mismatch gets a GitHub issue or an operator ruling before any fix.
+  - Name the rule that each test checks, in the test name or the PR body: a `spec/` file, a `docs/` or `wiki/` page, the server API contract or an AGENTS.md line.
+  - Give each rule one test case for each single fault of a good input: start from a value where every condition holds, and break one condition per case.
+  - Make a fake or mock server match the whole request (method, path, query and body) and record each request it does not expect. Assert that this list is empty after the call.
+  - `cargo-mutants` stays a weekly, advisory run and never gates a PR (CONTRIBUTING.md, "Mutation testing"). The evidence that a test can fail is a hand-break table: change one production line, run the tests, restore the line and record the result. Call a missed mutant "equivalent" only after a recorded run fails to tell it apart from the original. Otherwise call it an "accepted gap".
 - A PR touching `crates/**` or `spec/**` needs a `CHANGELOG.md` entry under `## Unreleased` (Keep a Changelog) or CI's `changelog-entry` job fails. Add it in the same PR before pushing; pure refactors/CI plumbing get the `no-changelog` label instead.
 
 ## Reference knowledge
