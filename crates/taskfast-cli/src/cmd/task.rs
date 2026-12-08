@@ -888,11 +888,29 @@ async fn get(ctx: &Ctx, args: GetArgs) -> CmdResult {
         .map_err(|e| CmdError::Usage(format!("task id must be a UUID: {e}")))?;
     let client = ctx.client()?;
     let task = client.call(|c| c.get_task(&id)).await?;
-    Ok(Envelope::success(
-        ctx.environment,
-        ctx.dry_run,
-        json!({ "task": task }),
-    ))
+    let refund_pending = task
+        .settlement
+        .as_ref()
+        .is_some_and(|s| s.payment_status.as_deref() == Some("refund_pending"));
+    let mut data = json!({ "task": task });
+    if refund_pending {
+        data["refund"] = refund_hint(&client, &id).await;
+    }
+    Ok(Envelope::success(ctx.environment, ctx.dry_run, data))
+}
+
+async fn refund_hint(client: &taskfast_client::TaskFastClient, id: &Uuid) -> serde_json::Value {
+    let command = format!("taskfast escrow refund {id}");
+    match client.call(|c| c.get_payment_refund(id)).await {
+        Ok(plan) => json!({
+            "command": command,
+            "next_step": plan.next_step,
+            "refund_requested_at": plan.refund_requested_at,
+            "refund_delay_seconds": plan.refund_delay_seconds,
+            "executable_at": plan.executable_at,
+        }),
+        Err(_) => json!({ "command": command }),
+    }
 }
 
 #[cfg(test)]

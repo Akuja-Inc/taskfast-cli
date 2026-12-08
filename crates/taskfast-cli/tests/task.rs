@@ -227,6 +227,118 @@ async fn get_returns_task_detail() {
     assert_eq!(v["data"]["task"]["title"], "test task");
 }
 
+fn refund_command() -> String {
+    format!("taskfast escrow refund {TASK_ID}")
+}
+
+async fn mount_task_with_payment(server: &MockServer, payment_status: Option<&str>) {
+    let settlement = payment_status.map(|s| json!({"payment_status": s}));
+    Mock::given(method("GET"))
+        .and(path(format!("/tasks/{TASK_ID}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": TASK_ID,
+            "title": "test task",
+            "status": "cancelled",
+            "settlement": settlement,
+        })))
+        .mount(server)
+        .await;
+}
+
+async fn get_task(server: &MockServer) -> serde_json::Value {
+    let envelope = run(
+        &ctx_for(server, Some("test-key")),
+        Command::Get(GetArgs { id: TASK_ID.into() }),
+    )
+    .await
+    .expect("get should succeed");
+    envelope_value(&envelope)
+}
+
+async fn refund_route_requests(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path().ends_with("/payment/refund"))
+        .count()
+}
+
+#[tokio::test]
+async fn get_refund_pending_task_shows_the_refund_next_step() {
+    let server = MockServer::start().await;
+    mount_task_with_payment(&server, Some("refund_pending")).await;
+    Mock::given(method("GET"))
+        .and(path(format!("/tasks/{TASK_ID}/payment/refund")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "task_id": TASK_ID,
+            "payment_id": "00000000-0000-0000-0000-0000000000bb",
+            "payment_status": "refund_pending",
+            "escrow_id": "0xabababababababababababababababababababababababababababababababab",
+            "task_escrow_contract": "0x0000000000000000000000000000000000000001",
+            "chain_id": 42431,
+            "refund_requested_at": 1_800_000_000,
+            "refund_delay_seconds": 604_800,
+            "executable_at": 1_800_604_800_i64,
+            "next_step": "wait",
+        })))
+        .mount(&server)
+        .await;
+
+    let v = get_task(&server).await;
+
+    assert_eq!(v["data"]["task"]["id"], TASK_ID);
+    assert_eq!(v["data"]["refund"]["next_step"], "wait");
+    assert_eq!(v["data"]["refund"]["executable_at"], 1_800_604_800_i64);
+    assert_eq!(v["data"]["refund"]["refund_requested_at"], 1_800_000_000);
+    assert_eq!(v["data"]["refund"]["refund_delay_seconds"], 604_800);
+    assert_eq!(v["data"]["refund"]["command"], refund_command());
+}
+
+#[tokio::test]
+async fn get_refund_pending_task_with_a_route_error_shows_only_the_command() {
+    for status in [403u16, 404, 409, 503] {
+        let server = MockServer::start().await;
+        mount_task_with_payment(&server, Some("refund_pending")).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/tasks/{TASK_ID}/payment/refund")))
+            .respond_with(ResponseTemplate::new(status).set_body_json(json!({
+                "error": "refund_error",
+                "message": "no",
+            })))
+            .mount(&server)
+            .await;
+
+        let v = get_task(&server).await;
+
+        assert_eq!(v["ok"], true, "{status}");
+        assert_eq!(v["data"]["task"]["id"], TASK_ID, "{status}");
+        assert_eq!(
+            v["data"]["refund"],
+            json!({ "command": refund_command() }),
+            "{status}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn get_task_in_any_other_payment_state_makes_no_refund_call() {
+    for payment_status in [Some("held"), Some("refunded"), Some("disbursed"), None] {
+        let server = MockServer::start().await;
+        mount_task_with_payment(&server, payment_status).await;
+
+        let v = get_task(&server).await;
+
+        assert!(v["data"].get("refund").is_none(), "{payment_status:?}");
+        assert_eq!(
+            refund_route_requests(&server).await,
+            0,
+            "{payment_status:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn get_bad_uuid_is_usage_error_without_hitting_server() {
     let server = MockServer::start().await;
