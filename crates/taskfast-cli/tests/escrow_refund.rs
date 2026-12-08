@@ -572,3 +572,57 @@ async fn escrow_that_leaves_the_planned_state_for_another_is_refused_unsent() {
     assert_eq!(code_of(&err), "escrow_state_changed");
     assert_eq!(sent(&node), vec![]);
 }
+
+fn queue_states(node: &MockTempoRpc, poster: Address, states: &[u8]) {
+    node.queue_call_results(
+        sel(get_escrow_calldata(escrow_id())),
+        states
+            .iter()
+            .map(|state| escrow_with_state(poster, *state))
+            .collect(),
+    );
+}
+
+#[tokio::test]
+async fn refund_requested_by_another_run_before_our_send_is_reported_not_failed() {
+    let server = MockServer::start().await;
+    let keys = fresh_keys();
+    let node = serve(
+        &server,
+        plan("request"),
+        Chain {
+            poster: keys.address,
+            state: PENDING_REFUND,
+            requested_at: NOW - 100,
+        },
+    )
+    .await;
+    queue_states(&node, keys.address, &[OPEN, PENDING_REFUND]);
+    let v = val(&run(&server, Some(&keys), false).await.expect("no-op"));
+    assert_eq!(v["data"]["action"], "refund_already_requested");
+    assert_eq!(v["data"]["executable_at"], NOW - 100 + DELAY);
+    assert_eq!(sent(&node), vec![]);
+}
+
+#[tokio::test]
+async fn request_replaced_under_the_lock_stops_the_execute_send() {
+    let server = MockServer::start().await;
+    let keys = fresh_keys();
+    let node = serve(
+        &server,
+        plan("execute"),
+        Chain {
+            poster: keys.address,
+            state: PENDING_REFUND,
+            requested_at: NOW - 10,
+        },
+    )
+    .await;
+    node.queue_call_results(
+        sel(refund_requested_at_calldata(escrow_id())),
+        vec![word(NOW - DELAY)],
+    );
+    let err = run(&server, Some(&keys), false).await.unwrap_err();
+    assert_eq!(code_of(&err), "escrow_state_changed");
+    assert_eq!(sent(&node), vec![]);
+}
