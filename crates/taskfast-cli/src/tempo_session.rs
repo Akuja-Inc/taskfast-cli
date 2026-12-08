@@ -779,6 +779,19 @@ impl ChainConnection {
         self.backend.raw_call(method, params).await
     }
 
+    /// Timestamp of the node's latest block, the clock the escrow contracts
+    /// compare against.
+    pub async fn latest_block_timestamp(&self) -> Result<U256, CmdError> {
+        let block = self
+            .raw_call("eth_getBlockByNumber", serde_json::json!(["latest", false]))
+            .await
+            .map_err(|e| chain_read_err("eth_getBlockByNumber", rpc_failure(&e)))?;
+        block["timestamp"]
+            .as_str()
+            .and_then(|t| <U256 as std::str::FromStr>::from_str(t).ok())
+            .ok_or_else(|| CmdError::Decode("latest block has no readable timestamp".into()))
+    }
+
     /// The node's chain id, once [`Self::verify_node`] has pinned it.
     pub fn chain_id(&self) -> Option<u64> {
         self.chain_id
@@ -897,14 +910,7 @@ impl TempoSession {
     /// Timestamp of the node's latest block, the clock the escrow contracts
     /// compare against.
     pub async fn latest_block_timestamp(&self) -> Result<U256, CmdError> {
-        let block = self
-            .raw_call("eth_getBlockByNumber", serde_json::json!(["latest", false]))
-            .await
-            .map_err(|e| chain_read_err("eth_getBlockByNumber", rpc_failure(&e)))?;
-        block["timestamp"]
-            .as_str()
-            .and_then(|t| <U256 as std::str::FromStr>::from_str(t).ok())
-            .ok_or_else(|| CmdError::Decode("latest block has no readable timestamp".into()))
+        self.chain.latest_block_timestamp().await
     }
 
     /// Query ERC-20 allowance for (owner, spender).
@@ -1504,6 +1510,8 @@ pub struct MockTempoRpc {
     nonce: AtomicU64,
     /// `eth_call` results by calldata selector: `Ok(bytes)` or a revert message.
     calls: Mutex<HashMap<[u8; 4], ScriptedCall>>,
+    /// `eth_call` answers consumed in order before `calls` applies.
+    queued_calls: Mutex<HashMap<[u8; 4], std::collections::VecDeque<Vec<u8>>>>,
     /// Raw JSON-RPC results by method name.
     raw: Mutex<HashMap<String, Value>>,
     /// Selectors whose tx fails `eth_estimateGas` (the call reverts).
@@ -1557,6 +1565,7 @@ impl Default for MockTempoRpc {
             approve_leaves_allowance: std::sync::atomic::AtomicBool::new(false),
             signed_chain_ids: Mutex::new(Vec::new()),
             after_broadcast_calls: Mutex::new(HashMap::new()),
+            queued_calls: Mutex::new(HashMap::new()),
             after_broadcast_raw: Mutex::new(HashMap::new()),
             revert_data: Mutex::new(HashMap::new()),
             checked_calls: Mutex::new(Vec::new()),
@@ -1610,6 +1619,15 @@ impl MockTempoRpc {
     pub fn set_call_result(&self, selector: [u8; 4], result: Vec<u8>) {
         self.revert_data.lock().unwrap().remove(&selector);
         self.calls.lock().unwrap().insert(selector, Ok(result));
+    }
+
+    /// The next `eth_call`s starting `selector` answer `results` in order; once
+    /// they are used up the answer set by [`Self::set_call_result`] applies.
+    pub fn queue_call_results(&self, selector: [u8; 4], results: Vec<Vec<u8>>) {
+        self.queued_calls
+            .lock()
+            .unwrap()
+            .insert(selector, results.into());
     }
 
     pub fn checked_calls(&self) -> Vec<(Address, Vec<u8>)> {
@@ -1749,6 +1767,15 @@ impl MockTempoRpc {
                 .copied()
                 .unwrap_or(U256::ZERO);
             return Ok(allow.to_be_bytes::<32>().to_vec());
+        }
+        if let Some(next) = self
+            .queued_calls
+            .lock()
+            .unwrap()
+            .get_mut(&selector_of(calldata))
+            .and_then(std::collections::VecDeque::pop_front)
+        {
+            return Ok(next);
         }
         if let Some(result) = self.calls.lock().unwrap().get(&selector_of(calldata)) {
             return result

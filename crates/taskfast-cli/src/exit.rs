@@ -19,6 +19,7 @@
 //! | 7    | validation (422, 4xx other)                 |
 //! | 8    | work handed in, on-chain review clock unconfirmed; check a named transaction before retrying |
 //! | 9    | task approved, payout approval not recorded |
+//! | 10   | task cancelled, refund not requested        |
 //! | 70   | unimplemented (transitional, scaffold-only) |
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +41,13 @@ pub enum ExitCode {
     HandedInClockNotStarted = 8,
     /// `task approve` succeeded on the server; the payout approval failed. Retry `escrow payout-approval`.
     ApprovedPayoutNotSigned = 9,
+    /// `task cancel` succeeded on the server; the poster wallet's `refund` request is not
+    /// confirmed, so the escrow may still be held. Do not cancel again. If
+    /// `error.partial.signed_tx_hash` is present a transaction was signed and its outcome is
+    /// unknown: check only that transaction, wait if it is pending, stop if it succeeded.
+    /// Otherwise fix the cause, honour `error.retry_after_seconds` if present, and retry
+    /// `escrow refund`.
+    CancelledRefundNotRequested = 10,
     Unimplemented = 70,
 }
 
@@ -61,6 +69,7 @@ mod check_then_retry_tests {
     const WORKER: &str = include_str!("../skills/taskfast-agent/reference/WORKER.md");
     const TROUBLESHOOTING: &str =
         include_str!("../skills/taskfast-agent/reference/TROUBLESHOOTING.md");
+    const BOOT: &str = include_str!("../skills/taskfast-agent/reference/BOOT.md");
 
     fn rustdoc() -> String {
         EXIT_RS
@@ -118,5 +127,39 @@ mod check_then_retry_tests {
         ] {
             assert!(row.contains(needle), "{needle}: {row}");
         }
+    }
+
+    #[test]
+    fn the_boot_retry_rows_say_check_the_signed_hash_first() {
+        for needle in [
+            "`taskfast task approve` / `dispute` / `cancel`",
+            "| `taskfast escrow refund` |",
+        ] {
+            let row = BOOT
+                .lines()
+                .find(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("row {needle}"));
+            assert!(
+                row.contains("error.partial.signed_tx_hash"),
+                "{needle}: {row}"
+            );
+            assert!(
+                row.contains("check that transaction first"),
+                "{needle}: {row}"
+            );
+        }
+        let refund_row = BOOT
+            .lines()
+            .find(|l| l.contains("| `taskfast escrow refund` |"))
+            .expect("refund row");
+        let check_first = refund_row
+            .split('|')
+            .nth(3)
+            .expect("check-first cell")
+            .trim();
+        assert_eq!(
+            check_first, "Yes, when a signed hash is present",
+            "{refund_row}"
+        );
     }
 }

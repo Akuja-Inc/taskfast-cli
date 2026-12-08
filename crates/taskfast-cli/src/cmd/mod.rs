@@ -400,6 +400,13 @@ pub enum CmdError {
     #[error("{0}")]
     ApprovedPayoutNotSigned(String),
 
+    /// The server accepted the cancel; only the poster wallet's `refund` request failed.
+    #[error("{message}")]
+    CancelledRefundNotRequested {
+        message: String,
+        retry_after: Option<Duration>,
+    },
+
     #[error("not yet implemented: {0}")]
     Unimplemented(&'static str),
 
@@ -485,6 +492,7 @@ impl CmdError {
             Self::Signing(_) => "signing",
             Self::HandedInClockNotStarted(_) => "handed_in_clock_not_started",
             Self::ApprovedPayoutNotSigned(_) => "approved_payout_not_signed",
+            Self::CancelledRefundNotRequested { .. } => "cancelled_refund_not_requested",
             Self::Unimplemented(_) => "unimplemented",
             Self::Config(_) => "config",
             Self::Partial(p) => p.source.code(),
@@ -503,6 +511,7 @@ impl CmdError {
             Self::Keystore(_) | Self::Signing(_) => ExitCode::Wallet,
             Self::HandedInClockNotStarted(_) => ExitCode::HandedInClockNotStarted,
             Self::ApprovedPayoutNotSigned(_) => ExitCode::ApprovedPayoutNotSigned,
+            Self::CancelledRefundNotRequested { .. } => ExitCode::CancelledRefundNotRequested,
             Self::Unimplemented(_) => ExitCode::Unimplemented,
             Self::Partial(p) => p.source.exit_code(),
             Self::UnlinkedSamples { source, .. } => source.exit_code(),
@@ -518,6 +527,7 @@ impl CmdError {
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
             Self::RateLimited { retry_after } => Some(*retry_after),
+            Self::CancelledRefundNotRequested { retry_after, .. } => *retry_after,
             Self::Partial(p) => p.source.retry_after(),
             Self::UnlinkedSamples { source, .. } => source.retry_after(),
             _ => None,
@@ -637,6 +647,10 @@ mod tests {
             "keystore" => CmdError::Keystore("bad pw".into()),
             "signing" => CmdError::Signing("hsm".into()),
             "approved_payout_not_signed" => CmdError::ApprovedPayoutNotSigned("x".into()),
+            "cancelled_refund_not_requested" => CmdError::CancelledRefundNotRequested {
+                message: "x".into(),
+                retry_after: None,
+            },
             "unimplemented" => CmdError::Unimplemented("soon"),
             "config" => CmdError::Config(ConfigError::Io {
                 path: PathBuf::from("/x"),
@@ -658,6 +672,7 @@ mod tests {
         "keystore",
         "signing",
         "approved_payout_not_signed",
+        "cancelled_refund_not_requested",
         "unimplemented",
         "config",
     ];
@@ -687,6 +702,10 @@ mod tests {
             8
         );
         assert_eq!(sample("approved_payout_not_signed").exit_code().as_u8(), 9);
+        assert_eq!(
+            sample("cancelled_refund_not_requested").exit_code().as_u8(),
+            10
+        );
         assert_eq!(sample("server").exit_code(), ExitCode::Server);
         assert_eq!(sample("network").exit_code(), ExitCode::Server);
         assert_eq!(sample("decode").exit_code(), ExitCode::Server);
