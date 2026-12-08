@@ -42,13 +42,16 @@ use uuid::Uuid;
 use super::{parse_duration, CmdError, CmdResult, Ctx};
 use crate::envelope::Envelope;
 use crate::tempo_session::{
-    chain_read_err, chain_target, rpc_failure, ChainConnection, ChainTarget, WalletOpts,
+    chain_read_err, chain_target, rpc_failure, ChainConnection, ChainTarget, Guarded, TempoSession,
+    WalletOpts,
 };
 
 use taskfast_agent::chain::{
-    compute_escrow_id, decode_escrow_state, decode_escrow_worker, decode_u256, get_escrow_calldata,
-    open_calldata, parse_escrow_contract, review_window_of_calldata, submit_work_calldata,
-    submitted_at_of_calldata, EscrowIdParams, ESCROW_STATE_LEGEND, ESCROW_STATE_OPEN,
+    compute_escrow_id, decode_escrow_poster, decode_escrow_state, decode_escrow_worker,
+    decode_u256, execute_refund_calldata, get_escrow_calldata, open_calldata,
+    parse_escrow_contract, refund_calldata, refund_requested_at_calldata,
+    review_window_of_calldata, submit_work_calldata, submitted_at_of_calldata, EscrowIdParams,
+    ESCROW_STATE_LEGEND, ESCROW_STATE_OPEN, ESCROW_STATE_PENDING_REFUND, ESCROW_STATE_REFUNDED,
 };
 use taskfast_chains::tempo::{sign_distribution, DistributionDomain};
 use taskfast_client::api::types::{
@@ -70,6 +73,41 @@ pub enum Command {
     /// task. `task approve` already does this; run it to retry after exit 9,
     /// or when a task was approved without `task approve`. Safe to repeat.
     PayoutApproval(PayoutApprovalArgs),
+    /// Poster: get the escrow of a cancelled task back. Sends `refund` when no
+    /// request is on chain, nothing while the delay runs, `executeRefund` once
+    /// it has passed. Safe to repeat.
+    Refund(RefundArgs),
+}
+
+/// Wallet/RPC flags as for `escrow submit-work`; the task must be one you posted.
+#[derive(Debug, Parser)]
+pub struct RefundArgs {
+    /// Task UUID. Its payment must be `refund_pending`; caller must be the poster.
+    pub task_id: String,
+
+    /// Keystore reference (same form as `taskfast escrow sign`).
+    #[arg(long, env = "TEMPO_KEY_SOURCE")]
+    pub keystore: Option<String>,
+
+    /// Path to keystore password file.
+    #[arg(long, env = "TASKFAST_WALLET_PASSWORD_FILE")]
+    pub wallet_password_file: Option<PathBuf>,
+
+    /// Wallet address preflight (0x-prefixed): fail if the keystore differs.
+    #[arg(long, env = "TEMPO_WALLET_ADDRESS")]
+    pub wallet_address: Option<String>,
+
+    /// Tempo RPC override. Defaults to the deployment's authenticated proxy.
+    #[arg(long, env = "TEMPO_RPC_URL")]
+    pub rpc_url: Option<String>,
+
+    /// Receipt-polling ceiling — human duration (`3min`, `90s`).
+    #[arg(
+        long,
+        env = "TASKFAST_RECEIPT_TIMEOUT",
+        value_parser = super::parse_duration,
+    )]
+    pub receipt_timeout: Option<std::time::Duration>,
 }
 
 /// Wallet/RPC flags as for `escalate timeout-resolve`; the task must be one you work on.
@@ -149,6 +187,19 @@ pub async fn run(ctx: &Ctx, cmd: Command) -> CmdResult {
     match cmd {
         Command::Sign(a) => sign(ctx, a).await,
         Command::PayoutApproval(a) => payout_approval(ctx, a).await,
+        Command::Refund(a) => {
+            let opts = WalletOpts {
+                keystore: a.keystore.as_deref(),
+                password_file: a.wallet_password_file.as_deref(),
+                wallet_address: a.wallet_address.as_deref(),
+                rpc_url: a.rpc_url.as_deref(),
+                receipt_timeout: a.receipt_timeout,
+            };
+            let task_id = Uuid::parse_str(&a.task_id)
+                .map_err(|e| CmdError::Usage(format!("task id must be a UUID: {e}")))?;
+            let data = refund(ctx, &task_id, &opts, false).await?;
+            Ok(Envelope::success(ctx.environment, ctx.dry_run, data))
+        }
         Command::SubmitWork(a) => {
             let opts = WalletOpts {
                 keystore: a.keystore.as_deref(),
@@ -853,6 +904,347 @@ fn clock_unconfirmed(task_id: &Uuid, e: CmdError) -> CmdError {
             "{CLOCK_SUMMARY}: {e}. {}",
             clock_rules(task_id)
         )),
+    }
+}
+
+// ─── poster `refund` / `executeRefund` (taskfast#3218, ADR 0030) ──────────
+
+async fn refund_requested_at(
+    conn: &ChainConnection,
+    contract: Address,
+    escrow_id: B256,
+) -> Result<U256, CmdError> {
+    let raw = conn
+        .eth_call(contract, &refund_requested_at_calldata(escrow_id).into())
+        .await
+        .map_err(|e| chain_read_err("refundRequestedAt", rpc_failure(&e)))?;
+    decode_u256(&raw).map_err(|e| chain_read_err("refundRequestedAt", e))
+}
+
+fn refund_plan_field<T>(field: &str, value: Option<T>) -> Result<T, CmdError> {
+    value.ok_or_else(|| CmdError::Validation {
+        code: "refund_plan_incomplete".into(),
+        message: format!("server refund plan has no `{field}`. Nothing sent"),
+    })
+}
+
+/// Drive the poster's refund one step from chain state; the server's
+/// `next_step` is only a hint. Returns the envelope data.
+pub(super) async fn refund(
+    ctx: &Ctx,
+    task_id: &Uuid,
+    opts: &WalletOpts<'_>,
+    request_only: bool,
+) -> Result<serde_json::Value, CmdError> {
+    let client = ctx.client()?;
+    let plan = match client.call(|c| c.get_payment_refund(task_id)).await {
+        Ok(plan) => plan,
+        Err(taskfast_client::Error::Validation { code, .. }) if code == "refund_not_pending" => {
+            return Ok(json!({
+                "action": "refund_not_pending",
+                "task_id": task_id.to_string(),
+                "note": "the task's payment is not waiting for a refund; nothing to send",
+            }));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let plan_task = refund_plan_field("task_id", plan.task_id)?;
+    if plan_task != *task_id {
+        return Err(CmdError::Validation {
+            code: "refund_plan_invalid".into(),
+            message: format!(
+                "server refund plan is for task {plan_task}, not {task_id}. Nothing sent"
+            ),
+        });
+    }
+    let escrow_id_raw = refund_plan_field("escrow_id", plan.escrow_id.as_deref())?;
+    let escrow_id: B256 = escrow_id_raw.parse().map_err(|e| CmdError::Validation {
+        code: "refund_plan_invalid".into(),
+        message: format!("server escrow_id `{escrow_id_raw}` is not a bytes32: {e}"),
+    })?;
+    let contract_raw =
+        refund_plan_field("task_escrow_contract", plan.task_escrow_contract.as_deref())?;
+    let contract =
+        parse_escrow_contract("task_escrow_contract", contract_raw).map_err(|message| {
+            CmdError::Validation {
+                code: "refund_plan_invalid".into(),
+                message,
+            }
+        })?;
+    let chain_id = refund_plan_field("chain_id", plan.chain_id)?;
+    let delay_seconds = refund_plan_field("refund_delay_seconds", plan.refund_delay_seconds)?;
+    let delay = u64::try_from(delay_seconds)
+        .map(U256::from)
+        .map_err(|_| CmdError::Validation {
+            code: "refund_plan_invalid".into(),
+            message: format!(
+                "server refund_delay_seconds {delay_seconds} is negative. Nothing sent"
+            ),
+        })?;
+
+    let conn = ChainConnection::connect(ctx, &client, opts.rpc_url, ChainTarget::ChainId(chain_id))
+        .await?;
+    let state_raw = conn
+        .eth_call(contract, &get_escrow_calldata(escrow_id).into())
+        .await
+        .map_err(|e| chain_read_err("getEscrow", rpc_failure(&e)))?;
+    let state = decode_escrow_state(&state_raw).map_err(|e| chain_read_err("getEscrow", e))?;
+    let poster = decode_escrow_poster(&state_raw).map_err(|e| chain_read_err("getEscrow", e))?;
+
+    let common = |action: &str| {
+        json!({
+            "action": action,
+            "task_id": task_id.to_string(),
+            "escrow_id": format!("{escrow_id:#x}"),
+            "to": format!("{contract:#x}"),
+            "chain_id": chain_id,
+        })
+    };
+
+    let mut planned_requested_at = None;
+    let (request, calldata, action, done) = match state {
+        ESCROW_STATE_REFUNDED => return Ok(common("already_refunded")),
+        ESCROW_STATE_OPEN => (
+            true,
+            Bytes::from(refund_calldata(escrow_id)),
+            "refund",
+            "refund_submitted",
+        ),
+        ESCROW_STATE_PENDING_REFUND => {
+            if request_only {
+                let requested_at = refund_requested_at(&conn, contract, escrow_id).await.ok();
+                let now = conn.latest_block_timestamp().await.ok();
+                return Ok(already_requested(
+                    common("refund_already_requested"),
+                    requested_at,
+                    now,
+                    delay,
+                ));
+            }
+            let requested_at = refund_requested_at(&conn, contract, escrow_id).await?;
+            planned_requested_at = Some(requested_at);
+            let executable_at = requested_at.saturating_add(delay);
+            let now = conn.latest_block_timestamp().await?;
+            if now < executable_at {
+                let mut data = common("waiting");
+                data["executable_at"] = json!(u64::try_from(executable_at).ok());
+                data["seconds_left"] = json!(u64::try_from(executable_at - now).ok());
+                return Ok(data);
+            }
+            (
+                false,
+                Bytes::from(execute_refund_calldata(escrow_id)),
+                "execute-refund",
+                "execute_refund_submitted",
+            )
+        }
+        other => {
+            return Err(CmdError::Validation {
+                code: "escrow_not_refundable".into(),
+                message: format!(
+                    "escrow state on chain is {other} ({ESCROW_STATE_LEGEND}); only an Open or PendingRefund escrow can be refunded. Nothing sent"
+                ),
+            })
+        }
+    };
+
+    let session = conn.into_session(ctx, opts, "escrow refund").await?;
+    let signer_address = session.address();
+    if request && poster != signer_address {
+        return Err(CmdError::Validation {
+            code: "not_escrow_poster".into(),
+            message: format!(
+                "wallet {signer_address:#x} is not the escrow's poster {poster:#x}; only the poster can request a refund. Nothing sent"
+            ),
+        });
+    }
+    let mut data = common(if ctx.dry_run { "would_refund" } else { done });
+    data["from"] = json!(format!("{signer_address:#x}"));
+    data["calldata"] = json!(format!("0x{}", hex::encode(&calldata)));
+    if ctx.dry_run {
+        return Ok(data);
+    }
+
+    let mut changed_to: Option<u8> = None;
+    let seen = &mut changed_to;
+    let checker = &session;
+    let sent = session
+        .send_transaction_and_wait_guarded(
+            contract,
+            calldata,
+            action,
+            Some(
+                " (InvalidState: escrow not Open/PendingRefund; Unauthorized: not the poster wallet; RefundNotReady: the delay has not passed)",
+            ),
+            move || async move {
+                let raw = checker
+                    .eth_call(contract, &get_escrow_calldata(escrow_id).into())
+                    .await
+                    .map_err(|e| chain_read_err("getEscrow", rpc_failure(&e)))?;
+                let now = decode_escrow_state(&raw).map_err(|e| chain_read_err("getEscrow", e))?;
+                if now != state {
+                    *seen = Some(now);
+                    return Err(CmdError::Validation {
+                        code: "escrow_state_changed".into(),
+                        message: format!(
+                            "escrow state on chain changed from {state} to {now} ({ESCROW_STATE_LEGEND}) \
+                             before the send. Nothing sent; run `taskfast escrow refund {task_id}` again"
+                        ),
+                    });
+                }
+                let Some(planned) = planned_requested_at else {
+                    return Ok(());
+                };
+                let raw = checker
+                    .eth_call(contract, &refund_requested_at_calldata(escrow_id).into())
+                    .await
+                    .map_err(|e| chain_read_err("refundRequestedAt", rpc_failure(&e)))?;
+                let current =
+                    decode_u256(&raw).map_err(|e| chain_read_err("refundRequestedAt", e))?;
+                if current == planned {
+                    return Ok(());
+                }
+                Err(CmdError::Validation {
+                    code: "escrow_state_changed".into(),
+                    message: format!(
+                        "the refund request on chain was replaced before the send. Nothing sent; \
+                         run `taskfast escrow refund {task_id}` again"
+                    ),
+                })
+            },
+        )
+        .await;
+    let tx = match sent {
+        Ok(tx) => tx,
+        Err(Guarded::Refused(_)) if changed_to == Some(ESCROW_STATE_REFUNDED) => {
+            return Ok(common("already_refunded"));
+        }
+        Err(Guarded::Refused(_)) if request && changed_to == Some(ESCROW_STATE_PENDING_REFUND) => {
+            let requested_at = session
+                .eth_call(contract, &refund_requested_at_calldata(escrow_id).into())
+                .await
+                .ok()
+                .and_then(|raw| decode_u256(&raw).ok());
+            let now = session.latest_block_timestamp().await.ok();
+            return Ok(already_requested(
+                common("refund_already_requested"),
+                requested_at,
+                now,
+                delay,
+            ));
+        }
+        Err(Guarded::Refused(e) | Guarded::Failed(e)) => return Err(e),
+    };
+    data["tx_hash"] = json!(format!("{tx:#x}"));
+    if request {
+        match requested_executable_at(&session, contract, escrow_id, delay).await {
+            Some(executable_at) => {
+                data["executable_at"] = json!(executable_at);
+                data["note"] = json!(
+                    "TaskFast sends executeRefund after executable_at; run `taskfast escrow refund` again then if it has not"
+                );
+            }
+            None => {
+                data["executable_at"] = serde_json::Value::Null;
+                data["warning"] = json!(
+                    "the refund request is confirmed (see tx_hash) but its time could not be read back; run `taskfast escrow refund` again to see when it can be executed"
+                );
+            }
+        }
+    }
+    Ok(data)
+}
+
+async fn requested_executable_at(
+    session: &TempoSession,
+    contract: Address,
+    escrow_id: B256,
+    delay: U256,
+) -> Option<u64> {
+    let raw = session
+        .eth_call(contract, &refund_requested_at_calldata(escrow_id).into())
+        .await
+        .ok()?;
+    let requested_at = decode_u256(&raw).ok().filter(|t| !t.is_zero())?;
+    u64::try_from(requested_at.saturating_add(delay)).ok()
+}
+
+/// `data` for a refund request that is already on chain. The times are best
+/// effort: a failed or zero read leaves `executable_at` null with a warning.
+fn already_requested(
+    mut data: serde_json::Value,
+    requested_at: Option<U256>,
+    now: Option<U256>,
+    delay: U256,
+) -> serde_json::Value {
+    let executable_at = requested_at
+        .filter(|t| !t.is_zero())
+        .map(|t| t.saturating_add(delay));
+    data["executable_at"] = json!(executable_at.and_then(|t| u64::try_from(t).ok()));
+    match (executable_at, now) {
+        (Some(executable_at), Some(now)) => {
+            data["seconds_left"] = json!(u64::try_from(executable_at.saturating_sub(now)).ok());
+            if now >= executable_at {
+                data["note"] = json!(
+                    "the delay has passed; TaskFast sends executeRefund, or run `taskfast escrow refund` to send it"
+                );
+            }
+        }
+        _ => {
+            data["warning"] = json!(
+                "a refund request is on chain but its time could not be read; run `taskfast escrow refund` to see when it can be executed"
+            );
+        }
+    }
+    data
+}
+
+/// Refund request after a server-accepted cancel (`task cancel`). Request-only:
+/// an existing request is reported, never executed. Any failure is NOT a failed
+/// cancel and becomes [`CmdError::CancelledRefundNotRequested`].
+pub(super) async fn refund_after_cancel(
+    ctx: &Ctx,
+    task_id: &Uuid,
+    opts: &WalletOpts<'_>,
+) -> Result<serde_json::Value, CmdError> {
+    refund(ctx, task_id, opts, true)
+        .await
+        .map_err(|e| refund_not_requested(task_id, e))
+}
+
+fn refund_not_requested(task_id: &Uuid, e: CmdError) -> CmdError {
+    let command = format!("`taskfast escrow refund {task_id}`");
+    match e.recovery() {
+        Some(recovery) => {
+            let summary = format!(
+                "task {task_id} IS cancelled (the server accepted it), but the refund request is \
+                 UNCONFIRMED: a transaction was signed. Do not cancel again; check that \
+                 transaction before any retry of {command}"
+            );
+            let mut recovery = recovery.clone();
+            recovery.text = format!(
+                "{}. Do not cancel again. If `error.partial.signed_tx_hash` names a transaction \
+                 hash, check only that transaction on chain: if it is pending, wait; if it \
+                 succeeded, stop. Retry {command} only after you confirm it did not take effect",
+                recovery.notice()
+            );
+            recovery.summary.clone_from(&summary);
+            CmdError::partial(
+                CmdError::CancelledRefundNotRequested {
+                    message: summary,
+                    retry_after: None,
+                },
+                recovery,
+            )
+        }
+        None => CmdError::CancelledRefundNotRequested {
+            message: format!(
+                "task {task_id} IS cancelled (the server accepted it), but the refund was NOT \
+                 requested: {e}. Do not cancel again. Retry only this step: {command} (safe to \
+                 run more than once)"
+            ),
+            retry_after: e.retry_after(),
+        },
     }
 }
 

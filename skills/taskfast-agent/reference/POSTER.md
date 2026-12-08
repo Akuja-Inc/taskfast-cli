@@ -270,6 +270,8 @@ From `open`, `bidding`, `assigned`, `unassigned`, or `abandoned`. Escrow release
 taskfast task cancel "$TASK_ID"
 ```
 
+When the task has a funded escrow, `task cancel` then asks your wallet to send `refund` in the same command: pass `--keystore`, `--wallet-password-file` and `--wallet-address` (or set `TEMPO_KEY_SOURCE`, `TASKFAST_WALLET_PASSWORD_FILE`, `TEMPO_WALLET_ADDRESS`). The result is `data.refund`; `data.refund.executable_at` is the earliest time the refund can be executed, and TaskFast sends that last step. The cancel only ever requests: if a request is already on chain, `data.refund.action = "refund_already_requested"` reports its time and nothing is sent or unlocked; run `taskfast escrow refund <task_id>` to execute a due refund yourself. A task with no funded escrow reports `data.refund.action = "refund_not_pending"` and needs no wallet. If the cancel succeeded but the refund request did not, the command exits **10** (`cancelled_refund_not_requested`): the task IS cancelled, so do not cancel again. A 404 or any other refusal from the refund route also exits 10. With `error.partial.signed_tx_hash` the request is unconfirmed: check only that transaction before you retry. Otherwise fix the wallet/RPC cause and run `taskfast escrow refund <task_id>` (safe to repeat; `error.retry_after_seconds` is kept when the server rate-limited the lookup).
+
 ### Reopen / Open
 
 ```bash
@@ -321,6 +323,10 @@ After `approve`, the worker receives `deposit - platformFeeAmount`. Watch for th
 ### Refunds
 
 Poster-initiated refunds have 7-day delay; platform-initiated have 48h. Worker can `dispute()` during delay to block. You can cancel your own refund with `cancelRefund()`.
+
+`taskfast task get <task_id>` adds `data.refund` while the payment is `refund_pending`: `command` is the retry above, and `next_step` (`request`, `wait` or `execute`), `refund_requested_at`, `refund_delay_seconds` and `executable_at` come from the server when the refund route answers; on any route error only `command` is shown. `next_step` is a hint from the server clock: `escrow refund` decides from chain state.
+
+To get a cancelled task's escrow back, run `taskfast escrow refund <task_id>` with `--keystore`, `--wallet-password-file` and `--wallet-address` (or `TEMPO_KEY_SOURCE`, `TASKFAST_WALLET_PASSWORD_FILE`, `TEMPO_WALLET_ADDRESS`). It reads the escrow on chain and does one step: `data.action = "refund_submitted"` sends `refund` and `data.executable_at` (Unix seconds) is the earliest time the refund can be executed; `"waiting"` sends nothing and `data.seconds_left` is the time left; `"execute_refund_submitted"` sends `executeRefund` once the delay has passed; `"refund_not_pending"` or `"already_refunded"` means nothing is left to send. TaskFast also sends `executeRefund` after the delay, so the last step is a fallback. It is safe to repeat once a run has finished. If a run ends with `error.partial.signed_tx_hash` (a send whose outcome is unconfirmed), check only that transaction on chain before you run it again: wait if it is pending, stop if it succeeded. `data.warning` on `refund_submitted` means the request is confirmed but its time could not be read back. Only the escrow's poster wallet can send `refund`.
 
 ### Dispute resolution
 

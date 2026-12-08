@@ -115,6 +115,9 @@ mod timeout_abi {
         function getEscrow(bytes32 escrowId) external view returns (Escrow memory);
         function disputedAt(bytes32 escrowId) external view returns (uint256);
         function DISPUTE_TIMEOUT() external view returns (uint256);
+        function refund(bytes32 escrowId) external;
+        function executeRefund(bytes32 escrowId) external;
+        function refundRequestedAt(bytes32 escrowId) external view returns (uint256);
     }
 }
 
@@ -144,6 +147,12 @@ mod review_abi {
 
 /// `EscrowState::Open` in `ArbitratedEscrow.sol`.
 pub const ESCROW_STATE_OPEN: u8 = 1;
+
+/// `EscrowState::PendingRefund` in `ArbitratedEscrow.sol`.
+pub const ESCROW_STATE_PENDING_REFUND: u8 = 2;
+
+/// `EscrowState::Refunded` in `ArbitratedEscrow.sol`.
+pub const ESCROW_STATE_REFUNDED: u8 = 4;
 
 /// Names of the on-chain `EscrowState` values, for refusal messages.
 pub const ESCROW_STATE_LEGEND: &str =
@@ -245,6 +254,34 @@ pub fn disputed_at_calldata(escrow_id: B256) -> Vec<u8> {
 /// Calldata for the view `DISPUTE_TIMEOUT()`; decode with [`decode_u256`].
 pub fn dispute_timeout_calldata() -> Vec<u8> {
     alloy_sol_types::SolCall::abi_encode(&timeout_abi::DISPUTE_TIMEOUTCall {})
+}
+
+/// Calldata for `ArbitratedEscrow.refund(escrowId)` (poster requests the refund).
+pub fn refund_calldata(escrow_id: B256) -> Vec<u8> {
+    alloy_sol_types::SolCall::abi_encode(&timeout_abi::refundCall {
+        escrowId: escrow_id,
+    })
+}
+
+/// Calldata for `ArbitratedEscrow.executeRefund(escrowId)` (any address, after the delay).
+pub fn execute_refund_calldata(escrow_id: B256) -> Vec<u8> {
+    alloy_sol_types::SolCall::abi_encode(&timeout_abi::executeRefundCall {
+        escrowId: escrow_id,
+    })
+}
+
+/// Calldata for the view `refundRequestedAt(escrowId)`; decode with [`decode_u256`].
+pub fn refund_requested_at_calldata(escrow_id: B256) -> Vec<u8> {
+    alloy_sol_types::SolCall::abi_encode(&timeout_abi::refundRequestedAtCall {
+        escrowId: escrow_id,
+    })
+}
+
+/// Decode the `poster` address out of a `getEscrow` return.
+pub fn decode_escrow_poster(data: &[u8]) -> Result<Address, String> {
+    let e = <timeout_abi::Escrow as alloy_sol_types::SolType>::abi_decode(data)
+        .map_err(|e| format!("not an Escrow struct: {e}"))?;
+    Ok(e.poster)
 }
 
 /// Decode a single `uint256` return (`disputedAt`, `DISPUTE_TIMEOUT`).
@@ -898,6 +935,39 @@ mod tests {
         let no_memo = open_calldata(&p, None, Some(U256::from(86_400u64)));
         assert_eq!(no_memo.len(), 4 + 32 * 9);
         assert_eq!(&no_memo[4 + 32 * 8..], B256::ZERO.as_slice());
+    }
+
+    #[test]
+    fn refund_calldata_uses_the_contract_selectors() {
+        let id = B256::repeat_byte(0xab);
+        for (data, sig) in [
+            (refund_calldata(id), "refund(bytes32)"),
+            (execute_refund_calldata(id), "executeRefund(bytes32)"),
+            (
+                refund_requested_at_calldata(id),
+                "refundRequestedAt(bytes32)",
+            ),
+        ] {
+            assert_eq!(&data[..4], &alloy_primitives::keccak256(sig)[..4], "{sig}");
+            assert_eq!(&data[4..], id.as_slice());
+        }
+    }
+
+    #[test]
+    fn decode_escrow_poster_reads_the_first_word() {
+        let poster = Address::repeat_byte(0x11);
+        let mut raw = vec![0u8; 32 * 8];
+        raw[12..32].copy_from_slice(poster.as_slice());
+        assert_eq!(decode_escrow_poster(&raw).unwrap(), poster);
+        assert!(decode_escrow_poster(&[0u8; 4]).is_err());
+    }
+
+    #[test]
+    fn refund_state_constants_match_the_legend() {
+        assert!(
+            ESCROW_STATE_LEGEND.contains(&format!("PendingRefund={ESCROW_STATE_PENDING_REFUND}"))
+        );
+        assert!(ESCROW_STATE_LEGEND.contains(&format!("Refunded={ESCROW_STATE_REFUNDED}")));
     }
 
     #[test]

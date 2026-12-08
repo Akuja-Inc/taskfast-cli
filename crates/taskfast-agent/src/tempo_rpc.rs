@@ -393,7 +393,6 @@ impl TempoRpcClient {
         timeout: std::time::Duration,
         interval: std::time::Duration,
     ) -> Result<bool, RpcError> {
-        let deadline = tokio::time::Instant::now() + timeout;
         let poll = async {
             loop {
                 match self.transaction_receipt_status(tx_hash).await {
@@ -405,13 +404,18 @@ impl TempoRpcClient {
                 tokio::time::sleep(interval).await;
             }
         };
-        tokio::time::timeout_at(deadline, poll)
-            .await
-            .unwrap_or_else(|_| {
-                Err(RpcError::Decode(format!(
-                    "receipt for {tx_hash:#x} not observed before the {timeout:?} deadline; check the transaction before retrying"
-                )))
-            })
+        match tokio::time::Instant::now().checked_add(timeout) {
+            Some(deadline) => tokio::time::timeout_at(deadline, poll)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(RpcError::Decode(format!(
+                        "receipt for {tx_hash:#x} not observed before the {timeout:?} deadline; check the transaction before retrying"
+                    )))
+                }),
+            None => Err(RpcError::Decode(format!(
+                "receipt timeout {timeout:?} is too large to wait for {tx_hash:#x}; check the transaction before retrying"
+            ))),
+        }
     }
 
     /// `eth_sendRawTransaction(0x<rlp>)` → tx hash.
@@ -1051,6 +1055,36 @@ mod tests {
                 assert_eq!(result.unwrap(), Some(expected), "{receipt}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn an_overflowing_receipt_timeout_is_a_receipt_error_not_a_hang() {
+        let hash = TxHash::repeat_byte(0x11);
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .respond_with(rpc_ok(Value::Null))
+            .mount(&server)
+            .await;
+        let rpc = TempoRpcClient::with_default_client(server.uri());
+
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            rpc.wait_for_receipt(
+                hash,
+                std::time::Duration::MAX,
+                std::time::Duration::from_millis(10),
+            ),
+        )
+        .await
+        .expect("the waiter must not loop forever");
+
+        let err = waited.unwrap_err().to_string();
+        assert!(err.contains("too large"), "{err}");
+        assert!(
+            err.contains("check the transaction before retrying"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
