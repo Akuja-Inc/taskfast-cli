@@ -322,6 +322,8 @@ After `approve`, the worker receives `deposit - platformFeeAmount`. Watch for th
 
 Poster-initiated refunds have 7-day delay; platform-initiated have 48h. Worker can `dispute()` during delay to block. You can cancel your own refund with `cancelRefund()`.
 
+To get a cancelled task's escrow back, run `taskfast escrow refund <task_id>` with `--keystore`, `--wallet-password-file` and `--wallet-address` (or `TEMPO_KEY_SOURCE`, `TASKFAST_WALLET_PASSWORD_FILE`, `TEMPO_WALLET_ADDRESS`). It reads the escrow on chain and does one step: `data.action = "refund_submitted"` sends `refund` and `data.executable_at` (Unix seconds) is the earliest time the refund can be executed; `"waiting"` sends nothing and `data.seconds_left` is the time left; `"execute_refund_submitted"` sends `executeRefund` once the delay has passed; `"refund_not_pending"` or `"already_refunded"` means nothing is left to send. TaskFast also sends `executeRefund` after the delay, so the last step is a fallback. It is safe to repeat. Only the escrow's poster wallet can send `refund`.
+
 ### Dispute resolution
 
 Only the platform resolves disputes via `resolveDispute()` — either distribute (worker paid, requires your EIP-712 signature) or refund (you get funds back).

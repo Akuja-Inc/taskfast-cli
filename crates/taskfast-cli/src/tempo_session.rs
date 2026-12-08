@@ -779,6 +779,19 @@ impl ChainConnection {
         self.backend.raw_call(method, params).await
     }
 
+    /// Timestamp of the node's latest block, the clock the escrow contracts
+    /// compare against.
+    pub async fn latest_block_timestamp(&self) -> Result<U256, CmdError> {
+        let block = self
+            .raw_call("eth_getBlockByNumber", serde_json::json!(["latest", false]))
+            .await
+            .map_err(|e| chain_read_err("eth_getBlockByNumber", rpc_failure(&e)))?;
+        block["timestamp"]
+            .as_str()
+            .and_then(|t| <U256 as std::str::FromStr>::from_str(t).ok())
+            .ok_or_else(|| CmdError::Decode("latest block has no readable timestamp".into()))
+    }
+
     /// The node's chain id, once [`Self::verify_node`] has pinned it.
     pub fn chain_id(&self) -> Option<u64> {
         self.chain_id
@@ -897,14 +910,7 @@ impl TempoSession {
     /// Timestamp of the node's latest block, the clock the escrow contracts
     /// compare against.
     pub async fn latest_block_timestamp(&self) -> Result<U256, CmdError> {
-        let block = self
-            .raw_call("eth_getBlockByNumber", serde_json::json!(["latest", false]))
-            .await
-            .map_err(|e| chain_read_err("eth_getBlockByNumber", rpc_failure(&e)))?;
-        block["timestamp"]
-            .as_str()
-            .and_then(|t| <U256 as std::str::FromStr>::from_str(t).ok())
-            .ok_or_else(|| CmdError::Decode("latest block has no readable timestamp".into()))
+        self.chain.latest_block_timestamp().await
     }
 
     /// Query ERC-20 allowance for (owner, spender).
