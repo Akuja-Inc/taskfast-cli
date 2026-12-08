@@ -21,6 +21,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
+- `escrow refund` keeps `refund_submitted` and the confirmed transaction hash when the time read back after the receipt fails or reads zero: `executable_at` is `null` and `data.warning` says so. It refuses a refund plan for another task or with a negative `refund_delay_seconds` (`refund_plan_invalid`) before any chain call, and re-reads the escrow state under the wallet lock before sending: a refund the keeper already paid reports `already_refunded`, any other change returns `escrow_state_changed` with nothing sent (gh#3218).
 - Updated `serde_json` from 1.0.154 to 1.0.157 in `Cargo.lock` to take the fixes for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659, which `cargo audit` and `cargo deny` reported.
 - `init` and `config set` now refuse to save a config whose `schema_version` is newer than the CLI supports, instead of rewriting it without the fields this CLI does not know. The error names the file and both versions and tells you to upgrade; the file is left untouched. `init` refuses before it stages files, creates a keystore or sends a request. With `--dry-run`, `config set` fails the same way, and `init` still runs its read checks and reports `would_write: false` with a `save_error` (gh#312).
 - Saving a keystore writes the ciphertext to a private temporary file beside the target and publishes it with a hard link, so a failed save removes only its own temporary file and never another keystore at the final path (gh#369).

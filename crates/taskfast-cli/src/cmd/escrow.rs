@@ -42,7 +42,8 @@ use uuid::Uuid;
 use super::{parse_duration, CmdError, CmdResult, Ctx};
 use crate::envelope::Envelope;
 use crate::tempo_session::{
-    chain_read_err, chain_target, rpc_failure, ChainConnection, ChainTarget, WalletOpts,
+    chain_read_err, chain_target, rpc_failure, ChainConnection, ChainTarget, Guarded, TempoSession,
+    WalletOpts,
 };
 
 use taskfast_agent::chain::{
@@ -946,6 +947,15 @@ pub(super) async fn refund(
         }
         Err(e) => return Err(e.into()),
     };
+    let plan_task = refund_plan_field("task_id", plan.task_id)?;
+    if plan_task != *task_id {
+        return Err(CmdError::Validation {
+            code: "refund_plan_invalid".into(),
+            message: format!(
+                "server refund plan is for task {plan_task}, not {task_id}. Nothing sent"
+            ),
+        });
+    }
     let escrow_id_raw = refund_plan_field("escrow_id", plan.escrow_id.as_deref())?;
     let escrow_id: B256 = escrow_id_raw.parse().map_err(|e| CmdError::Validation {
         code: "refund_plan_invalid".into(),
@@ -961,10 +971,15 @@ pub(super) async fn refund(
             }
         })?;
     let chain_id = refund_plan_field("chain_id", plan.chain_id)?;
-    let delay = U256::from(refund_plan_field(
-        "refund_delay_seconds",
-        plan.refund_delay_seconds,
-    )?);
+    let delay_seconds = refund_plan_field("refund_delay_seconds", plan.refund_delay_seconds)?;
+    let delay = u64::try_from(delay_seconds)
+        .map(U256::from)
+        .map_err(|_| CmdError::Validation {
+            code: "refund_plan_invalid".into(),
+            message: format!(
+                "server refund_delay_seconds {delay_seconds} is negative. Nothing sent"
+            ),
+        })?;
 
     let conn = ChainConnection::connect(ctx, &client, opts.rpc_url, ChainTarget::ChainId(chain_id))
         .await?;
@@ -1014,7 +1029,7 @@ pub(super) async fn refund(
             return Err(CmdError::Validation {
                 code: "escrow_not_refundable".into(),
                 message: format!(
-                    "escrow state on chain is {other} ({ESCROW_STATE_LEGEND}); only an Open or                      PendingRefund escrow can be refunded. Nothing sent"
+                    "escrow state on chain is {other} ({ESCROW_STATE_LEGEND}); only an Open or PendingRefund escrow can be refunded. Nothing sent"
                 ),
             })
         }
@@ -1026,7 +1041,7 @@ pub(super) async fn refund(
         return Err(CmdError::Validation {
             code: "not_escrow_poster".into(),
             message: format!(
-                "wallet {signer_address:#x} is not the escrow's poster {poster:#x}; only the                  poster can request a refund. Nothing sent"
+                "wallet {signer_address:#x} is not the escrow's poster {poster:#x}; only the poster can request a refund. Nothing sent"
             ),
         });
     }
@@ -1037,29 +1052,74 @@ pub(super) async fn refund(
         return Ok(data);
     }
 
-    let tx = session
-        .send_transaction_and_wait(
+    let changed_to = std::cell::Cell::new(None);
+    let tx = match session
+        .send_transaction_and_wait_guarded(
             contract,
             calldata,
             action,
             Some(
-                " (InvalidState: escrow not Open/PendingRefund; Unauthorized: not the poster                  wallet; RefundNotReady: the delay has not passed)",
+                " (InvalidState: escrow not Open/PendingRefund; Unauthorized: not the poster wallet; RefundNotReady: the delay has not passed)",
             ),
+            || async {
+                let raw = session
+                    .eth_call(contract, &get_escrow_calldata(escrow_id).into())
+                    .await
+                    .map_err(|e| chain_read_err("getEscrow", rpc_failure(&e)))?;
+                let now = decode_escrow_state(&raw).map_err(|e| chain_read_err("getEscrow", e))?;
+                if now == state {
+                    return Ok(());
+                }
+                changed_to.set(Some(now));
+                Err(CmdError::Validation {
+                    code: "escrow_state_changed".into(),
+                    message: format!(
+                        "escrow state on chain changed from {state} to {now} ({ESCROW_STATE_LEGEND}) \
+                         before the send. Nothing sent; run `taskfast escrow refund {task_id}` again"
+                    ),
+                })
+            },
         )
-        .await?;
+        .await
+    {
+        Ok(tx) => tx,
+        Err(Guarded::Refused(_)) if changed_to.get() == Some(ESCROW_STATE_REFUNDED) => {
+            return Ok(common("already_refunded"));
+        }
+        Err(Guarded::Refused(e) | Guarded::Failed(e)) => return Err(e),
+    };
     data["tx_hash"] = json!(format!("{tx:#x}"));
     if request {
-        let raw = session
-            .eth_call(contract, &refund_requested_at_calldata(escrow_id).into())
-            .await
-            .map_err(|e| chain_read_err("refundRequestedAt", rpc_failure(&e)))?;
-        let requested_at = decode_u256(&raw).map_err(|e| chain_read_err("refundRequestedAt", e))?;
-        data["executable_at"] = json!(u64::try_from(requested_at.saturating_add(delay)).ok());
-        data["note"] = json!(
-            "TaskFast sends executeRefund after executable_at; run `taskfast escrow refund`              again then if it has not"
-        );
+        match requested_executable_at(&session, contract, escrow_id, delay).await {
+            Some(executable_at) => {
+                data["executable_at"] = json!(executable_at);
+                data["note"] = json!(
+                    "TaskFast sends executeRefund after executable_at; run `taskfast escrow refund` again then if it has not"
+                );
+            }
+            None => {
+                data["executable_at"] = serde_json::Value::Null;
+                data["warning"] = json!(
+                    "the refund request is confirmed (see tx_hash) but its time could not be read back; run `taskfast escrow refund` again to see when it can be executed"
+                );
+            }
+        }
     }
     Ok(data)
+}
+
+async fn requested_executable_at(
+    session: &TempoSession,
+    contract: Address,
+    escrow_id: B256,
+    delay: U256,
+) -> Option<u64> {
+    let raw = session
+        .eth_call(contract, &refund_requested_at_calldata(escrow_id).into())
+        .await
+        .ok()?;
+    let requested_at = decode_u256(&raw).ok().filter(|t| !t.is_zero())?;
+    u64::try_from(requested_at.saturating_add(delay)).ok()
 }
 
 /// Refund request after a server-accepted cancel (`task cancel`). A server
