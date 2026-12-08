@@ -916,7 +916,8 @@ async fn refund_hint(
             "executable_at": plan.executable_at,
         })),
         // 403: this caller is not the poster, so the command always fails for them.
-        // ponytail: the client maps 401 and 403 to `Auth`; match the status in its message.
+        // ponytail: `Error::Auth(String)` has no status field (401 and 403 both land there), so this
+        // matches the `HTTP 403` prefix `format_status` writes; switch to the status if the client adds one.
         Err(taskfast_client::Error::Auth(m)) if m.starts_with("HTTP 403") => None,
         Err(_) => Some(json!({ "command": command })),
     }
