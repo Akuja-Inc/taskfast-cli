@@ -98,14 +98,6 @@ struct Dir {
 }
 
 impl Dir {
-    fn open(path: &Path) -> std::io::Result<Self> {
-        Ok(Self {
-            #[cfg(unix)]
-            file: fs::File::open(path)?,
-            path: path.to_path_buf(),
-        })
-    }
-
     fn sync(&self) -> std::io::Result<()> {
         #[cfg(unix)]
         self.file.sync_all()?;
@@ -177,28 +169,111 @@ impl Dir {
     }
 }
 
-/// Creates `dir`, opens it, and returns the directories that did not exist,
-/// outermost first, so the caller can sync the parent of each one.
-fn ensure_dir(dir: &Path) -> Result<(Vec<PathBuf>, Dir), KeystoreError> {
-    let mut created: Vec<PathBuf> = dir
+struct Created {
+    parent_path: PathBuf,
+    #[cfg(unix)]
+    parent: fs::File,
+}
+
+impl Created {
+    fn sync(&self) -> std::io::Result<()> {
+        #[cfg(test)]
+        tests::SYNCED.with(|v| v.borrow_mut().push(self.parent_path.clone()));
+        #[cfg(unix)]
+        {
+            #[cfg(test)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                tests::SYNCED_INO
+                    .with(|v| v.borrow_mut().push(self.parent.metadata().unwrap().ino()));
+            }
+            self.parent.sync_all()?;
+        }
+        Ok(())
+    }
+}
+
+/// Creates `dir` and opens it, returning the directories that were created
+/// with a handle on each one's parent, outermost first.
+#[cfg(unix)]
+fn ensure_dir(dir: &Path) -> Result<(Vec<Created>, Dir), KeystoreError> {
+    use rustix::fs::{chmodat, mkdirat, openat, statat, AtFlags, FileType, Mode, OFlags};
+    use rustix::io::Errno;
+    use std::path::Component;
+    let fail = |e: Errno| KeystoreError::CreateDir {
+        path: dir.to_path_buf(),
+        source: e.into(),
+    };
+    let names: Vec<&std::ffi::OsStr> = dir
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_) | Component::ParentDir))
+        .map(Component::as_os_str)
+        .collect();
+    let open = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let mut cur = fs::File::open("/")?;
+    let mut cur_path = PathBuf::from("/");
+    let mut created = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let leaf = i + 1 == names.len();
+        let mut flags = open;
+        match statat(&cur, *name, AtFlags::empty()) {
+            Ok(st) if !FileType::from_raw_mode(st.st_mode).is_dir() => {
+                return Err(fail(Errno::NOTDIR))
+            }
+            Ok(_) => {}
+            Err(Errno::NOENT) => {
+                let mode = Mode::from_raw_mode(if leaf { 0o700 } else { 0o777 });
+                mkdirat(&cur, *name, mode).map_err(fail)?;
+                created.push(Created {
+                    parent_path: cur_path.clone(),
+                    parent: cur.try_clone()?,
+                });
+                flags |= OFlags::NOFOLLOW;
+                step("after_mkdir");
+            }
+            Err(e) => return Err(fail(e)),
+        }
+        if leaf {
+            chmodat(&cur, *name, Mode::from_raw_mode(0o700), AtFlags::empty()).map_err(fail)?;
+        }
+        let next = openat(&cur, *name, flags, Mode::empty()).map_err(fail)?;
+        cur = fs::File::from(next);
+        cur_path.push(name);
+    }
+    Ok((
+        created,
+        Dir {
+            file: cur,
+            path: dir.to_path_buf(),
+        },
+    ))
+}
+
+#[cfg(not(unix))]
+fn ensure_dir(dir: &Path) -> Result<(Vec<Created>, Dir), KeystoreError> {
+    let mut made: Vec<PathBuf> = dir
         .ancestors()
         .take_while(|a| !a.as_os_str().is_empty() && !a.exists())
         .map(Path::to_path_buf)
         .collect();
-    created.reverse();
+    made.reverse();
     fs::create_dir_all(dir).map_err(|source| KeystoreError::CreateDir {
         path: dir.to_path_buf(),
         source,
     })?;
-    let opened = Dir::open(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        opened
-            .file
-            .set_permissions(fs::Permissions::from_mode(0o700))?;
-    }
-    Ok((created, opened))
+    let created = made
+        .iter()
+        .filter_map(|m| m.parent())
+        .map(|p| Created {
+            parent_path: p.to_path_buf(),
+        })
+        .collect();
+    Ok((
+        created,
+        Dir {
+            path: dir.to_path_buf(),
+        },
+    ))
 }
 
 /// Canonical filename for a wallet keyed by its address: lowercase hex,
@@ -278,11 +353,10 @@ pub fn save_signer(
                 .map(|s| format!(" (save error: {s})"))
                 .unwrap_or_default();
             return Err(std::io::Error::other(format!(
-                "could not remove the temporary encrypted copy {} in {} ({e}){earlier}; \
-                 the wallet was not registered. Remove that file by hand, then rerun init \
-                 with a new --keystore-path",
-                temp_name,
-                dir.path.display()
+                "could not remove the temporary encrypted copy {temp_name} from the wallet \
+                 folder that was opened ({e}){earlier}; the wallet was not registered. Look \
+                 for that file name in the wallet folder you named and check it is the encrypted copy before you delete it, \
+                 then rerun init with a new --keystore-path"
             ))
             .into());
         }
@@ -408,7 +482,7 @@ fn encrypt_v3(pk: &[u8], password: &[u8]) -> Result<Vec<u8>, KeystoreError> {
 /// The caller registers the wallet's address with the server right after
 /// this returns, so the key file and its directory entry must be durable
 /// first: a crash after the registration must not lose the only copy.
-fn sync_to_disk(file: &fs::File, dir: &Dir, created: &[PathBuf]) -> Result<(), KeystoreError> {
+fn sync_to_disk(file: &fs::File, dir: &Dir, created: &[Created]) -> Result<(), KeystoreError> {
     #[cfg(test)]
     {
         if let Some(hook) = tests::ON_SYNC.with(|h| h.borrow_mut().pop_front()) {
@@ -421,23 +495,12 @@ fn sync_to_disk(file: &fs::File, dir: &Dir, created: &[PathBuf]) -> Result<(), K
             tests::SKIP_SYNCS.with(|c| c.set(c.get() - 1));
         }
     }
-    let sync = |p: &Path| -> Result<(), KeystoreError> {
-        #[cfg(test)]
-        tests::SYNCED.with(|v| v.borrow_mut().push(p.to_path_buf()));
-        #[cfg(unix)]
-        fs::File::open(p)?.sync_all()?;
-        #[cfg(not(unix))]
-        let _ = p;
-        Ok(())
-    };
     file.sync_all()?;
     #[cfg(test)]
     tests::SYNCED.with(|v| v.borrow_mut().push(dir.path.clone()));
     dir.sync()?;
     for made in created {
-        if let Some(parent) = made.parent() {
-            sync(parent)?;
-        }
+        made.sync()?;
     }
     Ok(())
 }
@@ -504,6 +567,7 @@ mod tests {
     thread_local! {
         pub(super) static SYNCED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
         pub(super) static ON_SYNC: std::cell::RefCell<std::collections::VecDeque<Box<dyn FnOnce()>>> = std::cell::RefCell::new(std::collections::VecDeque::new());
+        pub(super) static SYNCED_INO: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
         pub(super) static SKIP_SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         pub(super) static FAIL_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static FAIL_UNLINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -516,6 +580,7 @@ mod tests {
         first: PathBuf,
         second: PathBuf,
         link: PathBuf,
+        ran: std::rc::Rc<std::cell::Cell<bool>>,
     }
 
     #[cfg(unix)]
@@ -525,7 +590,7 @@ mod tests {
             let (first, second) = (tmp.path().join("first"), tmp.path().join("second"));
             fs::create_dir(&first).unwrap();
             fs::create_dir(&second).unwrap();
-            fs::write(second.join("other.json"), b"other").unwrap();
+            fs::write(second.join("k.json"), b"other").unwrap();
             let link = tmp.path().join("link");
             std::os::unix::fs::symlink(&first, &link).unwrap();
             Self {
@@ -533,24 +598,21 @@ mod tests {
                 first,
                 second,
                 link,
+                ran: Default::default(),
             }
         }
 
         fn swap(&self) -> Box<dyn FnOnce()> {
-            let (link, second) = (self.link.clone(), self.second.clone());
+            let (link, second, ran) = (self.link.clone(), self.second.clone(), self.ran.clone());
             Box::new(move || {
                 fs::remove_file(&link).unwrap();
                 std::os::unix::fs::symlink(&second, &link).unwrap();
+                ran.set(true);
             })
         }
 
         fn save(&self) -> Result<PathBuf, KeystoreError> {
             save_signer(&PrivateKeySigner::random(), &self.link.join("k.json"), "pw")
-        }
-
-        fn leaves_no_copy(&self) {
-            assert_eq!(dir_names(&self.second), ["other.json"]);
-            assert!(dir_names(&self.first).iter().all(|n| n == "k.json"));
         }
     }
 
@@ -559,26 +621,58 @@ mod tests {
         let w = Switched::new();
         HOOKS.with(|h| h.borrow_mut().push((step, w.swap())));
         let res = w.save();
-        match res {
-            Ok(_) => assert!(
-                w.first.join("k.json").exists(),
-                "reported success with no key in the opened folder"
-            ),
-            Err(_) => assert!(!w.first.join("k.json").exists()),
-        }
-        w.leaves_no_copy();
+        assert!(w.ran.get(), "the swap hook never ran");
+        assert!(res.is_err(), "{res:?}");
+        assert_eq!(dir_names(&w.first), Vec::<String>::new());
+        assert_eq!(fs::read(w.second.join("k.json")).unwrap(), b"other");
+        assert_eq!(dir_names(&w.second), ["k.json"]);
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_folder_switch_before_the_temp_file_is_created_leaves_no_encrypted_copy() {
+    fn a_folder_switch_before_the_temp_file_is_created_fails_and_leaves_no_encrypted_copy() {
         swap_at("after_dir_open");
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_folder_switch_before_the_key_is_written_never_leaves_success_without_a_key() {
+    fn a_folder_switch_before_the_key_is_written_fails_and_leaves_no_encrypted_copy() {
         swap_at("before_write");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_folder_is_synced_through_the_folder_that_holds_it_even_if_an_ancestor_is_switched() {
+        let w = Switched::new();
+        HOOKS.with(|h| h.borrow_mut().push(("after_mkdir", w.swap())));
+        SYNCED_INO.with(|v| v.borrow_mut().clear());
+        let res = save_signer(
+            &PrivateKeySigner::random(),
+            &w.link.join("new").join("k.json"),
+            "pw",
+        );
+        assert!(w.ran.get(), "the swap hook never ran");
+        assert!(res.is_err(), "{res:?}");
+        let held = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&w.first).unwrap());
+        assert!(SYNCED_INO.with(|v| v.borrow().contains(&held)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_owner_folder_without_owner_read_is_repaired_and_used() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("keys");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
+        if fs::read_dir(&dir).is_ok() {
+            return;
+        }
+        save_signer(&PrivateKeySigner::random(), &dir.join("k.json"), "pw").unwrap();
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
     }
 
     #[cfg(unix)]
@@ -606,6 +700,10 @@ mod tests {
         let err = res.expect_err("the temp copy could not be removed");
         assert!(err.to_string().contains("not registered"), "{err}");
         assert!(err.to_string().contains(".tmp."), "{err}");
+        assert!(
+            !err.to_string().contains(dir.path().to_str().unwrap()),
+            "{err}"
+        );
 
         let dir = TempDir::new().unwrap();
         let (path, root) = (dir.path().join("k.json"), dir.path().to_path_buf());
