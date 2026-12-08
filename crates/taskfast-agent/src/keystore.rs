@@ -198,7 +198,7 @@ impl Created {
 /// with a handle on each one's parent, outermost first.
 #[cfg(unix)]
 fn ensure_dir(dir: &Path) -> Result<(Vec<Created>, Dir), KeystoreError> {
-    use rustix::fs::{chmodat, mkdirat, openat, statat, AtFlags, FileType, Mode, OFlags};
+    use rustix::fs::{fchmod, mkdirat, openat, Mode, OFlags};
     use rustix::io::Errno;
     use std::path::Component;
     let fail = |e: Errno| KeystoreError::CreateDir {
@@ -216,28 +216,38 @@ fn ensure_dir(dir: &Path) -> Result<(Vec<Created>, Dir), KeystoreError> {
     let mut created = Vec::new();
     for (i, name) in names.iter().enumerate() {
         let leaf = i + 1 == names.len();
-        let mut flags = open;
-        match statat(&cur, *name, AtFlags::empty()) {
-            Ok(st) if !FileType::from_raw_mode(st.st_mode).is_dir() => {
-                return Err(fail(Errno::NOTDIR))
-            }
-            Ok(_) => {}
+        let next = match openat(&cur, *name, open, Mode::empty()) {
+            Ok(fd) => fd,
             Err(Errno::NOENT) => {
-                let mode = Mode::from_raw_mode(if leaf { 0o700 } else { 0o777 });
-                mkdirat(&cur, *name, mode).map_err(fail)?;
+                step("before_mkdir");
+                match mkdirat(&cur, *name, Mode::from_raw_mode(0o777)) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(e) => return Err(fail(e)),
+                }
                 created.push(Created {
                     parent_path: cur_path.clone(),
                     parent: cur.try_clone()?,
                 });
-                flags |= OFlags::NOFOLLOW;
                 step("after_mkdir");
+                openat(&cur, *name, open | OFlags::NOFOLLOW, Mode::empty()).map_err(fail)?
+            }
+            Err(Errno::ACCESS) if leaf => {
+                return Err(KeystoreError::CreateDir {
+                    path: dir.to_path_buf(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                        "the folder cannot be opened; as its owner run `chmod 700 {}` and retry",
+                        dir.display()
+                    ),
+                    ),
+                })
             }
             Err(e) => return Err(fail(e)),
-        }
+        };
         if leaf {
-            chmodat(&cur, *name, Mode::from_raw_mode(0o700), AtFlags::empty()).map_err(fail)?;
+            fchmod(&next, Mode::from_raw_mode(0o700)).map_err(fail)?;
         }
-        let next = openat(&cur, *name, flags, Mode::empty()).map_err(fail)?;
         cur = fs::File::from(next);
         cur_path.push(name);
     }
@@ -315,6 +325,14 @@ pub fn save_signer(
     let parent = path
         .parent()
         .ok_or_else(|| KeystoreError::NotFound(path.to_path_buf()))?;
+    if parent.parent().is_none() {
+        return Err(std::io::Error::other(format!(
+            "keystore path {} is directly under the filesystem root; use a dedicated folder \
+             for the keystore",
+            path.display()
+        ))
+        .into());
+    }
     let (created, dir) = ensure_dir(parent)?;
     step("after_dir_open");
 
@@ -354,10 +372,10 @@ pub fn save_signer(
                 .map(|s| format!(" (save error: {s})"))
                 .unwrap_or_default();
             return Err(std::io::Error::other(format!(
-                "could not remove the temporary encrypted copy {temp_name} from the wallet \
-                 folder that was opened ({e}){earlier}; the wallet was not registered. Look \
-                 for that file name in the wallet folder you named and check it is the encrypted copy before you delete it, \
-                 then rerun init with a new --keystore-path"
+                "could not remove the temporary encrypted copy {temp_name} ({e}){earlier}; it \
+                 may remain in the folder that was opened at the start of this save, which may \
+                 no longer be the folder the path names; the wallet was not registered. Rerun \
+                 init with a new --keystore-path"
             ))
             .into());
         }
@@ -660,20 +678,53 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn an_owner_folder_without_owner_read_is_repaired_and_used() {
+    fn an_unopenable_or_non_directory_wallet_folder_is_refused_and_no_mode_changes() {
         use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
         let tmp = TempDir::new().unwrap();
-        let dir = tmp.path().join("keys");
+        let (dir, file) = (tmp.path().join("keys"), tmp.path().join("file"));
         fs::create_dir(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
-        if fs::read_dir(&dir).is_ok() {
-            return;
+        fs::write(&file, b"file").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        let unopenable = fs::read_dir(&dir).is_err();
+        let not_dir = save_signer(&PrivateKeySigner::random(), &file.join("k.json"), "pw");
+        let res = save_signer(&PrivateKeySigner::random(), &dir.join("k.json"), "pw");
+        assert!(not_dir.is_err(), "{not_dir:?}");
+        assert_eq!(mode(&file), 0o644);
+        if unopenable {
+            let err = res.expect_err("a 0300 folder cannot be opened").to_string();
+            assert!(err.contains("chmod 700"), "{err}");
+            assert_eq!(mode(&dir), 0o300);
         }
-        save_signer(&PrivateKeySigner::random(), &dir.join("k.json"), "pw").unwrap();
-        assert_eq!(
-            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_created_by_another_save_in_the_meantime_is_used_and_its_parent_synced() {
+        let tmp = TempDir::new().unwrap();
+        let made = tmp.path().join("a");
+        let hook = made.clone();
+        HOOKS.with(|h| {
+            h.borrow_mut().push((
+                "before_mkdir",
+                Box::new(move || fs::create_dir(&hook).unwrap()),
+            ))
+        });
+        SYNCED_INO.with(|v| v.borrow_mut().clear());
+        save_signer(&PrivateKeySigner::random(), &made.join("k.json"), "pw").unwrap();
+        let parent = std::os::unix::fs::MetadataExt::ino(&fs::metadata(tmp.path()).unwrap());
+        assert!(SYNCED_INO.with(|v| v.borrow().contains(&parent)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_keystore_directly_under_the_filesystem_root_is_refused() {
+        let res = save_signer(&PrivateKeySigner::random(), Path::new("/k389.json"), "pw");
+        let err = res
+            .expect_err("the root is not a wallet folder")
+            .to_string();
+        assert!(err.contains("dedicated folder"), "{err}");
     }
 
     #[cfg(unix)]
@@ -705,6 +756,12 @@ mod tests {
             !err.to_string().contains(dir.path().to_str().unwrap()),
             "{err}"
         );
+        assert!(
+            err.to_string()
+                .contains("may remain in the folder that was opened"),
+            "{err}"
+        );
+        assert!(!err.to_string().contains("delete"), "{err}");
 
         let dir = TempDir::new().unwrap();
         let (path, root) = (dir.path().join("k.json"), dir.path().to_path_buf());
