@@ -220,7 +220,8 @@ fn ensure_dir(dir: &Path) -> Result<(Vec<Created>, Dir), KeystoreError> {
             Ok(fd) => fd,
             Err(Errno::NOENT) => {
                 step("before_mkdir");
-                match mkdirat(&cur, *name, Mode::from_raw_mode(0o777)) {
+                let made = Mode::from_raw_mode(if leaf { 0o700 } else { 0o777 });
+                match mkdirat(&cur, *name, made) {
                     Ok(()) | Err(Errno::EXIST) => {}
                     Err(e) => return Err(fail(e)),
                 }
