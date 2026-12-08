@@ -148,5 +148,18 @@ mod check_then_retry_tests {
                 "{needle}: {row}"
             );
         }
+        let refund_row = BOOT
+            .lines()
+            .find(|l| l.contains("| `taskfast escrow refund` |"))
+            .expect("refund row");
+        let check_first = refund_row
+            .split('|')
+            .nth(3)
+            .expect("check-first cell")
+            .trim();
+        assert_eq!(
+            check_first, "Yes, when a signed hash is present",
+            "{refund_row}"
+        );
     }
 }
