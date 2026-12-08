@@ -84,6 +84,7 @@ pub(super) struct Staged {
     ident: Stat,
     done: bool,
     lock: Option<OwnedFd>,
+    origin: Option<PathBuf>,
 }
 
 struct Who {
@@ -896,6 +897,7 @@ fn leaf_of(path: &Path) -> io::Result<&OsStr> {
 pub(super) fn stage_config(path: &Path) -> io::Result<Staged> {
     let mut staged = stage(path)?;
     staged.lock = Some(pending::open_config_lock(&staged.dir)?);
+    staged.origin = Some(path.parent().unwrap_or(Path::new("")).to_path_buf());
     Ok(staged)
 }
 
@@ -941,6 +943,7 @@ pub(super) fn stage_in(dir: Arc<VerifiedDir>, leaf: &OsStr) -> io::Result<Staged
         ident: staged,
         done: false,
         lock: None,
+        origin: None,
     })
 }
 

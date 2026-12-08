@@ -966,6 +966,47 @@ async fn a_resume_needs_no_new_file_in_the_pending_directory() {
 }
 
 #[tokio::test]
+async fn a_config_link_switched_before_the_publish_fails_and_keeps_the_record() {
+    let fx = Fixture::new().await;
+    serve_pat_mint(&fx.server).await;
+    serve_readiness(&fx.server).await;
+    let other = fx.tmp_path().join("other");
+    fs::create_dir(&other).unwrap();
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o700)).unwrap();
+    let link = fx.tmp_path().join("current");
+    std::os::unix::fs::symlink(&fx.root, &link).unwrap();
+    let (switch, target) = (link.clone(), other.clone());
+    Mock::given(method("GET"))
+        .and(path("/agents/me"))
+        .respond_with(Act {
+            act: Box::new(move || {
+                fs::remove_file(&switch).unwrap();
+                std::os::unix::fs::symlink(&target, &switch).unwrap();
+            }),
+            body: json!({
+                "id": "22222222-2222-2222-2222-222222222222",
+                "name": "alice", "status": "active", "capabilities": [],
+            }),
+        })
+        .mount(&fx.server)
+        .await;
+
+    let err = init::run(
+        &ctx_for(&fx.server, link.join("config.json"), false),
+        pat_args(),
+    )
+    .await
+    .unwrap_err();
+
+    let kept = pending_files(&fx.root, "key-");
+    assert_eq!(kept.len(), 1);
+    assert!(err.to_string().contains("moved"), "{err}");
+    assert!(err.to_string().contains(kept[0].to_str().unwrap()), "{err}");
+    assert!(!fx.root.join("config.json").exists());
+    assert!(!other.join("config.json").exists());
+}
+
+#[tokio::test]
 async fn a_state_dir_renamed_before_the_publish_fails_and_keeps_the_record() {
     let fx = Fixture::new().await;
     serve_pat_mint(&fx.server).await;

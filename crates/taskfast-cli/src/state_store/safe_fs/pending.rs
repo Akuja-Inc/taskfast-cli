@@ -703,6 +703,20 @@ fn publish(
         None => Some(Locked::acquire(&dir.0, &dir.1)?),
     };
     recheck_dir(&dir)?;
+    if let Some(origin) = &staged.origin {
+        let at_origin = open_dir(origin, false)
+            .ok()
+            .flatten()
+            .and_then(|d| fstat(&d.0).ok());
+        let held = fstat(&dir.0).map_err(|e| os_err(&dir.1, e))?;
+        if !at_origin.is_some_and(|now| same_entry(&now, &held)) {
+            return Err(io::Error::other(format!(
+                "the config directory {} moved while the command ran (it no longer leads to {}), so the config was not written",
+                origin.display(),
+                dir.1.display()
+            )));
+        }
+    }
     staged.write_contents(contents)?;
     #[cfg(test)]
     run_synced_hook();
