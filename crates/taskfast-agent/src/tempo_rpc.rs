@@ -412,7 +412,9 @@ impl TempoRpcClient {
                         "receipt for {tx_hash:#x} not observed before the {timeout:?} deadline; check the transaction before retrying"
                     )))
                 }),
-            None => poll.await,
+            None => Err(RpcError::Decode(format!(
+                "receipt timeout {timeout:?} is too large to wait for {tx_hash:#x}; check the transaction before retrying"
+            ))),
         }
     }
 
@@ -1056,27 +1058,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unbounded_receipt_timeout_waits_without_overflowing_the_deadline() {
+    async fn an_overflowing_receipt_timeout_is_a_receipt_error_not_a_hang() {
         let hash = TxHash::repeat_byte(0x11);
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/"))
-            .respond_with(rpc_ok(
-                json!({"transactionHash": format!("{hash:#x}"), "status": "0x1"}),
-            ))
+            .respond_with(rpc_ok(Value::Null))
             .mount(&server)
             .await;
         let rpc = TempoRpcClient::with_default_client(server.uri());
 
-        let mined = rpc
-            .wait_for_receipt(
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            rpc.wait_for_receipt(
                 hash,
                 std::time::Duration::MAX,
                 std::time::Duration::from_millis(10),
-            )
-            .await;
+            ),
+        )
+        .await
+        .expect("the waiter must not loop forever");
 
-        assert!(matches!(mined, Ok(true)), "{mined:?}");
+        let err = waited.unwrap_err().to_string();
+        assert!(err.contains("too large"), "{err}");
+        assert!(
+            err.contains("check the transaction before retrying"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

@@ -411,10 +411,11 @@ async fn dispute(ctx: &Ctx, args: DisputeArgs) -> CmdResult {
 async fn cancel(ctx: &Ctx, args: CancelArgs) -> CmdResult {
     let task_id = Uuid::parse_str(&args.id)
         .map_err(|e| CmdError::Usage(format!("task id must be a UUID: {e}")))?;
-    if let Some(timeout) = args.receipt_timeout {
+    if let Some(timeout) = args.receipt_timeout.or(ctx.receipt_timeout) {
         if std::time::Instant::now().checked_add(timeout).is_none() {
             return Err(CmdError::Usage(
-                "--receipt-timeout is too large for this clock".into(),
+                "the receipt timeout (--receipt-timeout or the configured one) is too large for this clock"
+                    .into(),
             ));
         }
     }

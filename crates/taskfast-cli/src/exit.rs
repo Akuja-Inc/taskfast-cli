@@ -69,6 +69,7 @@ mod check_then_retry_tests {
     const WORKER: &str = include_str!("../skills/taskfast-agent/reference/WORKER.md");
     const TROUBLESHOOTING: &str =
         include_str!("../skills/taskfast-agent/reference/TROUBLESHOOTING.md");
+    const BOOT: &str = include_str!("../skills/taskfast-agent/reference/BOOT.md");
 
     fn rustdoc() -> String {
         EXIT_RS
@@ -125,6 +126,27 @@ mod check_then_retry_tests {
             "escalate with the draft id and the hash",
         ] {
             assert!(row.contains(needle), "{needle}: {row}");
+        }
+    }
+
+    #[test]
+    fn the_boot_retry_rows_say_check_the_signed_hash_first() {
+        for needle in [
+            "`taskfast task approve` / `dispute` / `cancel`",
+            "| `taskfast escrow refund` |",
+        ] {
+            let row = BOOT
+                .lines()
+                .find(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("row {needle}"));
+            assert!(
+                row.contains("error.partial.signed_tx_hash"),
+                "{needle}: {row}"
+            );
+            assert!(
+                row.contains("check that transaction first"),
+                "{needle}: {row}"
+            );
         }
     }
 }
