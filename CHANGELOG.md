@@ -15,7 +15,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Changed
 
-- Build: `taskfast-client` maps `date` and `date-time` to jiff through an `x-rust-type` extension added by the spec normalizer, and no longer depends on schemars directly. No change to generated types.
+- Build: `taskfast-client` maps `date` and `date-time` to jiff through `x-rust-type` extensions added by the new opt-in `taskfast_codegen::annotate_jiff_dates` (`normalize_spec` is unchanged), and no longer depends on schemars directly. No change to generated types.
 
 ### Added
 

@@ -174,35 +174,91 @@ fn structural_passes(doc: &mut Value) -> Result<Report> {
     report.error_responses_stripped = strip_non_success_responses(doc);
     report.null_variants_stripped = strip_null_type_variants(doc);
     strip_closed_objects(doc);
-    map_dates_to_jiff(doc);
 
     Ok(report)
 }
 
-fn map_dates_to_jiff(v: &mut Value) {
-    match v {
-        Value::Mapping(map) => {
-            let path = match (
-                map.get("type").and_then(Value::as_str),
-                map.get("format").and_then(Value::as_str),
-            ) {
-                (Some("string"), Some("date-time")) => Some("jiff::Timestamp"),
-                (Some("string"), Some("date")) => Some("jiff::civil::Date"),
-                _ => None,
-            };
-            if let Some(path) = path {
-                let mut ext = Mapping::new();
-                ext.insert("crate".into(), "jiff".into());
-                ext.insert("version".into(), "1".into());
-                ext.insert("path".into(), path.into());
-                map.insert("x-rust-type".into(), Value::Mapping(ext));
-            }
-            for (_, child) in map.iter_mut() {
-                map_dates_to_jiff(child);
+/// Major version of jiff the `x-rust-type` annotations require. The consumer's
+/// locked jiff must match it.
+pub const JIFF_MAJOR: &str = "1";
+
+/// Opt-in step after [`normalize_spec`]: add an `x-rust-type` extension to every
+/// `date-time` (`jiff::Timestamp`) and `date` (`jiff::civil::Date`) string
+/// schema, so typify emits jiff types. The consumer must register jiff with
+/// typify's `with_crate`. Only schema positions are visited; literal JSON in
+/// `default`, `example`, `examples`, `enum`, `const` and `x-*` values is left alone.
+/// A `nullable` date becomes `{nullable: true, allOf: [<annotated date>]}` so
+/// it stays optional-valued.
+pub fn annotate_jiff_dates(yaml: &str) -> Result<String> {
+    let mut doc: Value = serde_yaml::from_str(yaml).context("parse spec YAML")?;
+    annotate_walk(&mut doc, false);
+    serde_yaml::to_string(&doc).context("re-serialize annotated spec")
+}
+
+fn annotate_walk(node: &mut Value, in_schema: bool) {
+    match node {
+        Value::Sequence(seq) => seq.iter_mut().for_each(|v| annotate_walk(v, in_schema)),
+        Value::Mapping(map) if in_schema => {
+            annotate_date_schema(map);
+            for (key, child) in map.iter_mut() {
+                match key.as_str() {
+                    Some("properties") => {
+                        if let Value::Mapping(props) = child {
+                            props.iter_mut().for_each(|(_, v)| annotate_walk(v, true));
+                        }
+                    }
+                    Some(
+                        "items" | "additionalProperties" | "not" | "allOf" | "oneOf" | "anyOf",
+                    ) => annotate_walk(child, true),
+                    _ => {}
+                }
             }
         }
-        Value::Sequence(seq) => seq.iter_mut().for_each(map_dates_to_jiff),
+        Value::Mapping(map) => {
+            for (key, child) in map.iter_mut() {
+                match key.as_str() {
+                    Some("default" | "example" | "examples" | "enum" | "const") => {}
+                    Some(k) if k.starts_with("x-") => {}
+                    Some("schema") => annotate_walk(child, true),
+                    Some("schemas") => {
+                        if let Value::Mapping(schemas) = child {
+                            schemas.iter_mut().for_each(|(_, v)| annotate_walk(v, true));
+                        }
+                    }
+                    _ => annotate_walk(child, false),
+                }
+            }
+        }
         _ => {}
+    }
+}
+
+fn annotate_date_schema(map: &mut Mapping) {
+    let path = match (
+        map.get("type").and_then(Value::as_str),
+        map.get("format").and_then(Value::as_str),
+    ) {
+        (Some("string"), Some("date-time")) => "jiff::Timestamp",
+        (Some("string"), Some("date")) => "jiff::civil::Date",
+        _ => return,
+    };
+    let mut ext = Mapping::new();
+    ext.insert("crate".into(), "jiff".into());
+    ext.insert("version".into(), JIFF_MAJOR.into());
+    ext.insert("path".into(), path.into());
+    let mut inner = Mapping::new();
+    inner.insert("type".into(), "string".into());
+    inner.insert(
+        "format".into(),
+        map.get("format").cloned().unwrap_or_default(),
+    );
+    inner.insert("x-rust-type".into(), Value::Mapping(ext.clone()));
+    if map.get("nullable") == Some(&Value::Bool(true)) {
+        map.remove("type");
+        map.remove("format");
+        map.insert("allOf".into(), Value::Sequence(vec![Value::Mapping(inner)]));
+    } else {
+        map.insert("x-rust-type".into(), Value::Mapping(ext));
     }
 }
 
@@ -1592,18 +1648,87 @@ components:
         assert_eq!(report.request_media_collapsed, 0);
     }
 
+    const DATES: &str = r#"
+openapi: 3.0.0
+info: {title: t, version: 0.0.0}
+paths:
+  /q:
+    get:
+      parameters:
+        - name: from
+          in: query
+          schema: {type: string, format: date}
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {type: string, format: date-time}
+components:
+  schemas:
+    Error: {type: object, properties: {error: {type: string}}}
+    Stamped:
+      type: object
+      properties:
+        at: {type: string, format: date-time}
+        on: {type: string, format: date}
+        gone: {type: string, format: date-time, nullable: true}
+        name: {type: string}
+        shape:
+          type: object
+          default: {type: string, format: date}
+          example: {type: string, format: date-time}
+"#;
+
+    fn ext_path(v: &Value) -> Option<&str> {
+        v.get("x-rust-type")?.get("path")?.as_str()
+    }
+
     #[test]
-    fn date_and_date_time_strings_map_to_jiff_including_inline_properties() {
-        let spec = BASE_SPEC.replace(
-            "components:\n  schemas:\n",
-            "components:\n  schemas:\n    Stamped:\n      type: object\n      properties:\n        at:\n          type: string\n          format: date-time\n        on:\n          type: string\n          format: date\n        name:\n          type: string\n",
-        );
-        let (out, _) = normalize_spec(&spec, &[]).unwrap();
-        let doc: Value = serde_yaml::from_str(&out).unwrap();
+    fn normalize_spec_adds_no_rust_type_extension() {
+        let (out, _) = normalize_spec(DATES, &[]).unwrap();
+        assert!(!out.contains("x-rust-type"));
+    }
+
+    #[test]
+    fn annotate_maps_dates_in_schema_positions_only() {
+        let doc: Value = serde_yaml::from_str(&annotate_jiff_dates(DATES).unwrap()).unwrap();
         let props = &doc["components"]["schemas"]["Stamped"]["properties"];
-        assert_eq!(props["at"]["x-rust-type"]["crate"], "jiff");
-        assert_eq!(props["at"]["x-rust-type"]["path"], "jiff::Timestamp");
-        assert_eq!(props["on"]["x-rust-type"]["path"], "jiff::civil::Date");
-        assert!(props["name"].get("x-rust-type").is_none());
+        assert_eq!(ext_path(&props["at"]), Some("jiff::Timestamp"));
+        assert_eq!(ext_path(&props["on"]), Some("jiff::civil::Date"));
+        assert_eq!(ext_path(&props["name"]), None);
+        let get = &doc["paths"]["/q"]["get"];
+        assert_eq!(
+            ext_path(&get["parameters"][0]["schema"]),
+            Some("jiff::civil::Date")
+        );
+        let resp = &get["responses"]["200"]["content"]["application/json"]["schema"];
+        assert_eq!(ext_path(&resp["items"]), Some("jiff::Timestamp"));
+        assert_eq!(props["at"]["x-rust-type"]["version"], JIFF_MAJOR);
+    }
+
+    #[test]
+    fn annotate_keeps_nullable_dates_nullable() {
+        let doc: Value = serde_yaml::from_str(&annotate_jiff_dates(DATES).unwrap()).unwrap();
+        let gone = &doc["components"]["schemas"]["Stamped"]["properties"]["gone"];
+        assert_eq!(gone["nullable"], true);
+        assert!(gone.get("x-rust-type").is_none());
+        assert_eq!(ext_path(&gone["allOf"][0]), Some("jiff::Timestamp"));
+    }
+
+    #[test]
+    fn annotate_leaves_literal_json_alone() {
+        let doc: Value = serde_yaml::from_str(&annotate_jiff_dates(DATES).unwrap()).unwrap();
+        let shape = &doc["components"]["schemas"]["Stamped"]["properties"]["shape"];
+        assert_eq!(
+            shape["default"],
+            serde_yaml::from_str::<Value>("{type: string, format: date}").unwrap()
+        );
+        assert_eq!(
+            shape["example"],
+            serde_yaml::from_str::<Value>("{type: string, format: date-time}").unwrap()
+        );
     }
 }
