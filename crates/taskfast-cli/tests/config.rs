@@ -574,6 +574,10 @@ async fn init_dry_run_on_newer_schema_config_blocks_the_wallet_step_without_a_sa
     ])
     .await;
     assert_eq!(v["data"]["wallet"]["status"], "blocked", "{stdout}");
+    assert_eq!(
+        v["data"]["wallet"]["would_have"], "dry_run_generated",
+        "{stdout}"
+    );
     assert!(v["data"]["wallet"]["address"].is_null(), "{stdout}");
     assert!(v["data"]["wallet"]["keystore_path"].is_null(), "{stdout}");
     assert_eq!(
