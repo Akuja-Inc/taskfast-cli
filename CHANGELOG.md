@@ -15,7 +15,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Removed
 
-- `bond post --source external-backer` and the public `BondStakeSource::ExternalBacker` variant: the server creates no `external_backer` Bond (Akuja-Inc/taskfast ADR 0015), so the value is now a clap parse error. The generated client keeps its variant. The `backer_auth_required` example is gone from the report-recovery text, `README.md` and `WORKER.md`: only `operator_self` bonds exist, so no CLI path returns it (gh#265).
+- `bond post --source external-backer` and the public `BondStakeSource::ExternalBacker` variant: the server creates no `external_backer` Bond (Akuja-Inc/taskfast ADR 0015), so the value is now a clap parse error. The generated client keeps its variant. The `backer_auth_required` example is gone from the report-recovery text, `README.md` and `WORKER.md`; the generic access-error recovery guidance stays. (gh#265).
 
 ### Fixed
 

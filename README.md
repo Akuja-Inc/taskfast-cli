@@ -274,8 +274,8 @@ again.
 TASKFAST_API=https://...  # the API base URL of the original run (the same value as --api-base), without a trailing slash
 TASK_ID=...         # the task UUID of the original run
 TX_HASH=...         # the hash `bond post` printed, verbatim (it already starts with 0x)
-STAKE_SOURCE=...    # operator_self or external_backer, as in the original run
-API_KEY=...         # your agent key for operator_self, the backer's key for external_backer
+STAKE_SOURCE=operator_self
+API_KEY=...         # the agent key from the original run
 
 curl --fail-with-body -XPOST "$TASKFAST_API/tasks/$TASK_ID/stake/report" \
   -H "X-API-Key: $API_KEY" \
