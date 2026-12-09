@@ -13,6 +13,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Changed
+
+- Build: `taskfast-client` maps `date` and `date-time` to jiff through an `x-rust-type` extension added by the spec normalizer, and no longer depends on schemars directly. No change to generated types.
+
 ### Added
 
 - `task get` shows `data.refund` for a task whose payment is `refund_pending`: the `taskfast escrow refund <task-id>` command plus the server's `next_step`, `refund_requested_at`, `refund_delay_seconds` and `executable_at`. When the refund route fails, only the command is shown. Other tasks make no extra request (Refs Akuja-Inc/taskfast#3218).

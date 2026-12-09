@@ -74,31 +74,12 @@ fn main() {
     // hands every response to `record_corr`, which stashes the server
     // `x-request-id` for the CLI trace (gh#85).
     //
-    // Map OpenAPI `date-time`/`date` strings to jiff (gh#235) — chrono is
-    // unmaintained (RUSTSEC-2026-0543). typify matches conversions by exact
-    // `SchemaObject` equality (metadata ignored); progenitor's
-    // `simplify_default()` leaves constraint-free string schemas with
-    // `string: None`, so the registered schema must stay bare too. If a spec
-    // date ever grows extra constraints (pattern, enum, x-extension), its
-    // schema stops matching and the generated file silently reverts to
-    // chrono — the `generated_client_maps_dates_to_jiff` test catches drift.
     let mut settings = progenitor::GenerationSettings::default();
-    for (format, rust_type) in [
-        ("date-time", "::jiff::Timestamp"),
-        ("date", "::jiff::civil::Date"),
-    ] {
-        settings.with_conversion(
-            schemars::schema::SchemaObject {
-                instance_type: Some(schemars::schema::SingleOrVec::Single(Box::new(
-                    schemars::schema::InstanceType::String,
-                ))),
-                format: Some(format.to_owned()),
-                ..Default::default()
-            },
-            rust_type,
-            [progenitor::TypeImpl::Display, progenitor::TypeImpl::FromStr].into_iter(),
-        );
-    }
+    settings.with_crate(
+        "jiff",
+        progenitor::CrateVers::parse("1.0.0").expect("valid version"),
+        None,
+    );
     let generator = progenitor::Generator::build(&settings, &spec)
         .unwrap_or_else(|e| panic!("progenitor build: {e}"));
     // 0.17 renders the whole SDK (client + `types`/`builder`/`prelude`

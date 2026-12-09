@@ -174,8 +174,36 @@ fn structural_passes(doc: &mut Value) -> Result<Report> {
     report.error_responses_stripped = strip_non_success_responses(doc);
     report.null_variants_stripped = strip_null_type_variants(doc);
     strip_closed_objects(doc);
+    map_dates_to_jiff(doc);
 
     Ok(report)
+}
+
+fn map_dates_to_jiff(v: &mut Value) {
+    match v {
+        Value::Mapping(map) => {
+            let path = match (
+                map.get("type").and_then(Value::as_str),
+                map.get("format").and_then(Value::as_str),
+            ) {
+                (Some("string"), Some("date-time")) => Some("jiff::Timestamp"),
+                (Some("string"), Some("date")) => Some("jiff::civil::Date"),
+                _ => None,
+            };
+            if let Some(path) = path {
+                let mut ext = Mapping::new();
+                ext.insert("crate".into(), "jiff".into());
+                ext.insert("version".into(), "1".into());
+                ext.insert("path".into(), path.into());
+                map.insert("x-rust-type".into(), Value::Mapping(ext));
+            }
+            for (_, child) in map.iter_mut() {
+                map_dates_to_jiff(child);
+            }
+        }
+        Value::Sequence(seq) => seq.iter_mut().for_each(map_dates_to_jiff),
+        _ => {}
+    }
 }
 
 /// Remove string `enum` keywords from schemas reachable from 2xx or `default`
@@ -1562,5 +1590,20 @@ components:
         assert_eq!(report.stripped_operations, ["mixedUpload"]);
         assert!(!out.contains("mixedUpload"), "mixed op survived:\n{out}");
         assert_eq!(report.request_media_collapsed, 0);
+    }
+
+    #[test]
+    fn date_and_date_time_strings_map_to_jiff_including_inline_properties() {
+        let spec = BASE_SPEC.replace(
+            "components:\n  schemas:\n",
+            "components:\n  schemas:\n    Stamped:\n      type: object\n      properties:\n        at:\n          type: string\n          format: date-time\n        on:\n          type: string\n          format: date\n        name:\n          type: string\n",
+        );
+        let (out, _) = normalize_spec(&spec, &[]).unwrap();
+        let doc: Value = serde_yaml::from_str(&out).unwrap();
+        let props = &doc["components"]["schemas"]["Stamped"]["properties"];
+        assert_eq!(props["at"]["x-rust-type"]["crate"], "jiff");
+        assert_eq!(props["at"]["x-rust-type"]["path"], "jiff::Timestamp");
+        assert_eq!(props["on"]["x-rust-type"]["path"], "jiff::civil::Date");
+        assert!(props["name"].get("x-rust-type").is_none());
     }
 }
