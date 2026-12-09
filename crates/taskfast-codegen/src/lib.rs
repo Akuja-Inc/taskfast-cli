@@ -185,55 +185,151 @@ pub const JIFF_MAJOR: &str = "1";
 /// Opt-in step after [`normalize_spec`]: add an `x-rust-type` extension to every
 /// `date-time` (`jiff::Timestamp`) and `date` (`jiff::civil::Date`) string
 /// schema, so typify emits jiff types. The consumer must register jiff with
-/// typify's `with_crate`. Only schema positions are visited; literal JSON in
-/// `default`, `example`, `examples`, `enum`, `const` and `x-*` values is left alone.
-/// A `nullable` date becomes `{nullable: true, allOf: [<annotated date>]}` so
-/// it stays optional-valued.
+/// typify's `with_crate`. The walk follows OpenAPI positions (paths, components,
+/// parameters, headers, request bodies, responses, callbacks, schemas); map keys
+/// there are names, and literal JSON such as `default`, `example` or a link's
+/// `requestBody` is left alone. A date schema with `enum` or `const` is not
+/// annotated. A `nullable` date becomes `{nullable: true, allOf: [..existing,
+/// <annotated date>]}` so it stays optional-valued.
 pub fn annotate_jiff_dates(yaml: &str) -> Result<String> {
     let mut doc: Value = serde_yaml::from_str(yaml).context("parse spec YAML")?;
-    annotate_walk(&mut doc, false);
+    annotate_walk(&mut doc);
     serde_yaml::to_string(&doc).context("re-serialize annotated spec")
 }
 
-fn annotate_walk(node: &mut Value, in_schema: bool) {
+fn entries(node: &mut Value) -> Box<dyn Iterator<Item = &mut Value> + '_> {
     match node {
-        Value::Sequence(seq) => seq.iter_mut().for_each(|v| annotate_walk(v, in_schema)),
-        Value::Mapping(map) if in_schema => {
-            annotate_date_schema(map);
-            for (key, child) in map.iter_mut() {
-                match key.as_str() {
-                    Some("properties") => {
-                        if let Value::Mapping(props) = child {
-                            props.iter_mut().for_each(|(_, v)| annotate_walk(v, true));
-                        }
-                    }
-                    Some(
-                        "items" | "additionalProperties" | "not" | "allOf" | "oneOf" | "anyOf",
-                    ) => annotate_walk(child, true),
-                    _ => {}
-                }
-            }
+        Value::Mapping(m) => Box::new(m.iter_mut().map(|(_, v)| v)),
+        Value::Sequence(s) => Box::new(s.iter_mut()),
+        _ => Box::new(std::iter::empty()),
+    }
+}
+
+fn annotate_walk(doc: &mut Value) {
+    for item in doc.get_mut("paths").into_iter().flat_map(entries) {
+        annotate_path_item(item);
+    }
+    for item in doc.get_mut("webhooks").into_iter().flat_map(entries) {
+        annotate_path_item(item);
+    }
+    let Some(components) = doc.get_mut("components") else {
+        return;
+    };
+    for schema in components.get_mut("schemas").into_iter().flat_map(entries) {
+        annotate_schema(schema);
+    }
+    for param in components
+        .get_mut("parameters")
+        .into_iter()
+        .flat_map(entries)
+    {
+        annotate_parameter(param);
+    }
+    for header in components.get_mut("headers").into_iter().flat_map(entries) {
+        annotate_parameter(header);
+    }
+    for body in components
+        .get_mut("requestBodies")
+        .into_iter()
+        .flat_map(entries)
+    {
+        annotate_content(body);
+    }
+    for response in components
+        .get_mut("responses")
+        .into_iter()
+        .flat_map(entries)
+    {
+        annotate_response(response);
+    }
+    for item in components
+        .get_mut("pathItems")
+        .into_iter()
+        .flat_map(entries)
+    {
+        annotate_path_item(item);
+    }
+    for callback in components
+        .get_mut("callbacks")
+        .into_iter()
+        .flat_map(entries)
+    {
+        annotate_callback(callback);
+    }
+}
+
+fn annotate_callback(callback: &mut Value) {
+    for item in entries(callback) {
+        annotate_path_item(item);
+    }
+}
+
+fn annotate_path_item(item: &mut Value) {
+    for param in item.get_mut("parameters").into_iter().flat_map(entries) {
+        annotate_parameter(param);
+    }
+    for method in [
+        "get", "put", "post", "delete", "options", "head", "patch", "trace",
+    ] {
+        let Some(op) = item.get_mut(method) else {
+            continue;
+        };
+        for param in op.get_mut("parameters").into_iter().flat_map(entries) {
+            annotate_parameter(param);
         }
-        Value::Mapping(map) => {
-            for (key, child) in map.iter_mut() {
-                match key.as_str() {
-                    Some("default" | "example" | "examples" | "enum" | "const") => {}
-                    Some(k) if k.starts_with("x-") => {}
-                    Some("schema") => annotate_walk(child, true),
-                    Some("schemas") => {
-                        if let Value::Mapping(schemas) = child {
-                            schemas.iter_mut().for_each(|(_, v)| annotate_walk(v, true));
-                        }
-                    }
-                    _ => annotate_walk(child, false),
-                }
-            }
+        if let Some(body) = op.get_mut("requestBody") {
+            annotate_content(body);
         }
-        _ => {}
+        for response in op.get_mut("responses").into_iter().flat_map(entries) {
+            annotate_response(response);
+        }
+        for callback in op.get_mut("callbacks").into_iter().flat_map(entries) {
+            annotate_callback(callback);
+        }
+    }
+}
+
+fn annotate_parameter(param: &mut Value) {
+    if let Some(schema) = param.get_mut("schema") {
+        annotate_schema(schema);
+    }
+    annotate_content(param);
+}
+
+fn annotate_content(holder: &mut Value) {
+    for media in holder.get_mut("content").into_iter().flat_map(entries) {
+        if let Some(schema) = media.get_mut("schema") {
+            annotate_schema(schema);
+        }
+    }
+}
+
+fn annotate_response(response: &mut Value) {
+    annotate_content(response);
+    for header in response.get_mut("headers").into_iter().flat_map(entries) {
+        annotate_parameter(header);
+    }
+}
+
+fn annotate_schema(node: &mut Value) {
+    let Value::Mapping(map) = node else {
+        return;
+    };
+    annotate_date_schema(map);
+    for (key, child) in map.iter_mut() {
+        match key.as_str() {
+            Some("properties") => entries(child).for_each(annotate_schema),
+            Some("allOf" | "oneOf" | "anyOf") => entries(child).for_each(annotate_schema),
+            Some("items" | "additionalProperties" | "not") => annotate_schema(child),
+            _ => {}
+        }
     }
 }
 
 fn annotate_date_schema(map: &mut Mapping) {
+    if map.contains_key("enum") || map.contains_key("const") {
+        return;
+    }
     let path = match (
         map.get("type").and_then(Value::as_str),
         map.get("format").and_then(Value::as_str),
@@ -256,7 +352,12 @@ fn annotate_date_schema(map: &mut Mapping) {
     if map.get("nullable") == Some(&Value::Bool(true)) {
         map.remove("type");
         map.remove("format");
-        map.insert("allOf".into(), Value::Sequence(vec![Value::Mapping(inner)]));
+        let mut members = match map.remove("allOf") {
+            Some(Value::Sequence(existing)) => existing,
+            _ => Vec::new(),
+        };
+        members.push(Value::Mapping(inner));
+        map.insert("allOf".into(), Value::Sequence(members));
     } else {
         map.insert("x-rust-type".into(), Value::Mapping(ext));
     }
@@ -1730,5 +1831,81 @@ components:
             shape["example"],
             serde_yaml::from_str::<Value>("{type: string, format: date-time}").unwrap()
         );
+    }
+
+    const POSITIONS: &str = r#"
+openapi: 3.0.0
+info: {title: t, version: 0.0.0}
+paths:
+  /d:
+    get:
+      responses:
+        default:
+          description: inline
+          content:
+            application/json:
+              schema: {type: string, format: date}
+        '200':
+          description: ok
+          headers:
+            x-deadline:
+              schema: {type: string, format: date-time}
+          links:
+            next:
+              operationId: getD
+              requestBody: {type: string, format: date}
+              parameters:
+                p: {type: string, format: date-time}
+components:
+  schemas:
+    Error: {type: object, properties: {error: {type: string}}}
+    Pick:
+      type: object
+      properties:
+        one: {type: string, format: date, enum: ['2026-01-01', '2026-01-02']}
+        two:
+          type: string
+          format: date
+          nullable: true
+          allOf:
+            - {type: string, format: date, enum: ['2026-01-01', '2026-01-02']}
+"#;
+
+    fn positions() -> Value {
+        serde_yaml::from_str(&annotate_jiff_dates(POSITIONS).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_response_named_default_is_a_response_not_a_keyword() {
+        let doc = positions();
+        let schema = &doc["paths"]["/d"]["get"]["responses"]["default"]["content"]
+            ["application/json"]["schema"];
+        assert_eq!(ext_path(schema), Some("jiff::civil::Date"));
+    }
+
+    #[test]
+    fn a_header_named_like_an_extension_is_still_a_header() {
+        let doc = positions();
+        let header = &doc["paths"]["/d"]["get"]["responses"]["200"]["headers"]["x-deadline"];
+        assert_eq!(ext_path(&header["schema"]), Some("jiff::Timestamp"));
+    }
+
+    #[test]
+    fn link_literals_are_left_alone() {
+        let doc = positions();
+        let link = &doc["paths"]["/d"]["get"]["responses"]["200"]["links"]["next"];
+        assert!(link["requestBody"].get("x-rust-type").is_none());
+        assert!(link["parameters"]["p"].get("x-rust-type").is_none());
+    }
+
+    #[test]
+    fn constrained_dates_are_not_annotated_and_keep_their_members() {
+        let doc = positions();
+        let props = &doc["components"]["schemas"]["Pick"]["properties"];
+        assert!(props["one"].get("x-rust-type").is_none());
+        let members = props["two"]["allOf"].as_sequence().unwrap();
+        assert_eq!(members.len(), 2);
+        assert!(members[0].get("enum").is_some());
+        assert_eq!(ext_path(&members[1]), Some("jiff::civil::Date"));
     }
 }

@@ -84,16 +84,26 @@ paths:
             schema: {$ref: '#/components/schemas/DateProbe'}
       responses:
         '204': {description: ok}
+  /day:
+    get:
+      operationId: getDay
+      responses:
+        default:
+          description: a day
+          content:
+            application/json:
+              schema: {type: string, format: date}
 components:
   schemas:
     Error: {type: object, properties: {error: {type: string}}}
     DateProbe:
       type: object
-      required: [stamp, day, gone]
+      required: [stamp, day, gone, pick]
       properties:
         stamp: {type: string, format: date-time}
         day: {type: string, format: date}
         gone: {type: string, format: date-time, nullable: true}
+        pick: {type: string, format: date, enum: ['2026-01-01', '2026-01-02']}
 "#;
 
 fn render(raw: &str, keep_required: &[(&str, &str)]) -> String {

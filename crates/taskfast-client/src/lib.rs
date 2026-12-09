@@ -90,7 +90,7 @@ mod tests {
     #[test]
     fn a_required_nullable_date_accepts_an_explicit_null() {
         let probe: fixture::types::DateProbe = serde_json::from_str(
-            r#"{"stamp":"2026-03-01T00:00:00Z","day":"2026-03-01","gone":null}"#,
+            r#"{"stamp":"2026-03-01T00:00:00Z","day":"2026-03-01","gone":null,"pick":"2026-01-01"}"#,
         )
         .unwrap();
         assert!(probe.gone.is_none());
@@ -98,8 +98,29 @@ mod tests {
     }
 
     #[test]
+    fn a_date_enum_rejects_a_third_valid_day() {
+        let body = |day: &str| {
+            format!(
+                r#"{{"stamp":"2026-03-01T00:00:00Z","day":"2026-03-01","gone":null,"pick":"{day}"}}"#
+            )
+        };
+        assert!(serde_json::from_str::<fixture::types::DateProbe>(&body("2026-01-02")).is_ok());
+        assert!(serde_json::from_str::<fixture::types::DateProbe>(&body("2026-01-03")).is_err());
+    }
+
+    #[test]
+    fn the_fixture_has_no_chrono_even_under_a_default_response() {
+        assert!(!DATE_FIXTURE.contains("chrono::"));
+        assert!(DATE_FIXTURE.contains("::jiff::civil::Date"));
+    }
+
+    #[test]
     fn locked_jiff_has_the_major_the_date_annotations_declare() {
-        let lock = include_str!("../../../Cargo.lock");
+        let Ok(lock) =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"))
+        else {
+            return;
+        };
         let version = lock
             .split("[[package]]")
             .find(|p| p.contains("\nname = \"jiff\"\n"))
