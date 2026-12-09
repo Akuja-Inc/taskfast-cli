@@ -593,12 +593,12 @@ fn check_commit_contents(root: &Path, sha: &str, files: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn push_args(sha: &str, tag_object: &str, version: &str) -> Vec<String> {
+fn push_args(remote: &str, sha: &str, tag_object: &str, version: &str) -> Vec<String> {
     [
         "push".to_owned(),
         "--atomic".to_owned(),
         "--no-follow-tags".to_owned(),
-        "origin".to_owned(),
+        remote.to_owned(),
         format!("{sha}:refs/heads/main"),
         format!("{tag_object}:refs/tags/taskfast-cli-v{version}"),
     ]
@@ -607,8 +607,8 @@ fn push_args(sha: &str, tag_object: &str, version: &str) -> Vec<String> {
 
 fn publish_instructions(sha: &str, tag_object: &str, version: &str, destination: &str) -> String {
     format!(
-        "To publish, run this guard, which pushes only if origin still has the push URL the preflight checked and the local tag is still the verified tag object: [ \"$(git remote get-url --push --all origin | git hash-object --stdin)\" = {destination} ] && [ \"$(git rev-parse --verify refs/tags/taskfast-cli-v{version})\" = {tag_object} ] && git {}",
-        push_args(sha, tag_object, version).join(" ")
+        "To publish, run this guard, which reads the push URL of origin once, pushes only if that URL is the one the preflight checked and the local tag is still the verified tag object, and pushes to that same URL: url=$(git remote get-url --push --all origin) && [ \"$(printf '%s\\n' \"$url\" | git hash-object --stdin)\" = {destination} ] && [ \"$(git rev-parse --verify refs/tags/taskfast-cli-v{version})\" = {tag_object} ] && git {}",
+        push_args("\"$url\"", sha, tag_object, version).join(" ")
     )
 }
 
@@ -717,7 +717,7 @@ pub(crate) fn release(
                 destination_changed = Some(tag_object.clone());
                 bail!("origin changed since the preflight check; refusing to push to a destination that was not checked");
             }
-            let args = push_args(&sha, &tag_object, &version);
+            let args = push_args("origin", &sha, &tag_object, &version);
             push_attempt = Some((sha.clone(), tag.clone(), args.join(" ")));
             git(root, &args.iter().map(String::as_str).collect::<Vec<_>>())
                 .context("atomic push of main and the release tag")?;
@@ -2052,13 +2052,19 @@ mod tests {
             &outcome.version,
             &destination,
         );
-        let command = command.split_once("tag object: ").unwrap().1.to_owned();
+        let command = command.split_once("same URL: ").unwrap().1.to_owned();
         assert_ne!(outcome.tag_object, outcome.sha);
-        let pushed = push_args(&outcome.sha, &outcome.tag_object, &outcome.version).join(" ");
+        let pushed = push_args(
+            "\"$url\"",
+            &outcome.sha,
+            &outcome.tag_object,
+            &outcome.version,
+        )
+        .join(" ");
         assert_eq!(
             pushed,
             format!(
-                "push --atomic --no-follow-tags origin {sha}:refs/heads/main {tag_object}:refs/tags/taskfast-cli-v{version}",
+                "push --atomic --no-follow-tags \"$url\" {sha}:refs/heads/main {tag_object}:refs/tags/taskfast-cli-v{version}",
                 sha = outcome.sha,
                 tag_object = outcome.tag_object,
                 version = outcome.version
@@ -2120,10 +2126,14 @@ mod tests {
         result.unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_push_url_changed_after_preflight_stops_the_push() {
+        use std::os::unix::fs::PermissionsExt;
+
         let repo = release_repo();
         let origin_head = git(&repo.origin, &["rev-parse", "main"]).unwrap();
+        let tag = format!("refs/tags/taskfast-cli-v{}", next_version(&repo.work));
         let elsewhere = repo.work.with_file_name("elsewhere.git");
         git(&repo.work, &["init", "--bare", elsewhere.to_str().unwrap()]).unwrap();
         let err = run(&repo.work, true, &mut || {
@@ -2138,21 +2148,28 @@ mod tests {
         assert!(msg.contains("origin changed since the preflight"), "{msg}");
         assert!(!msg.contains(elsewhere.to_str().unwrap()), "{msg}");
         assert!(!msg.contains("may have accepted"), "{msg}");
-        assert!(
-            msg.contains("git rev-parse --verify refs/tags/taskfast-cli-v"),
-            "{msg}"
-        );
-        assert!(
-            msg.contains("git remote get-url --push --all origin"),
-            "{msg}"
-        );
-        assert!(
-            msg.contains("git push --atomic --no-follow-tags origin"),
-            "{msg}"
-        );
         for banned in ["tag -d", "tag --delete", "git reset", "git restore"] {
             assert!(!msg.contains(banned), "{banned}: {msg}");
         }
+        let command = msg
+            .split_once("same URL: ")
+            .unwrap()
+            .1
+            .lines()
+            .next()
+            .unwrap()
+            .to_owned();
+        let run_command = || {
+            let mut sh = std::process::Command::new("sh");
+            sh.current_dir(&repo.work).args(["-c", &command]);
+            for var in local_env_vars() {
+                sh.env_remove(var);
+            }
+            sh.output().unwrap().status.success()
+        };
+        let sha = git(&repo.work, &["rev-parse", "HEAD"]).unwrap();
+        let tag_object = git(&repo.work, &["rev-parse", &tag]).unwrap();
+        assert!(!run_command());
         assert_eq!(git(&elsewhere, &["branch", "--list"]).unwrap(), "");
         assert_eq!(git(&elsewhere, &["tag", "--list"]).unwrap(), "");
         assert_eq!(git(&repo.origin, &["tag", "--list"]).unwrap(), "");
@@ -2160,6 +2177,37 @@ mod tests {
             git(&repo.origin, &["rev-parse", "main"]).unwrap(),
             origin_head
         );
+        git(
+            &repo.work,
+            &["remote", "set-url", "origin", repo.origin.to_str().unwrap()],
+        )
+        .unwrap();
+        let shim = repo.work.with_file_name("shim");
+        std::fs::create_dir(&shim).unwrap();
+        let script = shim.join("git");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nPATH=\"$REAL_PATH\" git \"$@\"\nrc=$?\nif [ \"$1 $2\" = \"remote get-url\" ]; then PATH=\"$REAL_PATH\" git remote set-url origin {}; fi\nexit $rc\n",
+                elsewhere.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let real_path = std::env::var("PATH").unwrap();
+        let mut sh = std::process::Command::new("sh");
+        sh.current_dir(&repo.work)
+            .args(["-c", &command])
+            .env("REAL_PATH", &real_path)
+            .env("PATH", format!("{}:{real_path}", shim.display()));
+        for var in local_env_vars() {
+            sh.env_remove(var);
+        }
+        assert!(sh.output().unwrap().status.success());
+        assert_eq!(git(&repo.origin, &["rev-parse", "main"]).unwrap(), sha);
+        assert_eq!(git(&repo.origin, &["rev-parse", &tag]).unwrap(), tag_object);
+        assert_eq!(git(&elsewhere, &["branch", "--list"]).unwrap(), "");
+        assert_eq!(git(&elsewhere, &["tag", "--list"]).unwrap(), "");
     }
 
     #[cfg(unix)]

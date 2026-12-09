@@ -13,6 +13,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Fixed
+
+- Release: when `origin` changes during `cargo xtask release --push`, the printed retry reads the push URL of `origin` once, checks it against the preflight fingerprint, and pushes to that same URL, so a later rewrite of `origin` cannot redirect the push. The test now runs the exact printed command: refused for a changed `origin`, and after restore it pushes the release commit and tag even if `origin` is rewritten again right after the check (gh#395).
+
 ## [2.1.0] - 2026-12-09
 
 ### Changed
