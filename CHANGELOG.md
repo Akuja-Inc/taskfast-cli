@@ -13,6 +13,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Removed
+
+- `bond post --source external-backer` and the public `BondStakeSource::ExternalBacker` variant: the server creates no `external_backer` Bond (Akuja-Inc/taskfast ADR 0015), so the value is now a clap parse error. The generated client keeps its variant. The `backer_auth_required` example is gone from the report-recovery text, `README.md` and `WORKER.md`: only `operator_self` bonds exist, so no CLI path returns it (gh#265).
+
 ### Fixed
 
 - `init --dry-run` on a config written by a newer CLI now reports the planned wallet status in `wallet.would_have` for the blocked wallet step: `dry_run_generated` with `--generate-wallet`, otherwise `skipped`. It was always `skipped`. No key is generated. Follow-up to #418 (gh#393).

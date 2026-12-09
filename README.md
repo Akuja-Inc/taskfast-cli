@@ -262,13 +262,11 @@ transaction hash. Check that transaction on chain first. If it is pending, wait.
 succeeded, report that same hash; do not post again. If it is confirmed reverted, fix
 the cause or escalate to your operator.
 
-Reuse the original run's stake source and its matching credential: `operator_self`
-with your agent API key for `--source operator-self`, or `external_backer` with the
-backer's key for `--source external-backer`.
+Reuse the original run's credential: `operator_self` with your agent API key.
 
 If the report response was lost, check the stake quote first: if `bond_status` is
 `posted`, stop and do not report again (the API answers `409 bond_not_pending`).
-If the report was refused for access (for example `403 backer_auth_required`), fix the
+If the report was refused for access, fix the
 credential or escalate to your operator before you report that same hash; do not post
 again.
 

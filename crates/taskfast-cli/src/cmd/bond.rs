@@ -61,26 +61,22 @@ const DEFAULT_VERIFY_TIMEOUT: Duration = Duration::from_mins(1);
 const VERIFY_POLL_INTERVAL: Duration = Duration::from_secs(3);
 
 /// clap-friendly mirror of the generated stake-source enums (kept local so
-/// codegen needn't grow clap derives). kebab-case
-/// renders `operator-self` / `external-backer`.
+/// codegen needn't grow clap derives).
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 pub enum BondStakeSource {
     OperatorSelf,
-    ExternalBacker,
 }
 
 impl BondStakeSource {
     fn to_quote(self) -> GetStakeQuoteStakeSource {
         match self {
             Self::OperatorSelf => GetStakeQuoteStakeSource::OperatorSelf,
-            Self::ExternalBacker => GetStakeQuoteStakeSource::ExternalBacker,
         }
     }
 
     fn to_report(self) -> ReportStakePostTxBodyStakeSource {
         match self {
             Self::OperatorSelf => ReportStakePostTxBodyStakeSource::OperatorSelf,
-            Self::ExternalBacker => ReportStakePostTxBodyStakeSource::ExternalBacker,
         }
     }
 }
@@ -116,7 +112,7 @@ pub struct PostArgs {
     pub amount: Option<i64>,
 
     /// Who is posting. `operator-self` (default) authenticates with your agent
-    /// key; `external-backer` authenticates as the bond's recorded backer.
+    /// key.
     #[arg(long, value_enum, default_value_t = BondStakeSource::OperatorSelf)]
     pub source: BondStakeSource,
 
@@ -731,7 +727,7 @@ fn report_failed(tx_hash: &str, err: CmdError) -> CmdError {
 
 fn report_failed_with(tx_hash: &str, err: CmdError, tail: &str) -> CmdError {
     let first = if matches!(err, CmdError::Auth(_)) {
-        "The API refused the credential (for example 403 `backer_auth_required`): fix the \
+        "The API refused the credential: fix the \
          credential or escalate to your operator before reporting that same hash"
     } else {
         "If the report response may have been lost, check the stake quote before reporting \
@@ -970,10 +966,7 @@ mod tests {
 
     #[test]
     fn an_access_error_on_the_report_says_fix_the_credential_before_reporting_again() {
-        let err = report_failed(
-            "0xabc",
-            CmdError::Auth("HTTP 403: backer_auth_required".into()),
-        );
+        let err = report_failed("0xabc", CmdError::Auth("HTTP 403: forbidden".into()));
 
         let text = &err.recovery().expect("recovery").text;
         assert!(text.contains("fix the credential or escalate"), "{text}");
