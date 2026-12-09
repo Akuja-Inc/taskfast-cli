@@ -24,7 +24,6 @@ updates:
         versions: [">=1.0.0"]
     labels:
       - dependencies
-      - triage
 
   - package-ecosystem: github-actions
     directory: /
@@ -44,4 +43,3 @@ updates:
       - dependency-name: "actions/attest-build-provenance"
     labels:
       - dependencies
-      - triage

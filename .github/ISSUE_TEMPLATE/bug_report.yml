@@ -1,6 +1,6 @@
 name: Bug report
 description: Report a reproducible issue with `taskfast-cli`.
-labels: ["bug", "triage"]
+labels: ["bug", "needs-triage"]
 body:
   - type: markdown
     attributes:
