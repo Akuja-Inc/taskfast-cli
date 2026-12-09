@@ -26,6 +26,9 @@ These look like violations of the above but are intentional — don't "fix" them
   - Make a fake or mock server match the method, path, query, body and any headers the rule requires or forbids (for example `crates/taskfast-client/tests/keyless_client.rs` checks that `x-api-key` is absent). Record each request it does not expect, for example with wiremock `received_requests()`, and assert after the call that there were none.
   - `cargo-mutants` stays a weekly, advisory run and never gates a PR (CONTRIBUTING.md, "Mutation testing"). In the PR, record the one-line change and which rule test failed. Restore the line and confirm that test passes. Call a missed mutant "equivalent" only if you can show why no input can change the behavior the rule requires. Otherwise add a distinguishing test or record an "accepted gap".
 - A PR touching `crates/**` or `spec/**` needs a `CHANGELOG.md` entry under `## Unreleased` (Keep a Changelog) or CI's `changelog-entry` job fails. Add it in the same PR before pushing; pure refactors/CI plumbing get the `no-changelog` label instead.
+- Keep the public API of `taskfast-cli` and `taskfast-agent` stable: CI's `cargo-semver-checks` job fails a PR that breaks it, and a breaking change needs a version bump, which only `cargo xtask release` makes.
+  - Put new behavior in a new module or command. Do not add a field to a public `*Args` struct or change the payload of a public enum.
+  - Put a new contract function in its own `sol!` block (see `dispute_abi` in `crates/taskfast-agent/src/chain.rs`). A function added to an existing block adds a variant to its public `*Calls` enum (`enum_variant_added`).
 
 ## Reference knowledge
 
