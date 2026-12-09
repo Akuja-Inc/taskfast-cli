@@ -13,6 +13,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Changed
+
+- Dependencies: `aes` 0.9 and `ctr` 0.10 (keystore writer). Keystore files are unchanged on disk; a fixed Web3 v3 fixture test shows an existing keystore still decrypts. Supersedes Dependabot #415 and #416.
+
 ### Removed
 
 - `bond post --source external-backer` and the public `BondStakeSource::ExternalBacker` variant: the server creates no `external_backer` Bond (Akuja-Inc/taskfast ADR 0015), so the value is now a clap parse error. The generated client keeps its variant. The `backer_auth_required` example is gone from the report-recovery text, `README.md` and `WORKER.md`; the generic access-error recovery guidance stays. (gh#265).
