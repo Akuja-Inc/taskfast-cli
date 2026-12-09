@@ -193,152 +193,241 @@ pub const JIFF_MAJOR: &str = "1";
 /// one with any key beyond `type`, `format`, `nullable`, annotations and `x-`
 /// extensions (`enum`, `const`, `pattern`, `minLength`, `allOf`, `$ref`, ...)
 /// is left whole for typify, since a bare jiff type would drop the constraint.
+/// A date with `const`, `pattern`, `minLength` or `maxLength` and no `enum` or
+/// composition has no validating type, so this fails with the JSON pointer and key.
 /// A `nullable` date becomes `{nullable: true, allOf: [..existing,
 /// <annotated date>]}` so it stays optional-valued.
 pub fn annotate_jiff_dates(yaml: &str) -> Result<String> {
     let mut doc: Value = serde_yaml::from_str(yaml).context("parse spec YAML")?;
-    annotate_walk(&mut doc);
+    let mut walker = Walker::default();
+    walker.walk(&mut doc);
+    if !walker.errors.is_empty() {
+        bail!(
+            "date schemas typify cannot map to a validating type:\n{}",
+            walker.errors.join("\n")
+        );
+    }
     serde_yaml::to_string(&doc).context("re-serialize annotated spec")
 }
 
-fn entries(node: &mut Value) -> Box<dyn Iterator<Item = &mut Value> + '_> {
+/// Child nodes of a mapping (by key) or sequence (by index).
+fn children(node: &mut Value) -> Vec<(String, &mut Value)> {
     match node {
-        Value::Mapping(m) => Box::new(m.iter_mut().map(|(_, v)| v)),
-        Value::Sequence(s) => Box::new(s.iter_mut()),
-        _ => Box::new(std::iter::empty()),
+        Value::Mapping(m) => m
+            .iter_mut()
+            .map(|(k, v)| (k.as_str().unwrap_or("?").to_owned(), v))
+            .collect(),
+        Value::Sequence(s) => s
+            .iter_mut()
+            .enumerate()
+            .map(|(i, v)| (i.to_string(), v))
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
-fn annotate_walk(doc: &mut Value) {
-    if let Some(Value::Mapping(paths)) = doc.get_mut("paths") {
-        for (key, item) in paths.iter_mut() {
-            if key.as_str().is_some_and(|k| k.starts_with('/')) {
-                annotate_path_item(item);
-            }
+fn any_key(_: &str) -> bool {
+    true
+}
+fn is_path(key: &str) -> bool {
+    key.starts_with('/')
+}
+fn not_extension(key: &str) -> bool {
+    !key.starts_with("x-")
+}
+
+/// The annotation walk. `path` is the JSON pointer of the node being visited, so
+/// an unsupported date can be reported where it lives.
+#[derive(Default)]
+struct Walker {
+    path: Vec<String>,
+    errors: Vec<String>,
+}
+
+type Visit = fn(&mut Walker, &mut Value);
+
+impl Walker {
+    fn pointer(&self) -> String {
+        let mut pointer = String::new();
+        for segment in &self.path {
+            pointer.push('/');
+            pointer.push_str(&segment.replace('~', "~0").replace('/', "~1"));
+        }
+        pointer
+    }
+
+    /// Visit `node[key]` with `f`.
+    fn sub(&mut self, node: &mut Value, key: &str, f: Visit) {
+        if let Some(child) = node.get_mut(key) {
+            self.path.push(key.to_owned());
+            f(self, child);
+            self.path.pop();
         }
     }
-    for item in doc.get_mut("webhooks").into_iter().flat_map(entries) {
-        annotate_path_item(item);
-    }
-    let Some(components) = doc.get_mut("components") else {
-        return;
-    };
-    for schema in components.get_mut("schemas").into_iter().flat_map(entries) {
-        annotate_schema(schema);
-    }
-    for param in components
-        .get_mut("parameters")
-        .into_iter()
-        .flat_map(entries)
-    {
-        annotate_parameter(param);
-    }
-    for header in components.get_mut("headers").into_iter().flat_map(entries) {
-        annotate_parameter(header);
-    }
-    for body in components
-        .get_mut("requestBodies")
-        .into_iter()
-        .flat_map(entries)
-    {
-        annotate_content(body);
-    }
-    for response in components
-        .get_mut("responses")
-        .into_iter()
-        .flat_map(entries)
-    {
-        annotate_response(response);
-    }
-    for item in components
-        .get_mut("pathItems")
-        .into_iter()
-        .flat_map(entries)
-    {
-        annotate_path_item(item);
-    }
-    for callback in components
-        .get_mut("callbacks")
-        .into_iter()
-        .flat_map(entries)
-    {
-        annotate_callback(callback);
-    }
-}
 
-fn annotate_callback(callback: &mut Value) {
-    for item in entries(callback) {
-        annotate_path_item(item);
-    }
-}
-
-fn annotate_path_item(item: &mut Value) {
-    for param in item.get_mut("parameters").into_iter().flat_map(entries) {
-        annotate_parameter(param);
-    }
-    for method in [
-        "get", "put", "post", "delete", "options", "head", "patch", "trace",
-    ] {
-        let Some(op) = item.get_mut(method) else {
-            continue;
+    /// Visit each entry of the map or list `node[key]` whose name passes `keep`.
+    fn each(&mut self, node: &mut Value, key: &str, keep: fn(&str) -> bool, f: Visit) {
+        let Some(map) = node.get_mut(key) else {
+            return;
         };
-        for param in op.get_mut("parameters").into_iter().flat_map(entries) {
-            annotate_parameter(param);
+        self.path.push(key.to_owned());
+        self.entries(map, keep, f);
+        self.path.pop();
+    }
+
+    fn entries(&mut self, map: &mut Value, keep: fn(&str) -> bool, f: Visit) {
+        for (name, child) in children(map) {
+            if keep(&name) {
+                self.path.push(name);
+                f(self, child);
+                self.path.pop();
+            }
         }
-        if let Some(body) = op.get_mut("requestBody") {
-            annotate_content(body);
+    }
+
+    fn walk(&mut self, doc: &mut Value) {
+        self.each(doc, "paths", is_path, Self::path_item);
+        self.each(doc, "webhooks", any_key, Self::path_item);
+        let Some(components) = doc.get_mut("components") else {
+            return;
+        };
+        self.path.push("components".to_owned());
+        self.each(components, "schemas", any_key, Self::schema);
+        self.each(components, "parameters", any_key, Self::parameter);
+        self.each(components, "headers", any_key, Self::parameter);
+        self.each(components, "requestBodies", any_key, Self::content);
+        self.each(components, "responses", any_key, Self::response);
+        self.each(components, "pathItems", any_key, Self::path_item);
+        self.each(components, "callbacks", any_key, Self::callback);
+        self.path.pop();
+    }
+
+    fn callback(&mut self, callback: &mut Value) {
+        self.entries(callback, not_extension, Self::path_item);
+    }
+
+    fn path_item(&mut self, item: &mut Value) {
+        self.each(item, "parameters", any_key, Self::parameter);
+        for method in [
+            "get", "put", "post", "delete", "options", "head", "patch", "trace",
+        ] {
+            let Some(op) = item.get_mut(method) else {
+                continue;
+            };
+            self.path.push(method.to_owned());
+            self.each(op, "parameters", any_key, Self::parameter);
+            self.sub(op, "requestBody", Self::content);
+            self.each(op, "responses", not_extension, Self::response);
+            self.each(op, "callbacks", any_key, Self::callback);
+            self.path.pop();
         }
-        if let Some(Value::Mapping(responses)) = op.get_mut("responses") {
-            for (key, response) in responses.iter_mut() {
-                if !key.as_str().is_some_and(|k| k.starts_with("x-")) {
-                    annotate_response(response);
+    }
+
+    fn parameter(&mut self, param: &mut Value) {
+        self.sub(param, "schema", Self::schema);
+        self.content(param);
+    }
+
+    fn content(&mut self, holder: &mut Value) {
+        let Some(content) = holder.get_mut("content") else {
+            return;
+        };
+        self.path.push("content".to_owned());
+        self.entries(content, any_key, Self::media);
+        self.path.pop();
+    }
+
+    fn media(&mut self, media: &mut Value) {
+        self.sub(media, "schema", Self::schema);
+        let Some(encoding) = media.get_mut("encoding") else {
+            return;
+        };
+        self.path.push("encoding".to_owned());
+        self.entries(encoding, any_key, |w, enc| {
+            w.each(enc, "headers", any_key, Walker::parameter);
+        });
+        self.path.pop();
+    }
+
+    fn response(&mut self, response: &mut Value) {
+        self.content(response);
+        self.each(response, "headers", any_key, Self::parameter);
+    }
+
+    fn schema(&mut self, node: &mut Value) {
+        let Value::Mapping(map) = node else {
+            return;
+        };
+        self.date_schema(map);
+        for (key, child) in map.iter_mut() {
+            let Some(key) = key.as_str() else { continue };
+            self.path.push(key.to_owned());
+            match key {
+                "properties" | "allOf" | "oneOf" | "anyOf" => {
+                    self.entries(child, any_key, Self::schema);
                 }
+                "items" | "additionalProperties" | "not" => self.schema(child),
+                _ => {}
+            }
+            self.path.pop();
+        }
+    }
+
+    fn date_schema(&mut self, map: &mut Mapping) {
+        let path = match (
+            map.get("type").and_then(Value::as_str),
+            map.get("format").and_then(Value::as_str),
+        ) {
+            (Some("string"), Some("date-time")) => "jiff::Timestamp",
+            (Some("string"), Some("date")) => "jiff::civil::Date",
+            _ => return,
+        };
+        let has = |key: &str| map.contains_key(key);
+        if !["enum", "allOf", "oneOf", "anyOf", "$ref"]
+            .iter()
+            .any(|k| has(k))
+        {
+            if let Some(key) = ["const", "pattern", "minLength", "maxLength"]
+                .into_iter()
+                .find(|k| has(k))
+            {
+                self.errors.push(format!(
+                    "{}: `{key}` on a `{}` string; typify maps it to an undeclared chrono type that does not enforce `{key}`. Remove it, or constrain the date with an `enum`",
+                    self.pointer(),
+                    map.get("format").and_then(Value::as_str).unwrap_or_default(),
+                ));
+                return;
             }
         }
-        for callback in op.get_mut("callbacks").into_iter().flat_map(entries) {
-            annotate_callback(callback);
+        let plain = map.keys().all(|key| {
+            key.as_str()
+                .is_some_and(|k| k.starts_with("x-") || ANNOTATION_KEYS.contains(&k))
+        });
+        if !plain {
+            return;
         }
-    }
-}
-
-fn annotate_parameter(param: &mut Value) {
-    if let Some(schema) = param.get_mut("schema") {
-        annotate_schema(schema);
-    }
-    annotate_content(param);
-}
-
-fn annotate_content(holder: &mut Value) {
-    for media in holder.get_mut("content").into_iter().flat_map(entries) {
-        if let Some(schema) = media.get_mut("schema") {
-            annotate_schema(schema);
-        }
-        for encoding in media.get_mut("encoding").into_iter().flat_map(entries) {
-            for header in encoding.get_mut("headers").into_iter().flat_map(entries) {
-                annotate_parameter(header);
-            }
-        }
-    }
-}
-
-fn annotate_response(response: &mut Value) {
-    annotate_content(response);
-    for header in response.get_mut("headers").into_iter().flat_map(entries) {
-        annotate_parameter(header);
-    }
-}
-
-fn annotate_schema(node: &mut Value) {
-    let Value::Mapping(map) = node else {
-        return;
-    };
-    annotate_date_schema(map);
-    for (key, child) in map.iter_mut() {
-        match key.as_str() {
-            Some("properties") => entries(child).for_each(annotate_schema),
-            Some("allOf" | "oneOf" | "anyOf") => entries(child).for_each(annotate_schema),
-            Some("items" | "additionalProperties" | "not") => annotate_schema(child),
-            _ => {}
+        let mut ext = Mapping::new();
+        ext.insert("crate".into(), "jiff".into());
+        ext.insert("version".into(), JIFF_MAJOR.into());
+        ext.insert("path".into(), path.into());
+        let mut inner = Mapping::new();
+        inner.insert("type".into(), "string".into());
+        inner.insert(
+            "format".into(),
+            map.get("format").cloned().unwrap_or_default(),
+        );
+        inner.insert("x-rust-type".into(), Value::Mapping(ext.clone()));
+        if map.get("nullable") == Some(&Value::Bool(true)) {
+            map.remove("type");
+            map.remove("format");
+            let mut members = match map.remove("allOf") {
+                Some(Value::Sequence(existing)) => existing,
+                _ => Vec::new(),
+            };
+            members.push(Value::Mapping(inner));
+            map.insert("allOf".into(), Value::Sequence(members));
+        } else {
+            map.insert("x-rust-type".into(), Value::Mapping(ext));
         }
     }
 }
@@ -357,48 +446,9 @@ const ANNOTATION_KEYS: &[&str] = &[
     "readOnly",
     "writeOnly",
     "externalDocs",
+    "xml",
+    "$comment",
 ];
-
-fn annotate_date_schema(map: &mut Mapping) {
-    let plain = map.keys().all(|key| {
-        key.as_str()
-            .is_some_and(|k| k.starts_with("x-") || ANNOTATION_KEYS.contains(&k))
-    });
-    if !plain {
-        return;
-    }
-    let path = match (
-        map.get("type").and_then(Value::as_str),
-        map.get("format").and_then(Value::as_str),
-    ) {
-        (Some("string"), Some("date-time")) => "jiff::Timestamp",
-        (Some("string"), Some("date")) => "jiff::civil::Date",
-        _ => return,
-    };
-    let mut ext = Mapping::new();
-    ext.insert("crate".into(), "jiff".into());
-    ext.insert("version".into(), JIFF_MAJOR.into());
-    ext.insert("path".into(), path.into());
-    let mut inner = Mapping::new();
-    inner.insert("type".into(), "string".into());
-    inner.insert(
-        "format".into(),
-        map.get("format").cloned().unwrap_or_default(),
-    );
-    inner.insert("x-rust-type".into(), Value::Mapping(ext.clone()));
-    if map.get("nullable") == Some(&Value::Bool(true)) {
-        map.remove("type");
-        map.remove("format");
-        let mut members = match map.remove("allOf") {
-            Some(Value::Sequence(existing)) => existing,
-            _ => Vec::new(),
-        };
-        members.push(Value::Mapping(inner));
-        map.insert("allOf".into(), Value::Sequence(members));
-    } else {
-        map.insert("x-rust-type".into(), Value::Mapping(ext));
-    }
-}
 
 /// Remove string `enum` keywords from schemas reachable from 2xx or `default`
 /// response bodies, following local `$ref`s transitively. Returns the count.
@@ -1990,10 +2040,9 @@ components:
     #[test]
     fn a_date_schema_with_any_constraint_is_left_whole() {
         for extra in [
-            "const: '2026-01-01'",
             "enum: ['2026-01-01']",
-            "pattern: '^2026'",
-            "minLength: 10",
+            "enum: ['2026-01-01'], pattern: '^2026'",
+            "allOf: [{enum: ['2026-01-01']}], minLength: 10",
             "allOf: [{type: string, format: date, enum: ['2026-01-01']}]",
             "allOf: [{$ref: '#/components/schemas/Days'}]",
             "oneOf: [{type: string}]",
@@ -2008,6 +2057,44 @@ components:
                 assert_eq!(out, want, "{schema} was rewritten");
             }
         }
+    }
+
+    #[test]
+    fn a_standalone_date_constraint_fails_codegen_with_pointer_and_key() {
+        for key in ["const: '2026-01-01'", "pattern: '^2026'", "minLength: 10"] {
+            for nullable in ["", ", nullable: true"] {
+                let spec = format!(
+                    "openapi: 3.0.0\ninfo: {{title: t, version: 0.0.0}}\npaths: {{}}\ncomponents:\n  schemas:\n    S:\n      type: object\n      properties:\n        d: {{type: string, format: date{nullable}, {key}}}\n"
+                );
+                let err = annotate_jiff_dates(&spec).unwrap_err().to_string();
+                let name = key.split(':').next().unwrap();
+                assert!(
+                    err.contains("/components/schemas/S/properties/d") && err.contains(name),
+                    "{key}: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn xml_and_comment_do_not_stop_a_date_mapping_to_jiff() {
+        for extra in ["xml: {name: deadline}", "$comment: note"] {
+            let out = annotated_schema(&format!("{{type: string, format: date, {extra}}}"));
+            assert_eq!(ext_path(&out), Some("jiff::civil::Date"), "{extra}");
+        }
+    }
+
+    #[test]
+    fn extension_keys_on_a_callback_object_are_left_alone() {
+        let spec = "openapi: 3.0.0\ninfo: {title: t, version: 0.0.0}\npaths: {}\ncomponents:\n  callbacks:\n    Completed:\n      x-literal:\n        post:\n          parameters:\n            - {name: p, in: query, schema: {type: string, format: date}}\n      '{$request.body#/url}':\n        post:\n          parameters:\n            - {name: p, in: query, schema: {type: string, format: date}}\n";
+        let doc: Value = serde_yaml::from_str(&annotate_jiff_dates(spec).unwrap()).unwrap();
+        let cb = &doc["components"]["callbacks"]["Completed"];
+        let schema = |item: &Value| item["post"]["parameters"][0]["schema"].clone();
+        assert!(schema(&cb["x-literal"]).get("x-rust-type").is_none());
+        assert_eq!(
+            ext_path(&schema(&cb["{$request.body#/url}"])),
+            Some("jiff::civil::Date")
+        );
     }
 
     #[test]
