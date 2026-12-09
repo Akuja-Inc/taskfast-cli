@@ -874,7 +874,10 @@ async fn download_named(disposition: &str) -> (tempfile::TempDir, serde_json::Va
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("content-type", "image/png")
-                .insert_header("content-disposition", disposition)
+                .insert_header(
+                    "content-disposition",
+                    reqwest::header::HeaderValue::from_bytes(disposition.as_bytes()).unwrap(),
+                )
                 .set_body_bytes(PNG.to_vec()),
         )
         .mount(&server)
