@@ -188,8 +188,12 @@ pub const JIFF_MAJOR: &str = "1";
 /// typify's `with_crate`. The walk follows OpenAPI positions (paths, components,
 /// parameters, headers, request bodies, responses, callbacks, schemas); map keys
 /// there are names, and literal JSON such as `default`, `example` or a link's
-/// `requestBody` is left alone. A date schema with `enum` or `const` is not
-/// annotated. A `nullable` date becomes `{nullable: true, allOf: [..existing,
+/// `requestBody` is left alone; `x-` keys under `paths` and `responses` are
+/// extensions, not paths or status codes. Only a plain date schema is annotated:
+/// one with any key beyond `type`, `format`, `nullable`, annotations and `x-`
+/// extensions (`enum`, `const`, `pattern`, `minLength`, `allOf`, `$ref`, ...)
+/// is left whole for typify, since a bare jiff type would drop the constraint.
+/// A `nullable` date becomes `{nullable: true, allOf: [..existing,
 /// <annotated date>]}` so it stays optional-valued.
 pub fn annotate_jiff_dates(yaml: &str) -> Result<String> {
     let mut doc: Value = serde_yaml::from_str(yaml).context("parse spec YAML")?;
@@ -206,8 +210,12 @@ fn entries(node: &mut Value) -> Box<dyn Iterator<Item = &mut Value> + '_> {
 }
 
 fn annotate_walk(doc: &mut Value) {
-    for item in doc.get_mut("paths").into_iter().flat_map(entries) {
-        annotate_path_item(item);
+    if let Some(Value::Mapping(paths)) = doc.get_mut("paths") {
+        for (key, item) in paths.iter_mut() {
+            if key.as_str().is_some_and(|k| k.starts_with('/')) {
+                annotate_path_item(item);
+            }
+        }
     }
     for item in doc.get_mut("webhooks").into_iter().flat_map(entries) {
         annotate_path_item(item);
@@ -280,8 +288,12 @@ fn annotate_path_item(item: &mut Value) {
         if let Some(body) = op.get_mut("requestBody") {
             annotate_content(body);
         }
-        for response in op.get_mut("responses").into_iter().flat_map(entries) {
-            annotate_response(response);
+        if let Some(Value::Mapping(responses)) = op.get_mut("responses") {
+            for (key, response) in responses.iter_mut() {
+                if !key.as_str().is_some_and(|k| k.starts_with("x-")) {
+                    annotate_response(response);
+                }
+            }
         }
         for callback in op.get_mut("callbacks").into_iter().flat_map(entries) {
             annotate_callback(callback);
@@ -300,6 +312,11 @@ fn annotate_content(holder: &mut Value) {
     for media in holder.get_mut("content").into_iter().flat_map(entries) {
         if let Some(schema) = media.get_mut("schema") {
             annotate_schema(schema);
+        }
+        for encoding in media.get_mut("encoding").into_iter().flat_map(entries) {
+            for header in encoding.get_mut("headers").into_iter().flat_map(entries) {
+                annotate_parameter(header);
+            }
         }
     }
 }
@@ -326,8 +343,28 @@ fn annotate_schema(node: &mut Value) {
     }
 }
 
+/// Keys that describe a schema without constraining its values.
+const ANNOTATION_KEYS: &[&str] = &[
+    "type",
+    "format",
+    "nullable",
+    "title",
+    "description",
+    "default",
+    "example",
+    "examples",
+    "deprecated",
+    "readOnly",
+    "writeOnly",
+    "externalDocs",
+];
+
 fn annotate_date_schema(map: &mut Mapping) {
-    if map.contains_key("enum") || map.contains_key("const") {
+    let plain = map.keys().all(|key| {
+        key.as_str()
+            .is_some_and(|k| k.starts_with("x-") || ANNOTATION_KEYS.contains(&k))
+    });
+    if !plain {
         return;
     }
     let path = match (
@@ -1837,11 +1874,36 @@ components:
 openapi: 3.0.0
 info: {title: t, version: 0.0.0}
 paths:
+  x-literal:
+    get:
+      responses:
+        '200':
+          description: extension, not a path
+          content:
+            application/json:
+              schema: {type: string, format: date}
   /d:
+    post:
+      requestBody:
+        content:
+          multipart/form-data:
+            schema: {type: object}
+            encoding:
+              file:
+                headers:
+                  x-sent-at:
+                    schema: {type: string, format: date-time}
+      responses:
+        '204': {description: ok}
     get:
       responses:
         default:
           description: inline
+          content:
+            application/json:
+              schema: {type: string, format: date}
+        x-literal:
+          description: extension, not a response
           content:
             application/json:
               schema: {type: string, format: date}
@@ -1853,7 +1915,7 @@ paths:
           links:
             next:
               operationId: getD
-              requestBody: {type: string, format: date}
+              requestBody: {schema: {type: string, format: date}}
               parameters:
                 p: {type: string, format: date-time}
 components:
@@ -1894,8 +1956,66 @@ components:
     fn link_literals_are_left_alone() {
         let doc = positions();
         let link = &doc["paths"]["/d"]["get"]["responses"]["200"]["links"]["next"];
-        assert!(link["requestBody"].get("x-rust-type").is_none());
+        assert!(link["requestBody"]["schema"].get("x-rust-type").is_none());
         assert!(link["parameters"]["p"].get("x-rust-type").is_none());
+    }
+
+    #[test]
+    fn extension_keys_under_paths_and_responses_are_left_alone() {
+        let doc = positions();
+        let path = &doc["paths"]["x-literal"]["get"]["responses"]["200"]["content"]
+            ["application/json"]["schema"];
+        assert!(path.get("x-rust-type").is_none());
+        let resp = &doc["paths"]["/d"]["get"]["responses"]["x-literal"]["content"]
+            ["application/json"]["schema"];
+        assert!(resp.get("x-rust-type").is_none());
+    }
+
+    #[test]
+    fn a_multipart_encoding_header_date_is_annotated() {
+        let doc = positions();
+        let header = &doc["paths"]["/d"]["post"]["requestBody"]["content"]["multipart/form-data"]
+            ["encoding"]["file"]["headers"]["x-sent-at"];
+        assert_eq!(ext_path(&header["schema"]), Some("jiff::Timestamp"));
+    }
+
+    fn annotated_schema(schema: &str) -> Value {
+        let spec = format!(
+            "openapi: 3.0.0\ninfo: {{title: t, version: 0.0.0}}\npaths: {{}}\ncomponents:\n  schemas:\n    S: {schema}\n"
+        );
+        let doc: Value = serde_yaml::from_str(&annotate_jiff_dates(&spec).unwrap()).unwrap();
+        doc["components"]["schemas"]["S"].clone()
+    }
+
+    #[test]
+    fn a_date_schema_with_any_constraint_is_left_whole() {
+        for extra in [
+            "const: '2026-01-01'",
+            "enum: ['2026-01-01']",
+            "pattern: '^2026'",
+            "minLength: 10",
+            "allOf: [{type: string, format: date, enum: ['2026-01-01']}]",
+            "allOf: [{$ref: '#/components/schemas/Days'}]",
+            "oneOf: [{type: string}]",
+            "anyOf: [{type: string}]",
+            "not: {enum: ['2026-01-01']}",
+            "$ref: '#/components/schemas/Days'",
+        ] {
+            for nullable in ["", ", nullable: true"] {
+                let schema = format!("{{type: string, format: date{nullable}, {extra}}}");
+                let out = annotated_schema(&schema);
+                let want: Value = serde_yaml::from_str(&schema).unwrap();
+                assert_eq!(out, want, "{schema} was rewritten");
+            }
+        }
+    }
+
+    #[test]
+    fn a_plain_date_with_annotations_is_still_annotated() {
+        let out = annotated_schema(
+            "{type: string, format: date, description: d, example: '2026-01-01', x-note: n}",
+        );
+        assert_eq!(ext_path(&out), Some("jiff::civil::Date"));
     }
 
     #[test]
@@ -1904,8 +2024,9 @@ components:
         let props = &doc["components"]["schemas"]["Pick"]["properties"];
         assert!(props["one"].get("x-rust-type").is_none());
         let members = props["two"]["allOf"].as_sequence().unwrap();
-        assert_eq!(members.len(), 2);
+        assert_eq!(members.len(), 1);
         assert!(members[0].get("enum").is_some());
-        assert_eq!(ext_path(&members[1]), Some("jiff::civil::Date"));
+        assert_eq!(props["two"]["type"], "string");
+        assert_eq!(props["two"]["format"], "date");
     }
 }

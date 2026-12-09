@@ -108,29 +108,94 @@ mod tests {
         assert!(serde_json::from_str::<fixture::types::DateProbe>(&body("2026-01-03")).is_err());
     }
 
+    fn constrained(field: &str, value: &str) -> String {
+        let mut body = serde_json::json!({
+            "composed": "2026-01-01",
+            "viaRef": "2026-01-01",
+            "nullableMin": "2026-01-01",
+            "nullablePattern": "2026-01-01",
+        });
+        body[field] = serde_json::from_str(value).unwrap();
+        body.to_string()
+    }
+
+    /// Rule: the annotator never replaces a composed or constrained date
+    /// schema with a bare jiff type (gh#409 gaps 1 and 2).
+    #[test]
+    fn composed_and_constrained_dates_keep_their_enum() {
+        use fixture::types::ConstrainedDates as C;
+        for field in ["composed", "viaRef", "nullableMin", "nullablePattern"] {
+            for ok in [r#""2026-01-01""#, r#""2026-01-02""#] {
+                assert!(
+                    serde_json::from_str::<C>(&constrained(field, ok)).is_ok(),
+                    "{field} rejects allowed day {ok}"
+                );
+            }
+            assert!(
+                serde_json::from_str::<C>(&constrained(field, r#""2026-01-03""#)).is_err(),
+                "{field} accepts a third day"
+            );
+        }
+        for field in ["nullableMin", "nullablePattern"] {
+            assert!(
+                serde_json::from_str::<C>(&constrained(field, "null")).is_ok(),
+                "{field} rejects null"
+            );
+        }
+    }
+
     #[test]
     fn the_fixture_has_no_chrono_even_under_a_default_response() {
         assert!(!DATE_FIXTURE.contains("chrono::"));
         assert!(DATE_FIXTURE.contains("::jiff::civil::Date"));
     }
 
-    #[test]
-    fn locked_jiff_has_the_major_the_date_annotations_declare() {
-        let Ok(lock) =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"))
-        else {
-            return;
-        };
-        let version = lock
-            .split("[[package]]")
+    /// The lock file that resolves this package: its own, else the workspace
+    /// root's when the package really lives in that workspace. An unpacked
+    /// package under an unrelated `../../Cargo.lock` gets none.
+    fn lock_for(manifest_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+        let own = manifest_dir.join("Cargo.lock");
+        if own.is_file() {
+            return Some(own);
+        }
+        let root = manifest_dir.join("../..");
+        let same = |a: &std::path::Path, b: &std::path::Path| matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b);
+        let lock = root.join("Cargo.lock");
+        (lock.is_file() && same(&root.join("crates/taskfast-client"), manifest_dir)).then_some(lock)
+    }
+
+    fn jiff_version(lock: &str) -> Option<&str> {
+        lock.split("[[package]]")
             .find(|p| p.contains("\nname = \"jiff\"\n"))
             .and_then(|p| p.lines().find_map(|l| l.strip_prefix("version = \"")))
-            .expect("jiff in Cargo.lock");
+    }
+
+    #[test]
+    fn locked_jiff_has_the_major_the_date_annotations_declare() {
+        let Some(lock) = lock_for(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))) else {
+            return;
+        };
+        let lock = std::fs::read_to_string(lock).unwrap();
+        let version = jiff_version(&lock).expect("jiff in Cargo.lock");
         assert!(
             version.starts_with(&format!("{}.", env!("TASKFAST_JIFF_MAJOR"))),
             "locked jiff {version} does not match declared major {}",
             env!("TASKFAST_JIFF_MAJOR")
         );
+    }
+
+    #[test]
+    fn an_unrelated_parent_lock_is_not_this_packages_lock() {
+        let root = std::path::Path::new(env!("OUT_DIR")).join("lock-probe");
+        let pkg = root.join("x/pkg");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(root.join("Cargo.lock"), "[[package]]\nname = \"other\"\n").unwrap();
+        assert_eq!(lock_for(&pkg), None);
+        std::fs::write(pkg.join("Cargo.lock"), "").unwrap();
+        assert_eq!(lock_for(&pkg), Some(pkg.join("Cargo.lock")));
+        let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert!(lock_for(here).is_some() || !here.join("../../Cargo.lock").is_file());
     }
 }
 

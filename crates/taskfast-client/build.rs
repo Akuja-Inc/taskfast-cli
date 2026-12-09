@@ -84,6 +84,16 @@ paths:
             schema: {$ref: '#/components/schemas/DateProbe'}
       responses:
         '204': {description: ok}
+  /constrained:
+    post:
+      operationId: postConstrained
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ConstrainedDates'}
+      responses:
+        '204': {description: ok}
   /day:
     get:
       operationId: getDay
@@ -104,6 +114,38 @@ components:
         day: {type: string, format: date}
         gone: {type: string, format: date-time, nullable: true}
         pick: {type: string, format: date, enum: ['2026-01-01', '2026-01-02']}
+    Days:
+      type: string
+      format: date
+      enum: ['2026-01-01', '2026-01-02']
+    ConstrainedDates:
+      type: object
+      required: [composed, viaRef, nullableMin, nullablePattern]
+      properties:
+        composed:
+          type: string
+          format: date
+          allOf:
+            - {type: string, format: date, enum: ['2026-01-01', '2026-01-02']}
+        viaRef:
+          type: string
+          format: date
+          allOf:
+            - {$ref: '#/components/schemas/Days'}
+        nullableMin:
+          type: string
+          format: date
+          nullable: true
+          minLength: 10
+          allOf:
+            - {type: string, format: date, nullable: true, enum: ['2026-01-01', '2026-01-02']}
+        nullablePattern:
+          type: string
+          format: date
+          nullable: true
+          pattern: '^2026-01-0[12]$'
+          allOf:
+            - {type: string, format: date, nullable: true, enum: ['2026-01-01', '2026-01-02']}
 "#;
 
 fn render(raw: &str, keep_required: &[(&str, &str)]) -> String {
