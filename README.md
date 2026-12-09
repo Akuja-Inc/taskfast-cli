@@ -262,7 +262,7 @@ transaction hash. Check that transaction on chain first. If it is pending, wait.
 succeeded, report that same hash; do not post again. If it is confirmed reverted, fix
 the cause or escalate to your operator.
 
-Reuse the original run's credential: `operator_self` with your agent API key.
+Reuse the original run's credential: `operator_self` with your agent API key. The API still lists `external_backer` for bonds that already exist; the CLI cannot post one.
 
 If the report response was lost, check the stake quote first: if `bond_status` is
 `posted`, stop and do not report again (the API answers `409 bond_not_pending`).
