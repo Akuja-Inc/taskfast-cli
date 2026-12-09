@@ -64,6 +64,22 @@ fn main() {
     let fixture = render(DATE_FIXTURE, &[]);
     fs::write(out_dir.join("date_fixture.rs"), fixture)
         .unwrap_or_else(|e| panic!("write date_fixture.rs: {e}"));
+    // Cargo's own answer for where this package's workspace lives (the package
+    // itself when it is unpacked on its own); empty if Cargo cannot say.
+    let workspace_root = std::process::Command::new(env::var_os("CARGO").unwrap_or("cargo".into()))
+        .args(["locate-project", "--workspace", "--message-format", "plain"])
+        .current_dir(&manifest_dir)
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .and_then(|path| {
+            PathBuf::from(path.trim())
+                .parent()
+                .map(|d| d.display().to_string())
+        })
+        .unwrap_or_default();
+    println!("cargo:rustc-env=TASKFAST_WORKSPACE_ROOT={workspace_root}");
     println!(
         "cargo:rustc-env=TASKFAST_JIFF_MAJOR={}",
         taskfast_codegen::JIFF_MAJOR

@@ -150,19 +150,18 @@ mod tests {
         assert!(DATE_FIXTURE.contains("::jiff::civil::Date"));
     }
 
-    /// The lock file that resolves this package: its own, else that of the
-    /// nearest ancestor that declares a `[workspace]`. A bare `Cargo.lock` in an
-    /// unrelated parent of an unpacked package is not used.
-    fn lock_for(manifest_dir: &std::path::Path) -> Option<std::path::PathBuf> {
-        let own = manifest_dir.join("Cargo.lock");
-        if own.is_file() {
-            return Some(own);
-        }
-        let root = manifest_dir.ancestors().skip(1).find(|dir| {
-            std::fs::read_to_string(dir.join("Cargo.toml"))
-                .is_ok_and(|toml| toml.lines().any(|l| l.trim() == "[workspace]"))
-        })?;
-        Some(root.join("Cargo.lock")).filter(|lock| lock.is_file())
+    /// The lock file that resolves this package: its own, else `workspace_root`'s
+    /// (Cargo's resolved root, passed in). No directory walk, so an unrelated
+    /// `Cargo.lock` in a parent of an unpacked package is never used.
+    fn lock_for(
+        manifest_dir: &std::path::Path,
+        workspace_root: Option<&std::path::Path>,
+    ) -> Option<std::path::PathBuf> {
+        [Some(manifest_dir), workspace_root]
+            .into_iter()
+            .flatten()
+            .map(|dir| dir.join("Cargo.lock"))
+            .find(|lock| lock.is_file())
     }
 
     fn jiff_version(lock: &str) -> Option<&str> {
@@ -173,7 +172,11 @@ mod tests {
 
     #[test]
     fn locked_jiff_has_the_major_the_date_annotations_declare() {
-        let Some(lock) = lock_for(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))) else {
+        let root = env!("TASKFAST_WORKSPACE_ROOT");
+        let Some(lock) = lock_for(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+            (!root.is_empty()).then(|| std::path::Path::new(root)),
+        ) else {
             return;
         };
         let lock = std::fs::read_to_string(lock).unwrap();
@@ -185,10 +188,10 @@ mod tests {
         );
     }
 
+    /// Outside the checkout, so the walk cannot reach the real workspace.
     fn lock_fixture(name: &str) -> std::path::PathBuf {
-        let root = std::path::Path::new(env!("OUT_DIR"))
-            .join("lock-probe")
-            .join(name);
+        let root =
+            std::env::temp_dir().join(format!("taskfast-lock-probe-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         root
@@ -199,7 +202,7 @@ mod tests {
         let pkg = lock_fixture("own");
         std::fs::write(pkg.join("Cargo.lock"), "").unwrap();
         std::fs::write(pkg.parent().unwrap().join("Cargo.lock"), "").unwrap();
-        assert_eq!(lock_for(&pkg), Some(pkg.join("Cargo.lock")));
+        assert_eq!(lock_for(&pkg, None), Some(pkg.join("Cargo.lock")));
     }
 
     #[test]
@@ -208,7 +211,7 @@ mod tests {
         let pkg = root.join("x/pkg");
         std::fs::create_dir_all(&pkg).unwrap();
         std::fs::write(root.join("Cargo.lock"), "[[package]]\nname = \"other\"\n").unwrap();
-        assert_eq!(lock_for(&pkg), None);
+        assert_eq!(lock_for(&pkg, None), None);
     }
 
     #[test]
@@ -222,7 +225,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(root.join("Cargo.lock"), "").unwrap();
-        assert_eq!(lock_for(&pkg), Some(root.join("Cargo.lock")));
+        assert_eq!(lock_for(&pkg, Some(&root)), Some(root.join("Cargo.lock")));
     }
 }
 
