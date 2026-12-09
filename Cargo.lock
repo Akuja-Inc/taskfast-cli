@@ -4514,7 +4514,6 @@ dependencies = [
  "rand 0.8.8",
  "regress",
  "reqwest",
- "schemars 0.8.22",
  "serde",
  "serde_json",
  "serde_yaml",
