@@ -315,7 +315,7 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
         .map_err(CmdError::from)?;
 
     // 3. Wallet provisioning.
-    let mut wallet_blocked = false;
+    let mut wallet_blocked = None;
     let wallet_outcome = if args.skip_wallet {
         WalletOutcome::Skipped
     } else if readiness.checks.wallet.status == WALLET_STATUS_COMPLETE
@@ -326,7 +326,11 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
         // forcing a new one.
         WalletOutcome::AlreadyConfigured
     } else if save_refusal.is_some() {
-        wallet_blocked = true;
+        wallet_blocked = Some(if args.generate_wallet && args.wallet_address.is_none() {
+            "dry_run_generated"
+        } else {
+            "skipped"
+        });
         WalletOutcome::Skipped
     } else {
         provision_wallet(
@@ -483,8 +487,11 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
         &webhook_outcome,
         ctx.dry_run,
     );
-    if wallet_blocked {
+    if let Some(planned) = wallet_blocked {
         block_step(&mut data, "wallet", save_refusal.as_deref());
+        if let Some(wallet) = data.get_mut("wallet") {
+            wallet["would_have"] = json!(planned);
+        }
     }
     if webhook_blocked {
         block_step(&mut data, "webhook", save_refusal.as_deref());
