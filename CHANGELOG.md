@@ -13,6 +13,12 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Fixed
+
+- `init --dry-run` on a config written by a newer CLI now reports the planned wallet status in `wallet.would_have` for the blocked wallet step: `dry_run_generated` with `--generate-wallet`, otherwise `skipped`. It was always `skipped`. No key is generated. Follow-up to #418 (gh#393).
+- Release: when `origin` changes during `cargo xtask release --push`, the printed retry reads the push URL of `origin` once, checks it against the preflight fingerprint, and pushes to that same URL, so a later rewrite of `origin` cannot redirect the push. The test now runs the exact printed command: refused for a changed `origin`, and after restore it pushes the release commit and tag even if `origin` is rewritten again right after the check. The push-failure hint and the tool's own push use the same single read: the hint prints the guarded `ls-remote` and retry, and a failed push no longer shows the URL (gh#395).
+- `init --dry-run` on a config written by a newer CLI reports the wallet and webhook steps as `blocked` (`would_have` holds the planned status, `reason` repeats `config_file.save_error`) and no longer generates a sample wallet address, since a live run stops at the blocked save before reaching them. The profile and readiness reads stay in the preview (gh#393).
+
 ## [2.1.0] - 2026-12-09
 
 ### Changed
