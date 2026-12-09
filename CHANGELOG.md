@@ -15,6 +15,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
+- `init --dry-run` on a config written by a newer CLI now reports the planned wallet status in `wallet.would_have` for the blocked wallet step: `dry_run_generated` with `--generate-wallet`, otherwise `skipped`. It was always `skipped`. No key is generated. Follow-up to #418 (gh#393).
 - `init --dry-run` on a config written by a newer CLI reports the wallet and webhook steps as `blocked` (`would_have` holds the planned status, `reason` repeats `config_file.save_error`) and no longer generates a sample wallet address, since a live run stops at the blocked save before reaching them. The profile and readiness reads stay in the preview (gh#393).
 
 ## [2.1.0] - 2026-12-09
