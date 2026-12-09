@@ -481,9 +481,11 @@ fn encrypt_v3(pk: &[u8], password: &[u8]) -> Result<Vec<u8>, KeystoreError> {
     let params = scrypt::Params::new(13, 8, 1).map_err(|e| fail(&e))?;
     scrypt::scrypt(password, &salt, &params, &mut key).map_err(|e| fail(&e))?;
     let mut ciphertext = pk.to_vec();
-    ctr::Ctr128BE::<aes::Aes128>::new((&key[..16]).into(), (&iv).into())
+    let (enc_key, mac_key) = key.split_at(16);
+    let enc_key: [u8; 16] = enc_key.try_into().expect("split_at(16) of 32 bytes");
+    ctr::Ctr128BE::<aes::Aes128>::new((&enc_key).into(), (&iv).into())
         .apply_keystream(&mut ciphertext);
-    let mac = alloy_primitives::keccak256([&key[16..], &ciphertext[..]].concat());
+    let mac = alloy_primitives::keccak256([mac_key, &ciphertext[..]].concat());
     serde_json::to_vec(&serde_json::json!({
         "crypto": {
             "cipher": "aes-128-ctr",
@@ -1029,6 +1031,26 @@ mod tests {
 
         let loaded = load_signer(&path, "s3kret").expect("load");
         assert_eq!(loaded.address(), expected);
+    }
+
+    /// Rule: Web3 Secret Storage v3 (scrypt + aes-128-ctr). A keystore written
+    /// before the aes/ctr/scrypt major bumps (fixture from the pre-bump `encrypt_v3`, key 0x11 repeated)
+    /// must still open and yield the same key.
+    #[test]
+    fn fixed_v3_scrypt_fixture_still_decrypts() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("fixture.json");
+        fs::write(
+            &path,
+            r#"{"crypto":{"cipher":"aes-128-ctr","cipherparams":{"iv":"5f465a87ce0fda1e98517a5ed57ec22a"},"ciphertext":"2afdc0c451b56d3cb0edda0988546c8e589f0ce82b72556246b5e24b5d7b77c2","kdf":"scrypt","kdfparams":{"dklen":32,"n":8192,"p":1,"r":8,"salt":"14b784ac442738926827692e31317579727e0da88466e007d8655c63a0284e24"},"mac":"69b8838fb5a8cf0a6083e85d5fd7ef18fcd08b6edd1e090c8ad30e6469a30f1f"},"id":"c9296306-8724-4595-b196-478f7a58c3cf","version":3}"#,
+        )
+        .unwrap();
+        let signer = load_signer(&path, "fixture-password").expect("load fixture");
+        let key: [u8; 32] = signer.to_bytes().into();
+        assert_eq!(
+            hex::encode(key),
+            "1111111111111111111111111111111111111111111111111111111111111111"
+        );
     }
 
     #[test]
