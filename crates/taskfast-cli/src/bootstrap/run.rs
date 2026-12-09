@@ -315,6 +315,7 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
         .map_err(CmdError::from)?;
 
     // 3. Wallet provisioning.
+    let mut wallet_blocked = false;
     let wallet_outcome = if args.skip_wallet {
         WalletOutcome::Skipped
     } else if readiness.checks.wallet.status == WALLET_STATUS_COMPLETE
@@ -324,6 +325,9 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
         // Nothing to do — server already has a wallet and caller isn't
         // forcing a new one.
         WalletOutcome::AlreadyConfigured
+    } else if save_refusal.is_some() {
+        wallet_blocked = true;
+        WalletOutcome::Skipped
     } else {
         provision_wallet(
             &client,
@@ -447,6 +451,7 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
     //     is provided; otherwise the envelope reports `status: "skipped"`
     //     so orchestrators can tell the step ran and found nothing to do
     //     (vs. the CLI not supporting webhooks at all).
+    let webhook_blocked = save_refusal.is_some() && url_set;
     let webhook_outcome = maybe_configure_webhook(&client, &args, &cfg_path, ctx.dry_run).await;
 
     // 5. Final readiness check — surfaces any remaining gates (webhook,
@@ -468,7 +473,7 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
     )
     .await;
 
-    let data = build_envelope_data(
+    let mut data = build_envelope_data(
         &cfg_path,
         config_written,
         &wallet_outcome,
@@ -478,7 +483,21 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
         &webhook_outcome,
         ctx.dry_run,
     );
+    if wallet_blocked {
+        block_step(&mut data, "wallet", save_refusal.as_deref());
+    }
+    if webhook_blocked {
+        block_step(&mut data, "webhook", save_refusal.as_deref());
+    }
     Ok(dry_run_envelope(ctx, data, save_refusal.as_deref()))
+}
+
+fn block_step(data: &mut serde_json::Value, step: &str, refusal: Option<&str>) {
+    if let (Some(msg), Some(obj)) = (refusal, data.get_mut(step)) {
+        obj["would_have"] = obj["status"].take();
+        obj["status"] = json!("blocked");
+        obj["reason"] = json!(msg);
+    }
 }
 
 fn block_agent(data: &mut serde_json::Value, refusal: Option<&str>) {
