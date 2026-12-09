@@ -199,10 +199,13 @@ mod tests {
 
     #[test]
     fn a_package_uses_its_own_lock() {
-        let pkg = lock_fixture("own");
+        let root = lock_fixture("own");
+        let pkg = root.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
         std::fs::write(pkg.join("Cargo.lock"), "").unwrap();
-        std::fs::write(pkg.parent().unwrap().join("Cargo.lock"), "").unwrap();
+        std::fs::write(root.join("Cargo.lock"), "").unwrap();
         assert_eq!(lock_for(&pkg, None), Some(pkg.join("Cargo.lock")));
+        assert_eq!(lock_for(&pkg, Some(&root)), Some(pkg.join("Cargo.lock")));
     }
 
     #[test]
