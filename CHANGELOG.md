@@ -15,7 +15,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Changed
 
-- Dependencies: `aes` 0.9, `ctr` 0.10 and `scrypt` 0.12 (keystore writer). Keystore files are unchanged on disk; a fixed Web3 v3 fixture test shows an existing keystore still decrypts. Supersedes Dependabot #414, #415 and #416.
+- Dependencies: `aes` 0.9 and `ctr` 0.10 (keystore writer). Keystore files are unchanged on disk; a fixed Web3 v3 fixture test shows an existing keystore still decrypts. Supersedes Dependabot #415 and #416.
 
 ### Fixed
 
