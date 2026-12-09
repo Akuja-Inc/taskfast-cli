@@ -14,6 +14,7 @@
 use std::path::PathBuf;
 
 use alloy_signer_local::PrivateKeySigner;
+use clap::Parser;
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -329,4 +330,15 @@ async fn quote_409_maps_to_validation() {
         .await
         .expect_err("409 must fail");
     assert!(matches!(err, CmdError::Validation { .. }), "got {err:?}");
+}
+
+#[test]
+fn adr_0015_source_external_backer_is_a_parse_error_and_operator_self_parses() {
+    let ok = PostArgs::try_parse_from(["post", TASK_ID, "--source", "operator-self"])
+        .expect("operator-self parses");
+    assert_eq!(ok.source, BondStakeSource::OperatorSelf);
+
+    let err = PostArgs::try_parse_from(["post", TASK_ID, "--source", "external-backer"])
+        .expect_err("external-backer must not parse");
+    assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue, "{err}");
 }
