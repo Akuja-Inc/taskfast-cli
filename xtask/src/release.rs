@@ -761,7 +761,7 @@ pub(crate) fn release(
         Err(err) => {
             let hint = if let (Some((sha, tag_object)), Some(version)) = (&push_attempt, &tagged) {
                 format!(
-                    "the push failed, but the remote may have accepted it before the error.\nKeep the verified release commit {sha} and tag taskfast-cli-v{version}; do not reset, delete or rerun anything yet.\nCheck both remote refs first: {}\nIf neither landed, retry the same push: {}\nStarting commit: {orig_head}.",
+                    "the push failed, but the remote may have accepted it before the error.\nKeep the verified release commit {sha} and tag taskfast-cli-v{version}; do not reset, delete or rerun anything yet.\nCheck both remote refs first: {}\nIf either command is refused, origin no longer has the push URL that was checked at the start (git remote -v shows the current one); restore that origin first, and run the commands only while the tag still is object {tag_object}.\nIf neither landed, retry the same push: {}\nStarting commit: {orig_head}.",
                     check_instructions(tag_object, version, &destination),
                     guarded_push(sha, tag_object, version, &destination)
                 )
