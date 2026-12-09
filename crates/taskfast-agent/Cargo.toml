@@ -36,7 +36,7 @@ jiff = { workspace = true }
 uuid.workspace = true
 scrypt = { version = "0.12", default-features = false }
 aes = "0.8"
-ctr = "0.9"
+ctr = "0.10"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
