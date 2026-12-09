@@ -15,6 +15,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Changed
 
+- Build: `taskfast_codegen::annotate_jiff_dates` keeps constrained dates whole. A date schema with `enum`, `const`, `pattern`, `minLength`, `allOf`/`oneOf`/`anyOf` or a `$ref` is left to typify instead of becoming a bare jiff type that drops the constraint, and a nullable one is no longer split. `x-` keys under `paths` and `responses` are no longer annotated, and multipart `encoding` header dates are. A date with a standalone `const`, `pattern`, `minLength` or `maxLength` (no `enum`) now fails codegen with its JSON pointer, since typify has no validating type for it. The `taskfast-client` jiff lock check reads only the package's own lock file or its workspace's. No change to generated types (gh#409).
 - Build: `taskfast-client` maps `date` and `date-time` to jiff through `x-rust-type` extensions added by the new opt-in `taskfast_codegen::annotate_jiff_dates` (`normalize_spec` is unchanged), and no longer depends on schemars directly. No change to generated types.
 
 ### Added

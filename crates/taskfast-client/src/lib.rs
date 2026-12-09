@@ -108,29 +108,127 @@ mod tests {
         assert!(serde_json::from_str::<fixture::types::DateProbe>(&body("2026-01-03")).is_err());
     }
 
+    fn constrained(field: &str, value: &str) -> String {
+        let mut body = serde_json::json!({
+            "composed": "2026-01-01",
+            "viaRef": "2026-01-01",
+            "nullableMin": "2026-01-01",
+            "nullablePattern": "2026-01-01",
+        });
+        body[field] = serde_json::from_str(value).unwrap();
+        body.to_string()
+    }
+
+    /// Rule: the annotator never replaces a composed or constrained date
+    /// schema with a bare jiff type (gh#409 gaps 1 and 2).
+    #[test]
+    fn composed_and_constrained_dates_keep_their_enum() {
+        use fixture::types::ConstrainedDates as C;
+        for field in ["composed", "viaRef", "nullableMin", "nullablePattern"] {
+            for ok in [r#""2026-01-01""#, r#""2026-01-02""#] {
+                assert!(
+                    serde_json::from_str::<C>(&constrained(field, ok)).is_ok(),
+                    "{field} rejects allowed day {ok}"
+                );
+            }
+            assert!(
+                serde_json::from_str::<C>(&constrained(field, r#""2026-01-03""#)).is_err(),
+                "{field} accepts a third day"
+            );
+        }
+        for field in ["nullableMin", "nullablePattern"] {
+            assert!(
+                serde_json::from_str::<C>(&constrained(field, "null")).is_ok(),
+                "{field} rejects null"
+            );
+        }
+    }
+
     #[test]
     fn the_fixture_has_no_chrono_even_under_a_default_response() {
         assert!(!DATE_FIXTURE.contains("chrono::"));
         assert!(DATE_FIXTURE.contains("::jiff::civil::Date"));
     }
 
-    #[test]
-    fn locked_jiff_has_the_major_the_date_annotations_declare() {
-        let Ok(lock) =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"))
-        else {
-            return;
-        };
-        let version = lock
-            .split("[[package]]")
+    /// The lock file that resolves this package: its own, else `workspace_root`'s
+    /// (Cargo's resolved root, passed in). No directory walk, so an unrelated
+    /// `Cargo.lock` in a parent of an unpacked package is never used.
+    fn lock_for(
+        manifest_dir: &std::path::Path,
+        workspace_root: Option<&std::path::Path>,
+    ) -> Option<std::path::PathBuf> {
+        [Some(manifest_dir), workspace_root]
+            .into_iter()
+            .flatten()
+            .map(|dir| dir.join("Cargo.lock"))
+            .find(|lock| lock.is_file())
+    }
+
+    fn jiff_version(lock: &str) -> Option<&str> {
+        lock.split("[[package]]")
             .find(|p| p.contains("\nname = \"jiff\"\n"))
             .and_then(|p| p.lines().find_map(|l| l.strip_prefix("version = \"")))
-            .expect("jiff in Cargo.lock");
+    }
+
+    #[test]
+    fn locked_jiff_has_the_major_the_date_annotations_declare() {
+        let root = env!("TASKFAST_WORKSPACE_ROOT");
+        let Some(lock) = lock_for(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+            (!root.is_empty()).then(|| std::path::Path::new(root)),
+        ) else {
+            return;
+        };
+        let lock = std::fs::read_to_string(lock).unwrap();
+        let version = jiff_version(&lock).expect("jiff in Cargo.lock");
         assert!(
             version.starts_with(&format!("{}.", env!("TASKFAST_JIFF_MAJOR"))),
             "locked jiff {version} does not match declared major {}",
             env!("TASKFAST_JIFF_MAJOR")
         );
+    }
+
+    /// Outside the checkout, so the walk cannot reach the real workspace.
+    fn lock_fixture(name: &str) -> std::path::PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("taskfast-lock-probe-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn a_package_uses_its_own_lock() {
+        let root = lock_fixture("own");
+        let pkg = root.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("Cargo.lock"), "").unwrap();
+        std::fs::write(root.join("Cargo.lock"), "").unwrap();
+        assert_eq!(lock_for(&pkg, None), Some(pkg.join("Cargo.lock")));
+        assert_eq!(lock_for(&pkg, Some(&root)), Some(pkg.join("Cargo.lock")));
+    }
+
+    #[test]
+    fn an_unrelated_parent_lock_is_not_this_packages_lock() {
+        let root = lock_fixture("unrelated");
+        let pkg = root.join("x/pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(root.join("Cargo.lock"), "[[package]]\nname = \"other\"\n").unwrap();
+        assert_eq!(lock_for(&pkg, None), None);
+    }
+
+    #[test]
+    fn a_workspace_member_uses_the_root_lock_wherever_it_lives() {
+        let root = lock_fixture("workspace");
+        let pkg = root.join("vendor/client");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"vendor/client\"]\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("Cargo.lock"), "").unwrap();
+        assert_eq!(lock_for(&pkg, Some(&root)), Some(root.join("Cargo.lock")));
     }
 }
 
