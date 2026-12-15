@@ -904,5 +904,5 @@ async fn gc5_v4_posted_stays_the_no_op_without_a_wallet() {
     let env = go(&w, a).await.expect("posted is a no-op");
 
     assert_eq!(data(&env)["action"], "already_posted");
-    assert!(w.node.sent_transactions().is_empty());
+    assert_eq!(w.node.sent_transactions().len(), 0);
 }
