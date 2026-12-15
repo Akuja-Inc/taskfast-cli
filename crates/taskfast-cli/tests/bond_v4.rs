@@ -86,7 +86,7 @@ fn ctx(server: &MockServer, dry_run: bool) -> Ctx {
 fn v4_quote(wallets: Value) -> Value {
     json!({
         "required_amount": REQUIRED,
-        "bond_status": "none",
+        "bond_status": "posting",
         "tier": "high_assurance",
         "task_ref": TASK_REF,
         "task_bond_contract": PINNED_BOND,
@@ -404,7 +404,7 @@ async fn a_pinned_v3_quote_keeps_the_salted_four_argument_post() {
     let w = world(|_| {
         json!({
             "required_amount": REQUIRED,
-            "bond_status": "none",
+            "bond_status": "posting",
             "tier": "high_assurance",
             "task_ref": TASK_REF,
             "task_bond_contract": PINNED_BOND,
@@ -838,4 +838,71 @@ async fn v4_an_existing_larger_deposit_is_still_already_posted() {
 
     assert_eq!(data(&env)["action"], "already_posted");
     assert_eq!(w.node.sent_transactions(), []);
+}
+
+#[tokio::test]
+async fn gc4_v4_not_posting_is_refused_before_wallet_network_and_transactions() {
+    for status in [
+        json!(null),
+        json!("none"),
+        json!("released"),
+        json!("slashed"),
+        json!("failed"),
+        json!("unheard-of"),
+    ] {
+        for dry_run in [false, true] {
+            let context = format!("status={status} dry_run={dry_run}");
+            let w = world(|a| {
+                let mut q = v4_quote(wallet_of(a));
+                q["bond_status"] = status.clone();
+                q
+            })
+            .await;
+            let mut a = args(&w.keys);
+            a.keystore = Some("/nonexistent/wallet.json".into());
+
+            let err = run(&ctx(&w.api, dry_run), Command::Post(a))
+                .await
+                .expect_err(&context);
+
+            match err {
+                CmdError::Validation { code, message } => {
+                    assert_eq!(code, "bond_not_posting", "{context}");
+                    assert!(message.contains("nothing was sent"), "{context}: {message}");
+                }
+                other => panic!("{context}: expected Validation, got {other:?}"),
+            }
+            let seen: Vec<String> = w
+                .api
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| format!("{} {}", r.method, r.url.path()))
+                .collect();
+            assert_eq!(
+                seen,
+                vec![format!("GET /tasks/{TASK_ID}/stake/quote")],
+                "{context}"
+            );
+            assert!(w.node.sent_transactions().is_empty(), "{context}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn gc5_v4_posted_stays_the_no_op_without_a_wallet() {
+    let w = world(|a| {
+        let mut q = v4_quote(wallet_of(a));
+        q["bond_status"] = json!("posted");
+        q
+    })
+    .await;
+    let mut a = args(&w.keys);
+    a.keystore = Some("/nonexistent/wallet.json".into());
+
+    let env = go(&w, a).await.expect("posted is a no-op");
+
+    assert_eq!(data(&env)["action"], "already_posted");
+    assert!(w.node.sent_transactions().is_empty());
 }

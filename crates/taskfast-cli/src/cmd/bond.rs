@@ -181,6 +181,17 @@ async fn post(ctx: &Ctx, args: PostArgs) -> CmdResult {
         ));
     }
 
+    if quote.bond_status.as_deref() != Some("posting") {
+        return Err(CmdError::Validation {
+            code: "bond_not_posting".into(),
+            message: format!(
+                "the stake quote reports bond_status {:?}, not `posting`; the server is not \
+                 accepting a bond post for this task; nothing was sent",
+                quote.bond_status
+            ),
+        });
+    }
+
     if quote.contract_generation.as_deref() == Some("v4") {
         return post_v4(ctx, &client, &task_id, &args, &quote).await;
     }

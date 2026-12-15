@@ -134,7 +134,7 @@ async fn mount_network_config(server: &MockServer) {
 #[tokio::test]
 async fn dry_run_emits_would_post_bond_with_derived_task_ref_and_default_token() {
     let server = MockServer::start().await;
-    mount_quote(&server, 200, quote_json(None)).await;
+    mount_quote(&server, 200, quote_json(Some("posting"))).await;
     mount_network_config(&server).await;
     let keys = fresh_keys();
 
@@ -174,7 +174,7 @@ async fn dry_run_emits_would_post_bond_with_derived_task_ref_and_default_token()
 #[tokio::test]
 async fn dry_run_still_validates_the_keystore_against_wallet_address() {
     let server = MockServer::start().await;
-    mount_quote(&server, 200, quote_json(None)).await;
+    mount_quote(&server, 200, quote_json(Some("posting"))).await;
     mount_network_config(&server).await;
     let keys = fresh_keys();
 
@@ -195,7 +195,7 @@ async fn dry_run_still_validates_the_keystore_against_wallet_address() {
 #[tokio::test]
 async fn task_bond_defaults_to_server_advertised_contract() {
     let server = MockServer::start().await;
-    mount_quote(&server, 200, quote_json(None)).await;
+    mount_quote(&server, 200, quote_json(Some("posting"))).await;
     mount_network_config(&server).await;
     let keys = fresh_keys();
 
@@ -215,7 +215,7 @@ async fn task_bond_defaults_to_server_advertised_contract() {
 #[tokio::test]
 async fn missing_task_bond_everywhere_fails_closed() {
     let server = MockServer::start().await;
-    mount_quote(&server, 200, quote_json(None)).await;
+    mount_quote(&server, 200, quote_json(Some("posting"))).await;
     Mock::given(method("GET"))
         .and(path("/config/network"))
         .respond_with(
@@ -257,7 +257,7 @@ async fn already_posted_bond_short_circuits() {
 #[tokio::test]
 async fn amount_below_quote_is_usage_error() {
     let server = MockServer::start().await;
-    mount_quote(&server, 200, quote_json(None)).await;
+    mount_quote(&server, 200, quote_json(Some("posting"))).await;
     let keys = fresh_keys();
     let mut ctx = ctx_for(&server, Some("test-key"));
     ctx.dry_run = true;
@@ -290,7 +290,7 @@ async fn bad_task_uuid_is_usage_error_without_http() {
 #[tokio::test]
 async fn bad_task_bond_address_is_usage_error() {
     let server = MockServer::start().await;
-    mount_quote(&server, 200, quote_json(None)).await;
+    mount_quote(&server, 200, quote_json(Some("posting"))).await;
     let keys = fresh_keys();
     let mut ctx = ctx_for(&server, Some("test-key"));
     ctx.dry_run = true;
@@ -341,4 +341,92 @@ fn adr_0015_source_external_backer_is_a_parse_error_and_operator_self_parses() {
     let err = PostArgs::try_parse_from(["post", TASK_ID, "--source", "external-backer"])
         .expect_err("external-backer must not parse");
     assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue, "{err}");
+}
+
+const NOT_POSTING_STATUSES: [Option<&str>; 6] = [
+    None,
+    Some("none"),
+    Some("released"),
+    Some("slashed"),
+    Some("failed"),
+    Some("unheard-of"),
+];
+
+async fn assert_only_the_quote_was_requested(server: &MockServer, context: &str) {
+    let seen: Vec<String> = server
+        .received_requests()
+        .await
+        .expect("request recording")
+        .iter()
+        .map(|r| format!("{} {}", r.method, r.url.path()))
+        .collect();
+    assert_eq!(
+        seen,
+        vec![format!("GET /tasks/{TASK_ID}/stake/quote")],
+        "{context}"
+    );
+}
+
+#[tokio::test]
+async fn gc1_gc2_gc3_not_posting_is_refused_before_wallet_network_and_report_even_with_overrides() {
+    for status in NOT_POSTING_STATUSES {
+        for dry_run in [false, true] {
+            for task_bond in [Some(TASK_BOND.to_string()), None] {
+                let context =
+                    format!("status={status:?} dry_run={dry_run} task_bond={task_bond:?}");
+                let server = MockServer::start().await;
+                mount_quote(&server, 200, quote_json(status)).await;
+                mount_network_config(&server).await;
+                let keys = fresh_keys();
+                let mut ctx = ctx_for(&server, Some("test-key"));
+                ctx.dry_run = dry_run;
+                let mut args = base_args(&keys);
+                args.keystore = Some("/nonexistent/wallet.json".into());
+                args.task_bond = task_bond;
+
+                let err = run(&ctx, Command::Post(args)).await.expect_err(&context);
+
+                match err {
+                    CmdError::Validation { code, message } => {
+                        assert_eq!(code, "bond_not_posting", "{context}");
+                        assert!(message.contains("nothing was sent"), "{context}: {message}");
+                    }
+                    other => panic!("{context}: expected Validation, got {other:?}"),
+                }
+                assert_only_the_quote_was_requested(&server, &context).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn gc5_posted_stays_the_no_op_even_with_an_override_and_no_wallet() {
+    let server = MockServer::start().await;
+    mount_quote(&server, 200, quote_json(Some("posted"))).await;
+    let keys = fresh_keys();
+    let mut args = base_args(&keys);
+    args.keystore = Some("/nonexistent/wallet.json".into());
+
+    let env = run(&ctx_for(&server, Some("test-key")), Command::Post(args))
+        .await
+        .expect("posted is a no-op");
+
+    assert_eq!(envelope_value(&env)["data"]["action"], "already_posted");
+    assert_only_the_quote_was_requested(&server, "posted").await;
+}
+
+#[tokio::test]
+async fn gc6_posting_with_an_override_still_reaches_the_network_config() {
+    let server = MockServer::start().await;
+    mount_quote(&server, 200, quote_json(Some("posting"))).await;
+    mount_network_config(&server).await;
+    let keys = fresh_keys();
+    let mut ctx = ctx_for(&server, Some("test-key"));
+    ctx.dry_run = true;
+
+    let env = run(&ctx, Command::Post(base_args(&keys)))
+        .await
+        .expect("posting proceeds");
+
+    assert_eq!(envelope_value(&env)["data"]["action"], "would_post_bond");
 }
