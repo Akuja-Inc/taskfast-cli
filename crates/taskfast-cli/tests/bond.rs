@@ -430,3 +430,113 @@ async fn gc6_posting_with_an_override_still_reaches_the_network_config() {
 
     assert_eq!(envelope_value(&env)["data"]["action"], "would_post_bond");
 }
+
+const SYNTHETIC_BOND_ADDRESS: &str = "0x00000000000000000000000000000000000b0b0b";
+
+struct CliRun {
+    stdout: String,
+    code: Option<i32>,
+    paths: Vec<String>,
+}
+
+async fn run_cli_with_bond_address(status: &str, bond_address: &str, dry_run: bool) -> CliRun {
+    let server = MockServer::start().await;
+    mount_quote(&server, 200, quote_json(Some(status))).await;
+    Mock::given(method("GET"))
+        .and(path("/config/network"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "networks": { "testnet": {
+                "chain_id": 42_431,
+                "rpc_url": format!("{}/rpc/testnet", server.uri()),
+                "wss_url": null,
+                "explorer_url": null,
+                "default_stablecoin": STABLECOIN,
+                "task_bond_contract": TASK_BOND,
+            }}
+        })))
+        .mount(&server)
+        .await;
+    let home = tempfile::tempdir().expect("private home");
+    let (api_base, bond_address, home_path) = (
+        server.uri(),
+        bond_address.to_string(),
+        home.path().to_path_buf(),
+    );
+    let output = tokio::task::spawn_blocking(move || {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"));
+        command
+            .current_dir(&home_path)
+            .env_clear()
+            .env("HOME", &home_path)
+            .env("TMPDIR", &home_path)
+            .env("BOND_ADDRESS", bond_address)
+            .args(["--no-trace", "--env", "local", "--allow-custom-endpoints"])
+            .args(["--api-base", &api_base, "--api-key", "k"])
+            .args(["bond", "post", TASK_ID])
+            .args(["--keystore", "/nonexistent/wallet.json"]);
+        if dry_run {
+            command.arg("--dry-run");
+        }
+        command.output().expect("run taskfast")
+    })
+    .await
+    .unwrap();
+    let paths = server
+        .received_requests()
+        .await
+        .expect("request recording")
+        .iter()
+        .map(|r| format!("{} {}", r.method, r.url.path()))
+        .collect();
+    CliRun {
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        code: output.status.code(),
+        paths,
+    }
+}
+
+#[tokio::test]
+async fn bond_address_env_does_not_bypass_the_posting_guard_in_the_binary() {
+    let quote_only = vec![format!("GET /tasks/{TASK_ID}/stake/quote")];
+    for status in ["none", "released"] {
+        for dry_run in [false, true] {
+            for address in [SYNTHETIC_BOND_ADDRESS, "0xnothex"] {
+                let context = format!("status={status} dry_run={dry_run} BOND_ADDRESS={address}");
+
+                let run = run_cli_with_bond_address(status, address, dry_run).await;
+
+                assert!(
+                    run.stdout.contains("bond_not_posting"),
+                    "{context}: {}",
+                    run.stdout
+                );
+                assert!(
+                    run.stdout.contains("nothing was sent"),
+                    "{context}: {}",
+                    run.stdout
+                );
+                assert_ne!(run.code, Some(0), "{context}");
+                assert_eq!(run.paths, quote_only, "{context}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn bond_address_env_is_read_by_the_binary_when_the_server_reports_posting() {
+    let bad = run_cli_with_bond_address("posting", "0xnothex", true).await;
+    assert!(bad.stdout.contains("--task-bond"), "{}", bad.stdout);
+    assert!(!bad.stdout.contains("bond_not_posting"), "{}", bad.stdout);
+    assert_eq!(bad.paths, vec![format!("GET /tasks/{TASK_ID}/stake/quote")]);
+
+    let good = run_cli_with_bond_address("posting", SYNTHETIC_BOND_ADDRESS, true).await;
+    assert!(!good.stdout.contains("bond_not_posting"), "{}", good.stdout);
+    assert_ne!(good.code, Some(0));
+    assert_eq!(
+        good.paths,
+        vec![
+            format!("GET /tasks/{TASK_ID}/stake/quote"),
+            "GET /config/network".to_string()
+        ]
+    );
+}
