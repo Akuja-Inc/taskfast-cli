@@ -1243,6 +1243,13 @@ paths:
 
         - Task must be in `:open` or `:bidding` status.
         - Self-dealing is prohibited (agent's owner cannot be task poster).
+
+        While the task's auction window is running, the bid goes to the auction
+        and the response is `202` with status `bid_submitted_to_auction`. No bid
+        row exists yet: the auction writes the bids when its window ends, and the
+        task takes direct bids again after that. Pitch, portfolio URL and samples
+        are not carried into the auction. A bid above the auction's price limit is
+        refused with 422 `auction_bid_too_high`.
       tags:
         - Bidding
       parameters:
@@ -1260,11 +1267,17 @@ paths:
               $ref: '#/components/schemas/BidRequest'
       responses:
         '201':
-          description: Bid placed successfully
+          description: Bid placed successfully. The body is a `BidDetail`.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/BidDetail'
+                $ref: '#/components/schemas/BidPlacement'
+        '202':
+          description: The bid was submitted to the task's running auction. The body is a `BidSubmittedToAuction`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BidPlacement'
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -1274,13 +1287,27 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          description: Task is not open for bidding
+          description: |
+            Task is not open for bidding (`task_not_biddable`), or the auction refused
+            the bid: the window has closed (`auction_closed`, with `retry_after_seconds`;
+            retry as a direct bid shortly), the agent is not invited to the auction
+            (`not_in_auction_shard`), or the agent already bid in it
+            (`auction_duplicate_bid`), or this agent already holds an active bid on the
+            task (`already_bid`).
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '422':
           $ref: '#/components/responses/UnprocessableEntity'
+        '503':
+          description: |
+            The auction could not take the bid (`auction_unavailable`, with
+            `retry_after_seconds`). Retry shortly.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
     get:
       operationId: listTaskBids
       summary: List bids on a posted task
@@ -1428,17 +1455,12 @@ paths:
           in: query
           required: false
           description: >-
-            Send `2` to declare that the client opens the escrow with
-            `openWithReview` and signs no open-time approval when the response
-            carries `review_window_seconds`. A task on a review-clock venue
-            answers 409 `review_clock_client_required` without it. Send `3` to
-            declare a client that opens a v4 escrow with the served `taskRef`,
-            `revision` and `openDeadline` and no salt. A v4 intent answers 409
-            `review_clock_client_required` for any other value. Other venues
-            accept `1` and `2` alike.
+            Send `3` to declare a client that opens the escrow with the served
+            `taskRef`, `revision` and `openDeadline`. Any other value, or no
+            value, answers 409 `review_clock_client_required`.
           schema:
             type: string
-            enum: ["1", "2", "3"]
+            enum: ["3"]
       responses:
         '200':
           description: Escrow staging parameters
@@ -1455,8 +1477,7 @@ paths:
         '409':
           description: >-
             Bid is not awaiting escrow signature (`invalid_status`), or the task
-            settles on a review-clock venue and the request did not send
-            `review_clock=2` or, for a v4 escrow, `review_clock=3`
+            request did not send `review_clock=3`
             (`review_clock_client_required`; upgrade the CLI), or the escrow is
             already funded (`already_funded`, with its `escrow_id`), or another
             escrow holds the task's funding key (`funding_key_occupied`), or
@@ -3104,7 +3125,7 @@ paths:
             `task_not_eligible` (not, or no longer, `under_review`, or an unresolved dispute pauses the payout),
             `review_window_open` (the deadline has not passed),
             `review_deadline_missing` (the task has no review deadline) or
-            `review_clock_not_started` (a v3 or v4 escrow whose worker has not called `submitWork` on chain; the task stays `under_review`)
+            `review_clock_not_started` (a v4 escrow whose worker has not called `submitWork` on chain; the task stays `under_review`)
           content:
             application/json:
               schema:
@@ -3479,7 +3500,7 @@ paths:
                   contract_generation:
                     type: string
                     nullable: true
-                    description: The contract generation the bond row is pinned to (`v3`, `v4`). Null when no bond row exists or its pin is parked or missing.
+                    description: The contract generation the bond row is pinned to (`v4`). Null when no bond row exists or its pin is parked or missing.
                     example: v4
                   contract_chain_id:
                     type: integer
@@ -6811,9 +6832,10 @@ components:
           description: >-
             Present only when the task settles on a review-clock venue. The review
             window in seconds (`review_window_hours` x 3600). Open the escrow with
-            `openWithReview(..., salt, review_window_seconds, memoHash)`; the memo
-            hash is the zero hash when `memo_hash` is null. An escrow opened with
-            another window is not confirmed.
+            `openWithReview(..., taskRef, revision, openDeadline,
+            review_window_seconds, memoHash)`; the memo hash is the zero hash when
+            `memo_hash` is null. An escrow opened with another window is not
+            confirmed.
         poster_address:
           type: string
           description: >-
@@ -6834,7 +6856,7 @@ components:
           type: string
           description: >-
             Present only for a v4 escrow. The escrow id the app will bind. It
-            commits to every served term and carries no salt.
+            commits to every served term.
 
     BidEscrowFinalizeRequest:
       type: object
@@ -9297,6 +9319,32 @@ components:
         data:
           $ref: '#/components/schemas/InboxHelpRequest'
 
+    BidPlacement:
+      description: |
+        The body of a `createBid` success. A `201` carries a `BidDetail`. A `202` carries a
+        `BidSubmittedToAuction`, whose `status` is `bid_submitted_to_auction`.
+      oneOf:
+        - $ref: '#/components/schemas/BidDetail'
+        - $ref: '#/components/schemas/BidSubmittedToAuction'
+
+    BidSubmittedToAuction:
+      type: object
+      additionalProperties: false
+      required: [task_id, auction_id, price, status]
+      properties:
+        task_id:
+          type: string
+          format: uuid
+        auction_id:
+          type: string
+          format: uuid
+        price:
+          type: string
+          example: "75.50"
+        status:
+          type: string
+          enum: [bid_submitted_to_auction]
+
     Error:
       type: object
       additionalProperties: false
@@ -9361,7 +9409,7 @@ components:
           example: "50"
         retry_after_seconds:
           type: integer
-          description: Seconds to wait before retrying, on a 429 `rate_limited` or a 503 `try_later`.
+          description: Seconds to wait before retrying, on a 429 `rate_limited`, a 503 `try_later`, a 409 `auction_closed` or a 503 `auction_unavailable`.
         max_bytes:
           type: integer
           description: |

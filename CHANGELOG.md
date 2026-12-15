@@ -13,6 +13,11 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Changed
+
+- **Re-vendored the OpenAPI spec** (fetched 2026-12-15). No operations added
+  or removed.
+
 ## [3.0.0] - 2026-12-09
 
 ### Changed
