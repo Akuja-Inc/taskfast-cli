@@ -65,21 +65,32 @@ fn fresh_keys() -> Keys {
     }
 }
 
-fn base_args(keys: &Keys) -> PostArgs {
+fn args_with_wallet(keystore: Option<String>, password: Option<PathBuf>) -> PostArgs {
     PostArgs {
         task_id: TASK_ID.into(),
         task_bond: Some(TASK_BOND.into()),
         token: None, // exercises the default_stablecoin path
         amount: None,
         source: BondStakeSource::OperatorSelf,
-        keystore: Some(keys.keystore_path.display().to_string()),
-        wallet_password_file: Some(keys.password_path.clone()),
+        keystore,
+        wallet_password_file: password,
         wallet_address: None,
         rpc_url: Some("http://rpc.invalid".into()), // never hit in dry-run
         skip_allowance_check: false,
         receipt_timeout: None,
         verify_timeout: None,
     }
+}
+
+fn base_args(keys: &Keys) -> PostArgs {
+    args_with_wallet(
+        Some(keys.keystore_path.display().to_string()),
+        Some(keys.password_path.clone()),
+    )
+}
+
+fn args_without_wallet() -> PostArgs {
+    args_with_wallet(Some("/nonexistent/wallet.json".into()), None)
 }
 
 fn quote_json(bond_status: Option<&str>) -> Value {
@@ -377,11 +388,9 @@ async fn gc1_gc2_gc3_not_posting_is_refused_before_wallet_network_and_report_eve
                 let server = MockServer::start().await;
                 mount_quote(&server, 200, quote_json(status)).await;
                 mount_network_config(&server).await;
-                let keys = fresh_keys();
                 let mut ctx = ctx_for(&server, Some("test-key"));
                 ctx.dry_run = dry_run;
-                let mut args = base_args(&keys);
-                args.keystore = Some("/nonexistent/wallet.json".into());
+                let mut args = args_without_wallet();
                 args.task_bond = task_bond;
 
                 let err = run(&ctx, Command::Post(args)).await.expect_err(&context);
@@ -390,6 +399,14 @@ async fn gc1_gc2_gc3_not_posting_is_refused_before_wallet_network_and_report_eve
                     CmdError::Validation { code, message } => {
                         assert_eq!(code, "bond_not_posting", "{context}");
                         assert!(message.contains("nothing was sent"), "{context}: {message}");
+                        let reported = match status {
+                            Some(s) => format!("{s:?}"),
+                            None => "null".to_string(),
+                        };
+                        assert!(
+                            message.contains(&format!("bond_status {reported}, not `posting`")),
+                            "{context}: {message}"
+                        );
                     }
                     other => panic!("{context}: expected Validation, got {other:?}"),
                 }
@@ -403,9 +420,7 @@ async fn gc1_gc2_gc3_not_posting_is_refused_before_wallet_network_and_report_eve
 async fn gc5_posted_stays_the_no_op_even_with_an_override_and_no_wallet() {
     let server = MockServer::start().await;
     mount_quote(&server, 200, quote_json(Some("posted"))).await;
-    let keys = fresh_keys();
-    let mut args = base_args(&keys);
-    args.keystore = Some("/nonexistent/wallet.json".into());
+    let args = args_without_wallet();
 
     let env = run(&ctx_for(&server, Some("test-key")), Command::Post(args))
         .await
@@ -435,25 +450,33 @@ const SYNTHETIC_BOND_ADDRESS: &str = "0x00000000000000000000000000000000000b0b0b
 
 struct CliRun {
     stdout: String,
+    stderr: String,
     code: Option<i32>,
     paths: Vec<String>,
+}
+
+impl CliRun {
+    fn diagnostics(&self) -> String {
+        format!("stdout={:?} stderr={:?}", self.stdout, self.stderr)
+    }
+
+    fn error(&self, context: &str) -> Value {
+        let envelope: Value = serde_json::from_str(&self.stdout).unwrap_or_else(|e| {
+            panic!("{context}: no JSON envelope ({e}): {}", self.diagnostics())
+        });
+        assert_eq!(envelope["ok"], false, "{context}: {}", self.diagnostics());
+        envelope["error"].clone()
+    }
 }
 
 async fn run_cli_with_bond_address(status: &str, bond_address: &str, dry_run: bool) -> CliRun {
     let server = MockServer::start().await;
     mount_quote(&server, 200, quote_json(Some(status))).await;
+    let mut network = network_config_json();
+    network["networks"]["testnet"]["rpc_url"] = json!(format!("{}/rpc/testnet", server.uri()));
     Mock::given(method("GET"))
         .and(path("/config/network"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "networks": { "testnet": {
-                "chain_id": 42_431,
-                "rpc_url": format!("{}/rpc/testnet", server.uri()),
-                "wss_url": null,
-                "explorer_url": null,
-                "default_stablecoin": STABLECOIN,
-                "task_bond_contract": TASK_BOND,
-            }}
-        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(network))
         .mount(&server)
         .await;
     let home = tempfile::tempdir().expect("private home");
@@ -462,6 +485,8 @@ async fn run_cli_with_bond_address(status: &str, bond_address: &str, dry_run: bo
         bond_address.to_string(),
         home.path().to_path_buf(),
     );
+    let password = home_path.join("pw");
+    std::fs::write(&password, b"pw").expect("write password");
     let output = tokio::task::spawn_blocking(move || {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"));
         command
@@ -473,7 +498,8 @@ async fn run_cli_with_bond_address(status: &str, bond_address: &str, dry_run: bo
             .args(["--no-trace", "--env", "local", "--allow-custom-endpoints"])
             .args(["--api-base", &api_base, "--api-key", "k"])
             .args(["bond", "post", TASK_ID])
-            .args(["--keystore", "/nonexistent/wallet.json"]);
+            .args(["--keystore", "/nonexistent/wallet.json"])
+            .args(["--wallet-password-file", &password.display().to_string()]);
         if dry_run {
             command.arg("--dry-run");
         }
@@ -490,6 +516,7 @@ async fn run_cli_with_bond_address(status: &str, bond_address: &str, dry_run: bo
         .collect();
     CliRun {
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         code: output.status.code(),
         paths,
     }
@@ -505,17 +532,19 @@ async fn bond_address_env_does_not_bypass_the_posting_guard_in_the_binary() {
 
                 let run = run_cli_with_bond_address(status, address, dry_run).await;
 
+                assert_eq!(run.code, Some(7), "{context}: {}", run.diagnostics());
+                let error = run.error(&context);
+                assert_eq!(error["code"], "validation", "{context}");
+                let message = error["message"].as_str().expect("message");
                 assert!(
-                    run.stdout.contains("bond_not_posting"),
-                    "{context}: {}",
-                    run.stdout
+                    message.contains("[bond_not_posting]"),
+                    "{context}: {message}"
                 );
                 assert!(
-                    run.stdout.contains("nothing was sent"),
-                    "{context}: {}",
-                    run.stdout
+                    message.contains(&format!("bond_status {status:?}, not `posting`")),
+                    "{context}: {message}"
                 );
-                assert_ne!(run.code, Some(0), "{context}");
+                assert!(message.contains("nothing was sent"), "{context}: {message}");
                 assert_eq!(run.paths, quote_only, "{context}");
             }
         }
@@ -525,13 +554,16 @@ async fn bond_address_env_does_not_bypass_the_posting_guard_in_the_binary() {
 #[tokio::test]
 async fn bond_address_env_is_read_by_the_binary_when_the_server_reports_posting() {
     let bad = run_cli_with_bond_address("posting", "0xnothex", true).await;
-    assert!(bad.stdout.contains("--task-bond"), "{}", bad.stdout);
-    assert!(!bad.stdout.contains("bond_not_posting"), "{}", bad.stdout);
+    assert_eq!(bad.code, Some(2), "{}", bad.diagnostics());
+    let error = bad.error("bad address");
+    assert_eq!(error["code"], "usage");
+    let message = error["message"].as_str().expect("message");
+    assert!(message.contains("--task-bond `0xnothex`"), "{message}");
     assert_eq!(bad.paths, vec![format!("GET /tasks/{TASK_ID}/stake/quote")]);
 
     let good = run_cli_with_bond_address("posting", SYNTHETIC_BOND_ADDRESS, true).await;
-    assert!(!good.stdout.contains("bond_not_posting"), "{}", good.stdout);
-    assert_ne!(good.code, Some(0));
+    assert_eq!(good.code, Some(5), "{}", good.diagnostics());
+    assert_eq!(good.error("good address")["code"], "keystore");
     assert_eq!(
         good.paths,
         vec![
