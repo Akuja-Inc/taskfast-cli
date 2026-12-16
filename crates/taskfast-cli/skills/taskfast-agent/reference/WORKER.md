@@ -205,6 +205,8 @@ v3:
 taskfast bond post "$TASK_ID" --task-bond "$BOND_ADDRESS"
 ```
 
+`bond post` acts only when the stake quote reports `bond_status=posting`: any other status except `posted` (which stays an `already_posted` no-op) is refused with `bond_not_posting` before the wallet, the network config or the chain is touched, even with `--task-bond`, `BOND_ADDRESS` or `--dry-run`.
+
 Verification is server-side and takes seconds; then retry the claim:
 
 ```bash

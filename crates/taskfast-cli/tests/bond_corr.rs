@@ -60,7 +60,7 @@ async fn a_headerless_quote_poll_keeps_the_report_request_id() {
     };
     Mock::given(method("GET"))
         .and(path(format!("/tasks/{TASK_ID}/stake/quote")))
-        .respond_with(quote("none"))
+        .respond_with(quote("posting"))
         .up_to_n_times(1)
         .mount(&server)
         .await;

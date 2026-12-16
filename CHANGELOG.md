@@ -13,6 +13,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Fixed
+
+- `bond post` now acts only when the stake quote reports `bond_status=posting`. Any other status except `posted` is refused with the validation code `bond_not_posting` and "nothing was sent", before the wallet, `/config/network` or the chain is touched, including with `--task-bond`, `BOND_ADDRESS` and `--dry-run`, on the v3 and v4 paths. `posted` still returns the `already_posted` no-op. (Refs Akuja-Inc/taskfast-agent-coordinator#707)
+
 ## [3.0.0] - 2026-12-09
 
 ### Changed
