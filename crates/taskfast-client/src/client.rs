@@ -47,14 +47,18 @@ const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const COMPLETE_REQUEST_TIMEOUT: Duration = Duration::from_mins(5);
 /// Total time allowed for one streamed file download.
 const DOWNLOAD_REQUEST_TIMEOUT: Duration = Duration::from_mins(10);
-/// Upload complete: 500 ms doubling to 10 s, bounded by the ticket expiry.
-/// It ignores `Retry-After` and does not retry a 429.
+/// Upload complete: 500 ms doubling to 10 s, bounded by the ticket expiry and
+/// by [`COMPLETE_BUDGET`]. It ignores `Retry-After` and does not retry a 429.
 pub(crate) const COMPLETE_RETRY: Retry = Retry {
     base: Duration::from_millis(500),
     cap: Duration::from_secs(10),
     max_retries: None,
     max_hint: Duration::from_secs(10),
 };
+
+/// Total time one upload complete may spend, sends and waits together, from
+/// the first send. Well under the 600 s a worker hand-in is allowed.
+const COMPLETE_BUDGET: Duration = Duration::from_mins(4);
 
 const COMPLETE_GRACE: jiff::SignedDuration = jiff::SignedDuration::from_mins(15);
 
@@ -337,7 +341,8 @@ impl TaskFastClient {
             .duration_until(expires_at)
             .max(jiff::SignedDuration::ZERO)
             .unsigned_abs();
-        let deadline = tokio::time::Instant::now() + remaining;
+        let budget_end = tokio::time::Instant::now() + COMPLETE_BUDGET;
+        let deadline = (tokio::time::Instant::now() + remaining).min(budget_end);
         COMPLETE_RETRY
             .run_noting(
                 Some(deadline),
@@ -353,10 +358,13 @@ impl TaskFastClient {
                 |_| async {
                     let sent = self
                         .send(
-                            self.inner
-                                .client()
-                                .post(&url)
-                                .timeout(COMPLETE_REQUEST_TIMEOUT),
+                            self.inner.client().post(&url).timeout(
+                                COMPLETE_REQUEST_TIMEOUT.min(
+                                    budget_end
+                                        .saturating_duration_since(tokio::time::Instant::now())
+                                        .max(Duration::from_secs(1)),
+                                ),
+                            ),
                         )
                         .await;
                     match sent {

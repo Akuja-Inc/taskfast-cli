@@ -407,6 +407,11 @@ pub enum CmdError {
         retry_after: Option<Duration>,
     },
 
+    /// An artifact upload did not complete, so `task submit`/`remedy` never
+    /// sent POST submit. Nothing was handed in.
+    #[error("{0}")]
+    UploadNotCompleted(String),
+
     #[error("not yet implemented: {0}")]
     Unimplemented(&'static str),
 
@@ -493,6 +498,7 @@ impl CmdError {
             Self::HandedInClockNotStarted(_) => "handed_in_clock_not_started",
             Self::ApprovedPayoutNotSigned(_) => "approved_payout_not_signed",
             Self::CancelledRefundNotRequested { .. } => "cancelled_refund_not_requested",
+            Self::UploadNotCompleted(_) => "upload_not_completed",
             Self::Unimplemented(_) => "unimplemented",
             Self::Config(_) => "config",
             Self::Partial(p) => p.source.code(),
@@ -512,6 +518,7 @@ impl CmdError {
             Self::HandedInClockNotStarted(_) => ExitCode::HandedInClockNotStarted,
             Self::ApprovedPayoutNotSigned(_) => ExitCode::ApprovedPayoutNotSigned,
             Self::CancelledRefundNotRequested { .. } => ExitCode::CancelledRefundNotRequested,
+            Self::UploadNotCompleted(_) => ExitCode::UploadNotCompleted,
             Self::Unimplemented(_) => ExitCode::Unimplemented,
             Self::Partial(p) => p.source.exit_code(),
             Self::UnlinkedSamples { source, .. } => source.exit_code(),
@@ -651,6 +658,7 @@ mod tests {
                 message: "x".into(),
                 retry_after: None,
             },
+            "upload_not_completed" => CmdError::UploadNotCompleted("x".into()),
             "unimplemented" => CmdError::Unimplemented("soon"),
             "config" => CmdError::Config(ConfigError::Io {
                 path: PathBuf::from("/x"),
@@ -673,6 +681,7 @@ mod tests {
         "signing",
         "approved_payout_not_signed",
         "cancelled_refund_not_requested",
+        "upload_not_completed",
         "unimplemented",
         "config",
     ];
@@ -706,6 +715,7 @@ mod tests {
             sample("cancelled_refund_not_requested").exit_code().as_u8(),
             10
         );
+        assert_eq!(sample("upload_not_completed").exit_code().as_u8(), 11);
         assert_eq!(sample("server").exit_code(), ExitCode::Server);
         assert_eq!(sample("network").exit_code(), ExitCode::Server);
         assert_eq!(sample("decode").exit_code(), ExitCode::Server);
