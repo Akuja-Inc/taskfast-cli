@@ -492,7 +492,14 @@ async fn submit(ctx: &Ctx, args: SubmitArgs, kind: SubmitKind) -> CmdResult {
     let mut artifact_ids: Vec<uuid::Uuid> = Vec::with_capacity(resolved.len());
     let mut uploaded_meta: Vec<serde_json::Value> = Vec::with_capacity(resolved.len());
     for r in resolved {
-        let artifact = upload_file(ctx, &client, &task_id, &r).await?;
+        let artifact = upload_file(ctx, &client, &task_id, &r)
+            .await
+            .map_err(|e| match e {
+                CmdError::Server(m) | CmdError::Network(m) => CmdError::UploadNotCompleted(
+                    format!("artifact upload did not complete; nothing was submitted, run the same submit again: {m}"),
+                ),
+                other => other,
+            })?;
         artifact_ids.push(artifact.id);
         uploaded_meta.push(json!({
             "id": artifact.id,

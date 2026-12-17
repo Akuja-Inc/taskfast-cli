@@ -387,6 +387,40 @@ async fn complete_stops_retrying_at_expiry() {
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
+/// The 503 peer lives on the test's own single-thread runtime: with the clock
+/// paused, a peer on another thread (wiremock) is not ready when the runtime
+/// goes idle, so the clock jumps over the request timeout.
+#[tokio::test(start_paused = true)]
+async fn complete_stops_retrying_at_the_client_budget() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = hits.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            read_request_head(&mut stream).await;
+            stream
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        }
+    });
+    let started = tokio::time::Instant::now();
+    let err = client_at(&base)
+        .complete_artifact_upload(&task_id(), &UPLOAD.parse().unwrap(), far_future())
+        .await
+        .expect_err("budget spent");
+    assert!(matches!(err, Error::Server(_)), "{err:?}");
+    let spent = started.elapsed();
+    assert!(
+        spent <= Duration::from_mins(4),
+        "retried {spent:?} with the ticket still valid for 15 min"
+    );
+    assert!(hits.load(std::sync::atomic::Ordering::SeqCst) > 1);
+}
+
 #[tokio::test]
 async fn complete_does_not_retry_invalid_success_json() {
     let server = MockServer::start().await;

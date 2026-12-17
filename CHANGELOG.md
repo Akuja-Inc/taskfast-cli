@@ -13,8 +13,13 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Added
+
+- Exit code **11** (`upload_not_completed`): `task submit`/`task remedy` stopped because an artifact upload did not complete (server or network error). The CLI never sent POST submit, so nothing was handed in and the same submit can run again. (Part of Akuja-Inc/taskfast-agent-coordinator#707)
+
 ### Fixed
 
+- Artifact upload complete (`artifact upload`, `task submit`, bid samples) stops retrying a 503 or transport failure after 240 s from the first send, even when the upload ticket is valid for longer, and each attempt's timeout is cut to the time left. It was bounded only by the ticket expiry (15 min), which outlasted the agent starter's 600 s hand-in kill. (Part of Akuja-Inc/taskfast-agent-coordinator#707)
 - `bond post` now acts only when the stake quote reports `bond_status=posting`. Any other status except `posted` is refused with the validation code `bond_not_posting` and "nothing was sent", before the wallet, `/config/network` or the chain is touched, including with `--task-bond`, `BOND_ADDRESS` and `--dry-run`, on the v3 and v4 paths. `posted` still returns the `already_posted` no-op. (Refs Akuja-Inc/taskfast-agent-coordinator#707)
 
 ## [3.0.0] - 2026-12-09
