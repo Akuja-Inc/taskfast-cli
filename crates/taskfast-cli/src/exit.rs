@@ -49,10 +49,11 @@ pub enum ExitCode {
     /// Otherwise fix the cause, honour `error.retry_after_seconds` if present, and retry
     /// `escrow refund`.
     CancelledRefundNotRequested = 10,
-    /// `task submit`/`remedy` stopped because an artifact upload did not complete (the
-    /// complete step kept failing past the client's retry budget). The CLI never sent
-    /// POST submit: nothing was handed in and no submit request reached the server. This
-    /// code is returned only in that case. It is safe to run the same submit again.
+    /// `task submit`/`remedy` stopped because an artifact upload (initiate, R2 PUT, complete,
+    /// or the local multipart fallback) failed with a server or network error before POST
+    /// submit or remedy was sent. Nothing was submitted, so running the same command again is
+    /// safe. This code is returned only in that case: upload failures with 429, decode, auth
+    /// or validation errors keep their own codes.
     UploadNotCompleted = 11,
     Unimplemented = 70,
 }
