@@ -13,6 +13,8 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+## [3.0.1] - 2026-12-17
+
 ### Added
 
 - Exit code **11** (`upload_not_completed`): `task submit`/`task remedy` stopped because an artifact upload did not complete (server or network error). The CLI never sent POST submit, so nothing was handed in and the same submit can run again. (Part of Akuja-Inc/taskfast-agent-coordinator#707)
