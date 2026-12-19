@@ -75,7 +75,7 @@ impl Prompter for DialoguerPrompter {
         ];
         let idx = Select::with_theme(&ColorfulTheme::default())
             .with_prompt("Wallet setup")
-            .items(&choices)
+            .items(choices)
             .default(0)
             .interact()
             .map_err(dialoguer_err)?;

@@ -13,6 +13,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Changed
+
+- Dependencies: `dialoguer` 0.12 (interactive `init` prompts). Prompt behavior is unchanged.
+
 ## [3.0.0] - 2026-12-09
 
 ### Changed
