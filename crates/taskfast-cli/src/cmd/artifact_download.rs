@@ -82,16 +82,21 @@ pub async fn run(ctx: &Ctx, cmd: ArtifactCommand) -> CmdResult {
 /// else, on success; the error envelope and its exit code on failure.
 pub async fn run_raw(ctx: &Ctx, args: DownloadArgs) -> ExitCode {
     match download(ctx, args).await {
-        Ok((env, text)) => match text {
-            Some(text) if !ctx.quiet => {
+        Ok((env, raw)) => match raw {
+            true if !ctx.quiet => {
+                // The text lives once, in the envelope; the writer borrows it.
+                let text = env.data.as_ref().and_then(|d| d["content"].as_str());
                 let mut out = std::io::stdout().lock();
-                match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+                match out
+                    .write_all(text.unwrap_or_default().as_bytes())
+                    .and_then(|()| out.flush())
+                {
                     Ok(()) => ExitCode::Success,
                     Err(_) => ExitCode::Usage,
                 }
             }
-            // --dry-run (and --quiet) have no text to print.
-            None if !ctx.quiet => {
+            // --dry-run, --json (and --quiet) have no raw text to print.
+            false if !ctx.quiet => {
                 env.emit();
                 ExitCode::Success
             }
@@ -106,8 +111,8 @@ pub async fn run_raw(ctx: &Ctx, args: DownloadArgs) -> ExitCode {
     }
 }
 
-/// The envelope, plus the verified text when it was fetched for stdout.
-async fn download(ctx: &Ctx, args: DownloadArgs) -> Result<(Envelope, Option<String>), CmdError> {
+/// The envelope, plus whether its `data.content` is the text to print raw.
+async fn download(ctx: &Ctx, args: DownloadArgs) -> Result<(Envelope, bool), CmdError> {
     let task_id = parse_uuid(&args.task_id, "task id")?;
     let artifact_id = parse_uuid(&args.artifact_id, "artifact id")?;
     if ctx.dry_run {
@@ -121,7 +126,7 @@ async fn download(ctx: &Ctx, args: DownloadArgs) -> Result<(Envelope, Option<Str
                 "path": args.out.as_deref().map(|p| p.display().to_string()),
             }),
         );
-        return Ok((env, None));
+        return Ok((env, false));
     }
     // `--out` is the exact path. A symlink counts as existing, even dangling
     // or pointing at a directory, and is replaced, never followed.
@@ -196,21 +201,21 @@ async fn download(ctx: &Ctx, args: DownloadArgs) -> Result<(Envelope, Option<Str
             (None, Some(text), size)
         }
     };
-    let env = Envelope::success(
-        ctx.environment,
-        ctx.dry_run,
-        json!({
-            "task_id": task_id.to_string(),
-            "artifact_id": artifact_id.to_string(),
-            "path": path,
-            "content": content,
-            "size_bytes": size,
-            "checksum": want,
-            "content_type": content_type,
-        }),
-    );
-    let raw = if args.json { None } else { content };
-    Ok((env, raw))
+    let mut data = json!({
+        "task_id": task_id.to_string(),
+        "artifact_id": artifact_id.to_string(),
+        "path": path,
+        "content": null,
+        "size_bytes": size,
+        "checksum": want,
+        "content_type": content_type,
+    });
+    // Move the text in; `json!` would copy it.
+    let raw = content.is_some() && !args.json;
+    if let Some(text) = content {
+        data["content"] = serde_json::Value::String(text);
+    }
+    Ok((Envelope::success(ctx.environment, ctx.dry_run, data), raw))
 }
 
 fn header_str(resp: &reqwest::Response, name: &str) -> String {
