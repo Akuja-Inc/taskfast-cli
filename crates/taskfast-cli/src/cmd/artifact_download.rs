@@ -193,10 +193,9 @@ async fn download(ctx: &Ctx, args: DownloadArgs) -> Result<(Envelope, bool), Cmd
                 .await
                 .map_err(|e| CmdError::Network(e.without_url().to_string()))?
             {
-                if (body.len() + chunk.len()) as u64 > STDOUT_CAP {
+                if !push_capped(&mut body, &chunk) {
                     return Err(too_big());
                 }
-                body.extend_from_slice(&chunk);
             }
             let got = format!("0x{}", hex::encode(keccak256(&body)));
             if got != want {
@@ -239,6 +238,19 @@ fn header_str(resp: &reqwest::Response, name: &str) -> String {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string()
+}
+
+fn push_capped(body: &mut Vec<u8>, chunk: &[u8]) -> bool {
+    let need = body.len() + chunk.len();
+    if need as u64 > STDOUT_CAP {
+        return false;
+    }
+    if need > body.capacity() {
+        let target = (body.capacity() * 2).clamp(need, STDOUT_CAP as usize);
+        body.reserve_exact(target - body.len());
+    }
+    body.extend_from_slice(chunk);
+    true
 }
 
 /// Whether a media type is text a terminal can show. The server rewrites
@@ -284,6 +296,30 @@ fn expected_hash(v: Option<&reqwest::header::HeaderValue>) -> Result<String, Cmd
 mod tests {
     use super::*;
     use reqwest::header::HeaderValue;
+
+    #[test]
+    fn push_capped_keeps_capacity_within_the_cap_plus_one_chunk() {
+        const CHUNK: usize = 64 * 1024;
+        let budget = STDOUT_CAP as usize + CHUNK;
+        let chunk = vec![b'a'; CHUNK];
+        for (total, fits) in [
+            (STDOUT_CAP - 1, true),
+            (STDOUT_CAP, true),
+            (STDOUT_CAP + 1, false),
+        ] {
+            let mut body = Vec::new();
+            let mut left = total as usize;
+            let mut accepted = true;
+            while left > 0 && accepted {
+                let k = left.min(CHUNK);
+                accepted = push_capped(&mut body, &chunk[..k]);
+                assert!(body.capacity() <= budget, "{} > {budget}", body.capacity());
+                left -= k;
+            }
+            assert_eq!(accepted, fits, "{total}");
+            assert!(body.len() as u64 <= STDOUT_CAP);
+        }
+    }
 
     #[test]
     fn malformed_checksum_header_fails() {

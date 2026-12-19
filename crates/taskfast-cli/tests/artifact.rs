@@ -800,12 +800,24 @@ enum Reply {
 /// The request rule of [`ExactDownload`], on a raw head and body: GET, the
 /// route, no query, no body, `x-api-key: k`.
 fn exact_get(head: &str, body_len: usize) -> bool {
-    let lower = head.to_ascii_lowercase();
-    head.starts_with(&format!("GET {DL_PATH} HTTP/1.1\r\n"))
-        && lower.contains("\r\nx-api-key: k\r\n")
-        && body_len == 0
-        && !lower.contains("\r\ntransfer-encoding:")
-        && !lower.contains("\r\ncontent-length: 1")
+    let mut lines = head.split("\r\n");
+    if lines.next() != Some(format!("GET {DL_PATH} HTTP/1.1").as_str()) {
+        return false;
+    }
+    let mut key = false;
+    for line in lines.filter(|l| !l.is_empty()) {
+        let Some((name, value)) = line.split_once(':') else {
+            return false;
+        };
+        let value = value.trim();
+        match name.to_ascii_lowercase().as_str() {
+            "x-api-key" => key = value == "k",
+            "content-length" if value != "0" => return false,
+            "transfer-encoding" => return false,
+            _ => {}
+        }
+    }
+    key && body_len == 0
 }
 
 /// A mock that answers connection `i` with `replies[i]`, and answers any
@@ -898,16 +910,52 @@ impl DownloadMock {
 
 #[test]
 fn exact_get_rejects_a_body_a_query_and_a_wrong_key() {
-    let ok = format!("GET {DL_PATH} HTTP/1.1\r\nx-api-key: k\r\nhost: h\r\n\r\n");
+    let ok = format!("GET {DL_PATH} HTTP/1.1\r\nX-Api-Key: k\r\nhost: h\r\n\r\n");
     assert!(exact_get(&ok, 0));
+    assert!(exact_get(
+        &ok.replace("host", "Content-Length: 0\r\nhost"),
+        0
+    ));
     assert!(!exact_get(&ok, 1));
     assert!(!exact_get(&ok.replace(" HTTP", "?a=b HTTP"), 0));
-    assert!(!exact_get(&ok.replace("key: k", "key: z"), 0));
+    assert!(!exact_get(&ok.replace("Key: k", "Key: z"), 0));
+    assert!(!exact_get(&ok.replace("Key: k", "Key: K"), 0));
     assert!(!exact_get(
-        &ok.replace("host", "content-length: 1\r\nhost"),
+        &ok.replace("host", "content-length: 2\r\nhost"),
+        0
+    ));
+    assert!(!exact_get(
+        &ok.replace("host", "content-length: 10\r\nhost"),
+        0
+    ));
+    assert!(!exact_get(
+        &ok.replace("host", "transfer-encoding: chunked\r\nhost"),
         0
     ));
     assert!(!exact_get(&ok.replace("GET", "POST"), 0));
+}
+
+fn send_raw(mock: DownloadMock, request: &str) {
+    use std::io::Read;
+    let mut tcp = std::net::TcpStream::connect(mock.base.trim_start_matches("http://")).unwrap();
+    tcp.write_all(request.as_bytes()).unwrap();
+    let _ = tcp.read_to_end(&mut Vec::new());
+    mock.finish(1);
+}
+
+#[test]
+#[should_panic(expected = "unexpected request")]
+fn finish_rejects_an_api_key_of_the_wrong_case() {
+    let req = format!("GET {DL_PATH} HTTP/1.1\r\nx-api-key: K\r\nhost: h\r\n\r\n");
+    send_raw(DownloadMock::start(vec![Reply::HeadOnly(0)]), &req);
+}
+
+#[test]
+#[should_panic(expected = "unexpected request")]
+fn finish_rejects_a_content_length_with_no_body_read() {
+    let req =
+        format!("GET {DL_PATH} HTTP/1.1\r\nx-api-key: k\r\ncontent-length: 2\r\nhost: h\r\n\r\n");
+    send_raw(DownloadMock::start(vec![Reply::HeadOnly(0)]), &req);
 }
 
 #[tokio::test]
