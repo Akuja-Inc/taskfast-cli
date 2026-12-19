@@ -616,7 +616,7 @@ async fn missing_checksum_header_fails_and_writes_nothing() {
             .expect_err("no header");
         assert!(matches!(err, CmdError::Server(_)), "got {err:?}");
     }
-    assert!(dir_names(dir.path()).is_empty());
+    assert_eq!(dir_names(dir.path()), Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -638,7 +638,7 @@ async fn download_not_found_maps_to_validation() {
         matches!(&err, CmdError::Validation { code, .. } if code == "not_found"),
         "got {err:?}"
     );
-    assert!(dir_names(dir.path()).is_empty());
+    assert_eq!(dir_names(dir.path()), Vec::<String>::new());
 }
 
 #[tokio::test]
