@@ -17,6 +17,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 - `taskfast artifact download <task_id> <artifact_id> [--out <path>] [--json] [--force]` reads a delivered artifact through `GET /tasks/{task_id}/artifacts/{artifact_id}/download` (the poster from review on, the assigned worker at any status) and checks its keccak-256 against the `x-content-keccak256` response header. A missing, malformed or different header fails and leaves no file and prints no artifact bytes. With `--out` the bytes go to exactly that path (a directory or a symlink to one is never a destination; an existing file or symlink is kept without `--force`) and the envelope is printed. Without it, a text artifact (text media type, UTF-8, at most 16 MiB) is printed to stdout byte for byte, or as `data.content` with `--json`; anything else is refused with a `--out` hint. The vendored spec gains the `downloadArtifact` operation. (Akuja-Inc/taskfast-cli#431, server: Akuja-Inc/taskfast#3379)
 
+### Fixed
+
+- `taskfast artifact download` without `--out` now prints verified text that the download endpoint serves as `application/octet-stream` when the stored artifact type (read from `GET /tasks/{task_id}/artifacts/{artifact_id}`) is text, such as a CSS file. Binary and invalid UTF-8 are still refused with the `--out` hint, and `--out` and the envelope are unchanged. (Akuja-Inc/taskfast-cli#434)
+
 ## [3.0.1] - 2026-12-17
 
 ### Added
