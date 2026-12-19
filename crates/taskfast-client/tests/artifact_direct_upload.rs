@@ -400,11 +400,19 @@ async fn complete_stops_retrying_at_the_client_budget() {
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
             seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            read_request_head(&mut stream).await;
-            stream
+            // The client may close a connection before or while the reply
+            // goes out (seen on macOS); that must not stop the listener, or
+            // every later attempt gets ConnectionRefused.
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                match stream.read_u8().await {
+                    Ok(b) => head.push(b),
+                    Err(_) => break,
+                }
+            }
+            let _ = stream
                 .write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
-                .await
-                .unwrap();
+                .await;
         }
     });
     let started = tokio::time::Instant::now();
