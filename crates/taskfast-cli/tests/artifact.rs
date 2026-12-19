@@ -870,3 +870,141 @@ async fn binary_pdf_and_mismatch_print_no_artifact_bytes() {
     }
     assert_requests(&server, 2).await;
 }
+
+// --- issue #434: the download endpoint serves a stored text type as
+// `application/octet-stream`; plain stdout reads the stored type from
+// GET /tasks/{t}/artifacts/{a} (the `getArtifact` operation) ---
+
+const META_PATH: &str =
+    "/tasks/11111111-1111-1111-1111-111111111111/artifacts/22222222-2222-2222-2222-222222222222";
+
+/// Exactly the metadata request: GET, the route, `x-api-key`, no query, no body.
+struct ExactMeta;
+
+impl Match for ExactMeta {
+    fn matches(&self, r: &Request) -> bool {
+        r.method.as_str() == "GET"
+            && r.url.path() == META_PATH
+            && r.url.query().is_none()
+            && r.body.is_empty()
+            && r.headers.get("x-api-key").is_some_and(|v| v == "k")
+    }
+}
+
+async fn mount_meta(server: &MockServer, stored_type: &str) {
+    let mut body = artifact_body();
+    body["content_type"] = json!(stored_type);
+    Mock::given(ExactMeta)
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(server)
+        .await;
+}
+
+/// One download and one metadata GET, nothing else.
+async fn assert_download_and_meta(server: &MockServer) {
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 2, "request count: {reqs:?}");
+    assert_eq!(reqs.iter().filter(|r| ExactDownload.matches(r)).count(), 1);
+    assert_eq!(reqs.iter().filter(|r| ExactMeta.matches(r)).count(), 1);
+}
+
+#[tokio::test]
+async fn stdout_octet_stream_css_prints_when_stored_type_is_text() {
+    let server = MockServer::start().await;
+    let css = b"body { color: red; }\n";
+    mount_download(
+        &server,
+        css.to_vec(),
+        "application/octet-stream",
+        Some(keccak_hex(css)),
+    )
+    .await;
+    mount_meta(&server, "text/css").await;
+    let v = env_value(
+        &run_cmd(&ctx_for(&server), dl(None, false))
+            .await
+            .expect("ok"),
+    );
+    assert_eq!(v["data"]["content"], "body { color: red; }\n");
+    assert_eq!(v["data"]["content_type"], "application/octet-stream");
+    assert_eq!(v["data"]["checksum"], keccak_hex(css));
+    assert_download_and_meta(&server).await;
+}
+
+#[tokio::test]
+async fn stdout_octet_stream_binary_refused_when_stored_type_is_not_text() {
+    let server = MockServer::start().await;
+    let bin = b"PK\x03\x04 plain ascii body";
+    mount_download(
+        &server,
+        bin.to_vec(),
+        "application/octet-stream",
+        Some(keccak_hex(bin)),
+    )
+    .await;
+    mount_meta(&server, "application/zip").await;
+    let err = run_cmd(&ctx_for(&server), dl(None, false))
+        .await
+        .expect_err("binary");
+    assert!(usage_names_out(&err), "got {err:?}");
+    assert_download_and_meta(&server).await;
+}
+
+#[tokio::test]
+async fn stdout_octet_stream_invalid_utf8_refused_when_stored_type_is_text() {
+    let server = MockServer::start().await;
+    let bad = vec![b'a', 0xff, 0xfe, b'b'];
+    mount_download(
+        &server,
+        bad.clone(),
+        "application/octet-stream",
+        Some(keccak_hex(&bad)),
+    )
+    .await;
+    mount_meta(&server, "text/css").await;
+    let err = run_cmd(&ctx_for(&server), dl(None, false))
+        .await
+        .expect_err("invalid utf-8");
+    assert!(usage_names_out(&err), "got {err:?}");
+    assert_download_and_meta(&server).await;
+}
+
+#[tokio::test]
+async fn stdout_octet_stream_javascript_prints_when_stored_type_is_javascript() {
+    let server = MockServer::start().await;
+    let js = b"console.log(1);\n";
+    mount_download(
+        &server,
+        js.to_vec(),
+        "application/octet-stream",
+        Some(keccak_hex(js)),
+    )
+    .await;
+    mount_meta(&server, "application/javascript").await;
+    let v = env_value(
+        &run_cmd(&ctx_for(&server), dl(None, false))
+            .await
+            .expect("ok"),
+    );
+    assert_eq!(v["data"]["content"], "console.log(1);\n");
+    assert_download_and_meta(&server).await;
+}
+
+#[tokio::test]
+async fn stdout_octet_stream_nul_refused_when_stored_type_is_text() {
+    let server = MockServer::start().await;
+    let nul = b"a{}\0b{}";
+    mount_download(
+        &server,
+        nul.to_vec(),
+        "application/octet-stream",
+        Some(keccak_hex(nul)),
+    )
+    .await;
+    mount_meta(&server, "text/css").await;
+    let err = run_cmd(&ctx_for(&server), dl(None, false))
+        .await
+        .expect_err("NUL");
+    assert!(usage_names_out(&err), "got {err:?}");
+    assert_download_and_meta(&server).await;
+}
