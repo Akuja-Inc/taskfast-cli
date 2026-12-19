@@ -158,7 +158,22 @@ async fn download(ctx: &Ctx, args: DownloadArgs) -> Result<(Envelope, bool), Cmd
             (Some(out.display().to_string()), None, size)
         }
         None => {
-            if !is_text_type(&content_type) {
+            // The server masks a stored text type as application/octet-stream
+            // on download; the stored type is on the metadata endpoint.
+            let text = is_text_type(&content_type)
+                || (content_type
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("application/octet-stream")
+                    && client
+                        .call(|c| c.get_artifact(&task_id, &artifact_id))
+                        .await?
+                        .content_type
+                        .as_deref()
+                        .is_some_and(is_text_type));
+            if !text {
                 return Err(CmdError::Usage(format!(
                     "artifact content type {content_type:?} is not text; pass --out <path> to save it"
                 )));
@@ -240,7 +255,11 @@ fn is_text_type(content_type: &str) -> bool {
         || mt.ends_with("+xml")
         || matches!(
             mt.as_str(),
-            "application/json" | "application/xml" | "application/yaml" | "application/toml"
+            "application/json"
+                | "application/javascript"
+                | "application/xml"
+                | "application/yaml"
+                | "application/toml"
         )
 }
 
