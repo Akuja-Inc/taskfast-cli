@@ -2,10 +2,15 @@
 # DO NOT EDIT BY HAND. The spec-drift CI gate and the scheduled upstream
 # drift-check both compare against the sha256 recorded here. To refresh, re-run
 # scripts/vendor-spec.sh (then: cargo xtask sync-spec && cargo build --workspace).
+# Partial vendor: the 2a911b575 spec plus ONLY the downloadArtifact operation
+# (GET /tasks/{task_id}/artifacts/{artifact_id}/download), copied verbatim from
+# server_commit e2f784b68 (taskfast#3379 merge). A full re-vendor at that commit
+# narrows review_clock to ["3"] and breaks escrow.rs (GetBidEscrowParamsReviewClock::X2).
+# The upstream drift check will report the other server changes until a full re-vendor.
 source        = "https://staging.taskfast.app/api/docs/spec"
 server_repo   = "Akuja-Inc/taskfast"
 server_path   = "priv/openapi/agent-platform.yaml"
-server_commit = "2a911b575fa0208be65eab0b6bfa030c9d7691dd"
-sha256        = "9808a8ec4b4e7ddd690541dd1f9a577c2478647416ee72d0f35c3ec955acb25b"
-bytes         = 365332
-fetched_at    = "2026-12-08"
+server_commit = "e2f784b68404e6736d6dadfecbd367b296aa6d8d"
+sha256        = "cb48cbece202342165d8681256674566338fa140522396fad452a9d26c6b507f"
+bytes         = 368622
+fetched_at    = "2026-12-19"
