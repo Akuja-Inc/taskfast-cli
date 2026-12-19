@@ -770,16 +770,113 @@ async fn download_request_matches_server_route_and_headers() {
     assert_eq!(reqs[0].url.path(), DL_PATH);
 }
 
+// Rule: the server stores ordinary artifacts up to 50MB (`spec/openapi.yaml`,
+// artifact upload "Max file size"; its 413 fixture uses max_bytes 52_428_800),
+// so plain stdout prints a text artifact up to that size and refuses larger
+// ones with an error that names `--out` (issue #433).
+const SERVER_CAP: u64 = 52_428_800;
+const CHUNK: usize = 64 * 1024;
+
+fn repeat_keccak(n: u64) -> String {
+    let chunk = [b'a'; CHUNK];
+    let mut h = alloy_primitives::Keccak256::new();
+    let mut left = n;
+    while left > 0 {
+        let k = left.min(CHUNK as u64) as usize;
+        h.update(&chunk[..k]);
+        left -= k as u64;
+    }
+    format!("0x{}", hex::encode(h.finalize()))
+}
+
+/// What one connection of [`serve_downloads`] answers.
+enum Reply {
+    /// Chunked, no Content-Length, `n` bytes of `a`.
+    Chunked(u64),
+    /// Content-Length `n` in the head, and no body.
+    HeadOnly(u64),
+}
+
+/// A mock that answers connection `i` with `replies[i]` and records each
+/// request head. It never holds more than one chunk of the body.
+fn serve_downloads(replies: Vec<Reply>) -> (String, std::sync::mpsc::Receiver<String>) {
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for reply in replies {
+            let (mut tcp, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && tcp.read(&mut b).unwrap() == 1 {
+                head.push(b[0]);
+            }
+            tx.send(String::from_utf8_lossy(&head).into_owned())
+                .unwrap();
+            let common = "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\nconnection: close\r\n";
+            // A client that gives up at the cap closes early; ignore the reset.
+            let _ = match reply {
+                Reply::Chunked(n) => (|| {
+                    let sum = repeat_keccak(n);
+                    write!(
+                        tcp,
+                        "{common}x-content-keccak256: {sum}\r\ntransfer-encoding: chunked\r\n\r\n"
+                    )?;
+                    let chunk = [b'a'; CHUNK];
+                    let mut left = n;
+                    while left > 0 {
+                        let k = left.min(CHUNK as u64) as usize;
+                        write!(tcp, "{k:x}\r\n")?;
+                        tcp.write_all(&chunk[..k])?;
+                        tcp.write_all(b"\r\n")?;
+                        left -= k as u64;
+                    }
+                    tcp.write_all(b"0\r\n\r\n")
+                })(),
+                Reply::HeadOnly(n) => write!(
+                    tcp,
+                    "{common}x-content-keccak256: 0x{}\r\ncontent-length: {n}\r\n\r\n",
+                    "0".repeat(64)
+                ),
+            };
+        }
+    });
+    (base, rx)
+}
+
 #[tokio::test]
-async fn stdout_over_cap_refused_without_out() {
-    let server = MockServer::start().await;
-    let big = vec![b'a'; 16 * 1024 * 1024 + 1];
-    mount_text(&server, &big).await;
-    let err = run_cmd(&ctx_for(&server), dl(None, false))
+async fn stdout_text_up_to_50_mib_cap_prints_and_one_byte_over_names_out() {
+    let (base, heads) = serve_downloads(vec![
+        Reply::Chunked(SERVER_CAP),
+        Reply::Chunked(SERVER_CAP + 1),
+        Reply::HeadOnly(SERVER_CAP + 1),
+    ]);
+    let ctx = Ctx {
+        api_base: Some(base),
+        ..ctx_for(&MockServer::start().await)
+    };
+
+    let env = run_cmd(&ctx, dl(None, false))
         .await
-        .expect_err("over cap");
-    assert!(usage_names_out(&err), "got {err:?}");
-    assert_requests(&server, 1).await;
+        .expect("a text artifact of exactly the server cap prints");
+    let data = env.data.as_ref().expect("data");
+    assert_eq!(data["size_bytes"], SERVER_CAP);
+    assert_eq!(data["checksum"], repeat_keccak(SERVER_CAP));
+    drop(env);
+
+    for what in ["one byte over (chunked)", "one byte over (Content-Length)"] {
+        let err = run_cmd(&ctx, dl(None, false)).await.expect_err(what);
+        assert!(usage_names_out(&err), "{what}: {err:?}");
+    }
+
+    let heads: Vec<String> = heads.try_iter().collect();
+    assert_eq!(heads.len(), 3, "{heads:?}");
+    for h in &heads {
+        let lower = h.to_ascii_lowercase();
+        assert!(h.starts_with(&format!("GET {DL_PATH} HTTP/1.1\r\n")), "{h}");
+        assert!(lower.contains("\r\nx-api-key: k\r\n"), "{h}");
+    }
 }
 
 // --- the built binary: what a process reads on stdout ---

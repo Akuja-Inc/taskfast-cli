@@ -11,7 +11,7 @@
 //!   `task_files::save_download` (a directory, even through a symlink, is
 //!   never a destination) and prints the metadata envelope.
 //! * Without `--out`, a text artifact (a text media type, and UTF-8 bytes
-//!   with no NUL, at most 16 MiB) is printed to stdout byte for byte;
+//!   with no NUL, at most 50 MiB) is printed to stdout byte for byte;
 //!   `--json` prints the envelope with the text in `data.content` instead.
 //!
 //! [`ArtifactCommand`] wraps the exhaustive public [`artifact::Command`] so
@@ -30,8 +30,9 @@ use super::{CmdError, CmdResult, Ctx};
 use crate::envelope::Envelope;
 use crate::exit::ExitCode;
 
-/// Largest body printed inline (no `--out`).
-const STDOUT_CAP: u64 = 16 * 1024 * 1024;
+/// Largest body printed inline (no `--out`): the server's 50 MiB cap for
+/// ordinary artifacts, so every text artifact it accepts can be read.
+const STDOUT_CAP: u64 = 50 * 1024 * 1024;
 
 /// `taskfast artifact` verbs: the new `download` plus every verb of the
 /// unchanged [`artifact::Command`].
@@ -54,7 +55,7 @@ pub struct DownloadArgs {
     pub artifact_id: String,
 
     /// Write the bytes to exactly this file path (never into a directory).
-    /// Without it the artifact must be text of at most 16 MiB and is printed
+    /// Without it the artifact must be text of at most 50 MiB and is printed
     /// to stdout.
     #[arg(long)]
     pub out: Option<PathBuf>,
