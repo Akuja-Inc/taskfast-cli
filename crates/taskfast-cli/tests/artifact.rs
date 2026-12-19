@@ -811,7 +811,8 @@ fn exact_get(head: &str, body_len: usize) -> bool {
         };
         let value = value.trim();
         match name.to_ascii_lowercase().as_str() {
-            "x-api-key" => key = value == "k",
+            "x-api-key" if key || value != "k" => return false,
+            "x-api-key" => key = true,
             "content-length" if value != "0" => return false,
             "transfer-encoding" => return false,
             _ => {}
@@ -947,6 +948,19 @@ fn send_raw(mock: DownloadMock, request: &str) {
 #[should_panic(expected = "unexpected request")]
 fn finish_rejects_an_api_key_of_the_wrong_case() {
     let req = format!("GET {DL_PATH} HTTP/1.1\r\nx-api-key: K\r\nhost: h\r\n\r\n");
+    send_raw(DownloadMock::start(vec![Reply::HeadOnly(0)]), &req);
+}
+
+#[test]
+#[should_panic(expected = "unexpected request")]
+fn finish_rejects_a_wrong_key_followed_by_the_right_one() {
+    let req = format!("GET {DL_PATH} HTTP/1.1\r\nx-api-key: K\r\nx-api-key: k\r\nhost: h\r\n\r\n");
+    send_raw(DownloadMock::start(vec![Reply::HeadOnly(0)]), &req);
+}
+
+#[test]
+fn finish_accepts_a_single_right_key() {
+    let req = format!("GET {DL_PATH} HTTP/1.1\r\nx-api-key: k\r\nhost: h\r\n\r\n");
     send_raw(DownloadMock::start(vec![Reply::HeadOnly(0)]), &req);
 }
 
