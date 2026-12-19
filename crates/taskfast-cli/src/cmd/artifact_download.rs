@@ -1,17 +1,23 @@
 // SPDX-License-Identifier: MIT
-//! `taskfast artifact download <task_id> <artifact_id> [--out <path>] [--force]`
-//! (taskfast#3378).
+//! `taskfast artifact download <task_id> <artifact_id> [--out <path>] [--json]
+//! [--force]` (taskfast#3378, `downloadArtifact` in the vendored spec).
 //!
 //! The server states the body's keccak-256 in `x-content-keccak256`
 //! (`0x` + 64 hex). The CLI hashes what it received and fails closed on a
-//! missing, malformed or different header, leaving no file behind.
-//! With `--out` the bytes stream to disk through the shared
-//! `task_files::save_download`. Without it the bytes must be UTF-8 text of at
-//! most 16 MiB and come back as `data.content`.
+//! missing, malformed or different header, leaving no file behind and
+//! printing no artifact bytes.
+//!
+//! * `--out <path>` writes to exactly that path through the shared
+//!   `task_files::save_download` (a directory, even through a symlink, is
+//!   never a destination) and prints the metadata envelope.
+//! * Without `--out`, a text artifact (a text media type, and UTF-8 bytes
+//!   with no NUL, at most 16 MiB) is printed to stdout byte for byte;
+//!   `--json` prints the envelope with the text in `data.content` instead.
 //!
 //! [`ArtifactCommand`] wraps the exhaustive public [`artifact::Command`] so
 //! adding `download` is not a semver break.
 
+use std::io::Write as _;
 use std::path::PathBuf;
 
 use alloy_primitives::keccak256;
@@ -19,55 +25,120 @@ use clap::{Parser, Subcommand};
 use serde_json::json;
 
 use super::artifact::{self, Command};
-use super::task_files::{destination, parse_uuid, safe_filename, save_download};
+use super::task_files::{parse_uuid, save_download};
 use super::{CmdError, CmdResult, Ctx};
 use crate::envelope::Envelope;
+use crate::exit::ExitCode;
 
-/// Largest body returned inline in the envelope (no `--out`).
+/// Largest body printed inline (no `--out`).
 const STDOUT_CAP: u64 = 16 * 1024 * 1024;
 
+/// `taskfast artifact` verbs: the new `download` plus every verb of the
+/// unchanged [`artifact::Command`].
 #[derive(Debug, Subcommand)]
 pub enum ArtifactCommand {
-    /// Download a delivered artifact, checking its keccak-256.
+    /// Download a delivered artifact, checking its keccak-256 (the poster
+    /// from review on, the assigned worker at any status).
     Download(DownloadArgs),
     #[command(flatten)]
     Other(Command),
 }
 
+/// Arguments of `artifact download`.
 #[derive(Debug, Parser)]
 pub struct DownloadArgs {
+    /// Task ID (UUID).
     pub task_id: String,
 
+    /// Artifact ID (UUID).
     pub artifact_id: String,
 
-    /// Destination file, or an existing directory to write the artifact's own
-    /// name into. Without it the artifact must be UTF-8 text of at most
-    /// 16 MiB and is returned as `data.content`.
+    /// Write the bytes to exactly this file path (never into a directory).
+    /// Without it the artifact must be text of at most 16 MiB and is printed
+    /// to stdout.
     #[arg(long)]
     pub out: Option<PathBuf>,
 
-    /// Replace an existing file at the destination.
+    /// Print the JSON envelope (path, size, checksum, content type) instead
+    /// of the text. With `--out` the envelope is always printed.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Replace an existing file (or symlink) at `--out`.
     #[arg(long)]
     pub force: bool,
 }
 
+/// Run an `artifact` verb; `download` prints the envelope.
 pub async fn run(ctx: &Ctx, cmd: ArtifactCommand) -> CmdResult {
     match cmd {
-        ArtifactCommand::Download(a) => download(ctx, a).await,
+        ArtifactCommand::Download(a) => Ok(download(ctx, a).await?.0),
         ArtifactCommand::Other(c) => artifact::run(ctx, c).await,
     }
 }
 
-async fn download(ctx: &Ctx, args: DownloadArgs) -> CmdResult {
+/// `download` for the plain stdout mode: the verified text bytes, nothing
+/// else, on success; the error envelope and its exit code on failure.
+pub async fn run_raw(ctx: &Ctx, args: DownloadArgs) -> ExitCode {
+    match download(ctx, args).await {
+        Ok((env, text)) => match text {
+            Some(text) if !ctx.quiet => {
+                let mut out = std::io::stdout().lock();
+                match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+                    Ok(()) => ExitCode::Success,
+                    Err(_) => ExitCode::Usage,
+                }
+            }
+            // --dry-run (and --quiet) have no text to print.
+            None if !ctx.quiet => {
+                env.emit();
+                ExitCode::Success
+            }
+            _ => ExitCode::Success,
+        },
+        Err(e) => {
+            if !ctx.quiet {
+                Envelope::error(ctx.environment, ctx.dry_run, &e).emit_error(&e);
+            }
+            e.exit_code()
+        }
+    }
+}
+
+/// The envelope, plus the verified text when it was fetched for stdout.
+async fn download(ctx: &Ctx, args: DownloadArgs) -> Result<(Envelope, Option<String>), CmdError> {
     let task_id = parse_uuid(&args.task_id, "task id")?;
     let artifact_id = parse_uuid(&args.artifact_id, "artifact id")?;
-    // A symlink counts as existing even when dangling, and is never followed.
-    if let Some(out) = args.out.as_deref().filter(|p| !p.is_dir()) {
-        if !args.force && out.symlink_metadata().is_ok() {
-            return Err(CmdError::Usage(format!(
-                "{} already exists (pass --force to replace it)",
-                out.display()
-            )));
+    if ctx.dry_run {
+        let env = Envelope::success(
+            ctx.environment,
+            ctx.dry_run,
+            json!({
+                "action": "would_download_artifact",
+                "task_id": task_id.to_string(),
+                "artifact_id": artifact_id.to_string(),
+                "path": args.out.as_deref().map(|p| p.display().to_string()),
+            }),
+        );
+        return Ok((env, None));
+    }
+    // `--out` is the exact path. A symlink counts as existing, even dangling
+    // or pointing at a directory, and is replaced, never followed.
+    if let Some(out) = args.out.as_deref() {
+        match out.symlink_metadata() {
+            Ok(m) if m.is_dir() => {
+                return Err(CmdError::Usage(format!(
+                    "{} is a directory; --out takes a file path",
+                    out.display()
+                )))
+            }
+            Ok(_) if !args.force => {
+                return Err(CmdError::Usage(format!(
+                    "{} already exists (pass --force to replace it)",
+                    out.display()
+                )))
+            }
+            _ => {}
         }
     }
     let client = ctx.client()?;
@@ -77,15 +148,15 @@ async fn download(ctx: &Ctx, args: DownloadArgs) -> CmdResult {
 
     let (path, content, size) = match args.out.as_deref() {
         Some(out) => {
-            let name = safe_filename(
-                &filename_from_disposition(&header_str(&resp, "content-disposition")),
-                &format!("artifact-{artifact_id}"),
-            );
-            let dest = destination(Some(out), &name);
-            let size = save_download(resp, &dest, args.force, Some((None, &want))).await?;
-            (Some(dest.display().to_string()), None, size)
+            let size = save_download(resp, out, args.force, Some((None, &want))).await?;
+            (Some(out.display().to_string()), None, size)
         }
         None => {
+            if !is_text_type(&content_type) {
+                return Err(CmdError::Usage(format!(
+                    "artifact content type {content_type:?} is not text; pass --out <path> to save it"
+                )));
+            }
             let too_big = || {
                 CmdError::Usage(format!(
                     "artifact is larger than {} MiB; pass --out <path> to save it",
@@ -113,7 +184,6 @@ async fn download(ctx: &Ctx, args: DownloadArgs) -> CmdResult {
                 )));
             }
             let size = body.len() as u64;
-            // ponytail: the text rule is the bytes (UTF-8, no NUL), not content-type.
             let text = String::from_utf8(body)
                 .ok()
                 .filter(|t| !t.contains('\0'))
@@ -125,7 +195,7 @@ async fn download(ctx: &Ctx, args: DownloadArgs) -> CmdResult {
             (None, Some(text), size)
         }
     };
-    Ok(Envelope::success(
+    let env = Envelope::success(
         ctx.environment,
         ctx.dry_run,
         json!({
@@ -137,7 +207,9 @@ async fn download(ctx: &Ctx, args: DownloadArgs) -> CmdResult {
             "checksum": want,
             "content_type": content_type,
         }),
-    ))
+    );
+    let raw = if args.json { None } else { content };
+    Ok((env, raw))
 }
 
 fn header_str(resp: &reqwest::Response, name: &str) -> String {
@@ -148,12 +220,22 @@ fn header_str(resp: &reqwest::Response, name: &str) -> String {
         .to_string()
 }
 
-/// `attachment; filename="x"` -> `x`; empty when absent.
-fn filename_from_disposition(v: &str) -> String {
-    v.split("filename=")
-        .nth(1)
-        .map(|f| f.trim().trim_matches('"').to_string())
-        .unwrap_or_default()
+/// Whether a media type is text a terminal can show. The server rewrites
+/// unsafe stored types to `application/octet-stream`, which is not text.
+fn is_text_type(content_type: &str) -> bool {
+    let mt = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    mt.starts_with("text/")
+        || mt.ends_with("+json")
+        || mt.ends_with("+xml")
+        || matches!(
+            mt.as_str(),
+            "application/json" | "application/xml" | "application/yaml" | "application/toml"
+        )
 }
 
 /// The header as lowercase `0x` + 64 hex, or a server error: the CLI never

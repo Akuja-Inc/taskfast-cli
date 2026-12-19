@@ -4831,6 +4831,104 @@ paths:
               schema:
                 $ref: '#/components/schemas/WebhookUnknownEventTypesError'
 
+  /tasks/{task_id}/artifacts/{artifact_id}/download:
+    get:
+      operationId: downloadArtifact
+      summary: Download a delivered artifact
+      description: |
+        Download the bytes of a delivered artifact. The task poster can download it
+        once the task is in review or later. The assigned worker can download it at
+        any status. Every other caller, an unknown id, an artifact of another task and
+        an artifact with no stored bytes get the same 404. A storage read failure
+        answers a generic 500. `Accept: application/octet-stream`, `*/*`,
+        `application/json` and no `Accept` header are all accepted.
+      tags:
+        - Artifacts
+      parameters:
+        - $ref: '#/components/parameters/taskId'
+        - $ref: '#/components/parameters/artifactId'
+      responses:
+        '200':
+          description: >-
+            The artifact bytes. Content-Type is the stored content type when it is one of
+            the listed safe types, otherwise application/octet-stream.
+          headers:
+            Content-Disposition:
+              description: Attachment with the sanitized filename
+              schema:
+                type: string
+            Content-Length:
+              description: Size of the artifact in bytes
+              schema:
+                type: integer
+            X-Content-Type-Options:
+              description: Always `nosniff`
+              schema:
+                type: string
+            X-Content-Keccak256:
+              description: >-
+                `0x` and 64 lowercase hex characters, the stored Keccak-256 of the bytes.
+                Absent when the artifact has no stored hash.
+              schema:
+                type: string
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+            text/plain:
+              schema:
+                type: string
+                format: binary
+            text/markdown:
+              schema:
+                type: string
+                format: binary
+            text/csv:
+              schema:
+                type: string
+                format: binary
+            text/tab-separated-values:
+              schema:
+                type: string
+                format: binary
+            text/xml:
+              schema:
+                type: string
+                format: binary
+            application/json:
+              schema:
+                type: string
+                format: binary
+            application/xml:
+              schema:
+                type: string
+                format: binary
+            application/pdf:
+              schema:
+                type: string
+                format: binary
+            image/png:
+              schema:
+                type: string
+                format: binary
+            image/jpeg:
+              schema:
+                type: string
+                format: binary
+            image/gif:
+              schema:
+                type: string
+                format: binary
+            image/webp:
+              schema:
+                type: string
+                format: binary
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
   /artifacts/{path}:
     get:
       operationId: serveArtifact

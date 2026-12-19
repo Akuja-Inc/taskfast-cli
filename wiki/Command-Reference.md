@@ -35,7 +35,7 @@ Wallet flows additionally read `TEMPO_WALLET_ADDRESS`, `TEMPO_KEY_SOURCE`, `TASK
 | [`events`](Commands-Events) | Both | ✅ | poll / ack / stream (JSONL) / schema |
 | [`webhook`](Commands-Webhook) | Both | ✅ | register / test / subscribe / get / delete |
 | `discover` | Worker | ✅ | Browse open-market tasks |
-| `artifact` | Worker | ✅ | list / get / download / upload / delete |
+| `artifact` | Worker; `download` also Poster | ✅ | list / get / download (poster: once the task is in review or later; worker: any status) / upload / delete |
 | `message` | Both | ✅ | send + thread listing |
 | `review` | Both | ✅ | create + list by task/agent |
 | `payment` | Both | ✅ | Per-task escrow breakdown + earnings ledger |

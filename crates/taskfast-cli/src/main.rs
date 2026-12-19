@@ -281,6 +281,13 @@ async fn main() -> std::process::ExitCode {
         Command::Events(cmd::events::Command::Stream(args)) => {
             return cmd::events::stream::run(&ctx, args).await;
         }
+        // Plain `artifact download` prints the verified text bytes, not the
+        // envelope; `--json`, `--out` and `--dry-run` keep the envelope.
+        Command::Artifact(cmd::artifact_download::ArtifactCommand::Download(a))
+            if a.out.is_none() && !a.json && !ctx.dry_run =>
+        {
+            return cmd::artifact_download::run_raw(&ctx, a).await.into();
+        }
         Command::Init(a) => cmd::init::run(&ctx, a).await,
         Command::Me(a) => cmd::me::run(&ctx, a).await,
         Command::Ping(a) => cmd::ping::run(&ctx, a).await,
