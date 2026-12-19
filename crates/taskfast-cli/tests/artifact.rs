@@ -778,7 +778,7 @@ const SERVER_CAP: u64 = 52_428_800;
 const CHUNK: usize = 64 * 1024;
 
 fn repeat_keccak(n: u64) -> String {
-    let chunk = [b'a'; CHUNK];
+    let chunk = vec![b'a'; CHUNK];
     let mut h = alloy_primitives::Keccak256::new();
     let mut left = n;
     while left > 0 {
@@ -823,7 +823,7 @@ fn serve_downloads(replies: Vec<Reply>) -> (String, std::sync::mpsc::Receiver<St
                         tcp,
                         "{common}x-content-keccak256: {sum}\r\ntransfer-encoding: chunked\r\n\r\n"
                     )?;
-                    let chunk = [b'a'; CHUNK];
+                    let chunk = vec![b'a'; CHUNK];
                     let mut left = n;
                     while left > 0 {
                         let k = left.min(CHUNK as u64) as usize;
