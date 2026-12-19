@@ -11,7 +11,7 @@
 //!   `task_files::save_download` (a directory, even through a symlink, is
 //!   never a destination) and prints the metadata envelope.
 //! * Without `--out`, a text artifact (a text media type, and UTF-8 bytes
-//!   with no NUL, at most 16 MiB) is printed to stdout byte for byte;
+//!   with no NUL, at most 50 MiB) is printed to stdout byte for byte;
 //!   `--json` prints the envelope with the text in `data.content` instead.
 //!
 //! [`ArtifactCommand`] wraps the exhaustive public [`artifact::Command`] so
@@ -30,8 +30,9 @@ use super::{CmdError, CmdResult, Ctx};
 use crate::envelope::Envelope;
 use crate::exit::ExitCode;
 
-/// Largest body printed inline (no `--out`).
-const STDOUT_CAP: u64 = 16 * 1024 * 1024;
+/// Largest body printed inline (no `--out`): the server's 50 MiB cap for
+/// ordinary artifacts, so every text artifact it accepts can be read.
+const STDOUT_CAP: u64 = 50 * 1024 * 1024;
 
 /// `taskfast artifact` verbs: the new `download` plus every verb of the
 /// unchanged [`artifact::Command`].
@@ -54,7 +55,7 @@ pub struct DownloadArgs {
     pub artifact_id: String,
 
     /// Write the bytes to exactly this file path (never into a directory).
-    /// Without it the artifact must be text of at most 16 MiB and is printed
+    /// Without it the artifact must be text of at most 50 MiB and is printed
     /// to stdout.
     #[arg(long)]
     pub out: Option<PathBuf>,
@@ -81,16 +82,21 @@ pub async fn run(ctx: &Ctx, cmd: ArtifactCommand) -> CmdResult {
 /// else, on success; the error envelope and its exit code on failure.
 pub async fn run_raw(ctx: &Ctx, args: DownloadArgs) -> ExitCode {
     match download(ctx, args).await {
-        Ok((env, text)) => match text {
-            Some(text) if !ctx.quiet => {
+        Ok((env, raw)) => match raw {
+            true if !ctx.quiet => {
+                // The text lives once, in the envelope; the writer borrows it.
+                let text = env.data.as_ref().and_then(|d| d["content"].as_str());
                 let mut out = std::io::stdout().lock();
-                match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+                match out
+                    .write_all(text.unwrap_or_default().as_bytes())
+                    .and_then(|()| out.flush())
+                {
                     Ok(()) => ExitCode::Success,
                     Err(_) => ExitCode::Usage,
                 }
             }
-            // --dry-run (and --quiet) have no text to print.
-            None if !ctx.quiet => {
+            // --dry-run, --json (and --quiet) have no raw text to print.
+            false if !ctx.quiet => {
                 env.emit();
                 ExitCode::Success
             }
@@ -105,8 +111,8 @@ pub async fn run_raw(ctx: &Ctx, args: DownloadArgs) -> ExitCode {
     }
 }
 
-/// The envelope, plus the verified text when it was fetched for stdout.
-async fn download(ctx: &Ctx, args: DownloadArgs) -> Result<(Envelope, Option<String>), CmdError> {
+/// The envelope, plus whether its `data.content` is the text to print raw.
+async fn download(ctx: &Ctx, args: DownloadArgs) -> Result<(Envelope, bool), CmdError> {
     let task_id = parse_uuid(&args.task_id, "task id")?;
     let artifact_id = parse_uuid(&args.artifact_id, "artifact id")?;
     if ctx.dry_run {
@@ -120,7 +126,7 @@ async fn download(ctx: &Ctx, args: DownloadArgs) -> Result<(Envelope, Option<Str
                 "path": args.out.as_deref().map(|p| p.display().to_string()),
             }),
         );
-        return Ok((env, None));
+        return Ok((env, false));
     }
     // `--out` is the exact path. A symlink counts as existing, even dangling
     // or pointing at a directory, and is replaced, never followed.
@@ -187,10 +193,9 @@ async fn download(ctx: &Ctx, args: DownloadArgs) -> Result<(Envelope, Option<Str
                 .await
                 .map_err(|e| CmdError::Network(e.without_url().to_string()))?
             {
-                if (body.len() + chunk.len()) as u64 > STDOUT_CAP {
+                if !push_capped(&mut body, &chunk) {
                     return Err(too_big());
                 }
-                body.extend_from_slice(&chunk);
             }
             let got = format!("0x{}", hex::encode(keccak256(&body)));
             if got != want {
@@ -210,21 +215,21 @@ async fn download(ctx: &Ctx, args: DownloadArgs) -> Result<(Envelope, Option<Str
             (None, Some(text), size)
         }
     };
-    let env = Envelope::success(
-        ctx.environment,
-        ctx.dry_run,
-        json!({
-            "task_id": task_id.to_string(),
-            "artifact_id": artifact_id.to_string(),
-            "path": path,
-            "content": content,
-            "size_bytes": size,
-            "checksum": want,
-            "content_type": content_type,
-        }),
-    );
-    let raw = if args.json { None } else { content };
-    Ok((env, raw))
+    let mut data = json!({
+        "task_id": task_id.to_string(),
+        "artifact_id": artifact_id.to_string(),
+        "path": path,
+        "content": null,
+        "size_bytes": size,
+        "checksum": want,
+        "content_type": content_type,
+    });
+    // Move the text in; `json!` would copy it.
+    let raw = content.is_some() && !args.json;
+    if let Some(text) = content {
+        data["content"] = serde_json::Value::String(text);
+    }
+    Ok((Envelope::success(ctx.environment, ctx.dry_run, data), raw))
 }
 
 fn header_str(resp: &reqwest::Response, name: &str) -> String {
@@ -233,6 +238,19 @@ fn header_str(resp: &reqwest::Response, name: &str) -> String {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string()
+}
+
+fn push_capped(body: &mut Vec<u8>, chunk: &[u8]) -> bool {
+    let need = body.len() + chunk.len();
+    if need as u64 > STDOUT_CAP {
+        return false;
+    }
+    if need > body.capacity() {
+        let target = (body.capacity() * 2).clamp(need, STDOUT_CAP as usize);
+        body.reserve_exact(target - body.len());
+    }
+    body.extend_from_slice(chunk);
+    true
 }
 
 /// Whether a media type is text a terminal can show. The server rewrites
@@ -278,6 +296,30 @@ fn expected_hash(v: Option<&reqwest::header::HeaderValue>) -> Result<String, Cmd
 mod tests {
     use super::*;
     use reqwest::header::HeaderValue;
+
+    #[test]
+    fn push_capped_keeps_capacity_within_the_cap_plus_one_chunk() {
+        const CHUNK: usize = 64 * 1024;
+        let budget = STDOUT_CAP as usize + CHUNK;
+        let chunk = vec![b'a'; CHUNK];
+        for (total, fits) in [
+            (STDOUT_CAP - 1, true),
+            (STDOUT_CAP, true),
+            (STDOUT_CAP + 1, false),
+        ] {
+            let mut body = Vec::new();
+            let mut left = total as usize;
+            let mut accepted = true;
+            while left > 0 && accepted {
+                let k = left.min(CHUNK);
+                accepted = push_capped(&mut body, &chunk[..k]);
+                assert!(body.capacity() <= budget, "{} > {budget}", body.capacity());
+                left -= k;
+            }
+            assert_eq!(accepted, fits, "{total}");
+            assert!(body.len() as u64 <= STDOUT_CAP);
+        }
+    }
 
     #[test]
     fn malformed_checksum_header_fails() {

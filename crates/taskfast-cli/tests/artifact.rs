@@ -770,16 +770,235 @@ async fn download_request_matches_server_route_and_headers() {
     assert_eq!(reqs[0].url.path(), DL_PATH);
 }
 
+// Rule: the server stores ordinary artifacts up to 50MB (`spec/openapi.yaml`,
+// artifact upload "Max file size"; its 413 fixture uses max_bytes 52_428_800),
+// so plain stdout prints a text artifact up to that size and refuses larger
+// ones with an error that names `--out` (issue #433).
+const SERVER_CAP: u64 = 52_428_800;
+const CHUNK: usize = 64 * 1024;
+
+fn repeat_keccak(n: u64) -> String {
+    let chunk = vec![b'a'; CHUNK];
+    let mut h = alloy_primitives::Keccak256::new();
+    let mut left = n;
+    while left > 0 {
+        let k = left.min(CHUNK as u64) as usize;
+        h.update(&chunk[..k]);
+        left -= k as u64;
+    }
+    format!("0x{}", hex::encode(h.finalize()))
+}
+
+/// What one connection of [`serve_downloads`] answers.
+enum Reply {
+    /// Chunked, no Content-Length, `n` bytes of `a`.
+    Chunked(u64),
+    /// Content-Length `n` in the head, and no body.
+    HeadOnly(u64),
+}
+
+/// The request rule of [`ExactDownload`], on a raw head and body: GET, the
+/// route, no query, no body, `x-api-key: k`.
+fn exact_get(head: &str, body_len: usize) -> bool {
+    let mut lines = head.split("\r\n");
+    if lines.next() != Some(format!("GET {DL_PATH} HTTP/1.1").as_str()) {
+        return false;
+    }
+    let mut key = false;
+    for line in lines.filter(|l| !l.is_empty()) {
+        let Some((name, value)) = line.split_once(':') else {
+            return false;
+        };
+        let value = value.trim();
+        match name.to_ascii_lowercase().as_str() {
+            "x-api-key" if key || value != "k" => return false,
+            "x-api-key" => key = true,
+            "content-length" if value != "0" => return false,
+            "transfer-encoding" => return false,
+            _ => {}
+        }
+    }
+    key && body_len == 0
+}
+
+/// A mock that answers connection `i` with `replies[i]`, and answers any
+/// further connection 404. It records every request (head, body bytes) until
+/// [`Self::finish`] and never holds more than one chunk of a response body.
+struct DownloadMock {
+    base: String,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    seen: std::thread::JoinHandle<Vec<(String, usize)>>,
+}
+
+impl DownloadMock {
+    fn start(replies: Vec<Reply>) -> Self {
+        use std::io::Read;
+        use std::sync::atomic::Ordering::Relaxed;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let seen = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let mut replies = replies.into_iter();
+            while !flag.load(Relaxed) {
+                let Ok((mut tcp, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                };
+                tcp.set_nonblocking(false).unwrap();
+                tcp.set_read_timeout(Some(std::time::Duration::from_millis(200)))
+                    .unwrap();
+                let mut head = Vec::new();
+                let mut b = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && tcp.read(&mut b).unwrap_or(0) == 1 {
+                    head.push(b[0]);
+                }
+                // Anything after the head is a body a GET must not have.
+                let mut rest = Vec::new();
+                let _ = tcp.read_to_end(&mut rest);
+                seen.push((String::from_utf8_lossy(&head).into_owned(), rest.len()));
+                let common = "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\nconnection: close\r\n";
+                // A client that gives up at the cap closes early; ignore the reset.
+                let _ = match replies.next() {
+                    None => write!(
+                        tcp,
+                        "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    ),
+                    Some(Reply::Chunked(n)) => (|| {
+                        let sum = repeat_keccak(n);
+                        write!(
+                            tcp,
+                            "{common}x-content-keccak256: {sum}\r\ntransfer-encoding: chunked\r\n\r\n"
+                        )?;
+                        let chunk = vec![b'a'; CHUNK];
+                        let mut left = n;
+                        while left > 0 {
+                            let k = left.min(CHUNK as u64) as usize;
+                            write!(tcp, "{k:x}\r\n")?;
+                            tcp.write_all(&chunk[..k])?;
+                            tcp.write_all(b"\r\n")?;
+                            left -= k as u64;
+                        }
+                        tcp.write_all(b"0\r\n\r\n")
+                    })(),
+                    Some(Reply::HeadOnly(n)) => write!(
+                        tcp,
+                        "{common}x-content-keccak256: 0x{}\r\ncontent-length: {n}\r\n\r\n",
+                        "0".repeat(64)
+                    ),
+                };
+            }
+            seen
+        });
+        Self { base, stop, seen }
+    }
+
+    /// Stop, and assert exactly `n` requests arrived and each was the exact one.
+    fn finish(self, n: usize) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let seen = self.seen.join().unwrap();
+        assert_eq!(seen.len(), n, "request count: {seen:?}");
+        for (head, body_len) in &seen {
+            assert!(
+                exact_get(head, *body_len),
+                "unexpected request: {head} +{body_len}"
+            );
+        }
+    }
+}
+
+#[test]
+fn exact_get_rejects_a_body_a_query_and_a_wrong_key() {
+    let ok = format!("GET {DL_PATH} HTTP/1.1\r\nX-Api-Key: k\r\nhost: h\r\n\r\n");
+    assert!(exact_get(&ok, 0));
+    assert!(exact_get(
+        &ok.replace("host", "Content-Length: 0\r\nhost"),
+        0
+    ));
+    assert!(!exact_get(&ok, 1));
+    assert!(!exact_get(&ok.replace(" HTTP", "?a=b HTTP"), 0));
+    assert!(!exact_get(&ok.replace("Key: k", "Key: z"), 0));
+    assert!(!exact_get(&ok.replace("Key: k", "Key: K"), 0));
+    assert!(!exact_get(
+        &ok.replace("host", "content-length: 2\r\nhost"),
+        0
+    ));
+    assert!(!exact_get(
+        &ok.replace("host", "content-length: 10\r\nhost"),
+        0
+    ));
+    assert!(!exact_get(
+        &ok.replace("host", "transfer-encoding: chunked\r\nhost"),
+        0
+    ));
+    assert!(!exact_get(&ok.replace("GET", "POST"), 0));
+}
+
+fn send_raw(mock: DownloadMock, request: &str) {
+    use std::io::Read;
+    let mut tcp = std::net::TcpStream::connect(mock.base.trim_start_matches("http://")).unwrap();
+    tcp.write_all(request.as_bytes()).unwrap();
+    let _ = tcp.read_to_end(&mut Vec::new());
+    mock.finish(1);
+}
+
+#[test]
+#[should_panic(expected = "unexpected request")]
+fn finish_rejects_an_api_key_of_the_wrong_case() {
+    let req = format!("GET {DL_PATH} HTTP/1.1\r\nx-api-key: K\r\nhost: h\r\n\r\n");
+    send_raw(DownloadMock::start(vec![Reply::HeadOnly(0)]), &req);
+}
+
+#[test]
+#[should_panic(expected = "unexpected request")]
+fn finish_rejects_a_wrong_key_followed_by_the_right_one() {
+    let req = format!("GET {DL_PATH} HTTP/1.1\r\nx-api-key: K\r\nx-api-key: k\r\nhost: h\r\n\r\n");
+    send_raw(DownloadMock::start(vec![Reply::HeadOnly(0)]), &req);
+}
+
+#[test]
+fn finish_accepts_a_single_right_key() {
+    let req = format!("GET {DL_PATH} HTTP/1.1\r\nx-api-key: k\r\nhost: h\r\n\r\n");
+    send_raw(DownloadMock::start(vec![Reply::HeadOnly(0)]), &req);
+}
+
+#[test]
+#[should_panic(expected = "unexpected request")]
+fn finish_rejects_a_content_length_with_no_body_read() {
+    let req =
+        format!("GET {DL_PATH} HTTP/1.1\r\nx-api-key: k\r\ncontent-length: 2\r\nhost: h\r\n\r\n");
+    send_raw(DownloadMock::start(vec![Reply::HeadOnly(0)]), &req);
+}
+
 #[tokio::test]
-async fn stdout_over_cap_refused_without_out() {
-    let server = MockServer::start().await;
-    let big = vec![b'a'; 16 * 1024 * 1024 + 1];
-    mount_text(&server, &big).await;
-    let err = run_cmd(&ctx_for(&server), dl(None, false))
-        .await
-        .expect_err("over cap");
-    assert!(usage_names_out(&err), "got {err:?}");
-    assert_requests(&server, 1).await;
+async fn stdout_text_up_to_50_mib_cap_prints_and_one_byte_over_names_out() {
+    let mock = DownloadMock::start(vec![
+        Reply::Chunked(SERVER_CAP - 1),
+        Reply::Chunked(SERVER_CAP),
+        Reply::Chunked(SERVER_CAP + 1),
+        Reply::HeadOnly(SERVER_CAP + 1),
+    ]);
+    let ctx = Ctx {
+        api_base: Some(mock.base.clone()),
+        ..ctx_for(&MockServer::start().await)
+    };
+
+    for n in [SERVER_CAP - 1, SERVER_CAP] {
+        let env = run_cmd(&ctx, dl(None, false))
+            .await
+            .unwrap_or_else(|e| panic!("{n} bytes of text print: {e:?}"));
+        let data = env.data.as_ref().expect("data");
+        assert_eq!(data["size_bytes"], n);
+        assert_eq!(data["checksum"], repeat_keccak(n));
+    }
+
+    for what in ["one byte over (chunked)", "one byte over (Content-Length)"] {
+        let err = run_cmd(&ctx, dl(None, false)).await.expect_err(what);
+        assert!(usage_names_out(&err), "{what}: {err:?}");
+    }
+    mock.finish(4);
 }
 
 // --- the built binary: what a process reads on stdout ---
