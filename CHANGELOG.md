@@ -13,6 +13,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Added
+
+- `taskfast artifact download <task_id> <artifact_id> [--out <path>] [--force]` reads a delivered artifact through `GET /tasks/{task_id}/artifacts/{artifact_id}/download` and checks its keccak-256 against the `x-content-keccak256` response header. A missing, malformed or different header fails with exit code for a server error and leaves no file. With `--out` the bytes are saved (an existing file is kept without `--force`; a symlink is never followed); without it, UTF-8 text up to 16 MiB comes back as `data.content`. (Akuja-Inc/taskfast-cli#431, server: Akuja-Inc/taskfast#3379)
+
 ## [3.0.1] - 2026-12-17
 
 ### Added

@@ -411,6 +411,18 @@ impl TaskFastClient {
             .await
     }
 
+    /// `GET /tasks/{task_id}/artifacts/{artifact_id}/download`, streamed like
+    /// [`Self::download_task_input_file`]. The server states the body's
+    /// keccak-256 in the `x-content-keccak256` response header.
+    pub async fn download_artifact(
+        &self,
+        task_id: &uuid::Uuid,
+        artifact_id: &uuid::Uuid,
+    ) -> Result<reqwest::Response> {
+        self.download_stream(&format!("tasks/{task_id}/artifacts/{artifact_id}/download"))
+            .await
+    }
+
     async fn download_stream(&self, path: &str) -> Result<reqwest::Response> {
         let url = format!("{}/{}", self.inner.baseurl(), path);
         let resp = self

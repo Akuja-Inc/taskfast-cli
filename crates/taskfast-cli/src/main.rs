@@ -149,9 +149,9 @@ enum Command {
     Webhook(cmd::webhook::Command),
     /// Worker: browse open-market tasks (GET /tasks).
     Discover(cmd::discover::Args),
-    /// Artifacts: list / get / upload / delete + CID submit / status on a task.
+    /// Artifacts: list / get / download / upload / delete + CID submit / status on a task.
     #[command(subcommand)]
-    Artifact(cmd::artifact::Command),
+    Artifact(cmd::artifact_download::ArtifactCommand),
     /// Messages: send + thread listing on a task.
     #[command(subcommand)]
     Message(cmd::message::Command),
@@ -296,7 +296,7 @@ async fn main() -> std::process::ExitCode {
         Command::Events(c) => cmd::events::run(&ctx, c).await,
         Command::Webhook(c) => cmd::webhook::run(&ctx, c).await,
         Command::Discover(a) => cmd::discover::run(&ctx, a).await,
-        Command::Artifact(c) => cmd::artifact::run(&ctx, c).await,
+        Command::Artifact(c) => cmd::artifact_download::run(&ctx, c).await,
         Command::Message(c) => cmd::message::run(&ctx, c).await,
         Command::Review(c) => cmd::review::run(&ctx, c).await,
         Command::Payment(c) => cmd::payment::run(&ctx, c).await,

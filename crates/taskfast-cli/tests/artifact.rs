@@ -4,12 +4,13 @@
 use std::io::Write;
 
 use serde_json::json;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use taskfast_cli::cmd::artifact::{
     run, CidArgs, CidStatusArg, CidStatusArgs, Command, GetArgs, ListArgs, UploadArgs,
 };
+use taskfast_cli::cmd::artifact_download::{run as run_cmd, ArtifactCommand, DownloadArgs};
 use taskfast_cli::cmd::{CmdError, Ctx};
 use taskfast_cli::{Envelope, Environment};
 
@@ -435,5 +436,238 @@ async fn artifact_upload_413_passes_on_server_limit() {
     assert_eq!(
         err.to_string(),
         "validation [file_too_large]: file size 6 bytes exceeds maximum of 50 MB (max_bytes: 52428800)"
+    );
+}
+
+// --- `artifact download` (taskfast PR #3379: GET /tasks/{t}/artifacts/{a}/download,
+// keccak-256 of the bytes in the `x-content-keccak256` response header) ---
+
+fn keccak_hex(bytes: &[u8]) -> String {
+    format!("0x{}", hex::encode(alloy_primitives::keccak256(bytes)))
+}
+
+async fn mount_download(server: &MockServer, body: Vec<u8>, hash: Option<String>) {
+    let mut resp = ResponseTemplate::new(200)
+        .insert_header("content-type", "text/plain")
+        .insert_header("content-disposition", "attachment; filename=\"report.txt\"")
+        .set_body_bytes(body);
+    if let Some(h) = hash {
+        resp = resp.insert_header("x-content-keccak256", h.as_str());
+    }
+    Mock::given(method("GET"))
+        .and(path(format!("/tasks/{TASK}/artifacts/{ART}/download")))
+        .and(header("x-api-key", "k"))
+        .respond_with(resp)
+        .mount(server)
+        .await;
+}
+
+fn dl(out: Option<&std::path::Path>, force: bool) -> ArtifactCommand {
+    ArtifactCommand::Download(DownloadArgs {
+        task_id: TASK.into(),
+        artifact_id: ART.into(),
+        out: out.map(Into::into),
+        force,
+    })
+}
+
+fn dir_names(dir: &std::path::Path) -> Vec<String> {
+    let mut v: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+#[tokio::test]
+async fn artifact_download_checksum_mismatch_fails_and_writes_nothing() {
+    let server = MockServer::start().await;
+    mount_download(&server, b"hello".to_vec(), Some(keccak_hex(b"other"))).await;
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("out.txt");
+    let err = run_cmd(&ctx_for(&server), dl(Some(&dest), false))
+        .await
+        .expect_err("mismatch");
+    assert!(matches!(err, CmdError::Server(_)), "got {err:?}");
+    assert!(dir_names(dir.path()).is_empty(), "no file, no .part");
+
+    std::fs::write(&dest, b"keep").unwrap();
+    let err = run_cmd(&ctx_for(&server), dl(Some(&dest), true))
+        .await
+        .expect_err("mismatch under --force");
+    assert!(matches!(err, CmdError::Server(_)), "got {err:?}");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"keep");
+    assert_eq!(dir_names(dir.path()), ["out.txt"]);
+}
+
+#[tokio::test]
+async fn stdout_text_artifact_returns_content_in_envelope() {
+    let server = MockServer::start().await;
+    mount_download(&server, b"hello".to_vec(), Some(keccak_hex(b"hello"))).await;
+    let v = env_value(
+        &run_cmd(&ctx_for(&server), dl(None, false))
+            .await
+            .expect("ok"),
+    );
+    assert_eq!(v["data"]["content"], "hello");
+    assert_eq!(v["data"]["path"], serde_json::Value::Null);
+    assert_eq!(v["data"]["size_bytes"], 5);
+    assert_eq!(v["data"]["checksum"], keccak_hex(b"hello"));
+    assert_eq!(v["data"]["content_type"], "text/plain");
+    assert_eq!(v["data"]["task_id"], TASK);
+    assert_eq!(v["data"]["artifact_id"], ART);
+}
+
+#[tokio::test]
+async fn stdout_binary_artifact_refused_without_out() {
+    let server = MockServer::start().await;
+    let bin = vec![0x89, b'P', 0, 0xff, 0xfe];
+    mount_download(&server, bin.clone(), Some(keccak_hex(&bin))).await;
+    let err = run_cmd(&ctx_for(&server), dl(None, false))
+        .await
+        .expect_err("binary");
+    assert!(
+        matches!(&err, CmdError::Usage(m) if m.contains("--out")),
+        "got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn outfile_writes_verified_bytes() {
+    let server = MockServer::start().await;
+    let bin = vec![0x89, b'P', 0, 0xff, 0xfe];
+    mount_download(&server, bin.clone(), Some(keccak_hex(&bin))).await;
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("a.bin");
+    let v = env_value(
+        &run_cmd(&ctx_for(&server), dl(Some(&dest), false))
+            .await
+            .expect("ok"),
+    );
+    assert_eq!(std::fs::read(&dest).unwrap(), bin);
+    assert_eq!(v["data"]["path"], dest.display().to_string());
+    assert_eq!(v["data"]["size_bytes"], 5);
+    assert_eq!(v["data"]["checksum"], keccak_hex(&bin));
+    assert_eq!(v["data"]["content_type"], "text/plain");
+    assert!(v["data"]["content"].is_null());
+
+    // An existing directory gets the server's filename.
+    run_cmd(&ctx_for(&server), dl(Some(dir.path()), false))
+        .await
+        .expect("dir ok");
+    assert_eq!(dir_names(dir.path()), ["a.bin", "report.txt"]);
+}
+
+#[tokio::test]
+async fn outfile_existing_file_refused_then_force_replaces() {
+    let server = MockServer::start().await;
+    mount_download(&server, b"new".to_vec(), Some(keccak_hex(b"new"))).await;
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("a.txt");
+    std::fs::write(&dest, b"old").unwrap();
+    let err = run_cmd(&ctx_for(&server), dl(Some(&dest), false))
+        .await
+        .expect_err("refused");
+    assert!(matches!(err, CmdError::Usage(_)), "got {err:?}");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    run_cmd(&ctx_for(&server), dl(Some(&dest), true))
+        .await
+        .expect("force");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn outfile_symlink_is_not_followed() {
+    let server = MockServer::start().await;
+    mount_download(&server, b"new".to_vec(), Some(keccak_hex(b"new"))).await;
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target");
+    let link = dir.path().join("link");
+    std::fs::write(&target, b"secret").unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let err = run_cmd(&ctx_for(&server), dl(Some(&link), false))
+        .await
+        .expect_err("refused");
+    assert!(matches!(err, CmdError::Usage(_)), "got {err:?}");
+    assert_eq!(std::fs::read(&target).unwrap(), b"secret");
+
+    run_cmd(&ctx_for(&server), dl(Some(&link), true))
+        .await
+        .expect("force");
+    assert_eq!(std::fs::read(&target).unwrap(), b"secret");
+    assert!(!std::fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert_eq!(std::fs::read(&link).unwrap(), b"new");
+}
+
+#[tokio::test]
+async fn missing_checksum_header_fails_and_writes_nothing() {
+    let server = MockServer::start().await;
+    mount_download(&server, b"hello".to_vec(), None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("a.txt");
+    for out in [Some(dest.as_path()), None] {
+        let err = run_cmd(&ctx_for(&server), dl(out, false))
+            .await
+            .expect_err("no header");
+        assert!(matches!(err, CmdError::Server(_)), "got {err:?}");
+    }
+    assert!(dir_names(dir.path()).is_empty());
+}
+
+#[tokio::test]
+async fn download_not_found_maps_to_validation() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/tasks/{TASK}/artifacts/{ART}/download")))
+        .respond_with(
+            ResponseTemplate::new(404)
+                .set_body_json(json!({"error": "not_found", "message": "Artifact not found"})),
+        )
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let err = run_cmd(&ctx_for(&server), dl(Some(&dir.path().join("a")), false))
+        .await
+        .expect_err("404");
+    assert!(
+        matches!(&err, CmdError::Validation { code, .. } if code == "not_found"),
+        "got {err:?}"
+    );
+    assert!(dir_names(dir.path()).is_empty());
+}
+
+#[tokio::test]
+async fn download_request_matches_server_route_and_headers() {
+    let server = MockServer::start().await;
+    mount_download(&server, b"hello".to_vec(), Some(keccak_hex(b"hello"))).await;
+    run_cmd(&ctx_for(&server), dl(None, false))
+        .await
+        .expect("ok");
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].method.as_str(), "GET");
+    assert_eq!(
+        reqs[0].url.path(),
+        format!("/tasks/{TASK}/artifacts/{ART}/download")
+    );
+    assert_eq!(reqs[0].headers.get("x-api-key").unwrap(), "k");
+}
+
+#[tokio::test]
+async fn stdout_over_cap_refused_without_out() {
+    let server = MockServer::start().await;
+    let big = vec![b'a'; 16 * 1024 * 1024 + 1];
+    mount_download(&server, big.clone(), Some(keccak_hex(&big))).await;
+    let err = run_cmd(&ctx_for(&server), dl(None, false))
+        .await
+        .expect_err("over cap");
+    assert!(
+        matches!(&err, CmdError::Usage(m) if m.contains("--out")),
+        "got {err:?}"
     );
 }

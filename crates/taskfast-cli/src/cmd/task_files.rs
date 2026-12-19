@@ -190,7 +190,7 @@ async fn download(ctx: &Ctx, args: DownloadArgs) -> CmdResult {
         resp,
         &dest,
         args.force,
-        Some((expected_size, &expected_hash)),
+        Some((Some(expected_size), &expected_hash)),
     )
     .await?;
     Ok(Envelope::success(
@@ -208,7 +208,7 @@ pub(super) async fn save_download(
     mut resp: reqwest::Response,
     dest: &Path,
     force: bool,
-    expected: Option<(u64, &str)>,
+    expected: Option<(Option<u64>, &str)>,
 ) -> Result<u64, CmdError> {
     let dir = dest
         .parent()
@@ -276,10 +276,10 @@ async fn stream_to(
     Ok((size, format!("0x{}", hex::encode(hasher.finalize()))))
 }
 
-fn verify(size: u64, hash: &str, want_size: u64, want_hash: &str) -> Result<(), CmdError> {
-    if size != want_size {
+fn verify(size: u64, hash: &str, want_size: Option<u64>, want_hash: &str) -> Result<(), CmdError> {
+    if let Some(want) = want_size.filter(|w| *w != size) {
         return Err(CmdError::Server(format!(
-            "download is {size} bytes, expected {want_size}"
+            "download is {size} bytes, expected {want}"
         )));
     }
     if !hash.eq_ignore_ascii_case(want_hash) {
