@@ -968,3 +968,43 @@ async fn stdout_octet_stream_invalid_utf8_refused_when_stored_type_is_text() {
     assert!(usage_names_out(&err), "got {err:?}");
     assert_download_and_meta(&server).await;
 }
+
+#[tokio::test]
+async fn stdout_octet_stream_javascript_prints_when_stored_type_is_javascript() {
+    let server = MockServer::start().await;
+    let js = b"console.log(1);\n";
+    mount_download(
+        &server,
+        js.to_vec(),
+        "application/octet-stream",
+        Some(keccak_hex(js)),
+    )
+    .await;
+    mount_meta(&server, "application/javascript").await;
+    let v = env_value(
+        &run_cmd(&ctx_for(&server), dl(None, false))
+            .await
+            .expect("ok"),
+    );
+    assert_eq!(v["data"]["content"], "console.log(1);\n");
+    assert_download_and_meta(&server).await;
+}
+
+#[tokio::test]
+async fn stdout_octet_stream_nul_refused_when_stored_type_is_text() {
+    let server = MockServer::start().await;
+    let nul = b"a{}\0b{}";
+    mount_download(
+        &server,
+        nul.to_vec(),
+        "application/octet-stream",
+        Some(keccak_hex(nul)),
+    )
+    .await;
+    mount_meta(&server, "text/css").await;
+    let err = run_cmd(&ctx_for(&server), dl(None, false))
+        .await
+        .expect_err("NUL");
+    assert!(usage_names_out(&err), "got {err:?}");
+    assert_download_and_meta(&server).await;
+}

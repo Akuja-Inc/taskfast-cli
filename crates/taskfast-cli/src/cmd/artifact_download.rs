@@ -249,7 +249,11 @@ fn is_text_type(content_type: &str) -> bool {
         || mt.ends_with("+xml")
         || matches!(
             mt.as_str(),
-            "application/json" | "application/xml" | "application/yaml" | "application/toml"
+            "application/json"
+                | "application/javascript"
+                | "application/xml"
+                | "application/yaml"
+                | "application/toml"
         )
 }
 
