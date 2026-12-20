@@ -19,7 +19,12 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Changed
 
+- **Re-vendored the OpenAPI spec** (fetched 2026-12-19). A bid placed while the task's auction window runs now answers `202` `bid_submitted_to_auction` (new `BidPlacement` and `BidSubmittedToAuction` schemas). `review_clock` on `GET /bids/{id}/escrow/params` accepts only `3`.
 - Dependencies: `dialoguer` 0.12 (interactive `init` prompts). Prompt behavior is unchanged.
+
+### Removed
+
+- v3 escrow support: `escrow sign` now fetches the funding params with `review_clock=3` in one request and refuses a response that lacks the v4 funding terms (`funding_terms_invalid`). The server no longer serves `review_clock=2` (the v3 `open` path).
 
 ## [3.1.0] - 2026-12-19
 

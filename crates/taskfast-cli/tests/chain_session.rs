@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use alloy_primitives::{Address, Bytes, B256, U256};
+use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
 use alloy_signer_local::PrivateKeySigner;
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path, query_param};
@@ -18,8 +18,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use alloy_sol_types::SolCall;
 use taskfast_agent::chain::{
-    dispute_timeout_calldata, disputed_at_calldata, get_escrow_calldata, timeout_resolve_calldata,
-    TaskBond, TaskEscrow, IERC20,
+    compute_escrow_id_v4, dispute_timeout_calldata, disputed_at_calldata, get_escrow_calldata,
+    timeout_resolve_calldata, EscrowIdV4Params, TaskBond, IERC20,
 };
 use taskfast_cli::cmd::bond::{BondStakeSource, Command as BondCommand, PostArgs};
 use taskfast_cli::cmd::escalate::{
@@ -45,8 +45,6 @@ const ZONE_CHAIN_ID: u64 = 42_432;
 const MAINNET_CHAIN_ID: u64 = taskfast_chains::tempo::TEMPO_MAINNET_CHAIN_ID;
 /// A mainnet Tempo Zone: its own chain id, on neither L1.
 const MAINNET_ZONE_CHAIN_ID: u64 = 421_700_005;
-const FAR_FUTURE: i64 = 4_102_444_800; // 2100-01-01
-const MIN_LIFETIME: i64 = 10_368_000;
 const DISPUTED_AT: u64 = 1_800_000_000;
 const TIMEOUT: u64 = 10_368_000;
 
@@ -163,7 +161,30 @@ async fn requests_to(server: &MockServer, suffix: &str) -> Vec<Value> {
 
 // ─── escrow sign ──────────────────────────────────────────────────────────
 
-fn escrow_params(chain_id: u64, deadline: i64) -> Value {
+const V4_TASK_REF: &str = "0x0000000000000000000000000000000000000000000000000000000000000077";
+const BLOCK_TIME: u64 = 1_700_000_000;
+const V4_DEADLINE: u64 = BLOCK_TIME + 900;
+const V4_OPEN_SIG: &str = "openWithReview(address,uint256,address,uint256,address,address,bytes32,uint256,uint256,uint256,bytes32)";
+
+fn v4_open_selector() -> [u8; 4] {
+    keccak256(V4_OPEN_SIG.as_bytes())[..4].try_into().unwrap()
+}
+
+fn escrow_params(poster: Address, chain_id: u64) -> Value {
+    let escrow_id = compute_escrow_id_v4(&EscrowIdV4Params {
+        chain_id,
+        contract: TASK_ESCROW.parse().unwrap(),
+        poster,
+        task_ref: V4_TASK_REF.parse().unwrap(),
+        revision: 0,
+        worker: WORKER_ADDR.parse().unwrap(),
+        token: TOKEN_ADDR.parse().unwrap(),
+        deposit: U256::from(75_000_000u64),
+        platform_fee_amount: U256::from(3_750_000u64),
+        platform: PLATFORM_WALLET.parse().unwrap(),
+        arbitrator: ARBITRATOR_ADDR.parse().unwrap(),
+        review_window: U256::from(86_400u64),
+    });
     json!({
         "bid_id": BID_ID,
         "task_id": "00000000-0000-0000-0000-0000000000cc",
@@ -178,22 +199,32 @@ fn escrow_params(chain_id: u64, deadline: i64) -> Value {
         "decimals": 6,
         "memo_text": null,
         "memo_hash": null,
-        "poster_approval_deadline": deadline,
-        "poster_approval_min_lifetime": MIN_LIFETIME,
+        "review_window_seconds": 86_400,
+        "poster_address": format!("{poster:#x}"),
+        "task_ref": V4_TASK_REF,
+        "revision": 0,
+        "open_deadline": V4_DEADLINE,
+        "expected_escrow_id": format!("{escrow_id:#x}"),
     })
 }
 
-async fn mount_params(server: &MockServer, responses: Vec<(Value, u16)>) {
-    for (i, (body, status)) in responses.into_iter().enumerate().rev() {
-        Mock::given(method("GET"))
-            .and(path(format!("/bids/{BID_ID}/escrow/params")))
-            .and(query_param("review_clock", "2"))
-            .respond_with(ResponseTemplate::new(status).set_body_json(body))
-            .up_to_n_times(1)
-            .with_priority(i as u8 + 1)
-            .mount(server)
-            .await;
-    }
+async fn mount_params(server: &MockServer, mock: &MockTempoRpc, body: Value) {
+    Mock::given(method("GET"))
+        .and(path(format!("/bids/{BID_ID}/escrow/params")))
+        .and(query_param("review_clock", "3"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(server)
+        .await;
+    mock.set_raw(
+        "eth_getBlockByNumber",
+        json!({ "timestamp": format!("{BLOCK_TIME:#x}") }),
+    );
+    mock.set_call_result(
+        keccak256("obligationEscrow(address,bytes32)".as_bytes())[..4]
+            .try_into()
+            .unwrap(),
+        vec![0u8; 32],
+    );
 }
 
 fn sign_args(keys: &Keys) -> SignArgs {
@@ -232,9 +263,9 @@ async fn escrow_sign_prefunds_then_opens_and_finalizes_once() {
         TOKEN_ADDR.parse::<Address>().unwrap(),
         TASK_ESCROW.parse::<Address>().unwrap(),
     );
-    let total = U256::from(78_750_000u64); // deposit 75.00 + fee 3.75, 6 decimals
+    let total = U256::from(75_000_000u64);
     mock.set_balance(token, keys.address, total);
-    mount_params(&server, vec![(escrow_params(CHAIN_ID, FAR_FUTURE), 200)]).await;
+    mount_params(&server, &mock, escrow_params(keys.address, CHAIN_ID)).await;
     Mock::given(method("POST"))
         .and(path(format!("/bids/{BID_ID}/escrow/finalize")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -254,7 +285,7 @@ async fn escrow_sign_prefunds_then_opens_and_finalizes_once() {
         selectors_sent(&mock),
         vec![
             hex_sel(IERC20::approveCall::SELECTOR),
-            hex_sel(TaskEscrow::openCall::SELECTOR),
+            hex_sel(v4_open_selector()),
         ]
     );
     // Both txs are signed for the verified chain (decoded from the signatures).
@@ -272,9 +303,8 @@ async fn escrow_sign_refuses_an_underfunded_poster_before_any_tx() {
     let keys = fresh_keys();
     let mock = chain(&server).await;
     let token = TOKEN_ADDR.parse::<Address>().unwrap();
-    // Funded for the deposit but not deposit + platform fee.
-    mock.set_balance(token, keys.address, U256::from(75_000_000u64));
-    mount_params(&server, vec![(escrow_params(CHAIN_ID, FAR_FUTURE), 200)]).await;
+    mock.set_balance(token, keys.address, U256::from(74_999_999u64));
+    mount_params(&server, &mock, escrow_params(keys.address, CHAIN_ID)).await;
 
     let err = escrow_sign(&server, sign_args(&keys))
         .await
@@ -295,7 +325,7 @@ async fn escrow_sign_balance_preflight_runs_even_when_the_allowance_check_is_ski
     let server = MockServer::start().await;
     let keys = fresh_keys();
     let mock = chain(&server).await;
-    mount_params(&server, vec![(escrow_params(CHAIN_ID, FAR_FUTURE), 200)]).await;
+    mount_params(&server, &mock, escrow_params(keys.address, CHAIN_ID)).await;
     let mut args = sign_args(&keys);
     args.skip_allowance_check = true;
 
@@ -310,104 +340,12 @@ async fn escrow_sign_balance_preflight_runs_even_when_the_allowance_check_is_ski
 }
 
 #[tokio::test]
-async fn escrow_sign_aborts_finalize_when_the_open_reverts_on_chain() {
-    let server = MockServer::start().await;
-    let keys = fresh_keys();
-    let mock = chain(&server).await;
-    let token = TOKEN_ADDR.parse::<Address>().unwrap();
-    let escrow = TASK_ESCROW.parse::<Address>().unwrap();
-    mock.set_balance(token, keys.address, U256::from(78_750_000u64));
-    mock.set_allowance(token, keys.address, escrow, U256::MAX);
-    mock.revert_receipt(TaskEscrow::openCall::SELECTOR);
-    mount_params(&server, vec![(escrow_params(CHAIN_ID, FAR_FUTURE), 200)]).await;
-
-    let err = escrow_sign(&server, sign_args(&keys))
-        .await
-        .expect_err("open reverted");
-    match err {
-        CmdError::Server(m) => {
-            assert!(m.contains("open tx 0x"), "{m}");
-            assert!(m.contains("reverted on-chain — finalize aborted"), "{m}");
-        }
-        other => panic!("expected Server, got {other:?}"),
-    }
-    assert_eq!(
-        selectors_sent(&mock),
-        vec![hex_sel(TaskEscrow::openCall::SELECTOR)]
-    );
-    assert_eq!(
-        requests_to(&server, "/escrow/finalize").await,
-        Vec::<Value>::new()
-    );
-}
-
-#[tokio::test]
-async fn escrow_sign_re_signs_the_same_voucher_when_the_deadline_goes_stale() {
-    let server = MockServer::start().await;
-    let keys = fresh_keys();
-    let mock = chain(&server).await;
-    let token = TOKEN_ADDR.parse::<Address>().unwrap();
-    let escrow = TASK_ESCROW.parse::<Address>().unwrap();
-    mock.set_balance(token, keys.address, U256::from(78_750_000u64));
-    mock.set_allowance(token, keys.address, escrow, U256::MAX);
-    let fresh_deadline = FAR_FUTURE + 86_400;
-    mount_params(
-        &server,
-        vec![
-            (escrow_params(CHAIN_ID, FAR_FUTURE), 200),
-            (escrow_params(CHAIN_ID, fresh_deadline), 200),
-        ],
-    )
-    .await;
-    Mock::given(method("POST"))
-        .and(path(format!("/bids/{BID_ID}/escrow/finalize")))
-        .and(wiremock::matchers::body_partial_json(json!({
-            "poster_approval_deadline": FAR_FUTURE,
-        })))
-        .respond_with(ResponseTemplate::new(409).set_body_json(json!({
-            "error": "deadline_below_minimum", "message": "stale",
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path(format!("/bids/{BID_ID}/escrow/finalize")))
-        .and(wiremock::matchers::body_partial_json(json!({
-            "poster_approval_deadline": fresh_deadline,
-        })))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "bid_id": BID_ID, "task_id": "00000000-0000-0000-0000-0000000000cc",
-            "status": "accepted", "task_status": "payment_pending",
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    let v = val(&escrow_sign(&server, sign_args(&keys))
-        .await
-        .expect("re-signed"));
-    assert_eq!(v["data"]["deadline"], fresh_deadline);
-    // One on-chain open; the retry is a re-sign of the same voucher.
-    assert_eq!(
-        selectors_sent(&mock),
-        vec![hex_sel(TaskEscrow::openCall::SELECTOR)]
-    );
-    let vouchers: Vec<Value> = requests_to(&server, "/escrow/finalize")
-        .await
-        .iter()
-        .map(|b| b["voucher"].clone())
-        .collect();
-    assert_eq!(vouchers.len(), 2);
-    assert_eq!(vouchers[0], vouchers[1]);
-}
-
-#[tokio::test]
 async fn escrow_sign_refuses_a_node_on_another_chain_before_any_tx() {
     let server = MockServer::start().await;
     let keys = fresh_keys();
     let mock = chain(&server).await;
     mock.set_chain_id(CHAIN_ID + 1);
-    mount_params(&server, vec![(escrow_params(CHAIN_ID, FAR_FUTURE), 200)]).await;
+    mount_params(&server, &mock, escrow_params(keys.address, CHAIN_ID)).await;
 
     let err = escrow_sign(&server, sign_args(&keys))
         .await
@@ -431,11 +369,7 @@ async fn escrow_sign_routes_a_zone_task_to_the_zones_own_proxy() {
     let escrow = TASK_ESCROW.parse::<Address>().unwrap();
     zone.set_balance(token, keys.address, U256::from(78_750_000u64));
     zone.set_allowance(token, keys.address, escrow, U256::MAX);
-    mount_params(
-        &server,
-        vec![(escrow_params(ZONE_CHAIN_ID, FAR_FUTURE), 200)],
-    )
-    .await;
+    mount_params(&server, &zone, escrow_params(keys.address, ZONE_CHAIN_ID)).await;
     Mock::given(method("POST"))
         .and(path(format!("/bids/{BID_ID}/escrow/finalize")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -448,10 +382,7 @@ async fn escrow_sign_routes_a_zone_task_to_the_zones_own_proxy() {
     escrow_sign(&server, sign_args(&keys))
         .await
         .expect("zone escrow opened");
-    assert_eq!(
-        selectors_sent(&zone),
-        vec![hex_sel(TaskEscrow::openCall::SELECTOR)]
-    );
+    assert_eq!(selectors_sent(&zone), vec![hex_sel(v4_open_selector())]);
     assert_eq!(zone.broadcast_chain_ids(), [Some(ZONE_CHAIN_ID)]);
 }
 
