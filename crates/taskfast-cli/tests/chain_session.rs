@@ -504,7 +504,7 @@ async fn bond_post_approves_posts_and_reports() {
         .and(path(format!("/tasks/{BOND_TASK_ID}/stake/quote")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "required_amount": 5_000_000,
-            "bond_status": "none",
+            "bond_status": "posting",
             "tier": "high_assurance",
         })))
         .up_to_n_times(1)
@@ -548,7 +548,7 @@ async fn bond_post_checks_the_balance_even_when_the_allowance_check_is_skipped()
     let server = MockServer::start().await;
     let keys = fresh_keys();
     let mock = chain(&server).await;
-    mount_bond_quote(&server, "none").await;
+    mount_bond_quote(&server, "posting").await;
     let mut args = bond_args(&keys);
     args.skip_allowance_check = true;
 
@@ -572,7 +572,7 @@ async fn bond_post_refuses_a_node_on_another_chain() {
     let keys = fresh_keys();
     let mock = chain(&server).await;
     mock.set_chain_id(1);
-    mount_bond_quote(&server, "none").await;
+    mount_bond_quote(&server, "posting").await;
 
     let err = bond_post(&server, &keys).await.expect_err("node mismatch");
     assert!(
@@ -595,7 +595,7 @@ async fn bond_post_never_reports_a_post_that_reverted() {
     mock.set_balance(token, keys.address, U256::from(5_000_000u64));
     let mut args = bond_args(&keys);
     args.skip_allowance_check = true;
-    mount_bond_quote(&server, "none").await;
+    mount_bond_quote(&server, "posting").await;
     mock.revert_estimate(TaskBond::postCall::SELECTOR);
 
     let err = taskfast_cli::cmd::bond::run(&ctx_for(&server), BondCommand::Post(args))

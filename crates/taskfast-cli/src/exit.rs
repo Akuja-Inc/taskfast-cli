@@ -20,6 +20,7 @@
 //! | 8    | work handed in, on-chain review clock unconfirmed; check a named transaction before retrying |
 //! | 9    | task approved, payout approval not recorded |
 //! | 10   | task cancelled, refund not requested        |
+//! | 11   | artifact upload did not complete; POST submit was never sent |
 //! | 70   | unimplemented (transitional, scaffold-only) |
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +49,12 @@ pub enum ExitCode {
     /// Otherwise fix the cause, honour `error.retry_after_seconds` if present, and retry
     /// `escrow refund`.
     CancelledRefundNotRequested = 10,
+    /// `task submit`/`remedy` stopped because an artifact upload (initiate, R2 PUT, complete,
+    /// or the local multipart fallback) failed with a server or network error before POST
+    /// submit or remedy was sent. Nothing was submitted, so running the same command again is
+    /// safe. This code is returned only in that case: upload failures with 429, decode, auth
+    /// or validation errors keep their own codes.
+    UploadNotCompleted = 11,
     Unimplemented = 70,
 }
 

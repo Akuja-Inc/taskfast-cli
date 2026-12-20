@@ -150,7 +150,7 @@ async fn setup_quoted(ack: Ack, receipt: Receipt, report: ResponseTemplate, v4: 
     let signer = PrivateKeySigner::random();
     let mut quote = json!({
         "required_amount": 5_000_000,
-        "bond_status": "none",
+        "bond_status": "posting",
         "tier": "high_assurance",
     });
     if v4 {

@@ -1,0 +1,11 @@
+date	source	theme	severity	repo	problem	fix	status	folded_to
+2026-12-16	trial707cli	regression-pin-too-weak	HIGH	taskfast-cli	Binary tests passed on unrelated failures before wallet access.	Assert exact exits and parsed error codes.	fixed	-
+2026-12-16	trial707cli	red-on-parent-shape	HIGH	taskfast-cli	Cargo stopped after one failed suite and hid the v4 failure.	Collect regression evidence with all test binaries enabled.	open	-
+2026-12-16	trial707cli	full-suite-economy	MEDIUM	taskfast-cli	Refusal tests encrypted unused keystores.	Use wallet-free fixtures for refusal tests.	fixed	-
+2026-12-16	trial707cli	regression-pin-too-weak	MEDIUM	taskfast-cli	The v4 tests omitted overrides for refusal and posted states.	Exercise both cases with and without overrides.	fixed	-
+2026-12-16	trial707cli	worktree-environment-hazards	MEDIUM	taskfast-cli	The worker used a predictable private directory and adjusted the file creation mask.	Document unique temporary directory creation and the required mask.	open	-
+2026-12-16	trial707cli	sweep-misses-callers-or-prose	MEDIUM	taskfast-cli	Several fixtures expected posts with absent or inactive bond status.	Search all test crates for the changed field.	fixed	-
+2026-12-16	trial707cli	returned-shape-unstable	LOW	taskfast-cli	The error message exposed Rust option formatting.	Render the quoted status or null explicitly.	fixed	-
+2026-12-16	trial707cli	sweep-misses-callers-or-prose	LOW	taskfast-cli	The README named an unsupported environment variable.	No fix proposed in the retro.	fixed	-
+2026-12-16	trial707cli	brief-claim-unverified	LOW	taskfast-cli	The changelog cited nonexistent issue Akuja-Inc/taskfast-cli#707.	Use the full owner/repo#n reference for cross-repository issues.	fixed	-
+2026-12-16	trial707cli	ci-only-toolchain-failure	LOW	taskfast-cli	Stable Clippy rejected an assertion that passed the pinned toolchain.	Run both Clippy versions before pushing.	fixed	-
