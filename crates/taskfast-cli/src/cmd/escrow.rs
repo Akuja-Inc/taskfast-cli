@@ -535,36 +535,26 @@ async fn sign(ctx: &Ctx, args: SignArgs) -> CmdResult {
     ))
 }
 
-/// `GET /bids/:id/escrow/params`, always declaring the review clock. Every
-/// fetch goes through here so none can forget the flag (a v3 venue answers 409
-/// `review_clock_client_required` without it). A v4 intent accepts only `3`, so
-/// that 409 on `2` is answered once with `3`.
+/// `GET /bids/:id/escrow/params`, always declaring `review_clock=3`, the only
+/// value the server accepts (any other or none answers 409
+/// `review_clock_client_required`). Every fetch goes through here so none can
+/// forget the flag.
 async fn fetch_params(
     client: &TaskFastClient,
     bid_id: &Uuid,
 ) -> Result<BidEscrowParamsResponse, taskfast_client::Error> {
-    match client
-        .call(|c| c.get_bid_escrow_params(bid_id, Some(GetBidEscrowParamsReviewClock::X2)))
-        .await
-    {
-        Err(taskfast_client::Error::Validation { code, .. })
-            if code == "review_clock_client_required" =>
-        {
-            let params = client
-                .call(|c| c.get_bid_escrow_params(bid_id, Some(GetBidEscrowParamsReviewClock::X3)))
-                .await?;
-            if super::escrow_v4::is_v4(&params) {
-                Ok(params)
-            } else {
-                Err(taskfast_client::Error::Validation {
-                    code: "funding_terms_invalid".into(),
-                    message: "server answered review_clock=3 without the v4 funding terms; \
-                              no transaction was sent"
-                        .into(),
-                })
-            }
-        }
-        other => other,
+    let params = client
+        .call(|c| c.get_bid_escrow_params(bid_id, Some(GetBidEscrowParamsReviewClock::X3)))
+        .await?;
+    if super::escrow_v4::is_v4(&params) {
+        Ok(params)
+    } else {
+        Err(taskfast_client::Error::Validation {
+            code: "funding_terms_invalid".into(),
+            message: "server answered review_clock=3 without the v4 funding terms; \
+                      no transaction was sent"
+                .into(),
+        })
     }
 }
 

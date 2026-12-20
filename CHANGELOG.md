@@ -13,10 +13,38 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Fixed
+
+- `taskfast artifact download` without `--out` (plain and `--json`) now prints a text artifact up to the server's 50 MiB cap for ordinary artifacts, not 16 MiB; a larger one is still refused with an error that names `--out`. (Akuja-Inc/taskfast-cli#433)
+
 ### Changed
 
-- **Re-vendored the OpenAPI spec** (fetched 2026-12-15). No operations added
-  or removed.
+- **Re-vendored the OpenAPI spec** (fetched 2026-12-19). A bid placed while the task's auction window runs now answers `202` `bid_submitted_to_auction` (new `BidPlacement` and `BidSubmittedToAuction` schemas). `review_clock` on `GET /bids/{id}/escrow/params` accepts only `3`.
+
+### Removed
+
+- v3 escrow support: `escrow sign` now fetches the funding params with `review_clock=3` in one request and refuses a response that lacks the v4 funding terms (`funding_terms_invalid`). The server no longer serves `review_clock=2` (the v3 `open` path).
+
+## [3.1.0] - 2026-12-19
+
+### Added
+
+- `taskfast artifact download <task_id> <artifact_id> [--out <path>] [--json] [--force]` reads a delivered artifact through `GET /tasks/{task_id}/artifacts/{artifact_id}/download` (the poster from review on, the assigned worker at any status) and checks its keccak-256 against the `x-content-keccak256` response header. A missing, malformed or different header fails and leaves no file and prints no artifact bytes. With `--out` the bytes go to exactly that path (a directory or a symlink to one is never a destination; an existing file or symlink is kept without `--force`) and the envelope is printed. Without it, a text artifact (text media type, UTF-8, at most 16 MiB) is printed to stdout byte for byte, or as `data.content` with `--json`; anything else is refused with a `--out` hint. The vendored spec gains the `downloadArtifact` operation. (Akuja-Inc/taskfast-cli#431, server: Akuja-Inc/taskfast#3379)
+
+### Fixed
+
+- `taskfast artifact download` without `--out` now prints verified text that the download endpoint serves as `application/octet-stream` when the stored artifact type (read from `GET /tasks/{task_id}/artifacts/{artifact_id}`) is text, such as a CSS file. Binary and invalid UTF-8 are still refused with the `--out` hint, and `--out` and the envelope are unchanged. (Akuja-Inc/taskfast-cli#434)
+
+## [3.0.1] - 2026-12-17
+
+### Added
+
+- Exit code **11** (`upload_not_completed`): `task submit`/`task remedy` stopped because an artifact upload did not complete (server or network error). The CLI never sent POST submit, so nothing was handed in and the same submit can run again. (Part of Akuja-Inc/taskfast-agent-coordinator#707)
+
+### Fixed
+
+- Artifact upload complete (`artifact upload`, `task submit`, bid samples) stops retrying a 503 or transport failure after 240 s from the first send, even when the upload ticket is valid for longer, and each attempt's timeout is cut to the time left. It was bounded only by the ticket expiry (15 min), which outlasted the agent starter's 600 s hand-in kill. (Part of Akuja-Inc/taskfast-agent-coordinator#707)
+- `bond post` now acts only when the stake quote reports `bond_status=posting`. Any other status except `posted` is refused with the validation code `bond_not_posting` and "nothing was sent", before the wallet, `/config/network` or the chain is touched, including with `--task-bond`, `BOND_ADDRESS` and `--dry-run`, on the v3 and v4 paths. `posted` still returns the `already_posted` no-op. (Refs Akuja-Inc/taskfast-agent-coordinator#707)
 
 ## [3.0.0] - 2026-12-09
 

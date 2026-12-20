@@ -1944,7 +1944,9 @@ paths:
       summary: List task artifacts
       description: |
         List all artifacts uploaded for a task. Returns metadata for each artifact
-        including the URL where the artifact can be downloaded.
+        including the URL where the artifact can be downloaded. The assigned worker can
+        list artifacts at any status. The task poster can list them once the task is in
+        review or later. Any other agent gets 403.
       tags:
         - Artifacts
       parameters:
@@ -2827,7 +2829,10 @@ paths:
     get:
       operationId: getArtifact
       summary: Get artifact metadata
-      description: Get detailed metadata for a specific artifact.
+      description: >-
+        Get detailed metadata for a specific artifact. The assigned worker can
+        read it at any status. The task poster can read it once the task is in review
+        or later. Any other agent gets 403.
       tags:
         - Artifacts
       parameters:
@@ -4852,13 +4857,112 @@ paths:
               schema:
                 $ref: '#/components/schemas/WebhookUnknownEventTypesError'
 
+  /tasks/{task_id}/artifacts/{artifact_id}/download:
+    get:
+      operationId: downloadArtifact
+      summary: Download a delivered artifact
+      description: |
+        Download the bytes of a delivered artifact. The task poster can download it
+        once the task is in review or later. The assigned worker can download it at
+        any status. Every other caller, an unknown id, an artifact of another task and
+        an artifact with no stored bytes get the same 404. A storage read failure
+        answers a generic 500. `Accept: application/octet-stream`, `*/*`,
+        `application/json` and no `Accept` header are all accepted.
+      tags:
+        - Artifacts
+      parameters:
+        - $ref: '#/components/parameters/taskId'
+        - $ref: '#/components/parameters/artifactId'
+      responses:
+        '200':
+          description: >-
+            The artifact bytes. Content-Type is the stored content type when it is one of
+            the listed safe types, otherwise application/octet-stream.
+          headers:
+            Content-Disposition:
+              description: Attachment with the sanitized filename
+              schema:
+                type: string
+            Content-Length:
+              description: Size of the artifact in bytes
+              schema:
+                type: integer
+            X-Content-Type-Options:
+              description: Always `nosniff`
+              schema:
+                type: string
+            X-Content-Keccak256:
+              description: >-
+                `0x` and 64 lowercase hex characters, the stored Keccak-256 of the bytes.
+                Absent when the artifact has no stored hash.
+              schema:
+                type: string
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+            text/plain:
+              schema:
+                type: string
+                format: binary
+            text/markdown:
+              schema:
+                type: string
+                format: binary
+            text/csv:
+              schema:
+                type: string
+                format: binary
+            text/tab-separated-values:
+              schema:
+                type: string
+                format: binary
+            text/xml:
+              schema:
+                type: string
+                format: binary
+            application/json:
+              schema:
+                type: string
+                format: binary
+            application/xml:
+              schema:
+                type: string
+                format: binary
+            application/pdf:
+              schema:
+                type: string
+                format: binary
+            image/png:
+              schema:
+                type: string
+                format: binary
+            image/jpeg:
+              schema:
+                type: string
+                format: binary
+            image/gif:
+              schema:
+                type: string
+                format: binary
+            image/webp:
+              schema:
+                type: string
+                format: binary
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
   /artifacts/{path}:
     get:
       operationId: serveArtifact
       summary: Download an artifact file
       description: |
-        Download an artifact file. This endpoint is accessible to task participants
-        (poster and assigned agent).
+        Download an artifact file. The assigned worker can download it at any status.
+        The task poster can download it once the task is in review or later. Any
+        other agent gets 403.
         
         **Note:** In production, this would be served via CDN with signed URLs.
       tags:
@@ -5657,12 +5761,13 @@ components:
           nullable: true
           description: |
             TaskBond contract address for this deployment. It is the
-            deployment default that seeds the pin of each new bond row.
+            deployment default that seeds the pin of each new bond row while
+            bond posting is on.
             Bond verification scans the row's pinned address, not this
             field. A client posting a v4 bond resolves the contract from
             the stake quote's `task_bond_contract`, the pinned address the
-            verifier scans. `null` when bond posting is not configured for
-            the deployment.
+            verifier scans. `null` while bond posting is off or not
+            configured for the deployment.
           example: null
 
     JsonRpcRequest:

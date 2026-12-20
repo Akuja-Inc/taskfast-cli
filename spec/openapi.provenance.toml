@@ -5,7 +5,7 @@
 source        = "https://staging.taskfast.app/api/docs/spec"
 server_repo   = "Akuja-Inc/taskfast"
 server_path   = "priv/openapi/agent-platform.yaml"
-server_commit = "unknown"
-sha256        = "f4c7e2af8a32e27039004ab226b2935855edeea183ecf0d873ac184c7756c611"
-bytes         = 367158
-fetched_at    = "2026-12-15"
+server_commit = "e2f784b68404e6736d6dadfecbd367b296aa6d8d"
+sha256        = "b7639f173ee201f136f152306d6f1769768a79407073e7d7cf876b648433b612"
+bytes         = 370897
+fetched_at    = "2026-12-19"

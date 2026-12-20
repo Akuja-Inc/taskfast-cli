@@ -637,3 +637,52 @@ async fn zone_task_submit_work_targets_the_zone_contract() {
     );
     assert_eq!(sends(&node), 0);
 }
+
+/// The code means POST submit was never sent: the upload's complete step
+/// answers 503 until the ticket expires, so no artifact id exists to submit.
+#[tokio::test]
+async fn submit_with_an_uncompleted_upload_exits_with_upload_not_completed() {
+    let server = MockServer::start().await;
+    let upload = "33333333-3333-3333-3333-333333333333";
+    Mock::given(method("POST"))
+        .and(path(format!("/tasks/{TASK_ID}/artifacts/uploads")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "upload_id": upload,
+            "method": "put",
+            "url": format!("{}/put/{upload}", server.uri()),
+            "headers": {"content-type": "text/plain"},
+            "expires_at": (jiff::Timestamp::now() + jiff::SignedDuration::from_secs(1)).to_string(),
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/tasks/{TASK_ID}/artifacts/uploads/{upload}/complete"
+        )))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    mount_submit(&server, 200).await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("out.txt");
+    std::fs::write(&file, b"hello").unwrap();
+    let args = task::SubmitArgs {
+        artifact: vec![file],
+        ..submit_args(None)
+    };
+    let err = task::run(&ctx_for(&server), task::Command::Submit(args))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "upload_not_completed", "{err:?}");
+    assert_eq!(err.exit_code(), ExitCode::UploadNotCompleted);
+    assert_eq!(err.exit_code().as_u8(), 11);
+    assert_eq!(
+        requests_to(&server, &format!("/tasks/{TASK_ID}/submit")).await,
+        0,
+        "POST submit must never be sent"
+    );
+}
