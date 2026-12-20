@@ -535,10 +535,7 @@ async fn sign(ctx: &Ctx, args: SignArgs) -> CmdResult {
     ))
 }
 
-/// `GET /bids/:id/escrow/params`, always declaring `review_clock=3`, the only
-/// value the server accepts (any other or none answers 409
-/// `review_clock_client_required`). Every fetch goes through here so none can
-/// forget the flag.
+/// `GET /bids/:id/escrow/params`, always declaring `review_clock=3`.
 async fn fetch_params(
     client: &TaskFastClient,
     bid_id: &Uuid,
