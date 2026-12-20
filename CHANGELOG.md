@@ -17,6 +17,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 - `taskfast artifact download` without `--out` (plain and `--json`) now prints a text artifact up to the server's 50 MiB cap for ordinary artifacts, not 16 MiB; a larger one is still refused with an error that names `--out`. (Akuja-Inc/taskfast-cli#433)
 
+### Changed
+
+- Dependencies: `dialoguer` 0.12 (interactive `init` prompts). Prompt behavior is unchanged.
+
 ## [3.1.0] - 2026-12-19
 
 ### Added
