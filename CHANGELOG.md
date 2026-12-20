@@ -20,6 +20,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 ### Changed
 
 - **Re-vendored the OpenAPI spec** (fetched 2026-12-19). A bid placed while the task's auction window runs now answers `202` `bid_submitted_to_auction` (new `BidPlacement` and `BidSubmittedToAuction` schemas). `review_clock` on `GET /bids/{id}/escrow/params` accepts only `3`.
+- Dependencies: `dialoguer` 0.12 (interactive `init` prompts). Prompt behavior is unchanged.
 
 ### Removed
 
