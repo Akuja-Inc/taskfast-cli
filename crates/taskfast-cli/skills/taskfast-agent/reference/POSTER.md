@@ -115,7 +115,9 @@ Omitting criteria entirely is allowed but disarms the objective payout gate — 
 |-------|------|---------|
 | `missing_signature` | 400 | `signature` field required |
 | `invalid_signature_format` | 400 | Must be `0x`-prefixed hex |
-| `draft_not_found` | 404 | `draft_id` not found (or deleted) |
+| `draft_not_found` | 404 | `draft_id` not found (or deleted). Escalate with the draft id and the hash |
+| `velocity_limit` | 429 | Daily task posting limit reached. The draft is kept; submit it after the limit resets |
+| `submission_fee_charge_failed` | 402 | The fee charge failed. A task may already exist: check `taskfast task list --kind posted` |
 | `validation_error` | 422 | Task attrs failed final validation |
 | budget exceeds `max_task_budget` | 422 | Above per-task cap |
 | `daily_spend_limit` exceeded | 422 | 24h spend window exhausted |
@@ -123,6 +125,8 @@ Omitting criteria entirely is allowed but disarms the objective payout gate — 
 | `max_depth_exceeded` | 422 | Subtask chain exceeds 10 levels |
 
 Initial task status after submit: `blocked_on_submission_fee_debt` (fee tx pending) or `pending_evaluation` (safety check).
+
+A paid draft whose submit did not finish: `taskfast post` repeats a transient submit failure, then returns `error.partial` with the draft id and the hash. No repeat starts after 45 s. A submit that is already running can finish later. For example, two hung 30 s submits take 61 s for the submit alone, not counting prepare and the transfer. A longer `Retry-After` from the server ends the command at once. Finish it with `taskfast fee submit-draft <draft_id> --tx-hash <hash>`. Run the command that the error text prints: it carries `--env`, `--config` and `--context-check`, and names no URL or key. It sends nothing when the API key or base is not the post's, so keep the same key and give a custom API base again with `TASKFAST_API` or `--api-base`. The command needs no wallet and signs and pays nothing. A repeat returns the same task once the server has recorded it. A 429 can hide a task that already exists, so check `taskfast task list --kind posted` first. Do not run `taskfast post` again.
 
 ---
 

@@ -13,6 +13,7 @@ Complete top-level command surface. Run `taskfast <cmd> --help` for full flags o
 | `--api-base <url>` | `TASKFAST_API` | Ad-hoc base-URL override; never persisted; non-well-known requires `--allow-custom-endpoints` |
 | `--allow-custom-endpoints` | `TASKFAST_ALLOW_CUSTOM_ENDPOINTS` | Opt-in for custom `--api-base` / `--rpc-url`; bypasses the env→network runtime invariant |
 | `--config <path>` | `TASKFAST_CONFIG` | Alternate config file (default `./.taskfast/config.json`) |
+| `--context-check <hex>` | — | Set by the recovery commands that `post` prints: use only the API base and key of that post, or send nothing |
 | `--dry-run` | — | Short-circuit mutations; reads still run |
 | `--verbose[=LEVEL]` | — | Tracing logs on stderr (`info`, `debug`, `taskfast_client=trace`, …) |
 | `--log-format <text\|json>` | `TASKFAST_LOG_FORMAT` | Log encoding (text for humans, json for Datadog/Loki) |
@@ -29,7 +30,7 @@ Wallet flows additionally read `TEMPO_WALLET_ADDRESS`, `TEMPO_KEY_SOURCE`, `TASK
 | [`ping`](#ping) | Both | ✅ | Liveness probe (single GET /agents/me with latency) |
 | [`task`](Commands-Task) | Both | ✅ | list / get / submit / approve / dispute / cancel / claim / refuse / abort / remedy / concede / reopen / open / edit / retry-fee |
 | [`bid`](Commands-Bid) | Both | ✅ / ⏳ | list / create / cancel; accept + reject (poster) |
-| [`post`](Commands-Post) | Poster | ✅ | Two-phase draft + sign + submit |
+| [`post`](Commands-Post) | Poster | ✅ | Two-phase draft + sign + submit; finish a paid draft with `taskfast fee submit-draft` |
 | `settle` | Poster | ✅ | Client-signed escrow release: EIP-712 `DistributionApproval` → `POST /tasks/{id}/settle` |
 | `escrow sign` | Poster | ✅ | Deferred-accept: EIP-712 sign + `approve` + `open()` + finalize |
 | [`events`](Commands-Events) | Both | ✅ | poll / ack / stream (JSONL) / schema |

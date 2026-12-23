@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use alloy_signer_local::PrivateKeySigner;
 use serde_json::{json, Value};
-use wiremock::matchers::{body_partial_json, method, path};
+use wiremock::matchers::{body_partial_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use taskfast_cli::tempo_session::{register_mock_rpc, MockTempoRpc};
@@ -755,4 +755,211 @@ async fn post_preflight_single_problem_reports_without_enumeration_noise() {
         CmdError::Usage(msg) => assert!(msg.contains("--wallet-address"), "msg: {msg}"),
         other => panic!("expected Usage, got {other:?}"),
     }
+}
+
+/// One HTTP request as the server saw it: line, query, API key and body.
+type Seen = (String, Option<String>, Option<String>, Value);
+
+/// What one `post` run did against a fake server.
+struct Posted {
+    result: Result<Envelope, CmdError>,
+    requests: Vec<Seen>,
+    hashes: Vec<String>,
+    draft_id: uuid::Uuid,
+    task_id: uuid::Uuid,
+}
+
+/// Run `post` against a submit endpoint that answers `first` once and 201
+/// after it.
+async fn post_against_submit(first: ResponseTemplate) -> Posted {
+    let api_server = MockServer::start().await;
+    let (_proxy_url, node) = mount_network_config_mock(&api_server).await;
+    let signer = PrivateKeySigner::random();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let keystore_path = tmp.path().join("wallet.json");
+    taskfast_agent::keystore::save_signer(&signer, &keystore_path, "pw").expect("keystore");
+    let password_path = tmp.path().join("pw");
+    std::fs::write(&password_path, b"pw").unwrap();
+
+    let draft_id = uuid::Uuid::new_v4();
+    let task_id = uuid::Uuid::new_v4();
+    Mock::given(method("POST"))
+        .and(path("/task_drafts"))
+        .and(header("x-api-key", "test-key"))
+        .and(header("content-type", "application/json"))
+        .and(body_partial_json(json!({
+            "poster_wallet_address": format!("{:#x}", signer.address()),
+            "pickup_deadline_hours": 24,
+            "title": "test task",
+            "description": "a test",
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "draft_id": draft_id,
+            "payload_to_sign": format!("0xa9059cbb{}", "00".repeat(64)),
+            "token_address": "0x20c0000000000000000000000000000000000000",
+        })))
+        .mount(&api_server)
+        .await;
+    let submit = || {
+        Mock::given(method("POST"))
+            .and(path(format!("/task_drafts/{draft_id}/submit")))
+            .and(header("x-api-key", "test-key"))
+            .and(header("content-type", "application/json"))
+    };
+    submit()
+        .respond_with(first)
+        .up_to_n_times(1)
+        .mount(&api_server)
+        .await;
+    submit()
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": task_id,
+            "status": "open",
+            "submission_fee_status": "pending_confirmation",
+        })))
+        .mount(&api_server)
+        .await;
+
+    let mut args = base_args(
+        Some(format!("{:#x}", signer.address())),
+        Some(keystore_path.display().to_string()),
+    );
+    args.wallet_password_file = Some(password_path);
+    let result = run(&ctx_for(&api_server, Some("test-key")), args).await;
+
+    let requests = api_server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| {
+            (
+                format!("{} {}", r.method, r.url.path()),
+                r.url.query().map(String::from),
+                r.headers
+                    .get("x-api-key")
+                    .map(|v| v.to_str().unwrap().to_string()),
+                serde_json::from_slice(&r.body).unwrap_or(Value::Null),
+            )
+        })
+        .collect();
+    let hashes = node.tx_hashes().iter().map(|h| format!("{h:#x}")).collect();
+    Posted {
+        result,
+        requests,
+        hashes,
+        draft_id,
+        task_id,
+    }
+}
+
+/// The whole request list: config, one prepare, `submits` equal submits, and
+/// one fee transfer.
+fn assert_requests(run: &Posted, submits: usize) {
+    let [hash] = &run.hashes[..] else {
+        panic!("one fee transfer: {:?}", run.hashes)
+    };
+    let key = Some("test-key".to_string());
+    let submit: Seen = (
+        format!("POST /task_drafts/{}/submit", run.draft_id),
+        None,
+        key.clone(),
+        json!({ "signature": hash }),
+    );
+    let [config, prepare, rest @ ..] = &run.requests[..] else {
+        panic!("config and prepare: {:?}", run.requests)
+    };
+    assert_eq!(
+        (&*config.0, &config.1),
+        ("GET /config/network", &None),
+        "{config:?}"
+    );
+    assert_eq!(
+        (&*prepare.0, &prepare.1, &prepare.2),
+        ("POST /task_drafts", &None, &key)
+    );
+    assert_eq!(rest, vec![submit; submits]);
+}
+
+async fn assert_one_fee_and_repeated_submit(first: ResponseTemplate) {
+    let run = post_against_submit(first).await;
+    assert_requests(&run, 2);
+    let v = envelope_value(&run.result.expect("post should succeed"));
+    assert_eq!(v["data"]["task_id"], run.task_id.to_string());
+}
+
+#[tokio::test]
+async fn post_submits_the_same_draft_and_hash_again_after_a_429() {
+    assert_one_fee_and_repeated_submit(ResponseTemplate::new(429)).await;
+}
+
+#[tokio::test]
+async fn post_submits_again_after_a_503() {
+    assert_one_fee_and_repeated_submit(ResponseTemplate::new(503)).await;
+}
+
+#[tokio::test]
+async fn post_does_not_repeat_a_refused_submit() {
+    let refused = ResponseTemplate::new(402).set_body_json(json!({
+        "error": "submission_fee_charge_failed",
+        "message": "charge failed",
+    }));
+    let run = post_against_submit(refused).await;
+
+    assert_requests(&run, 1);
+    let err = run.result.expect_err("a refusal is final");
+    let text = &err.recovery().expect("recovery").text;
+    assert!(text.contains("task list --kind posted"), "{text}");
+    assert!(
+        err.to_string().contains("submission_fee_charge_failed"),
+        "{err}"
+    );
+}
+
+/// F1.2: the server's wait ends the post at once and reaches the caller.
+async fn assert_one_submit_and_kept_wait(first: ResponseTemplate) -> CmdError {
+    let run = post_against_submit(first).await;
+    assert_requests(&run, 1);
+    let err = run.result.expect_err("the wait is past the budget");
+    let recovery = err.recovery().expect("recovery");
+    assert_eq!(
+        recovery.draft_id.as_deref(),
+        Some(&*run.draft_id.to_string())
+    );
+    assert_eq!(recovery.signed_tx_hash, run.hashes[0]);
+    err
+}
+
+#[tokio::test]
+async fn post_keeps_the_wait_of_a_503_with_retry_after() {
+    let first = ResponseTemplate::new(503).insert_header("Retry-After", "3600");
+    let err = assert_one_submit_and_kept_wait(first).await;
+    let text = &err.recovery().unwrap().text;
+    assert!(text.contains("wait of 3600 s"), "{text}");
+}
+
+#[tokio::test]
+async fn post_keeps_the_wait_of_a_429_with_retry_after() {
+    let first = ResponseTemplate::new(429).insert_header("Retry-After", "3600");
+    let err = assert_one_submit_and_kept_wait(first).await;
+    assert_eq!(err.retry_after().map(|w| w.as_secs()), Some(3600));
+    let text = &err.recovery().unwrap().text;
+    assert!(text.contains("A task may already exist"), "{text}");
+}
+
+/// A `Retry-After` that is not a number counts as none.
+#[tokio::test]
+async fn post_submits_again_after_a_503_with_a_non_numeric_retry_after() {
+    let first =
+        ResponseTemplate::new(503).insert_header("Retry-After", "Sun, 06 Nov 1994 08:49:37 GMT");
+    assert_one_fee_and_repeated_submit(first).await;
+}
+
+#[tokio::test]
+async fn post_does_not_repeat_a_redirected_submit() {
+    let first = ResponseTemplate::new(302).insert_header("Location", "/elsewhere");
+    let run = post_against_submit(first).await;
+    assert_requests(&run, 1);
+    let err = run.result.expect_err("a redirect is final");
+    assert!(err.to_string().contains("302"), "{err}");
 }

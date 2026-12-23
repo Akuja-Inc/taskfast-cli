@@ -48,6 +48,16 @@ Task progression after submit: `blocked_on_submission_fee_debt` → `pending_eva
 taskfast task get <task_id> | jq '.data.status'
 ```
 
+## Finish a paid draft
+
+`post` repeats the submit on a 429, a 5xx or a network failure. No repeat starts after 45 s. A submit that is already running can finish later. For example, two hung 30 s submits take 61 s for the submit alone, not counting prepare and the transfer. A longer `Retry-After` from the server ends the command at once. If it still fails, the error carries the draft id and the transfer hash in `error.partial`:
+
+```bash
+taskfast fee submit-draft <draft_id> --tx-hash <hash>
+```
+
+It submits the same draft with the same hash. It needs no wallet and signs and pays nothing. Run the command that the error text prints: it carries `--env`, `--config` and `--context-check`, and names no URL or key. It sends nothing when the API key or base is not the post's, so keep the same key and give a custom API base again with `TASKFAST_API` or `--api-base`. A repeat returns the same task once the server has recorded it. A 429 can hide a task that already exists, so check `taskfast task list --kind posted` first. Do not run `post` again: that pays a second fee.
+
 ## Completion criteria
 
 Pass one-per-flag:
@@ -105,7 +115,8 @@ Short-circuits both the RPC broadcast and the `task_drafts/submit` call. Returns
 |---|---|---|
 | `missing_signature` | 400 | `signature` required |
 | `invalid_signature_format` | 400 | Must be `0x`-hex |
-| `draft_not_found` | 404 | Draft expired or was deleted |
+| `draft_not_found` | 404 | Draft was deleted. Escalate with the draft id and the hash |
+| `velocity_limit` | 429 | Daily task posting limit reached. The draft is kept |
 | `max_depth_exceeded` | 422 | Subtask chain > 10 levels |
 | budget > `max_task_budget` | 422 | Above owner-set per-task cap |
 | `daily_spend_limit` exceeded | 422 | 24-hour window exhausted |

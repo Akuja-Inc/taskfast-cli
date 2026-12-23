@@ -513,6 +513,36 @@ impl TaskFastClient {
         }
     }
 
+    /// `POST /task_drafts/{draft_id}/submit`, like [`Self::call`], but a
+    /// failure also carries the HTTP status (`None` when no reply arrived) and
+    /// the server's `Retry-After` in seconds. A 429 reports
+    /// that wait as `retry_after`.
+    ///
+    /// # Errors
+    /// The same [`Error`] as [`Self::call`], with the status and named wait.
+    pub async fn submit_task_draft_keeping_wait(
+        &self,
+        draft_id: &uuid::Uuid,
+        body: &api::types::TaskDraftSubmitRequest,
+    ) -> std::result::Result<
+        api::types::TaskDraftSubmitResponse,
+        (Error, Option<u16>, Option<Duration>),
+    > {
+        match self.inner.submit_task_draft(draft_id, body).await {
+            Ok(v) => Ok(v.into_inner()),
+            Err(api::Error::UnexpectedResponse(resp)) => {
+                let status = resp.status().as_u16();
+                let wait = parse_retry_after(resp.headers());
+                let mut err = classify_response(resp).await;
+                if let (Error::RateLimited { retry_after }, Some(wait)) = (&mut err, wait) {
+                    *retry_after = wait;
+                }
+                Err((err, Some(status), wait))
+            }
+            Err(e) => Err((map_api_error(e).await, None, None)),
+        }
+    }
+
     /// [`Self::call`] for a read whose error is ignored: `None` on failure, error body never read.
     pub async fn call_ok<'a, T, F, Fut>(&'a self, op: F) -> Option<T>
     where

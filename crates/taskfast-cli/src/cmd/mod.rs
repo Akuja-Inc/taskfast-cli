@@ -42,6 +42,7 @@ pub mod escrow;
 mod escrow_v4;
 pub mod events;
 pub mod fee;
+pub mod fee_draft;
 pub mod init;
 pub mod init_tui;
 pub mod me;
