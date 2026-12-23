@@ -638,15 +638,22 @@ fn expected_settings_hex(api_base: &str, config_bytes: &[u8]) -> String {
 }
 
 #[cfg(unix)]
+fn protected_tempdir() -> (tempfile::TempDir, std::path::PathBuf) {
+    let tmp = private_tempdir();
+    let root = std::fs::canonicalize(tmp.path()).expect("canonicalize trusted tempdir");
+    (tmp, root)
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn protected_settings_me_reaches_local_missing_api_key() {
-    let tmp = private_tempdir();
+    let (_tmp, root) = protected_tempdir();
     let body = r#"{"schema_version":2,"environment":"local","agent_id":"agent_test","receipt_timeout":"90s"}"#;
-    let path = write_config(tmp.path(), body);
+    let path = write_config(&root, body);
     let server = wiremock::MockServer::start().await;
     let base = server.uri();
     let expected = expected_settings_hex(&base, body.as_bytes());
-    let (dir, base_arg) = (tmp.path().to_path_buf(), base.clone());
+    let (dir, base_arg) = (root.clone(), base.clone());
 
     let out = tokio::task::spawn_blocking(move || {
         std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
@@ -738,9 +745,9 @@ fn run_isolated(
 #[test]
 fn protected_loader_binds_original_bytes_and_base() {
     use taskfast_cli::config::{Config, ProtectedSettingsRefused};
-    let tmp = private_tempdir();
+    let (_tmp, root) = protected_tempdir();
     let body = r#"{"schema_version":2,"environment":"local","agent_id":"agent_test","receipt_timeout":"90s","extra":"orig"}"#;
-    let path = write_config(tmp.path(), body);
+    let path = write_config(&root, body);
     let base = "http://127.0.0.1:18080";
     let expected = digest_bytes(base, body.as_bytes());
 
@@ -781,19 +788,19 @@ fn protected_loader_binds_original_bytes_and_base() {
 #[test]
 fn protected_loader_requires_present_valid_config() {
     use taskfast_cli::config::{Config, ProtectedSettingsRefused};
-    let tmp = private_tempdir();
+    let (_tmp, root) = protected_tempdir();
     let base = "http://127.0.0.1:18080";
     let valid = r#"{"schema_version":2,"environment":"local","agent_id":"agent_test"}"#;
-    let path = write_config(tmp.path(), valid);
+    let path = write_config(&root, valid);
     assert!(Config::load_protected(&path, base, &digest_bytes(base, valid.as_bytes())).is_ok());
 
-    let missing = tmp.path().join(".taskfast/missing.json");
+    let missing = root.join(".taskfast/missing.json");
     assert_eq!(
         Config::load_protected(&missing, base, &digest_bytes(base, valid.as_bytes())),
         Err(ProtectedSettingsRefused)
     );
 
-    let dir_path = tmp.path().join(".taskfast/subdir");
+    let dir_path = root.join(".taskfast/subdir");
     std::fs::create_dir(&dir_path).unwrap();
     assert_eq!(
         Config::load_protected(&dir_path, base, &digest_bytes(base, b"")),
@@ -817,10 +824,10 @@ fn protected_loader_requires_present_valid_config() {
 #[cfg(unix)]
 #[tokio::test]
 async fn protected_refuses_incomplete_or_invalid_expectation() {
-    let tmp = private_tempdir();
+    let (_tmp, root) = protected_tempdir();
     let body = r#"{"schema_version":2,"environment":"local","agent_id":"agent_test","receipt_timeout":"90s"}"#;
-    let path = write_config(tmp.path(), body);
-    let trace_dir = tmp.path().join("traces");
+    let path = write_config(&root, body);
+    let trace_dir = root.join("traces");
     let server = wiremock::MockServer::start().await;
     let base = server.uri();
     let valid = expected_settings_hex(&base, body.as_bytes());
@@ -843,7 +850,7 @@ async fn protected_refuses_incomplete_or_invalid_expectation() {
     ];
 
     for (with_switch, env_val, quiet) in cases {
-        let dir = tmp.path().to_path_buf();
+        let dir = root.clone();
         let path_s = path.display().to_string();
         let trace_s = trace_dir.display().to_string();
         let base_s = base.clone();
@@ -876,10 +883,10 @@ async fn protected_refuses_incomplete_or_invalid_expectation() {
 #[cfg(unix)]
 #[tokio::test]
 async fn protected_refuses_conflicting_inputs_and_reload_commands() {
-    let tmp = private_tempdir();
+    let (_tmp, root) = protected_tempdir();
     let body = r#"{"schema_version":2,"environment":"local","agent_id":"agent_test"}"#;
-    let path = write_config(tmp.path(), body);
-    let trace_dir = tmp.path().join("traces");
+    let path = write_config(&root, body);
+    let trace_dir = root.join("traces");
     let server = wiremock::MockServer::start().await;
     let base = server.uri();
     let valid = expected_settings_hex(&base, body.as_bytes());
@@ -1032,7 +1039,7 @@ async fn protected_refuses_conflicting_inputs_and_reload_commands() {
     ];
 
     for (envs, args) in cases {
-        let dir = tmp.path().to_path_buf();
+        let dir = root.clone();
         let envs_owned: Vec<(String, String)> = envs
             .into_iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -1058,16 +1065,16 @@ async fn protected_refuses_conflicting_inputs_and_reload_commands() {
 #[cfg(unix)]
 #[tokio::test]
 async fn protected_refuses_unsafe_endpoint_and_redacts_errors() {
-    let tmp = private_tempdir();
-    let trace_dir = tmp.path().join("traces");
+    let (_tmp, root) = protected_tempdir();
+    let trace_dir = root.join("traces");
     let server = wiremock::MockServer::start().await;
     let base = server.uri();
 
     let staging = r#"{"schema_version":2,"environment":"staging","agent_id":"agent_test"}"#;
-    let path = write_config(tmp.path(), staging);
+    let path = write_config(&root, staging);
     let staging_hex = expected_settings_hex(&base, staging.as_bytes());
     let (dir, path_s, base_s, hex_s, trace_s) = (
-        tmp.path().to_path_buf(),
+        root.clone(),
         path.display().to_string(),
         base.clone(),
         staging_hex.clone(),
@@ -1100,7 +1107,7 @@ async fn protected_refuses_unsafe_endpoint_and_redacts_errors() {
     assert_eq!(v["environment"], "staging");
     assert_eq!(v["error"]["code"], "missing_api_key");
 
-    let trace_dir_refused = tmp.path().join("traces-refused");
+    let trace_dir_refused = root.join("traces-refused");
     let invalid_dur =
         r#"{"schema_version":2,"environment":"staging","receipt_timeout":"MARKER_BAD_DUR"}"#;
     let malformed = "{ MARKER_MALFORMED";
@@ -1109,7 +1116,7 @@ async fn protected_refuses_unsafe_endpoint_and_redacts_errors() {
         std::fs::write(&path, content).unwrap();
         let expected = expected_settings_hex(&base, content.as_bytes());
         let (dir, path_s, base_s, trace_s) = (
-            tmp.path().to_path_buf(),
+            root.clone(),
             path.display().to_string(),
             base.clone(),
             trace_dir_refused.display().to_string(),
@@ -1231,9 +1238,9 @@ async fn ordinary_me_preserves_settings_precedence() {
 fn protected_file_rejects_aliases_and_nonprivate_inputs() {
     use std::os::unix::fs::{symlink, PermissionsExt};
     use taskfast_cli::config::{Config, ProtectedSettingsRefused};
-    let tmp = private_tempdir();
+    let (_tmp, root) = protected_tempdir();
     let body = r#"{"schema_version":2,"environment":"local","agent_id":"agent_test"}"#;
-    let path = write_config(tmp.path(), body);
+    let path = write_config(&root, body);
     let base = "http://127.0.0.1:18080";
     let expected = digest_bytes(base, body.as_bytes());
 
@@ -1252,7 +1259,7 @@ fn protected_file_rejects_aliases_and_nonprivate_inputs() {
     );
 
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let extra_link = tmp.path().join(".taskfast/hardlink.json");
+    let extra_link = root.join(".taskfast/hardlink.json");
     std::fs::hard_link(&path, &extra_link).unwrap();
     assert_eq!(
         Config::load_protected(&path, base, &expected),
@@ -1260,15 +1267,15 @@ fn protected_file_rejects_aliases_and_nonprivate_inputs() {
     );
     std::fs::remove_file(&extra_link).unwrap();
 
-    let leaf_link = tmp.path().join(".taskfast/link.json");
+    let leaf_link = root.join(".taskfast/link.json");
     symlink(&path, &leaf_link).unwrap();
     assert_eq!(
         Config::load_protected(&leaf_link, base, &expected),
         Err(ProtectedSettingsRefused)
     );
 
-    let dir_link = tmp.path().join("linked-dir");
-    symlink(tmp.path().join(".taskfast"), &dir_link).unwrap();
+    let dir_link = root.join("linked-dir");
+    symlink(root.join(".taskfast"), &dir_link).unwrap();
     assert_eq!(
         Config::load_protected(&dir_link.join("config.json"), base, &expected),
         Err(ProtectedSettingsRefused)
@@ -1282,7 +1289,7 @@ fn protected_file_rejects_aliases_and_nonprivate_inputs() {
         );
     }
 
-    let fifo = tmp.path().join(".taskfast/config.fifo");
+    let fifo = root.join(".taskfast/config.fifo");
     assert!(std::process::Command::new("mkfifo")
         .arg(&fifo)
         .status()
@@ -1304,12 +1311,12 @@ fn protected_file_rejects_aliases_and_nonprivate_inputs() {
 #[test]
 fn protected_file_enforces_read_bound() {
     use taskfast_cli::config::{Config, ProtectedSettingsRefused, PROTECTED_CONFIG_MAX_BYTES};
-    let tmp = private_tempdir();
+    let (_tmp, root) = protected_tempdir();
     let base = "http://127.0.0.1:18080";
     let head = r#"{"schema_version":2,"environment":"local"}"#;
     let mut exact = head.as_bytes().to_vec();
     exact.resize(PROTECTED_CONFIG_MAX_BYTES, b' ');
-    let path = write_config(tmp.path(), std::str::from_utf8(&exact).unwrap());
+    let path = write_config(&root, std::str::from_utf8(&exact).unwrap());
     let cfg = Config::load_protected(&path, base, &digest_bytes(base, &exact))
         .expect("exact 1 MiB file should load");
     assert_eq!(cfg.environment, Some(Environment::Local));
@@ -1330,17 +1337,16 @@ fn protected_file_enforces_read_bound() {
 #[cfg(unix)]
 #[tokio::test]
 async fn protected_refuses_independent_setting_commands_and_parent_path() {
-    let tmp = private_tempdir();
+    let (_tmp, root) = protected_tempdir();
     let body = r#"{"schema_version":2,"environment":"local","agent_id":"agent_test"}"#;
-    let path = write_config(tmp.path(), body);
-    let trace_dir = tmp.path().join("traces");
+    let path = write_config(&root, body);
+    let trace_dir = root.join("traces");
     let server = wiremock::MockServer::start().await;
     let base = server.uri();
     let valid = expected_settings_hex(&base, body.as_bytes());
     let path_s = path.display().to_string();
     let trace_s = trace_dir.display().to_string();
-    let parent_path = tmp
-        .path()
+    let parent_path = root
         .join(".taskfast")
         .join("..")
         .join(".taskfast")
@@ -1399,7 +1405,7 @@ async fn protected_refuses_independent_setting_commands_and_parent_path() {
     ];
 
     for args in cases {
-        let dir = tmp.path().to_path_buf();
+        let dir = root.clone();
         let trace_owned = trace_s.clone();
         let valid_owned = valid.clone();
         let args_owned: Vec<String> = args.into_iter().map(str::to_string).collect();
