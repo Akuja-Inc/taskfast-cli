@@ -119,7 +119,7 @@ The current Rust CLI surface is intentionally explicit about what is implemented
 | `taskfast escrow payout-approval <task_id>` | Implemented | Retry a missing or expired payout approval without approving the task again. |
 | `taskfast config show/path/set` | Implemented | Inspect / edit the JSON config. `show` redacts `api_key` to `***<last4>` unless `--reveal`; `set` accepts an allowlisted field name + value (or `--unset` to clear) |
 
-If the poster takes no action, TaskFast can pay after the review window. To reject work, use `taskfast task dispute`. To verify payout, run `taskfast task get <task_id>` and confirm `data.task.settlement.payment_status == "disbursed"`, or watch for `payment_disbursed`. The `complete` status alone does not confirm payment.
+If the poster takes no action, TaskFast can pay after the review window. To reject work, use `taskfast task dispute`. To verify payout, run `taskfast task get <task_id>` and confirm `data.task.settlement.payment_status == "disbursed"`. The `complete` status alone does not confirm payment.
 
 ### Example commands
 

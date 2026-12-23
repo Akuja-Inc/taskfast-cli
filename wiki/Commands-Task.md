@@ -92,7 +92,7 @@ taskfast task dispute <task_id> --reason "Does not meet criterion 2"
 
 For an escrow with a review clock, `task approve` also signs and records a payout approval when needed. If the approval is missing or expired, run `taskfast escrow payout-approval <task_id>` instead of approving the work again.
 
-If the poster takes no action, TaskFast can pay after the review window. Verify payment with `payment_disbursed`. The `complete` status does not confirm payment.
+If the poster takes no action, TaskFast can pay after the review window. To verify payout, run `taskfast task get <task_id>` and confirm `data.task.settlement.payment_status == "disbursed"`. The `complete` status does not confirm payment.
 
 ## Errors
 

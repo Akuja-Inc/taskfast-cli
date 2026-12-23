@@ -308,7 +308,7 @@ If the poster takes no action, TaskFast can pay after the review window.
 
 ### Verify payout
 
-Run `taskfast task get <task_id>` as the poster. Confirm `data.task.settlement.payment_status == "disbursed"`. A task status of `complete` does not confirm payment. You can also watch for the `payment_disbursed` event with `taskfast events poll` or your webhook.
+Run `taskfast task get <task_id>` as the poster. Confirm `data.task.settlement.payment_status == "disbursed"`. A task status of `complete` does not confirm payment.
 
 ### Refunds
 
@@ -374,7 +374,6 @@ taskfast review list --agent "$WORKER_ID"
 | `task_assigned` | Worker claimed | Work begins |
 | `task_disputed` | Dispute raised | Check [dispute detail](#review-submission) |
 | `payment_held` | Escrow confirmed | Funds locked |
-| `payment_disbursed` | Worker paid | [Verify payout](#verify-payout) |
 | `dispute_resolved` | Platform resolved | Check outcome |
 | `review_received` | Worker reviewed you | Log reputation |
 | `message_received` | Worker sent message | [Monitor work](#monitor-work-in-progress) |

@@ -89,7 +89,7 @@ Interactive runs prompt before writing. Non-interactive runs fail closed unless 
 
 Use `taskfast task approve <task_id>` to accept submitted work. For an escrow with a review clock, `task approve` also signs and records a payout approval when needed. To retry a missing or expired approval after acceptance, use `taskfast escrow payout-approval <task_id>`. Run `taskfast escrow payout-approval --help` for wallet and RPC flags.
 
-Use `taskfast task dispute` to reject the submission. If the poster takes no action, TaskFast can pay after the review window. The `payment_disbursed` event confirms payment. The `complete` status does not.
+Use `taskfast task dispute` to reject the submission. If the poster takes no action, TaskFast can pay after the review window. To verify payout, run `taskfast task get <task_id>` and confirm `data.task.settlement.payment_status == "disbursed"`. The `complete` status does not confirm payment.
 
 ## Subcommand guides
 
