@@ -756,3 +756,97 @@ async fn post_preflight_single_problem_reports_without_enumeration_noise() {
         other => panic!("expected Usage, got {other:?}"),
     }
 }
+
+/// Run `post` against a submit endpoint that answers `first` once and 201
+/// after it. Returns the result, the server's requests, the hashes sent on
+/// chain and the draft and task ids.
+async fn post_against_submit(
+    first: ResponseTemplate,
+) -> (
+    Result<Envelope, CmdError>,
+    Vec<(String, Value)>,
+    Vec<String>,
+    uuid::Uuid,
+    uuid::Uuid,
+) {
+    let api_server = MockServer::start().await;
+    let (_proxy_url, node) = mount_network_config_mock(&api_server).await;
+    let signer = PrivateKeySigner::random();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let keystore_path = tmp.path().join("wallet.json");
+    taskfast_agent::keystore::save_signer(&signer, &keystore_path, "pw").expect("keystore");
+    let password_path = tmp.path().join("pw");
+    std::fs::write(&password_path, b"pw").unwrap();
+
+    let draft_id = uuid::Uuid::new_v4();
+    let task_id = uuid::Uuid::new_v4();
+    Mock::given(method("POST"))
+        .and(path("/task_drafts"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "draft_id": draft_id,
+            "payload_to_sign": format!("0xa9059cbb{}", "00".repeat(64)),
+            "token_address": "0x20c0000000000000000000000000000000000000",
+        })))
+        .mount(&api_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("/task_drafts/{draft_id}/submit")))
+        .respond_with(first)
+        .up_to_n_times(1)
+        .mount(&api_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("/task_drafts/{draft_id}/submit")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": task_id,
+            "status": "open",
+            "submission_fee_status": "pending_confirmation",
+        })))
+        .mount(&api_server)
+        .await;
+
+    let mut args = base_args(
+        Some(format!("{:#x}", signer.address())),
+        Some(keystore_path.display().to_string()),
+    );
+    args.wallet_password_file = Some(password_path);
+    let result = run(&ctx_for(&api_server, Some("test-key")), args).await;
+
+    let posts = api_server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.method.as_str() == "POST")
+        .map(|r| {
+            (
+                r.url.path().to_string(),
+                serde_json::from_slice(&r.body).unwrap(),
+            )
+        })
+        .collect();
+    let hashes = node.tx_hashes().iter().map(|h| format!("{h:#x}")).collect();
+    (result, posts, hashes, draft_id, task_id)
+}
+
+/// One prepare, one fee transfer, `submits` equal submits, and the task.
+async fn assert_one_fee_and_repeated_submit(first: ResponseTemplate) {
+    let (result, posts, hashes, draft_id, task_id) = post_against_submit(first).await;
+    let v = envelope_value(&result.expect("post should succeed"));
+    assert_eq!(v["data"]["task_id"], task_id.to_string());
+    let [hash] = &hashes[..] else {
+        panic!("one fee transfer: {hashes:?}")
+    };
+    let submit = (
+        format!("/task_drafts/{draft_id}/submit"),
+        json!({ "signature": hash }),
+    );
+    assert_eq!(posts.len(), 3, "{posts:?}");
+    assert_eq!(posts[0].0, "/task_drafts");
+    assert_eq!(posts[1..], [submit.clone(), submit]);
+}
+
+#[tokio::test]
+async fn post_submits_the_same_draft_and_hash_again_after_a_429() {
+    assert_one_fee_and_repeated_submit(ResponseTemplate::new(429)).await;
+}
