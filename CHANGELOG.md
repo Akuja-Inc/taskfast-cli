@@ -13,8 +13,14 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Added
+
+- `taskfast fee submit-draft <DRAFT_ID> --tx-hash <HASH>` submits a task draft whose submission fee is already paid. It needs no wallet and signs nothing. (Akuja-Inc/taskfast-agent-coordinator#1002)
+
 ### Fixed
 
+- `taskfast post` now repeats the draft submit on a 429, a 5xx or a network failure for up to 45 s, with the same draft and transfer hash, instead of losing the paid fee at the first failure. (Akuja-Inc/taskfast-agent-coordinator#1002)
+- The bundled skill no longer says to post again after `draft_not_found`, which pays a second fee.
 - `taskfast artifact download` without `--out` (plain and `--json`) now prints a text artifact up to the server's 50 MiB cap for ordinary artifacts, not 16 MiB; a larger one is still refused with an error that names `--out`. (Akuja-Inc/taskfast-cli#433)
 
 ### Changed

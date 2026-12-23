@@ -29,15 +29,14 @@ use clap::Parser;
 use serde_json::json;
 
 use super::wallet_args::decode_0x_bytes;
-use super::{CmdError, CmdResult, Ctx};
+use super::{fee_draft, CmdError, CmdResult, Ctx};
 use crate::envelope::Envelope;
 use crate::tempo_session::validate_override_rpc_url;
 use crate::tempo_session::{ChainConnection, ChainTarget, WalletOpts};
 
 use taskfast_client::api::types::{
     CompletionCriterionInput, TaskDraftPrepareRequest, TaskDraftPrepareRequestAssignmentType,
-    TaskDraftPrepareRequestPickupDeadlineHours, TaskDraftSubmitRequest,
-    TaskDraftSubmitRequestSignature,
+    TaskDraftPrepareRequestPickupDeadlineHours,
 };
 
 #[derive(Debug, Parser)]
@@ -139,6 +138,7 @@ fn pickup_hours_to_wire(
 }
 
 pub async fn run(ctx: &Ctx, args: Args) -> CmdResult {
+    let started = tokio::time::Instant::now();
     // gh#144: validate every local input in ONE pass before any HTTP,
     // keystore prompt, or signing — the old sequential early-returns cost an
     // agent one full retry cycle per missing flag / guard conflict.
@@ -217,63 +217,17 @@ pub async fn run(ctx: &Ctx, args: Args) -> CmdResult {
     let session = conn.into_session(ctx, &wallet, "submission fee").await?;
     let draft_id = prep.draft_id.to_string();
     let recovery = format!(
-        "This transfer pays the fee for draft {draft_id}; no task exists yet. Wait while it is pending. If it succeeded, submit that draft with this transaction hash as the voucher \
-         (`POST /task_drafts/{draft_id}/submit`, signature set to the hash; if the draft is gone, escalate with the draft id and the hash) instead of running \
+        "This transfer pays the fee for draft {draft_id}; no task exists yet. Wait while it is pending. If it succeeded, run `taskfast fee submit-draft {draft_id} --tx-hash <HASH>` with this transaction's hash \
+         (if the draft is gone, escalate with the draft id and the hash) instead of running \
          `taskfast post` again. If it reverted on chain and the draft was never submitted, a fresh `taskfast post` is safe"
     );
     let tx_hash = session
         .send_fee_transfer_with_recovery(ctx, &prep.token_address, Bytes::from(calldata), &recovery)
         .await
         .map_err(|e| e.with_draft_id(&draft_id))?;
-    let tx_hash_hex = format!("{tx_hash:#x}");
 
-    // Phase 2 — submit voucher. The field is named `signature` for historical
-    // reasons; semantically it's a voucher (tx hash, in our path).
-    let signature: TaskDraftSubmitRequestSignature = tx_hash_hex
-        .parse()
-        .map_err(|e| CmdError::Server(format!("tx hash rejected by schema pattern: {e}")))?;
-    let submit_body = TaskDraftSubmitRequest { signature };
-    let submitted = client
-        .call(|c| c.submit_task_draft(&prep.draft_id, &submit_body))
-        .await
-        .map_err(|e| voucher_submit_failed(&draft_id, &tx_hash_hex, CmdError::from(e)))?;
-
-    // gh#156: a task created at `blocked_on_submission_fee_debt` looks like a
-    // stalled post unless the envelope says otherwise. The draft-submit
-    // response carries no server `message` (the server's message exists only
-    // on the direct `POST /tasks` create view), so when the task lands
-    // blocked we mirror the server's canonical create message — the envelope
-    // then distinguishes "waiting for the fee tx to confirm" from "post
-    // failed". `submission_fee_status` above carries the machine state.
-    let blocked = submitted.status == "blocked_on_submission_fee_debt";
-    if blocked {
-        // stderr audit line, same contract as the signing line above — a CI
-        // log must show WHY the task is not `open` yet and how to watch it.
-        eprintln!(
-            "taskfast: task {} parked at blocked_on_submission_fee_debt — \
-             submission-fee transfer confirming on-chain; it opens automatically \
-             once confirmed. Poll `taskfast task get {}`.",
-            submitted.id, submitted.id
-        );
-    }
-    let message = blocked.then(|| {
-        "Task created. Submission fee transaction is pending on-chain \
-         confirmation before the task becomes actionable."
-            .to_string()
-    });
-
-    Ok(Envelope::success(
-        ctx.environment,
-        ctx.dry_run,
-        json!({
-            "task_id": submitted.id,
-            "draft_id": prep.draft_id,
-            "submission_fee_tx_hash": tx_hash_hex,
-            "status": submitted.status,
-            "submission_fee_status": submitted.submission_fee_status,
-            "message": message,
-        }),
-    ))
+    // Phase 2 — submit the draft with the transfer's hash as the voucher.
+    fee_draft::submit_draft(ctx, &client, prep.draft_id, tx_hash, started).await
 }
 
 /// Everything [`run`] needs from local validation, parsed once by
@@ -450,68 +404,10 @@ fn parse_iso_opt(s: Option<&str>, flag: &str) -> Result<Option<jiff::Timestamp>,
     }
 }
 
-fn voucher_submit_failed(draft_id: &str, tx_hash: &str, err: CmdError) -> CmdError {
-    let (retry, then) = if matches!(err, CmdError::Decode(_)) {
-        (
-            "The reply could not be read: retry the submission of the same draft once",
-            " If that retry also fails, escalate with the draft id and the hash.",
-        )
-    } else {
-        (
-            "Retry the submission of the same draft only on a transient failure (429, 5xx, network)",
-            "",
-        )
-    };
-    let text = format!(
-        "The fee transfer {tx_hash} for draft {draft_id} was sent, but submitting the draft \
-         failed or its response was lost. {retry}: `POST \
-         /task_drafts/{draft_id}/submit`, signature set to {tx_hash}; it is idempotent on the \
-         draft.{then} If the draft is gone (404 \
-         `draft_not_found`), escalate with the draft id and the hash. Do not run `taskfast post` again while the transfer or the draft outcome is \
-         unknown: it would create a new draft and pay a second fee. Only if the transfer is \
-         confirmed reverted on chain and the API created no task is a fresh `taskfast post` safe"
-    );
-    CmdError::partial(
-        err,
-        crate::partial::Recovery {
-            summary: format!(
-                "The fee transfer {tx_hash} for draft {draft_id} was sent, but submitting the \
-                 draft failed or its response was lost"
-            ),
-            operation: "fee_transfer".to_string(),
-            state: "voucher_submit_failed",
-            signed_tx_hash: tx_hash.to_string(),
-            draft_id: Some(draft_id.to_string()),
-            text,
-        },
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Network;
-
-    #[test]
-    fn an_unreadable_submit_reply_allows_one_retry_of_the_same_draft() {
-        let err = voucher_submit_failed(
-            "draft-1",
-            "0xabc",
-            CmdError::Decode("unexpected end of JSON".into()),
-        );
-
-        let text = &err.recovery().expect("recovery").text;
-        assert!(
-            text.contains("could not be read: retry the submission of the same draft once"),
-            "{text}"
-        );
-        assert!(text.contains("/task_drafts/draft-1/submit"), "{text}");
-        assert!(text.contains("signature set to 0xabc"), "{text}");
-        assert!(
-            text.contains("If that retry also fails, escalate with the draft id and the hash"),
-            "{text}"
-        );
-    }
 
     #[test]
     fn validate_override_rejects_without_opt_in() {

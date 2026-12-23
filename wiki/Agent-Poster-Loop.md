@@ -116,6 +116,7 @@ Omitting criteria entirely is allowed but disarms the objective payout gate — 
 | `missing_signature` | 400 | `signature` field required |
 | `invalid_signature_format` | 400 | Must be `0x`-prefixed hex |
 | `draft_not_found` | 404 | `draft_id` not found (or deleted) |
+| `velocity_limit` | 429 | Daily posting limit. Finish later with `taskfast fee submit-draft <draft_id> --tx-hash <hash>`; do not `post` again |
 | `validation_error` | 422 | Task attrs failed final validation |
 | budget exceeds `max_task_budget` | 422 | Above per-task cap |
 | `daily_spend_limit` exceeded | 422 | 24h spend window exhausted |

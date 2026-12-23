@@ -850,3 +850,28 @@ async fn assert_one_fee_and_repeated_submit(first: ResponseTemplate) {
 async fn post_submits_the_same_draft_and_hash_again_after_a_429() {
     assert_one_fee_and_repeated_submit(ResponseTemplate::new(429)).await;
 }
+
+#[tokio::test]
+async fn post_submits_again_after_a_503() {
+    assert_one_fee_and_repeated_submit(ResponseTemplate::new(503)).await;
+}
+
+#[tokio::test]
+async fn post_does_not_repeat_a_refused_submit() {
+    let refused = ResponseTemplate::new(402).set_body_json(json!({
+        "error": "submission_fee_charge_failed",
+        "message": "charge failed",
+    }));
+    let (result, posts, hashes, draft_id, _) = post_against_submit(refused).await;
+
+    let err = result.expect_err("a refusal is final");
+    assert_eq!(hashes.len(), 1, "one fee transfer");
+    assert_eq!(posts.len(), 2, "one prepare, one submit: {posts:?}");
+    assert_eq!(posts[1].0, format!("/task_drafts/{draft_id}/submit"));
+    let text = &err.recovery().expect("recovery").text;
+    assert!(text.contains("task list --kind posted"), "{text}");
+    assert!(
+        err.to_string().contains("submission_fee_charge_failed"),
+        "{err}"
+    );
+}

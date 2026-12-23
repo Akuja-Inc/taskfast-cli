@@ -131,6 +131,7 @@ mod check_then_retry_tests {
             "voucher_submit_failed",
             "same draft",
             "escalate with the draft id and the hash",
+            "taskfast fee submit-draft",
         ] {
             assert!(row.contains(needle), "{needle}: {row}");
         }

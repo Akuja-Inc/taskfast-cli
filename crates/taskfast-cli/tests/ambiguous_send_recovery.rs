@@ -280,7 +280,7 @@ async fn post_whose_draft_submission_fails_after_a_paid_fee_keeps_the_voucher_an
         .await;
     Mock::given(method("POST"))
         .and(path(format!("/task_drafts/{DRAFT_ID}/submit")))
-        .respond_with(ResponseTemplate::new(503))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "3600"))
         .mount(&fx.api)
         .await;
 
@@ -303,13 +303,22 @@ async fn post_whose_draft_submission_fails_after_a_paid_fee_keeps_the_voucher_an
         )
         .await;
 
-    assert_eq!(out.status.code(), Some(6));
+    assert_eq!(out.status.code(), Some(4));
     let error = error_payload(&out);
+    assert_eq!(error["code"], "rate_limited", "{error}");
+    assert_eq!(error["retry_after_seconds"], 3600, "{error}");
+    let submits = fx.api.received_requests().await.unwrap();
+    let submits = submits.iter().filter(|r| r.url.path().ends_with("/submit"));
+    assert_eq!(submits.count(), 1, "an hour is past the budget");
     let message = error["message"].as_str().unwrap();
     assert!(message.contains(DRAFT_ID), "{message}");
     assert!(message.contains(&fx.local_hash()), "{message}");
     assert!(message.contains("same draft"), "{message}");
-    assert!(message.contains("transient failure"), "{message}");
+    let finish = format!(
+        "taskfast fee submit-draft {DRAFT_ID} --tx-hash {}",
+        fx.local_hash()
+    );
+    assert!(message.contains(&finish), "{message}");
     assert!(
         message.contains("escalate with the draft id and the hash"),
         "{message}"
@@ -325,4 +334,58 @@ async fn post_whose_draft_submission_fails_after_a_paid_fee_keeps_the_voucher_an
         fx.local_hash(),
         "{error}"
     );
+}
+
+#[tokio::test]
+async fn post_names_the_finish_command_on_stderr_before_it_waits() {
+    let fx = fixture(Ack::Hash, false).await;
+    let calldata = format!("0xa9059cbb{}", "00".repeat(64));
+    Mock::given(method("POST"))
+        .and(path("/task_drafts"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "draft_id": DRAFT_ID,
+            "payload_to_sign": calldata,
+            "token_address": TOKEN_ADDR,
+        })))
+        .mount(&fx.api)
+        .await;
+    let submit = format!("/task_drafts/{DRAFT_ID}/submit");
+    Mock::given(method("POST"))
+        .and(path(submit.clone()))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .mount(&fx.api)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(submit))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": "99999999-2222-3333-4444-555555555555",
+            "status": "open",
+            "submission_fee_status": "pending_confirmation",
+        })))
+        .mount(&fx.api)
+        .await;
+
+    let args = [
+        "post",
+        "--title",
+        "t",
+        "--description",
+        "d",
+        "--budget",
+        "1.00",
+        "--capabilities",
+        "testing",
+        "--pickup-deadline-hours",
+        "24",
+    ];
+    let out = fx.run(false, args.map(String::from).to_vec()).await;
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    let finish = format!(
+        "taskfast fee submit-draft {DRAFT_ID} --tx-hash {}",
+        fx.local_hash()
+    );
+    assert_eq!(stderr.matches(&finish).count(), 1, "{stderr}");
 }

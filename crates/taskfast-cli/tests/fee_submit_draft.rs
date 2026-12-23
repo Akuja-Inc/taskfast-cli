@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: MIT
+//! `taskfast fee submit-draft`: finish a draft whose fee is already paid, with
+//! the real binary, an empty environment and no wallet.
+
+use std::process::Output;
+
+use serde_json::{json, Value};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const DRAFT_ID: &str = "11111111-2222-3333-4444-555555555555";
+const TASK_ID: &str = "99999999-2222-3333-4444-555555555555";
+
+fn tx_hash() -> String {
+    format!("0x{}", "ab".repeat(32))
+}
+
+async fn submit_draft(api: &MockServer, extra: &[&str], hash: &str) -> Output {
+    let home = tempfile::tempdir().unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"));
+    command
+        .current_dir(home.path())
+        .env_clear()
+        .args(["--no-trace", "--env", "local", "--allow-custom-endpoints"])
+        .args(["--api-base", &api.uri(), "--api-key", "k"])
+        .args(extra)
+        .args(["fee", "submit-draft", DRAFT_ID, "--tx-hash", hash]);
+    tokio::task::spawn_blocking(move || command.output().unwrap())
+        .await
+        .unwrap()
+}
+
+async fn mount_submit(api: &MockServer, reply: ResponseTemplate) {
+    Mock::given(method("POST"))
+        .and(path(format!("/task_drafts/{DRAFT_ID}/submit")))
+        .respond_with(reply)
+        .mount(api)
+        .await;
+}
+
+async fn requests(api: &MockServer) -> Vec<(String, String, Value)> {
+    let received = api.received_requests().await.unwrap();
+    received
+        .iter()
+        .map(|r| {
+            (
+                r.method.to_string(),
+                r.url.path().to_string(),
+                serde_json::from_slice(&r.body).unwrap_or(Value::Null),
+            )
+        })
+        .collect()
+}
+
+fn one_submit() -> [(String, String, Value); 1] {
+    [(
+        "POST".to_string(),
+        format!("/task_drafts/{DRAFT_ID}/submit"),
+        json!({ "signature": tx_hash() }),
+    )]
+}
+
+fn envelope(out: &Output) -> Value {
+    serde_json::from_slice(&out.stdout).expect("a JSON envelope")
+}
+
+#[tokio::test]
+async fn fee_submit_draft_makes_the_task_with_one_request_and_no_wallet() {
+    let api = MockServer::start().await;
+    mount_submit(
+        &api,
+        ResponseTemplate::new(201).set_body_json(json!({
+            "id": TASK_ID,
+            "status": "open",
+            "submission_fee_status": "pending_confirmation",
+        })),
+    )
+    .await;
+
+    let out = submit_draft(&api, &[], &tx_hash()).await;
+
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(requests(&api).await, one_submit());
+    assert_eq!(
+        envelope(&out)["data"],
+        json!({
+            "task_id": TASK_ID,
+            "draft_id": DRAFT_ID,
+            "submission_fee_tx_hash": tx_hash(),
+            "status": "open",
+            "submission_fee_status": "pending_confirmation",
+            "message": null,
+        })
+    );
+}
+
+#[tokio::test]
+async fn fee_submit_draft_refuses_anything_but_a_32_byte_hash_before_any_request() {
+    let api = MockServer::start().await;
+    let raw_transaction = format!("0x02f8{}", "ab".repeat(110));
+    let short = format!("0x{}", "ab".repeat(31));
+    let long = format!("0x{}", "ab".repeat(33));
+    let not_hex = format!("0x{}", "zz".repeat(32));
+    for hash in [&raw_transaction, &short, &long, &not_hex, ""] {
+        let out = submit_draft(&api, &[], hash).await;
+        assert_eq!(out.status.code(), Some(2), "{hash}");
+    }
+    assert_eq!(requests(&api).await, []);
+}
+
+#[tokio::test]
+async fn fee_submit_draft_reports_a_server_refusal_and_keeps_the_ids() {
+    for (status, code) in [
+        (404, "draft_not_found"),
+        (402, "submission_fee_charge_failed"),
+    ] {
+        let api = MockServer::start().await;
+        mount_submit(
+            &api,
+            ResponseTemplate::new(status)
+                .set_body_json(json!({"error": code, "message": "refused"})),
+        )
+        .await;
+
+        let out = submit_draft(&api, &[], &tx_hash()).await;
+
+        assert_eq!(out.status.code(), Some(7), "{code}");
+        let error = envelope(&out)["error"].clone();
+        assert_eq!(error["code"], "validation", "{error}");
+        let message = error["message"].as_str().unwrap();
+        assert!(
+            message.starts_with(&format!("validation [{code}]:")),
+            "{message}"
+        );
+        assert_eq!(error["partial"]["draft_id"], DRAFT_ID, "{error}");
+        assert_eq!(error["partial"]["signed_tx_hash"], tx_hash(), "{error}");
+        assert_eq!(requests(&api).await, one_submit(), "{code}");
+    }
+}
+
+#[tokio::test]
+async fn fee_submit_draft_dry_run_sends_nothing() {
+    let api = MockServer::start().await;
+
+    let out = submit_draft(&api, &["--dry-run"], &tx_hash()).await;
+
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(requests(&api).await, []);
+    assert_eq!(
+        envelope(&out)["data"],
+        json!({
+            "action": "would_submit_draft",
+            "draft_id": DRAFT_ID,
+            "submission_fee_tx_hash": tx_hash(),
+        })
+    );
+}

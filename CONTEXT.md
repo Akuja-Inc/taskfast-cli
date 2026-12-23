@@ -112,7 +112,7 @@ _Avoid_: doc, guide.
 > **Domain expert:** "No — README is stale. Network is derived from **Environment**, no flag exists. To target mainnet pass `--env prod`."
 
 > **Dev:** "If a `post` 4xxs after I've already broadcast the fee transfer, did I lose the money?"
-> **Domain expert:** "Funds are in your wallet's outgoing tx — the **Voucher** is just the hash. Re-running `post` with the same hash idempotently submits; the server polls confirmation either way."
+> **Domain expert:** "Funds are in your wallet's outgoing tx — the **Voucher** is just the hash. Do not re-run `post`: it makes a new draft and pays a second fee. Run `taskfast fee submit-draft <draft_id> --tx-hash <hash>`, which submits the paid draft again; the server keys it on the draft."
 
 ## Flagged ambiguities
 
