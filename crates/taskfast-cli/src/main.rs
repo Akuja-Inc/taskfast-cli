@@ -259,6 +259,30 @@ fn protected_command_allowed(command: &Command) -> bool {
     }
 }
 
+fn check_protected_api_base(api_base: &str) -> Result<(), ProtectedSettingsRefused> {
+    if api_base.is_empty()
+        || api_base
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(ProtectedSettingsRefused);
+    }
+    let Some(rest) = api_base
+        .strip_prefix("http://")
+        .or_else(|| api_base.strip_prefix("https://"))
+    else {
+        return Err(ProtectedSettingsRefused);
+    };
+    if rest.starts_with('/') || rest.starts_with('\\') {
+        return Err(ProtectedSettingsRefused);
+    }
+    let parsed = url::Url::parse(api_base).map_err(|_| ProtectedSettingsRefused)?;
+    if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+        return Err(ProtectedSettingsRefused);
+    }
+    Ok(())
+}
+
 fn build_protected_context<F>(
     cli: &Cli,
     has_api_key_override: bool,
@@ -275,12 +299,9 @@ where
     {
         return Err(ProtectedSettingsRefused);
     }
-    let api_base = cli
-        .api_base
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .ok_or(ProtectedSettingsRefused)?
-        .to_owned();
+    let api_base = cli.api_base.as_deref().ok_or(ProtectedSettingsRefused)?;
+    check_protected_api_base(api_base)?;
+    let api_base = api_base.to_owned();
     let cfg_path = cli.config.clone().unwrap_or_else(Config::default_path);
     let cfg = load(&cfg_path, &api_base, expected)?;
     let cfg_env = cfg.environment.ok_or(ProtectedSettingsRefused)?;
@@ -687,5 +708,37 @@ fn protected_command_classification_allows_checked_ctx_only() {
         });
         assert!(res.is_err());
         assert!(!called.get(), "refused command must not invoke loader");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn check_protected_api_base_requires_http_url_with_host() {
+    for ok in [
+        "http://127.0.0.1:4000",
+        "http://127.0.0.1:4000/v1",
+        "https://api.taskfast.app",
+        "http://localhost:4000",
+        "http://[::1]:4000",
+    ] {
+        assert_eq!(check_protected_api_base(ok), Ok(()), "expected ok: {ok:?}");
+    }
+    for bad in [
+        "",
+        "not-a-url",
+        "/relative/path",
+        "ftp://127.0.0.1:4000",
+        "file:///tmp/x",
+        "http://",
+        "http:///path",
+        "http://:4000",
+        "http://127.0.0.1:4000 ",
+        "http://127.0.0.1:4000\n",
+    ] {
+        assert_eq!(
+            check_protected_api_base(bad),
+            Err(ProtectedSettingsRefused),
+            "expected refusal: {bad:?}"
+        );
     }
 }

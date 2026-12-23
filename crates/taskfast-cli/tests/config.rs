@@ -1428,3 +1428,51 @@ async fn protected_refuses_independent_setting_commands_and_parent_path() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
     assert!(server.received_requests().await.unwrap().is_empty());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn protected_refuses_malformed_api_base_even_when_matched() {
+    let (_tmp, root) = protected_tempdir();
+    let body = r#"{"schema_version":2,"environment":"local","agent_id":"agent_test"}"#;
+    let path = write_config(&root, body);
+    let trace_dir = root.join("traces");
+    let path_s = path.display().to_string();
+    let trace_s = trace_dir.display().to_string();
+
+    for bad_base in [
+        "not-a-url",
+        "ftp://127.0.0.1:4000",
+        "http:///path",
+        "http://127.0.0.1:4000 ",
+    ] {
+        let expected = expected_settings_hex(bad_base, body.as_bytes());
+        let (dir, path_owned, trace_owned, base_owned) = (
+            root.clone(),
+            path_s.clone(),
+            trace_s.clone(),
+            bad_base.to_string(),
+        );
+        let out = tokio::task::spawn_blocking(move || {
+            run_isolated(
+                &dir,
+                &[
+                    ("TASKFAST_TRACE_DIR", &trace_owned),
+                    ("TASKFAST_EXPECTED_SETTINGS", &expected),
+                ],
+                &[
+                    "--config",
+                    &path_owned,
+                    "--api-base",
+                    &base_owned,
+                    "--protected-settings",
+                    "me",
+                ],
+            )
+        })
+        .await
+        .unwrap();
+        assert_protected_refused(&out, false, &trace_dir);
+    }
+
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+}
