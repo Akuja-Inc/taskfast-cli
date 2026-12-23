@@ -13,6 +13,8 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+## [4.0.0] - 2026-12-23
+
 ### Added
 
 - `taskfast fee submit-draft <DRAFT_ID> --tx-hash <HASH>` submits a task draft whose submission fee is already paid. It needs no wallet and signs nothing. The recovery text prints it with `--env`, `--config` and the new `--context-check <HEX>` flag, which uses only the API base and key of the post or sends nothing. No URL or key is printed. (Akuja-Inc/taskfast-agent-coordinator#1002)
