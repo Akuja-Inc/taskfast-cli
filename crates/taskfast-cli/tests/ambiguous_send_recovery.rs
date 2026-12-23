@@ -281,7 +281,7 @@ async fn requests(server: &MockServer) -> Vec<Seen> {
     received
         .iter()
         .map(|r| {
-            let body = if r.url.path() == "/task_drafts" {
+            let body = if r.url.path().ends_with("/task_drafts") {
                 Value::Null
             } else {
                 serde_json::from_slice(&r.body).unwrap_or(Value::Null)
@@ -658,6 +658,8 @@ async fn recovery_output_never_prints_a_custom_api_base() {
         ] {
             Mock::given(method("POST"))
                 .and(path(format!("/{SECRET}/task_drafts/{DRAFT_ID}/submit")))
+                .and(header("x-api-key", KEY))
+                .and(header("content-type", "application/json"))
                 .respond_with(reply)
                 .up_to_n_times(1)
                 .mount(&fx.api)
@@ -682,5 +684,16 @@ async fn recovery_output_never_prints_a_custom_api_base() {
         );
         assert!(all.contains("fee submit-draft"), "{all}");
         assert!(!all.contains(SECRET), "{all}");
+
+        // A lost acknowledgement stops before the submit.
+        let mut want = vec![prepare(KEY)];
+        if matches!(ack, Ack::Hash) {
+            let submit = submit_of(KEY, &fx.local_hash());
+            want.extend([submit.clone(), submit]);
+        }
+        for seen in &mut want {
+            seen.0 = seen.0.replacen(' ', &format!(" /{SECRET}"), 1);
+        }
+        assert_eq!(requests(&fx.api).await, want);
     }
 }

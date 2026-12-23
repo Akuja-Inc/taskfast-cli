@@ -199,20 +199,25 @@ pub(super) fn finish_command(ctx: &Ctx, draft_id: &str, tx_hash: &str) -> String
     )
 }
 
-/// What a caller needs next to [`finish_command`]: the posted-task lookup in
-/// the same context, and which API key to keep.
-pub(super) fn recovery_context(ctx: &Ctx) -> String {
+/// Which API key, and which custom base, the printed commands still need.
+pub(super) fn account_guidance(ctx: &Ctx) -> String {
     let base = if ctx.base_url() == ctx.environment.api_base() {
         ""
     } else {
         " The post used a custom API base, which is not printed: give that base again with \
          TASKFAST_API or --api-base."
     };
+    format!("Keep the same API key ({}).{base}", key_source(ctx))
+}
+
+/// What a caller needs next to [`finish_command`] once a submit was sent: the
+/// posted-task lookup in the same context, then [`account_guidance`].
+fn recovery_context(ctx: &Ctx) -> String {
     format!(
         "A task may already exist, even after a rate limit: check \
-         `taskfast task list --kind posted {}` first. Keep the same API key ({}).{base}",
+         `taskfast task list --kind posted {}` first. {}",
         context_flags(ctx),
-        key_source(ctx)
+        account_guidance(ctx)
     )
 }
 

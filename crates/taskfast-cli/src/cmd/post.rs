@@ -217,7 +217,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> CmdResult {
     let session = conn.into_session(ctx, &wallet, "submission fee").await?;
     let draft_id = prep.draft_id.to_string();
     let finish = fee_draft::finish_command(ctx, &draft_id, "<HASH>");
-    let context = fee_draft::recovery_context(ctx);
+    let context = fee_draft::account_guidance(ctx);
     let recovery = format!(
         "This transfer pays the fee for draft {draft_id}; no task exists yet. Wait while it is pending. If it succeeded, run `{finish}` with this transaction's hash in place of <HASH> \
          ({context} If the draft is gone, escalate with the draft id and the hash) instead of running \
