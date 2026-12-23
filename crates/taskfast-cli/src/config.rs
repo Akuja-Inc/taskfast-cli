@@ -149,7 +149,7 @@ fn read_bounded<R: std::io::Read>(reader: R) -> Result<Vec<u8>, ProtectedSetting
 #[derive(Debug, Clone, Copy)]
 struct ProtectedFileMeta {
     file_type: rustix::fs::FileType,
-    nlink: u64,
+    single_link: bool,
     uid: u32,
     mode: rustix::fs::Mode,
 }
@@ -159,7 +159,7 @@ impl ProtectedFileMeta {
     fn from_stat(st: &rustix::fs::Stat) -> Self {
         Self {
             file_type: rustix::fs::FileType::from_raw_mode(st.st_mode),
-            nlink: st.st_nlink as u64,
+            single_link: st.st_nlink == 1,
             uid: st.st_uid,
             mode: rustix::fs::Mode::from_raw_mode(st.st_mode),
         }
@@ -174,7 +174,7 @@ fn check_protected_file_meta(
     use rustix::fs::{FileType, Mode};
     let forbidden = Mode::RGRP | Mode::WGRP | Mode::XGRP | Mode::ROTH | Mode::WOTH | Mode::XOTH;
     if meta.file_type != FileType::RegularFile
-        || meta.nlink != 1
+        || !meta.single_link
         || meta.uid != euid
         || meta.mode.intersects(forbidden)
     {
@@ -1159,7 +1159,7 @@ mod tests {
         let owner = 1000;
         let meta = ProtectedFileMeta {
             file_type: FileType::RegularFile,
-            nlink: 1,
+            single_link: true,
             uid: owner,
             mode: Mode::RUSR | Mode::WUSR,
         };

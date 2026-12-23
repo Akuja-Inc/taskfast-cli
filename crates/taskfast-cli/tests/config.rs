@@ -886,7 +886,8 @@ async fn protected_refuses_conflicting_inputs_and_reload_commands() {
     let path_s = path.display().to_string();
     let trace_s = trace_dir.display().to_string();
 
-    let cases: Vec<(Vec<(&str, &str)>, Vec<&str>)> = vec![
+    type Case<'a> = (Vec<(&'a str, &'a str)>, Vec<&'a str>);
+    let cases: Vec<Case<'_>> = vec![
         (
             vec![
                 ("TASKFAST_TRACE_DIR", &trace_s),
