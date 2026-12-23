@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Submitting a task draft whose fee transfer is already sent.
 //!
-//! `post` and `taskfast fee submit-draft` share [`submit_draft`]. Only the
+//! `post` and `taskfast fee submit-draft` share one submit. Only the
 //! submit of the same draft with the same hash repeats (the server keys it on
 //! the draft); nothing here prepares, signs or pays.
 //!
