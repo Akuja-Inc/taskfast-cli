@@ -514,27 +514,32 @@ impl TaskFastClient {
     }
 
     /// `POST /task_drafts/{draft_id}/submit`, like [`Self::call`], but a
-    /// failure also carries the server's `Retry-After` on any status, as
-    /// seconds or as an HTTP date. A 429 reports that wait as `retry_after`.
+    /// failure also carries the HTTP status (`None` when no reply arrived) and
+    /// the server's `Retry-After`, as seconds or as an HTTP date. A 429 reports
+    /// that wait as `retry_after`.
     ///
     /// # Errors
-    /// The same [`Error`] as [`Self::call`], with the named wait if any.
+    /// The same [`Error`] as [`Self::call`], with the status and named wait.
     pub async fn submit_task_draft_keeping_wait(
         &self,
         draft_id: &uuid::Uuid,
         body: &api::types::TaskDraftSubmitRequest,
-    ) -> std::result::Result<api::types::TaskDraftSubmitResponse, (Error, Option<Duration>)> {
+    ) -> std::result::Result<
+        api::types::TaskDraftSubmitResponse,
+        (Error, Option<u16>, Option<Duration>),
+    > {
         match self.inner.submit_task_draft(draft_id, body).await {
             Ok(v) => Ok(v.into_inner()),
             Err(api::Error::UnexpectedResponse(resp)) => {
+                let status = resp.status().as_u16();
                 let wait = retry_after_wait(resp.headers(), jiff::Timestamp::now());
                 let mut err = classify_response(resp).await;
                 if let (Error::RateLimited { retry_after }, Some(wait)) = (&mut err, wait) {
                     *retry_after = wait;
                 }
-                Err((err, wait))
+                Err((err, Some(status), wait))
             }
-            Err(e) => Err((map_api_error(e).await, None)),
+            Err(e) => Err((map_api_error(e).await, None, None)),
         }
     }
 
@@ -867,13 +872,19 @@ struct ErrorBody {
     retry_after_seconds: Option<u64>,
 }
 
-/// [`parse_retry_after`], plus the HTTP-date form as the time left from `now`.
-// ponytail: IMF-fixdate (what RFC 9110 lets a server send), not the two
-// obsolete date forms.
+/// [`parse_retry_after`], plus the three HTTP-date forms (RFC 9110 §5.6.7) as
+/// the time left from `now`.
 fn retry_after_wait(headers: &HeaderMap, now: jiff::Timestamp) -> Option<Duration> {
     parse_retry_after(headers).or_else(|| {
         let value = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
-        let at = jiff::fmt::rfc2822::parse(value.trim()).ok()?.timestamp();
+        let date = [
+            "%a, %d %b %Y %H:%M:%S GMT",
+            "%A, %d-%b-%y %H:%M:%S GMT",
+            "%a %b %e %H:%M:%S %Y",
+        ]
+        .iter()
+        .find_map(|form| jiff::civil::DateTime::strptime(form, value.trim()).ok())?;
+        let at = jiff::tz::TimeZone::UTC.to_timestamp(date).ok()?;
         Some(Duration::try_from(at.duration_since(now)).unwrap_or(Duration::ZERO))
     })
 }
@@ -1045,7 +1056,7 @@ mod tests {
             headers.insert(reqwest::header::RETRY_AFTER, date.parse().unwrap());
             assert_eq!(
                 super::retry_after_wait(&headers, now),
-                Some(std::time::Duration::from_secs(3600)),
+                Some(std::time::Duration::from_hours(1)),
                 "{date}"
             );
         }

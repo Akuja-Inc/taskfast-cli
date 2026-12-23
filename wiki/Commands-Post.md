@@ -50,13 +50,13 @@ taskfast task get <task_id> | jq '.data.status'
 
 ## Finish a paid draft
 
-`post` repeats the submit on a 429, a 5xx or a network failure. No new attempt starts more than 45 s after the command started, but an attempt that is already running can finish later: with two hung 30 s requests the command returns after 61 s. A longer `Retry-After` from the server ends the command at once. If it still fails, the error carries the draft id and the transfer hash in `error.partial`:
+`post` repeats the submit on a 429, a 5xx or a network failure. No repeat starts after 45 s. A submit that is already running can finish later. For example, two hung 30 s submits take 61 s for the submit alone, not counting prepare and the transfer. A longer `Retry-After` from the server ends the command at once. If it still fails, the error carries the draft id and the transfer hash in `error.partial`:
 
 ```bash
 taskfast fee submit-draft <draft_id> --tx-hash <hash>
 ```
 
-It submits the same draft with the same hash. It needs no wallet and signs and pays nothing. Run it with the same API key, `--env`, `--api-base` and `--config` as the post; the error text prints the full command. A repeat returns the same task once the server has recorded it. A 429 can hide a task that already exists, so check `taskfast task list --kind posted` first. Do not run `post` again: that pays a second fee.
+It submits the same draft with the same hash. It needs no wallet and signs and pays nothing. Run the command that the error text prints: it carries `--env`, `--config` and `--context-check`, and names no URL or key. It sends nothing when the API key or base is not the post's, so keep the same key and give a custom API base again with `TASKFAST_API` or `--api-base`. A repeat returns the same task once the server has recorded it. A 429 can hide a task that already exists, so check `taskfast task list --kind posted` first. Do not run `post` again: that pays a second fee.
 
 ## Completion criteria
 

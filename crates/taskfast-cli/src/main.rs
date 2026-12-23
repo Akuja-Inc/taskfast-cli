@@ -63,6 +63,11 @@ struct Cli {
     #[arg(long, global = true, env = "TASKFAST_CONFIG")]
     config: Option<PathBuf>,
 
+    /// Set by the recovery commands that `post` prints: use only the API base
+    /// and key that the post used, or send nothing.
+    #[arg(long, global = true, value_name = "HEX")]
+    context_check: Option<String>,
+
     /// Short-circuit mutations; reads pass through.
     #[arg(long, global = true)]
     dry_run: bool,
@@ -226,16 +231,27 @@ async fn main() -> std::process::ExitCode {
         }
     };
 
-    let ctx = match cmd::Ctx::from_parts(
-        cli.api_key,
-        cli.env,
-        cli.api_base,
-        Some(cfg_path.clone()),
-        cli.dry_run,
-        cli.quiet,
-        cli.allow_custom_endpoints,
-        &cfg,
-    ) {
+    let (mut api_base, mut api_key) = (cli.api_base, cli.api_key);
+    let pinned = cli.context_check.as_deref().map_or(Ok(()), |want| {
+        let env = cli
+            .env
+            .or(cfg.environment)
+            .unwrap_or(cmd::DEFAULT_ENVIRONMENT);
+        let config_key = cfg.api_key.as_deref();
+        cmd::fee_draft::pin_context(want, env, &mut api_base, &mut api_key, config_key)
+    });
+    let ctx = match pinned.and_then(|()| {
+        cmd::Ctx::from_parts(
+            api_key,
+            cli.env,
+            api_base,
+            Some(cfg_path.clone()),
+            cli.dry_run,
+            cli.quiet,
+            cli.allow_custom_endpoints,
+            &cfg,
+        )
+    }) {
         Ok(c) => c,
         Err(e) => {
             // Malformed duration strings in config surface here, before any

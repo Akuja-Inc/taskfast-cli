@@ -13,6 +13,7 @@ Complete top-level command surface. Run `taskfast <cmd> --help` for full flags o
 | `--api-base <url>` | `TASKFAST_API` | Ad-hoc base-URL override; never persisted; non-well-known requires `--allow-custom-endpoints` |
 | `--allow-custom-endpoints` | `TASKFAST_ALLOW_CUSTOM_ENDPOINTS` | Opt-in for custom `--api-base` / `--rpc-url`; bypasses the env→network runtime invariant |
 | `--config <path>` | `TASKFAST_CONFIG` | Alternate config file (default `./.taskfast/config.json`) |
+| `--context-check <hex>` | — | Set by the recovery commands that `post` prints: use only the API base and key of that post, or send nothing |
 | `--dry-run` | — | Short-circuit mutations; reads still run |
 | `--verbose[=LEVEL]` | — | Tracing logs on stderr (`info`, `debug`, `taskfast_client=trace`, …) |
 | `--log-format <text\|json>` | `TASKFAST_LOG_FORMAT` | Log encoding (text for humans, json for Datadog/Loki) |

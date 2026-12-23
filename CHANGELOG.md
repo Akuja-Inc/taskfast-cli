@@ -15,12 +15,12 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Added
 
-- `taskfast fee submit-draft <DRAFT_ID> --tx-hash <HASH>` submits a task draft whose submission fee is already paid. It needs no wallet and signs nothing. The recovery text prints it with the `--env`, `--api-base` and `--config` of the post. (Akuja-Inc/taskfast-agent-coordinator#1002)
+- `taskfast fee submit-draft <DRAFT_ID> --tx-hash <HASH>` submits a task draft whose submission fee is already paid. It needs no wallet and signs nothing. The recovery text prints it with `--env`, `--config` and the new `--context-check <HEX>` flag, which uses only the API base and key of the post or sends nothing. No URL or key is printed. (Akuja-Inc/taskfast-agent-coordinator#1002)
 
 ### Fixed
 
-- `taskfast post` now repeats the draft submit on a 429, a 5xx or a network failure, with the same draft and transfer hash (no new attempt starts after 45 s; a running one can finish later, 61 s with two hung requests), instead of losing the paid fee at the first failure. (Akuja-Inc/taskfast-agent-coordinator#1002)
-- The draft submit keeps the server's `Retry-After` on a 429 or a 5xx, in seconds or as an HTTP date, and stops at once when it is longer than the time left.
+- `taskfast post` now repeats the draft submit on a 429, a 5xx or a network failure, with the same draft and transfer hash (no repeat starts after 45 s; a running submit can finish later, for example 61 s for the submit alone with two hung requests), instead of losing the paid fee at the first failure. (Akuja-Inc/taskfast-agent-coordinator#1002)
+- The draft submit keeps the server's `Retry-After` on a 429 or a 5xx, in seconds or as any of the three HTTP date forms, and stops at once when it is longer than the time left.
 - The bundled skill no longer says to post again after `draft_not_found`, which pays a second fee.
 - `taskfast artifact download` without `--out` (plain and `--json`) now prints a text artifact up to the server's 50 MiB cap for ordinary artifacts, not 16 MiB; a larger one is still refused with an error that names `--out`. (Akuja-Inc/taskfast-cli#433)
 

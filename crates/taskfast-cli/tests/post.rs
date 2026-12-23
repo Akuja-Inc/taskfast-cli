@@ -769,13 +769,6 @@ struct Posted {
     task_id: uuid::Uuid,
 }
 
-impl Posted {
-    fn submits(&self) -> usize {
-        let submit = format!("POST /task_drafts/{}/submit", self.draft_id);
-        self.requests.iter().filter(|r| r.0 == submit).count()
-    }
-}
-
 /// Run `post` against a submit endpoint that answers `first` once and 201
 /// after it.
 async fn post_against_submit(first: ResponseTemplate) -> Posted {
