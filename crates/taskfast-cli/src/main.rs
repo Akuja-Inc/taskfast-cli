@@ -128,8 +128,6 @@ enum Command {
     Bid(cmd::bid_samples::BidCommand),
     /// Poster: create a task (two-phase draft + sign + submit).
     Post(cmd::post::Args),
-    /// Poster: sign a DistributionApproval and settle a task.
-    Settle(cmd::settle::Args),
     /// Operator: post the on-chain bond for an auction task (quote, approve, post, report).
     #[command(subcommand)]
     Bond(cmd::bond::Command),
@@ -310,7 +308,6 @@ async fn main() -> std::process::ExitCode {
         Command::Task(c) => cmd::task::run(&ctx, c).await,
         Command::Bid(c) => cmd::bid_samples::run(&ctx, c).await,
         Command::Post(a) => cmd::post::run(&ctx, a).await,
-        Command::Settle(a) => cmd::settle::run(&ctx, a).await,
         Command::Bond(c) => cmd::bond::run(&ctx, c).await,
         Command::Cast(c) => cmd::cast::run(&ctx, c).await,
         Command::Escrow(c) => cmd::escrow::run(&ctx, c).await,

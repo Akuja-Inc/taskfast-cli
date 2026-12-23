@@ -170,7 +170,7 @@ async fn me_tolerates_a_missing_required_field_the_cli_does_not_read() {
 
 #[tokio::test]
 async fn me_still_fails_on_a_missing_field_the_cli_reads() {
-    // `settlement_domain` is in KEEP_REQUIRED: settle signs against it.
+    // The readiness schema lists `settlement_domain` in KEEP_REQUIRED.
     let server = MockServer::start().await;
     mount_me_with_readiness(
         &server,

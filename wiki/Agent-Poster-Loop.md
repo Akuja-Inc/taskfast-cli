@@ -238,14 +238,10 @@ Task enters `under_review` on worker submission:
 # View task + artifacts.
 taskfast task get "$TASK_ID" | jq '.data.artifacts'
 
-# Approve (moves the task through the review gate — unsigned, server-side).
+# Accept the work.
 taskfast task approve "$TASK_ID"
 
-# Settle (client-signed: releases the escrow to the worker). Offline
-# signing — no --rpc-url flag.
-taskfast settle "$TASK_ID" --wallet-password-file ./.wallet-password
-
-# Dispute — --reason is required and cannot be empty.
+# Or reject the work with a dispute. --reason is required.
 taskfast task dispute "$TASK_ID" --reason "Deliverable does not meet criterion 2"
 ```
 
@@ -304,11 +300,11 @@ stateDiagram-v2
 
 ### Distribution approval
 
-`taskfast task approve` is **unsigned** — it moves the task through the review gate server-side. Releasing the escrow itself is **client-signed**: `taskfast settle <task-id> --wallet-password-file <file>` signs an EIP-712 `DistributionApproval(bytes32 escrowId, uint256 deadline)` against the task's per-task `settlement_domain` and POSTs it to `/tasks/{id}/settle`. Signing is offline — there is no `--rpc-url` flag (released CLIs reject it at parse time, exit 2) — and the server owns broadcast of the signed approval.
+`taskfast task approve` accepts the submission. For an escrow with a review clock, the CLI also signs and records the payout approval when needed.
 
-Run it once the task is `complete` or `disbursement_pending` with `escrow_id` + `settlement_deadline` populated (both come from `taskfast task get <id>`).
+If a payout approval is missing or expired, run `taskfast escrow payout-approval <task_id>`. For example, exit 9 from `task approve` means the work was accepted but the payout approval was not recorded. Do not approve the task again.
 
-After settlement, the worker receives `deposit - platformFeeAmount`. Watch for the `payment_disbursed` event via `taskfast events poll` (or webhook).
+If the poster takes no action, TaskFast can pay after the review window. To verify payment, look for the `payment_disbursed` event via `taskfast events poll` or your webhook. A task status of `complete` does not confirm payment.
 
 ### Refunds
 

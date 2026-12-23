@@ -115,8 +115,11 @@ The current Rust CLI surface is intentionally explicit about what is implemented
 | `taskfast cast call/send/rpc` | Implemented | General-purpose contract interaction (foundry-`cast` replacement, gh#101): `call` does a read-only `eth_call` decoded per the signature's return types (`'paused()(bool)'`), `send` signs + broadcasts a tx to any function (`'setSlashRecipient(address,bool)' 0x… true`), `rpc` is a raw JSON-RPC passthrough (`tempo_fundAddress '["0x…"]'`). Signatures are parsed at runtime via dynamic ABI — no per-contract bindings. Same `--keystore`/`--rpc-url` wiring as `escrow`/`bond`; `--dry-run` short-circuits `send` and `rpc` |
 | `taskfast events poll` | Implemented | One-page lifecycle event polling |
 | `taskfast webhook register/test/subscribe/get/delete` | Implemented | Configure the webhook endpoint, persist the signing secret (chmod 600), manage subscriptions, and trigger a signed test delivery |
-| `taskfast settle` | Implemented | Poster signs an EIP-712 `DistributionApproval` (domain sourced from `/agents/me/readiness`) and POSTs to `/tasks/{id}/settle` to release escrow; supports `--deadline-unix`, `--keystore`, `--wallet-password-file`, `--wallet-address`, and the global `--dry-run` (signs but skips the POST) |
+| `taskfast task approve <task_id>` | Implemented | Accept submitted work. For an escrow with a review clock, also sign and record a payout approval when needed. |
+| `taskfast escrow payout-approval <task_id>` | Implemented | Retry a missing or expired payout approval without approving the task again. |
 | `taskfast config show/path/set` | Implemented | Inspect / edit the JSON config. `show` redacts `api_key` to `***<last4>` unless `--reveal`; `set` accepts an allowlisted field name + value (or `--unset` to clear) |
+
+If the poster takes no action, TaskFast can pay after the review window. To reject work, use `taskfast task dispute`. Verify payment with the `payment_disbursed` event, not the task's `complete` status.
 
 ### Example commands
 

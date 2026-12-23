@@ -9,8 +9,7 @@
 //! Replaces `cast wallet sign --no-hash` with `alloy-sol-types` directly so the
 //! binary has no Foundry dependency. Two signing surfaces:
 //!
-//! - [`sign_distribution`] — the production path for `taskfast settle`.
-//!   Hashes a [`DistributionApproval`] struct against the ArbitratedEscrow
+//! - [`sign_distribution`] — hashes a [`DistributionApproval`] against the ArbitratedEscrow
 //!   EIP-712 domain and signs the resulting 32-byte digest with the caller's key.
 //! - [`sign_hash_raw`]     — escape hatch for ad-hoc message hashes that the
 //!   server asks the agent to sign (non-712 flows).

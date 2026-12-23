@@ -32,6 +32,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 ### Removed
 
 - v3 escrow support: `escrow sign` now fetches the funding params with `review_clock=3` in one request and refuses a response that lacks the v4 funding terms (`funding_terms_invalid`). The server no longer serves `review_clock=2` (the v3 `open` path).
+- Removed `taskfast settle`. Use `taskfast task approve` to accept work and `taskfast escrow payout-approval <task_id>` to retry a missing or expired payout approval. (Part of Akuja-Inc/taskfast-agent-coordinator#1047)
 
 ## [3.1.0] - 2026-12-19
 

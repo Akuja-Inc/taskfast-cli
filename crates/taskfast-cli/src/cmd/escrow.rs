@@ -147,7 +147,7 @@ pub struct SignArgs {
     /// the parent task's poster.
     pub bid_id: String,
 
-    /// Keystore reference (same form as `taskfast post` / `settle`).
+    /// Keystore reference (same form as `taskfast post`).
     #[arg(long, env = "TEMPO_KEY_SOURCE")]
     pub keystore: Option<String>,
 
@@ -1240,7 +1240,7 @@ pub struct PayoutApprovalArgs {
     /// Task UUID. Must be approved (`complete` or `disbursement_pending`) and posted by this agent.
     pub task_id: String,
 
-    /// Keystore reference (same form as `taskfast settle`).
+    /// Keystore reference (same form as `taskfast task approve`).
     #[arg(long, env = "TEMPO_KEY_SOURCE")]
     pub keystore: Option<String>,
 

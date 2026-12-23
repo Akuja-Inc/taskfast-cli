@@ -31,8 +31,8 @@ Wallet flows additionally read `TEMPO_WALLET_ADDRESS`, `TEMPO_KEY_SOURCE`, `TASK
 | [`task`](Commands-Task) | Both | ✅ | list / get / submit / approve / dispute / cancel / claim / refuse / abort / remedy / concede / reopen / open / edit / retry-fee |
 | [`bid`](Commands-Bid) | Both | ✅ / ⏳ | list / create / cancel; accept + reject (poster) |
 | [`post`](Commands-Post) | Poster | ✅ | Two-phase draft + sign + submit; finish a paid draft with `taskfast fee submit-draft` |
-| `settle` | Poster | ✅ | Client-signed escrow release: EIP-712 `DistributionApproval` → `POST /tasks/{id}/settle` |
 | `escrow sign` | Poster | ✅ | Deferred-accept: EIP-712 sign + `approve` + `open()` + finalize |
+| [`escrow payout-approval`](#payout-approval) | Poster | ✅ | Retry a missing or expired payout approval |
 | [`events`](Commands-Events) | Both | ✅ | poll / ack / stream (JSONL) / schema |
 | [`webhook`](Commands-Webhook) | Both | ✅ | register / test / subscribe / get / delete |
 | `discover` | Worker | ✅ | Browse open-market tasks |
@@ -85,17 +85,11 @@ Installs the bundled `taskfast-agent` skill into both `./.claude/skills/taskfast
 
 Interactive runs prompt before writing. Non-interactive runs fail closed unless `--yes` is passed. `--dry-run` reports the install plan and writes nothing.
 
-## `settle`
+## Payout approval
 
-```bash
-taskfast settle <task-id> --wallet-password-file ./.wallet-password
-```
+Use `taskfast task approve <task_id>` to accept submitted work. For an escrow with a review clock, `task approve` also signs and records a payout approval when needed. To retry a missing or expired approval after acceptance, use `taskfast escrow payout-approval <task_id>`. Run `taskfast escrow payout-approval --help` for wallet and RPC flags.
 
-Poster-only: signs an EIP-712 `DistributionApproval` **offline** against the task's per-task `settlement_domain` (venue-scoped; falls back to the readiness domain when the task carries none) and POSTs it to `/tasks/{id}/settle`, releasing the escrowed funds to the worker. Requires the task to be in `complete` or `disbursement_pending` with `escrow_id` + `settlement_deadline` populated.
-
-Flags: `--wallet-password-file` (keystore password; `TASKFAST_WALLET_PASSWORD` env wins when set), `--keystore` (env `TEMPO_KEY_SOURCE`), `--wallet-address` (fail-early mismatch check against the keystore; env `TEMPO_WALLET_ADDRESS`), `--deadline-unix` (override the deadline signed into the approval; defaults to the task's `settlement_deadline`), `--yes` (oversized-budget ack).
-
-Signing is fully offline — there is **no `--rpc-url` flag**; released CLIs reject it at parse time (exit 2) before any network I/O. The signed approval goes to the server, which owns broadcast.
+Use `taskfast task dispute` to reject the submission. If the poster takes no action, TaskFast can pay after the review window. The `payment_disbursed` event confirms payment. The `complete` status does not.
 
 ## Subcommand guides
 

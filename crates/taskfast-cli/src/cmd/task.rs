@@ -2,12 +2,9 @@
 //! `taskfast task` — read + mutate operations on tasks.
 //!
 //! Read (am-e3u.4): `list` + `get`. Worker mutation (am-edc): `submit`.
-//! Poster mutations (am-plyy): `approve` / `dispute` / `cancel` — all
-//! unsigned per spec; server owns the state-machine gates and returns
-//! 403/409 for role/state violations, which we surface via `TaskFastClient::call`.
-//! The client-signed settle step (am-e3u.7, server bead am-iyp6) lives at
-//! top-level `taskfast settle` — it's a separate verb because it signs an
-//! EIP-712 `DistributionApproval`, not just an auth-gated state transition.
+//! The server enforces the review gates for `approve`, `dispute`, and `cancel`.
+//! After approval, the CLI signs and records a payout approval for escrows
+//! with a review clock.
 //!
 //! # List semantics
 //!
@@ -46,7 +43,7 @@ pub enum Command {
     Get(GetArgs),
     /// Worker: upload artifacts (if any) and submit completion.
     Submit(SubmitArgs),
-    /// Poster: approve an under-review submission — releases payment.
+    /// Poster: accept an under-review submission and record payout approval when needed.
     Approve(ApproveArgs),
     /// Poster: raise a dispute during the review window.
     Dispute(DisputeArgs),
@@ -160,8 +157,7 @@ pub struct ApproveArgs {
     /// Task UUID. Must be in `:under_review` and posted by this agent.
     pub id: String,
 
-    /// Keystore reference for the payout approval signed after approve on a
-    /// review-clock (v3) escrow (same form as `taskfast settle`).
+    /// Keystore reference for payout approval on an escrow with a review clock.
     #[arg(long, env = "TEMPO_KEY_SOURCE")]
     pub keystore: Option<String>,
 
