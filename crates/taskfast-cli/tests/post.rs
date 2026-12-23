@@ -793,6 +793,12 @@ async fn post_against_submit(first: ResponseTemplate) -> Posted {
     Mock::given(method("POST"))
         .and(path("/task_drafts"))
         .and(header("x-api-key", "test-key"))
+        .and(body_partial_json(json!({
+            "poster_wallet_address": format!("{:#x}", signer.address()),
+            "pickup_deadline_hours": 24,
+            "title": "test task",
+            "description": "a test",
+        })))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "draft_id": draft_id,
             "payload_to_sign": format!("0xa9059cbb{}", "00".repeat(64)),
@@ -853,11 +859,9 @@ async fn post_against_submit(first: ResponseTemplate) -> Posted {
     }
 }
 
-/// One prepare, one fee transfer, two equal submits, and the task.
-async fn assert_one_fee_and_repeated_submit(first: ResponseTemplate) {
-    let run = post_against_submit(first).await;
-    let v = envelope_value(&run.result.expect("post should succeed"));
-    assert_eq!(v["data"]["task_id"], run.task_id.to_string());
+/// The whole request list: config, one prepare, `submits` equal submits, and
+/// one fee transfer.
+fn assert_requests(run: &Posted, submits: usize) {
     let [hash] = &run.hashes[..] else {
         panic!("one fee transfer: {:?}", run.hashes)
     };
@@ -868,8 +872,8 @@ async fn assert_one_fee_and_repeated_submit(first: ResponseTemplate) {
         key.clone(),
         json!({ "signature": hash }),
     );
-    let [config, prepare, first, second] = &run.requests[..] else {
-        panic!("four requests: {:?}", run.requests)
+    let [config, prepare, rest @ ..] = &run.requests[..] else {
+        panic!("config and prepare: {:?}", run.requests)
     };
     assert_eq!(
         (&*config.0, &config.1),
@@ -880,7 +884,14 @@ async fn assert_one_fee_and_repeated_submit(first: ResponseTemplate) {
         (&*prepare.0, &prepare.1, &prepare.2),
         ("POST /task_drafts", &None, &key)
     );
-    assert_eq!([first, second], [&submit, &submit]);
+    assert_eq!(rest, vec![submit; submits]);
+}
+
+async fn assert_one_fee_and_repeated_submit(first: ResponseTemplate) {
+    let run = post_against_submit(first).await;
+    assert_requests(&run, 2);
+    let v = envelope_value(&run.result.expect("post should succeed"));
+    assert_eq!(v["data"]["task_id"], run.task_id.to_string());
 }
 
 #[tokio::test]
@@ -901,9 +912,7 @@ async fn post_does_not_repeat_a_refused_submit() {
     }));
     let run = post_against_submit(refused).await;
 
-    assert_eq!(run.submits(), 1, "{:?}", run.requests);
-    assert_eq!(run.requests.len(), 3, "{:?}", run.requests);
-    assert_eq!(run.hashes.len(), 1, "one fee transfer");
+    assert_requests(&run, 1);
     let err = run.result.expect_err("a refusal is final");
     let text = &err.recovery().expect("recovery").text;
     assert!(text.contains("task list --kind posted"), "{text}");
@@ -916,29 +925,7 @@ async fn post_does_not_repeat_a_refused_submit() {
 /// F1.2: the server's wait ends the post at once and reaches the caller.
 async fn assert_one_submit_and_kept_wait(first: ResponseTemplate) -> CmdError {
     let run = post_against_submit(first).await;
-    assert_eq!(run.hashes.len(), 1, "one fee transfer");
-    let [config, prepare, submit] = &run.requests[..] else {
-        panic!("three requests: {:?}", run.requests)
-    };
-    let key = Some("test-key".to_string());
-    assert_eq!(
-        (&*config.0, &config.1),
-        ("GET /config/network", &None),
-        "{config:?}"
-    );
-    assert_eq!(
-        (&*prepare.0, &prepare.1, &prepare.2),
-        ("POST /task_drafts", &None, &key)
-    );
-    assert_eq!(
-        *submit,
-        (
-            format!("POST /task_drafts/{}/submit", run.draft_id),
-            None,
-            key,
-            json!({ "signature": run.hashes[0] }),
-        )
-    );
+    assert_requests(&run, 1);
     let err = run.result.expect_err("the wait is past the budget");
     let recovery = err.recovery().expect("recovery");
     assert_eq!(
@@ -959,13 +946,28 @@ async fn post_keeps_the_wait_of_a_503_with_retry_after() {
 
 #[tokio::test]
 async fn post_keeps_the_wait_of_a_429_with_an_http_date() {
-    let date = (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1))
-        .strftime("%a, %d %b %Y %H:%M:%S GMT")
-        .to_string();
-    let first = ResponseTemplate::new(429).insert_header("Retry-After", date.as_str());
-    let err = assert_one_submit_and_kept_wait(first).await;
-    let wait = err.retry_after().expect("retry_after").as_secs();
-    assert!((3590..=3600).contains(&wait), "{wait}");
-    let text = &err.recovery().unwrap().text;
-    assert!(text.contains("A task may already exist"), "{text}");
+    for form in [
+        "%a, %d %b %Y %H:%M:%S GMT",
+        "%A, %d-%b-%y %H:%M:%S GMT",
+        "%a %b %e %H:%M:%S %Y",
+    ] {
+        let date = (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1))
+            .strftime(form)
+            .to_string();
+        let first = ResponseTemplate::new(429).insert_header("Retry-After", date.as_str());
+        let err = assert_one_submit_and_kept_wait(first).await;
+        let wait = err.retry_after().expect("retry_after").as_secs();
+        assert!((3590..=3600).contains(&wait), "{date}: {wait}");
+        let text = &err.recovery().unwrap().text;
+        assert!(text.contains("A task may already exist"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn post_does_not_repeat_a_redirected_submit() {
+    let first = ResponseTemplate::new(302).insert_header("Location", "/elsewhere");
+    let run = post_against_submit(first).await;
+    assert_requests(&run, 1);
+    let err = run.result.expect_err("a redirect is final");
+    assert!(err.to_string().contains("302"), "{err}");
 }

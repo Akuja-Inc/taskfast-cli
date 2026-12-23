@@ -1029,3 +1029,25 @@ fn display_or_status<'a>(body: &'a ErrorBody, status: &'a str) -> &'a str {
 fn format_status(code: u16, detail: &str) -> String {
     format!("HTTP {code}: {detail}")
 }
+
+#[cfg(test)]
+mod tests {
+    /// The three literal examples of RFC 9110 §5.6.7, one hour ahead.
+    #[test]
+    fn retry_after_accepts_all_three_http_date_forms() {
+        let now: jiff::Timestamp = "1994-11-06T07:49:37Z".parse().unwrap();
+        for date in [
+            "Sun, 06 Nov 1994 08:49:37 GMT",
+            "Sunday, 06-Nov-94 08:49:37 GMT",
+            "Sun Nov  6 08:49:37 1994",
+        ] {
+            let mut headers = super::HeaderMap::new();
+            headers.insert(reqwest::header::RETRY_AFTER, date.parse().unwrap());
+            assert_eq!(
+                super::retry_after_wait(&headers, now),
+                Some(std::time::Duration::from_secs(3600)),
+                "{date}"
+            );
+        }
+    }
+}

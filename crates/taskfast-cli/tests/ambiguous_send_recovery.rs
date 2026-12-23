@@ -266,6 +266,16 @@ async fn post_with_a_lost_acknowledgement_names_the_draft_and_the_hash() {
 /// prepare's body is matched by its mock, so it is left out here.
 type Seen = (String, Option<String>, Option<String>, Value);
 
+/// The fields `spec/openapi.yaml` requires of a prepare.
+fn prepare_fields(wallet: &str) -> Value {
+    json!({
+        "poster_wallet_address": wallet,
+        "pickup_deadline_hours": 24,
+        "title": "t",
+        "description": "d",
+    })
+}
+
 async fn requests(server: &MockServer) -> Vec<Seen> {
     let received = server.received_requests().await.unwrap();
     received
@@ -317,7 +327,7 @@ async fn post_whose_draft_submission_fails_after_a_paid_fee_keeps_the_voucher_an
     Mock::given(method("POST"))
         .and(path("/task_drafts"))
         .and(header("x-api-key", "k"))
-        .and(body_partial_json(json!({"title": "t", "description": "d"})))
+        .and(body_partial_json(prepare_fields(&fx.address)))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "draft_id": DRAFT_ID,
             "payload_to_sign": calldata,
@@ -394,7 +404,7 @@ async fn post_names_the_finish_command_on_stderr_before_it_waits() {
     Mock::given(method("POST"))
         .and(path("/task_drafts"))
         .and(header("x-api-key", "k"))
-        .and(body_partial_json(json!({"title": "t", "description": "d"})))
+        .and(body_partial_json(prepare_fields(&fx.address)))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "draft_id": DRAFT_ID,
             "payload_to_sign": calldata,
@@ -476,8 +486,8 @@ async fn binary(args: Vec<String>, cwd: PathBuf, env: Vec<(&'static str, String)
     .unwrap()
 }
 
-/// F1.1: each printed command reaches the API the post used, from another
-/// directory and from a shell that now points somewhere else.
+/// F1.1: each printed command reaches the API and account the post used, from
+/// another directory and with another key in the shell.
 #[tokio::test]
 async fn printed_recovery_commands_reach_only_the_original_api() {
     let fx = fixture(Ack::Hash, false).await;
@@ -485,7 +495,7 @@ async fn printed_recovery_commands_reach_only_the_original_api() {
     Mock::given(method("POST"))
         .and(path("/task_drafts"))
         .and(header("x-api-key", KEY))
-        .and(body_partial_json(json!({"title": "t", "description": "d"})))
+        .and(body_partial_json(prepare_fields(&fx.address)))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "draft_id": DRAFT_ID,
             "payload_to_sign": format!("0xa9059cbb{}", "00".repeat(64)),
@@ -520,67 +530,53 @@ async fn printed_recovery_commands_reach_only_the_original_api() {
         .await;
 
     let home = fx.tmp.path().to_path_buf();
-    let text = |p: &str| home.join(p).display().to_string();
-    let args = [
-        "--env",
-        "local",
-        "--allow-custom-endpoints",
-        "--api-base",
-        &fx.api.uri(),
-        "post",
-        "--title",
-        "t",
-        "--description",
-        "d",
-        "--budget",
-        "1.00",
-        "--capabilities",
-        "testing",
-        "--pickup-deadline-hours",
-        "24",
-        "--wallet-address",
-        &fx.address,
-        "--keystore",
-        &text("wallet.json"),
-        "--wallet-password-file",
-        &text("pw"),
-        "--rpc-url",
-        &fx.node.uri(),
-    ];
-    let key = || ("TASKFAST_API_KEY", KEY.to_string());
-    let out = binary(args.map(String::from).to_vec(), home.clone(), vec![key()]).await;
+    std::fs::create_dir(home.join(".taskfast")).unwrap();
+    std::fs::write(
+        home.join(".taskfast/config.json"),
+        json!({ "api_key": KEY }).to_string(),
+    )
+    .unwrap();
+    let out = binary(post_args(&fx, &fx.api.uri()), home.clone(), vec![]).await;
 
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     let message = error_payload(&out)["message"].as_str().unwrap().to_string();
     let all = format!("{stderr}{message}");
     assert!(!all.contains(KEY), "{all}");
+    assert!(!all.contains(&fx.api.uri()), "{all}");
 
     let elsewhere = tempfile::tempdir().unwrap();
-    let moved = vec![
-        key(),
-        ("TASKFAST_API", decoy.uri()),
-        ("TASKFAST_ENV", "prod".to_string()),
-        ("TASKFAST_ALLOW_CUSTOM_ENDPOINTS", "true".to_string()),
-    ];
+    let shell = |base: String| {
+        vec![
+            ("TASKFAST_API_KEY", "another-key".to_string()),
+            ("TASKFAST_API", base),
+            ("TASKFAST_ENV", "prod".to_string()),
+            ("TASKFAST_ALLOW_CUSTOM_ENDPOINTS", "true".to_string()),
+        ]
+    };
     let commands = [
         printed(&stderr, "taskfast fee submit-draft"),
         printed(&message, "taskfast fee submit-draft"),
         printed(&message, "taskfast task list --kind posted"),
     ];
     for command in commands {
-        let before = fx.api.received_requests().await.unwrap().len();
-        let args = command.split_whitespace().skip(1).map(String::from);
-        binary(args.collect(), elsewhere.path().into(), moved.clone()).await;
-        let seen = fx.api.received_requests().await.unwrap();
-        assert_eq!(seen.len(), before + 1, "{command}");
-        assert_eq!(seen[before].headers.get("x-api-key").unwrap(), KEY);
-        if command.contains("submit-draft") {
-            assert_eq!(seen[before].url.path(), submit, "{command}");
-            assert_eq!(
-                serde_json::from_slice::<Value>(&seen[before].body).unwrap(),
-                json!({ "signature": fx.local_hash() })
-            );
-        }
+        let args: Vec<String> = command
+            .split_whitespace()
+            .skip(1)
+            .map(String::from)
+            .collect();
+        let before = requests(&fx.api).await.len();
+        let refused = binary(args.clone(), elsewhere.path().into(), shell(decoy.uri())).await;
+        assert_eq!(refused.status.code(), Some(2), "{command}");
+        let refusal = error_payload(&refused)["message"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(refusal.contains("nothing was sent"), "{refusal}");
+        assert!(!refusal.contains(&decoy.uri()), "{refusal}");
+        assert_eq!(requests(&fx.api).await.len(), before, "{command}");
+
+        binary(args, elsewhere.path().into(), shell(fx.api.uri())).await;
+        assert_eq!(requests(&fx.api).await.len(), before + 1, "{command}");
     }
     let submit = submit_of(KEY, &fx.local_hash());
     let posted = (
@@ -601,5 +597,90 @@ async fn printed_recovery_commands_reach_only_the_original_api() {
         ]
     );
     assert_eq!(requests(&decoy).await, []);
-    assert!(message.contains("TASKFAST_API_KEY"), "{message}");
+}
+
+fn post_args(fx: &Fixture, base: &str) -> Vec<String> {
+    let text = |p: &str| fx.tmp.path().join(p).display().to_string();
+    [
+        "--env",
+        "local",
+        "--allow-custom-endpoints",
+        "--api-base",
+        base,
+        "post",
+        "--title",
+        "t",
+        "--description",
+        "d",
+        "--budget",
+        "1.00",
+        "--capabilities",
+        "testing",
+        "--pickup-deadline-hours",
+        "24",
+        "--wallet-address",
+        &fx.address,
+        "--keystore",
+        &text("wallet.json"),
+        "--wallet-password-file",
+        &text("pw"),
+        "--rpc-url",
+        &fx.node.uri(),
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+/// A custom API base can hold a credential in its path: no output names it.
+#[tokio::test]
+async fn recovery_output_never_prints_a_custom_api_base() {
+    const SECRET: &str = "path-credential-5e1f";
+    for (ack, quiet) in [
+        (Ack::Hash, false),
+        (Ack::Hash, true),
+        (Ack::GatewayTimeout, false),
+    ] {
+        let fx = fixture(ack, false).await;
+        Mock::given(method("POST"))
+            .and(path(format!("/{SECRET}/task_drafts")))
+            .and(header("x-api-key", KEY))
+            .and(body_partial_json(prepare_fields(&fx.address)))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "draft_id": DRAFT_ID,
+                "payload_to_sign": format!("0xa9059cbb{}", "00".repeat(64)),
+                "token_address": TOKEN_ADDR,
+            })))
+            .mount(&fx.api)
+            .await;
+        for reply in [
+            ResponseTemplate::new(503),
+            ResponseTemplate::new(429).insert_header("Retry-After", "3600"),
+        ] {
+            Mock::given(method("POST"))
+                .and(path(format!("/{SECRET}/task_drafts/{DRAFT_ID}/submit")))
+                .respond_with(reply)
+                .up_to_n_times(1)
+                .mount(&fx.api)
+                .await;
+        }
+        let mut args = post_args(&fx, &format!("{}/{SECRET}", fx.api.uri()));
+        if quiet {
+            args.insert(0, "--quiet".to_string());
+        }
+        let out = binary(
+            args,
+            fx.tmp.path().into(),
+            vec![("TASKFAST_API_KEY", KEY.to_string())],
+        )
+        .await;
+
+        assert_ne!(out.status.code(), Some(0));
+        let all = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(all.contains("fee submit-draft"), "{all}");
+        assert!(!all.contains(SECRET), "{all}");
+    }
 }
