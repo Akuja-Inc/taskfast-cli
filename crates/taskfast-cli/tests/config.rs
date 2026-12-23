@@ -628,3 +628,796 @@ async fn init_dry_run_without_a_key_on_newer_schema_config_blocks_the_agent_acti
         src
     );
 }
+
+fn expected_settings_hex(api_base: &str, config_bytes: &[u8]) -> String {
+    let mut input = Vec::with_capacity(8 + api_base.len() + config_bytes.len());
+    input.extend_from_slice(&(api_base.len() as u64).to_be_bytes());
+    input.extend_from_slice(api_base.as_bytes());
+    input.extend_from_slice(config_bytes);
+    hex::encode(alloy_primitives::keccak256(input))
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn protected_settings_me_reaches_local_missing_api_key() {
+    let tmp = private_tempdir();
+    let body = r#"{"schema_version":2,"environment":"local","agent_id":"agent_test","receipt_timeout":"90s"}"#;
+    let path = write_config(tmp.path(), body);
+    let server = wiremock::MockServer::start().await;
+    let base = server.uri();
+    let expected = expected_settings_hex(&base, body.as_bytes());
+    let (dir, base_arg) = (tmp.path().to_path_buf(), base.clone());
+
+    let out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
+            .current_dir(&dir)
+            .env_clear()
+            .env("TASKFAST_EXPECTED_SETTINGS", expected)
+            .arg("--no-trace")
+            .arg("--config")
+            .arg(&path)
+            .args(["--api-base", &base_arg, "--protected-settings", "me"])
+            .output()
+            .expect("run taskfast")
+    })
+    .await
+    .unwrap();
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "stdout={stdout} stderr={stderr}"
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("expected JSON envelope: {e}; stdout={stdout} stderr={stderr}"));
+    assert_eq!(v["ok"], false, "{stdout}");
+    assert_eq!(v["environment"], "local", "{stdout}");
+    assert_eq!(v["error"]["code"], "missing_api_key", "{stdout}");
+    assert!(stderr.is_empty(), "expected empty stderr, got: {stderr}");
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[cfg(unix)]
+fn digest_bytes(api_base: &str, config_bytes: &[u8]) -> [u8; 32] {
+    let mut input = Vec::with_capacity(8 + api_base.len() + config_bytes.len());
+    input.extend_from_slice(&(api_base.len() as u64).to_be_bytes());
+    input.extend_from_slice(api_base.as_bytes());
+    input.extend_from_slice(config_bytes);
+    alloy_primitives::keccak256(input).0
+}
+
+#[cfg(unix)]
+fn assert_protected_refused(out: &std::process::Output, quiet: bool, trace_dir: &std::path::Path) {
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "expected empty stdout, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let expected_stderr = if quiet {
+        ""
+    } else {
+        "protected settings refused\n"
+    };
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        expected_stderr,
+        "unexpected stderr"
+    );
+    let traces_empty = match std::fs::read_dir(trace_dir) {
+        Ok(mut it) => it.next().is_none(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => panic!("read trace dir: {e}"),
+    };
+    assert!(traces_empty, "protected refusal must not emit a trace");
+}
+
+#[cfg(unix)]
+fn run_isolated(
+    dir: &std::path::Path,
+    envs: &[(&str, &str)],
+    args: &[&str],
+) -> std::process::Output {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"));
+    cmd.current_dir(dir).env_clear();
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.args(args).output().expect("run taskfast")
+}
+
+#[cfg(unix)]
+#[test]
+fn protected_loader_binds_original_bytes_and_base() {
+    use taskfast_cli::config::{Config, ProtectedSettingsRefused};
+    let tmp = private_tempdir();
+    let body = r#"{"schema_version":2,"environment":"local","agent_id":"agent_test","receipt_timeout":"90s","extra":"orig"}"#;
+    let path = write_config(tmp.path(), body);
+    let base = "http://127.0.0.1:18080";
+    let expected = digest_bytes(base, body.as_bytes());
+
+    let cfg = Config::load_protected(&path, base, &expected).expect("matching input loads");
+    assert_eq!(cfg.environment, Some(Environment::Local));
+    assert_eq!(cfg.agent_id.as_deref(), Some("agent_test"));
+    assert_eq!(cfg.receipt_timeout.as_deref(), Some("90s"));
+
+    let with_space = format!("{body} ");
+    std::fs::write(&path, &with_space).unwrap();
+    assert_eq!(
+        Config::load_protected(&path, base, &expected),
+        Err(ProtectedSettingsRefused)
+    );
+
+    let changed_unknown = body.replace("orig", "changed");
+    std::fs::write(&path, &changed_unknown).unwrap();
+    assert_eq!(
+        Config::load_protected(&path, base, &expected),
+        Err(ProtectedSettingsRefused)
+    );
+
+    std::fs::write(&path, body).unwrap();
+    assert_eq!(
+        Config::load_protected(&path, "http://127.0.0.1:18081", &expected),
+        Err(ProtectedSettingsRefused)
+    );
+
+    let mut wrong = expected;
+    wrong[31] ^= 0x01;
+    assert_eq!(
+        Config::load_protected(&path, base, &wrong),
+        Err(ProtectedSettingsRefused)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn protected_loader_requires_present_valid_config() {
+    use taskfast_cli::config::{Config, ProtectedSettingsRefused};
+    let tmp = private_tempdir();
+    let base = "http://127.0.0.1:18080";
+    let valid = r#"{"schema_version":2,"environment":"local","agent_id":"agent_test"}"#;
+    let path = write_config(tmp.path(), valid);
+    assert!(Config::load_protected(&path, base, &digest_bytes(base, valid.as_bytes())).is_ok());
+
+    let missing = tmp.path().join(".taskfast/missing.json");
+    assert_eq!(
+        Config::load_protected(&missing, base, &digest_bytes(base, valid.as_bytes())),
+        Err(ProtectedSettingsRefused)
+    );
+
+    let dir_path = tmp.path().join(".taskfast/subdir");
+    std::fs::create_dir(&dir_path).unwrap();
+    assert_eq!(
+        Config::load_protected(&dir_path, base, &digest_bytes(base, b"")),
+        Err(ProtectedSettingsRefused)
+    );
+
+    for bad in [
+        "{ not json",
+        r#"{"schema_version":2,"environment":"local","agent_id":42}"#,
+        r#"{"schema_version":2,"agent_id":"agent_test"}"#,
+        r#"{"schema_version":2,"environment":"local","api_base":"http://127.0.0.1:18080"}"#,
+    ] {
+        std::fs::write(&path, bad).unwrap();
+        let err = Config::load_protected(&path, base, &digest_bytes(base, bad.as_bytes()))
+            .expect_err("invalid config must be refused");
+        assert_eq!(err, ProtectedSettingsRefused);
+        assert_eq!(err.to_string(), "protected settings refused");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn protected_refuses_incomplete_or_invalid_expectation() {
+    let tmp = private_tempdir();
+    let body = r#"{"schema_version":2,"environment":"local","agent_id":"agent_test","receipt_timeout":"90s"}"#;
+    let path = write_config(tmp.path(), body);
+    let trace_dir = tmp.path().join("traces");
+    let server = wiremock::MockServer::start().await;
+    let base = server.uri();
+    let valid = expected_settings_hex(&base, body.as_bytes());
+    let mut wrong = digest_bytes(&base, body.as_bytes());
+    wrong[0] ^= 0xff;
+    let wrong_hex = hex::encode(wrong);
+    let short_hex = valid[..62].to_string();
+    let long_hex = format!("{valid}00");
+    let nonhex = format!("z{}", &valid[1..]);
+
+    let cases: Vec<(bool, Option<&str>, bool)> = vec![
+        (false, Some(&valid), false),
+        (true, None, false),
+        (true, Some(""), false),
+        (true, Some(&short_hex), false),
+        (true, Some(&long_hex), false),
+        (true, Some(&nonhex), false),
+        (true, Some(&wrong_hex), false),
+        (true, None, true),
+    ];
+
+    for (with_switch, env_val, quiet) in cases {
+        let dir = tmp.path().to_path_buf();
+        let path_s = path.display().to_string();
+        let trace_s = trace_dir.display().to_string();
+        let base_s = base.clone();
+        let mut envs = vec![("TASKFAST_TRACE_DIR".to_string(), trace_s)];
+        if let Some(v) = env_val {
+            envs.push(("TASKFAST_EXPECTED_SETTINGS".to_string(), v.to_string()));
+        }
+        let mut args = vec!["--config", &path_s, "--api-base", &base_s];
+        if quiet {
+            args.push("--quiet");
+        }
+        if with_switch {
+            args.push("--protected-settings");
+        }
+        args.push("me");
+        let args_owned: Vec<String> = args.into_iter().map(str::to_string).collect();
+        let out = tokio::task::spawn_blocking(move || {
+            let env_refs: Vec<(&str, &str)> =
+                envs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let arg_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
+            run_isolated(&dir, &env_refs, &arg_refs)
+        })
+        .await
+        .unwrap();
+        assert_protected_refused(&out, quiet, &trace_dir);
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn protected_refuses_conflicting_inputs_and_reload_commands() {
+    let tmp = private_tempdir();
+    let body = r#"{"schema_version":2,"environment":"local","agent_id":"agent_test"}"#;
+    let path = write_config(tmp.path(), body);
+    let trace_dir = tmp.path().join("traces");
+    let server = wiremock::MockServer::start().await;
+    let base = server.uri();
+    let valid = expected_settings_hex(&base, body.as_bytes());
+    let path_s = path.display().to_string();
+    let trace_s = trace_dir.display().to_string();
+
+    let cases: Vec<(Vec<(&str, &str)>, Vec<&str>)> = vec![
+        (
+            vec![
+                ("TASKFAST_TRACE_DIR", &trace_s),
+                ("TASKFAST_EXPECTED_SETTINGS", &valid),
+            ],
+            vec![
+                "--config",
+                &path_s,
+                "--api-base",
+                &base,
+                "--protected-settings",
+                "init",
+                "--skip-wallet",
+                "--no-interactive",
+            ],
+        ),
+        (
+            vec![
+                ("TASKFAST_TRACE_DIR", &trace_s),
+                ("TASKFAST_EXPECTED_SETTINGS", &valid),
+            ],
+            vec![
+                "--config",
+                &path_s,
+                "--api-base",
+                &base,
+                "--protected-settings",
+                "config",
+                "show",
+            ],
+        ),
+        (
+            vec![
+                ("TASKFAST_TRACE_DIR", &trace_s),
+                ("TASKFAST_EXPECTED_SETTINGS", &valid),
+            ],
+            vec![
+                "--config",
+                &path_s,
+                "--protected-settings",
+                "me",
+                "--resume",
+            ],
+        ),
+        (
+            vec![
+                ("TASKFAST_TRACE_DIR", &trace_s),
+                ("TASKFAST_EXPECTED_SETTINGS", &valid),
+            ],
+            vec![
+                "--config",
+                &path_s,
+                "--api-base",
+                "",
+                "--protected-settings",
+                "me",
+                "--resume",
+            ],
+        ),
+        (
+            vec![
+                ("TASKFAST_TRACE_DIR", &trace_s),
+                ("TASKFAST_EXPECTED_SETTINGS", &valid),
+            ],
+            vec![
+                "--config",
+                &path_s,
+                "--api-base",
+                "http://127.0.0.1:9",
+                "--protected-settings",
+                "me",
+                "--resume",
+            ],
+        ),
+        (
+            vec![
+                ("TASKFAST_TRACE_DIR", &trace_s),
+                ("TASKFAST_EXPECTED_SETTINGS", &valid),
+            ],
+            vec![
+                "--config",
+                &path_s,
+                "--api-base",
+                &base,
+                "--env",
+                "staging",
+                "--protected-settings",
+                "me",
+                "--resume",
+            ],
+        ),
+        (
+            vec![
+                ("TASKFAST_TRACE_DIR", &trace_s),
+                ("TASKFAST_EXPECTED_SETTINGS", &valid),
+            ],
+            vec![
+                "--config",
+                &path_s,
+                "--api-base",
+                &base,
+                "--api-key",
+                "",
+                "--protected-settings",
+                "me",
+                "--resume",
+            ],
+        ),
+        (
+            vec![
+                ("TASKFAST_TRACE_DIR", &trace_s),
+                ("TASKFAST_EXPECTED_SETTINGS", &valid),
+                ("TASKFAST_API_KEY", ""),
+            ],
+            vec![
+                "--config",
+                &path_s,
+                "--api-base",
+                &base,
+                "--protected-settings",
+                "me",
+                "--resume",
+            ],
+        ),
+        (
+            vec![
+                ("TASKFAST_TRACE_DIR", &trace_s),
+                ("TASKFAST_EXPECTED_SETTINGS", &valid),
+            ],
+            vec![
+                "--config",
+                &path_s,
+                "--api-base",
+                &base,
+                "--context-check",
+                "0000000000000000",
+                "--protected-settings",
+                "me",
+                "--resume",
+            ],
+        ),
+    ];
+
+    for (envs, args) in cases {
+        let dir = tmp.path().to_path_buf();
+        let envs_owned: Vec<(String, String)> = envs
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let args_owned: Vec<String> = args.into_iter().map(str::to_string).collect();
+        let out = tokio::task::spawn_blocking(move || {
+            let env_refs: Vec<(&str, &str)> = envs_owned
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let arg_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
+            run_isolated(&dir, &env_refs, &arg_refs)
+        })
+        .await
+        .unwrap();
+        assert_protected_refused(&out, false, &trace_dir);
+    }
+
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn protected_refuses_unsafe_endpoint_and_redacts_errors() {
+    let tmp = private_tempdir();
+    let trace_dir = tmp.path().join("traces");
+    let server = wiremock::MockServer::start().await;
+    let base = server.uri();
+
+    let staging = r#"{"schema_version":2,"environment":"staging","agent_id":"agent_test"}"#;
+    let path = write_config(tmp.path(), staging);
+    let staging_hex = expected_settings_hex(&base, staging.as_bytes());
+    let (dir, path_s, base_s, hex_s, trace_s) = (
+        tmp.path().to_path_buf(),
+        path.display().to_string(),
+        base.clone(),
+        staging_hex.clone(),
+        trace_dir.display().to_string(),
+    );
+    let out = tokio::task::spawn_blocking(move || {
+        run_isolated(
+            &dir,
+            &[
+                ("TASKFAST_TRACE_DIR", &trace_s),
+                ("TASKFAST_EXPECTED_SETTINGS", &hex_s),
+            ],
+            &[
+                "--config",
+                &path_s,
+                "--api-base",
+                &base_s,
+                "--allow-custom-endpoints",
+                "--protected-settings",
+                "me",
+            ],
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stderr.is_empty());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["environment"], "staging");
+    assert_eq!(v["error"]["code"], "missing_api_key");
+
+    let trace_dir_refused = tmp.path().join("traces-refused");
+    let invalid_dur =
+        r#"{"schema_version":2,"environment":"staging","receipt_timeout":"MARKER_BAD_DUR"}"#;
+    let malformed = "{ MARKER_MALFORMED";
+    let cases = [(staging, false), (invalid_dur, true), (malformed, true)];
+    for (content, allow_custom) in cases {
+        std::fs::write(&path, content).unwrap();
+        let expected = expected_settings_hex(&base, content.as_bytes());
+        let (dir, path_s, base_s, trace_s) = (
+            tmp.path().to_path_buf(),
+            path.display().to_string(),
+            base.clone(),
+            trace_dir_refused.display().to_string(),
+        );
+        let out = tokio::task::spawn_blocking(move || {
+            let mut args = vec![
+                "--config",
+                &path_s,
+                "--api-base",
+                &base_s,
+                "--verbose=debug",
+                "--protected-settings",
+            ];
+            if allow_custom {
+                args.push("--allow-custom-endpoints");
+            }
+            args.push("me");
+            run_isolated(
+                &dir,
+                &[
+                    ("TASKFAST_TRACE_DIR", &trace_s),
+                    ("TASKFAST_EXPECTED_SETTINGS", &expected),
+                ],
+                &args,
+            )
+        })
+        .await
+        .unwrap();
+        assert_protected_refused(&out, false, &trace_dir_refused);
+    }
+
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ordinary_me_preserves_settings_precedence() {
+    let tmp = private_tempdir();
+    let server = wiremock::MockServer::start().await;
+    let base = server.uri();
+    let path = write_config(tmp.path(), r#"{"schema_version":2,"environment":"prod"}"#);
+    let missing = tmp.path().join(".taskfast/does-not-exist.json");
+
+    let cases = [
+        (&path, Some("staging"), Some("local"), "local"),
+        (&path, Some("staging"), None, "staging"),
+        (&path, None, None, "production"),
+        (&missing, None, None, "production"),
+    ];
+    for (cfg_path, env_var, flag_env, want_env) in cases {
+        let (dir, path_s, base_s) = (
+            tmp.path().to_path_buf(),
+            cfg_path.display().to_string(),
+            base.clone(),
+        );
+        let env_var_owned = env_var.map(str::to_string);
+        let flag_env_owned = flag_env.map(str::to_string);
+        let out = tokio::task::spawn_blocking(move || {
+            let mut envs = Vec::new();
+            if let Some(ev) = env_var_owned.as_deref() {
+                envs.push(("TASKFAST_ENV", ev));
+            }
+            let mut args = vec![
+                "--no-trace",
+                "--config",
+                &path_s,
+                "--api-base",
+                &base_s,
+                "--allow-custom-endpoints",
+            ];
+            if let Some(fe) = flag_env_owned.as_deref() {
+                args.push("--env");
+                args.push(fe);
+            }
+            args.push("me");
+            run_isolated(&dir, &envs, &args)
+        })
+        .await
+        .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["environment"], want_env);
+        assert_eq!(v["error"]["code"], "missing_api_key");
+    }
+
+    write_config(tmp.path(), r#"{"schema_version":2,"environment":"local"}"#);
+    let (dir, path_s, base_s) = (
+        tmp.path().to_path_buf(),
+        path.display().to_string(),
+        base.clone(),
+    );
+    let out = tokio::task::spawn_blocking(move || {
+        run_isolated(
+            &dir,
+            &[],
+            &[
+                "--no-trace",
+                "--config",
+                &path_s,
+                "--api-base",
+                &base_s,
+                "--allow-custom-endpoints",
+                "me",
+            ],
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["environment"], "local");
+    assert_eq!(v["error"]["code"], "missing_api_key");
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn protected_file_rejects_aliases_and_nonprivate_inputs() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use taskfast_cli::config::{Config, ProtectedSettingsRefused};
+    let tmp = private_tempdir();
+    let body = r#"{"schema_version":2,"environment":"local","agent_id":"agent_test"}"#;
+    let path = write_config(tmp.path(), body);
+    let base = "http://127.0.0.1:18080";
+    let expected = digest_bytes(base, body.as_bytes());
+
+    assert!(Config::load_protected(&path, base, &expected).is_ok());
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    assert_eq!(
+        Config::load_protected(&path, base, &expected),
+        Err(ProtectedSettingsRefused)
+    );
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o604)).unwrap();
+    assert_eq!(
+        Config::load_protected(&path, base, &expected),
+        Err(ProtectedSettingsRefused)
+    );
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let extra_link = tmp.path().join(".taskfast/hardlink.json");
+    std::fs::hard_link(&path, &extra_link).unwrap();
+    assert_eq!(
+        Config::load_protected(&path, base, &expected),
+        Err(ProtectedSettingsRefused)
+    );
+    std::fs::remove_file(&extra_link).unwrap();
+
+    let leaf_link = tmp.path().join(".taskfast/link.json");
+    symlink(&path, &leaf_link).unwrap();
+    assert_eq!(
+        Config::load_protected(&leaf_link, base, &expected),
+        Err(ProtectedSettingsRefused)
+    );
+
+    let dir_link = tmp.path().join("linked-dir");
+    symlink(tmp.path().join(".taskfast"), &dir_link).unwrap();
+    assert_eq!(
+        Config::load_protected(&dir_link.join("config.json"), base, &expected),
+        Err(ProtectedSettingsRefused)
+    );
+
+    for special in ["/dev/stdin", "/dev/null", "/dev/zero"] {
+        assert_eq!(
+            Config::load_protected(std::path::Path::new(special), base, &expected),
+            Err(ProtectedSettingsRefused),
+            "{special}"
+        );
+    }
+
+    let fifo = tmp.path().join(".taskfast/config.fifo");
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let fifo_c = fifo.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(Config::load_protected(&fifo_c, base, &expected));
+    });
+    assert_eq!(
+        rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+        Err(ProtectedSettingsRefused)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn protected_file_enforces_read_bound() {
+    use taskfast_cli::config::{Config, ProtectedSettingsRefused, PROTECTED_CONFIG_MAX_BYTES};
+    let tmp = private_tempdir();
+    let base = "http://127.0.0.1:18080";
+    let head = r#"{"schema_version":2,"environment":"local"}"#;
+    let mut exact = head.as_bytes().to_vec();
+    exact.resize(PROTECTED_CONFIG_MAX_BYTES, b' ');
+    let path = write_config(tmp.path(), std::str::from_utf8(&exact).unwrap());
+    let cfg = Config::load_protected(&path, base, &digest_bytes(base, &exact))
+        .expect("exact 1 MiB file should load");
+    assert_eq!(cfg.environment, Some(Environment::Local));
+
+    let mut over = exact.clone();
+    over.push(b' ');
+    std::fs::write(&path, &over).unwrap();
+    assert_eq!(
+        Config::load_protected(&path, base, &digest_bytes(base, &over)),
+        Err(ProtectedSettingsRefused)
+    );
+    assert_eq!(
+        Config::load_protected(&path, base, &digest_bytes(base, &exact)),
+        Err(ProtectedSettingsRefused)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn protected_refuses_independent_setting_commands_and_parent_path() {
+    let tmp = private_tempdir();
+    let body = r#"{"schema_version":2,"environment":"local","agent_id":"agent_test"}"#;
+    let path = write_config(tmp.path(), body);
+    let trace_dir = tmp.path().join("traces");
+    let server = wiremock::MockServer::start().await;
+    let base = server.uri();
+    let valid = expected_settings_hex(&base, body.as_bytes());
+    let path_s = path.display().to_string();
+    let trace_s = trace_dir.display().to_string();
+    let parent_path = tmp
+        .path()
+        .join(".taskfast")
+        .join("..")
+        .join(".taskfast")
+        .join("config.json")
+        .display()
+        .to_string();
+
+    let cases = [
+        vec![
+            "--config",
+            &path_s,
+            "--api-base",
+            &base,
+            "--protected-settings",
+            "events",
+            "poll",
+        ],
+        vec![
+            "--config",
+            &path_s,
+            "--api-base",
+            &base,
+            "--protected-settings",
+            "task",
+            "approve",
+            "00000000-0000-0000-0000-000000000000",
+        ],
+        vec![
+            "--config",
+            &path_s,
+            "--api-base",
+            &base,
+            "--protected-settings",
+            "fee",
+            "submit-draft",
+            "00000000-0000-0000-0000-000000000000",
+            "--tx-hash",
+            "0x0000000000000000000000000000000000000000000000000000000000000000",
+        ],
+        vec![
+            "--config",
+            &path_s,
+            "--api-base",
+            &base,
+            "--protected-settings",
+            "skills",
+        ],
+        vec![
+            "--config",
+            &parent_path,
+            "--api-base",
+            &base,
+            "--protected-settings",
+            "me",
+        ],
+    ];
+
+    for args in cases {
+        let dir = tmp.path().to_path_buf();
+        let trace_owned = trace_s.clone();
+        let valid_owned = valid.clone();
+        let args_owned: Vec<String> = args.into_iter().map(str::to_string).collect();
+        let out = tokio::task::spawn_blocking(move || {
+            let arg_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
+            run_isolated(
+                &dir,
+                &[
+                    ("TASKFAST_TRACE_DIR", &trace_owned),
+                    ("TASKFAST_EXPECTED_SETTINGS", &valid_owned),
+                ],
+                &arg_refs,
+            )
+        })
+        .await
+        .unwrap();
+        assert_protected_refused(&out, false, &trace_dir);
+    }
+
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+    assert!(server.received_requests().await.unwrap().is_empty());
+}

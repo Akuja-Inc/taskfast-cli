@@ -12,7 +12,13 @@ use std::path::PathBuf;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
-use taskfast_cli::{cmd, config::Config, exit, trace, Envelope, Environment};
+use taskfast_cli::{
+    cmd,
+    config::{Config, ProtectedSettingsRefused},
+    exit, trace, Envelope, Environment,
+};
+
+const EXPECTED_SETTINGS_ENV: &str = "TASKFAST_EXPECTED_SETTINGS";
 
 /// `--log-format` selector. `Text` is the human-friendly default for
 /// interactive use; `Json` emits `tracing_subscriber::fmt::json()` lines
@@ -107,6 +113,11 @@ struct Cli {
     #[arg(long, global = true)]
     no_trace: bool,
 
+    /// Require settings integrity verification via `TASKFAST_EXPECTED_SETTINGS`
+    /// before dispatching.
+    #[arg(long, global = true)]
+    protected_settings: bool,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -182,6 +193,122 @@ enum Command {
     Skills(cmd::skills::Args),
 }
 
+fn parse_expected_settings(
+    raw: Option<std::ffi::OsString>,
+) -> Result<Option<[u8; 32]>, ProtectedSettingsRefused> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let s = raw.to_str().ok_or(ProtectedSettingsRefused)?;
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ProtectedSettingsRefused);
+    }
+    let mut out = [0u8; 32];
+    hex::decode_to_slice(s, &mut out).map_err(|_| ProtectedSettingsRefused)?;
+    Ok(Some(out))
+}
+
+fn protected_command_allowed(command: &Command) -> bool {
+    match command {
+        Command::Me(_)
+        | Command::Ping(_)
+        | Command::Discover(_)
+        | Command::Dispute(_)
+        | Command::Agent(_)
+        | Command::Platform(_)
+        | Command::Wallet(_)
+        | Command::Message(_)
+        | Command::Review(_)
+        | Command::Payment(_)
+        | Command::Bid(_)
+        | Command::Artifact(_)
+        | Command::Webhook(_) => true,
+        Command::Events(ev) => match ev {
+            cmd::events::Command::Ack(_) | cmd::events::Command::Schema(_) => true,
+            cmd::events::Command::Poll(_) | cmd::events::Command::Stream(_) => false,
+        },
+        Command::Task(task) => match task {
+            cmd::task::Command::List(_)
+            | cmd::task::Command::Get(_)
+            | cmd::task::Command::Dispute(_)
+            | cmd::task::Command::Claim(_)
+            | cmd::task::Command::Refuse(_)
+            | cmd::task::Command::Concede(_)
+            | cmd::task::Command::Abort(_)
+            | cmd::task::Command::Bids(_)
+            | cmd::task::Command::Reopen(_)
+            | cmd::task::Command::Open(_)
+            | cmd::task::Command::RetryFee(_)
+            | cmd::task::Command::Edit(_)
+            | cmd::task::Command::Files(_)
+            | cmd::task::Command::File(_) => true,
+            cmd::task::Command::Submit(_)
+            | cmd::task::Command::Approve(_)
+            | cmd::task::Command::Cancel(_)
+            | cmd::task::Command::Remedy(_) => false,
+        },
+        Command::Init(_)
+        | Command::Config(_)
+        | Command::Post(_)
+        | Command::Bond(_)
+        | Command::Cast(_)
+        | Command::Escalate(_)
+        | Command::Fee(_)
+        | Command::Escrow(_)
+        | Command::Skills(_) => false,
+    }
+}
+
+fn build_protected_context<F>(
+    cli: &Cli,
+    has_api_key_override: bool,
+    expected: &[u8; 32],
+    load: F,
+) -> Result<(Config, cmd::Ctx), ProtectedSettingsRefused>
+where
+    F: FnOnce(&std::path::Path, &str, &[u8; 32]) -> Result<Config, ProtectedSettingsRefused>,
+{
+    if has_api_key_override
+        || cli.api_key.is_some()
+        || cli.context_check.is_some()
+        || !protected_command_allowed(&cli.command)
+    {
+        return Err(ProtectedSettingsRefused);
+    }
+    let api_base = cli
+        .api_base
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or(ProtectedSettingsRefused)?
+        .to_owned();
+    let cfg_path = cli.config.clone().unwrap_or_else(Config::default_path);
+    let cfg = load(&cfg_path, &api_base, expected)?;
+    let cfg_env = cfg.environment.ok_or(ProtectedSettingsRefused)?;
+    if cli.env.is_some_and(|env| env != cfg_env) {
+        return Err(ProtectedSettingsRefused);
+    }
+    let ctx = cmd::Ctx::from_parts(
+        None,
+        None,
+        Some(api_base),
+        Some(cfg_path),
+        cli.dry_run,
+        cli.quiet,
+        cli.allow_custom_endpoints,
+        &cfg,
+    )
+    .map_err(|_| ProtectedSettingsRefused)?;
+    Ok((cfg, ctx))
+}
+
+fn refuse_protected(quiet: bool) -> std::process::ExitCode {
+    if !quiet {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), "protected settings refused");
+    }
+    exit::ExitCode::Usage.into()
+}
+
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     // Parse via ArgMatches so we can derive the trace `op` (the subcommand
@@ -195,86 +322,111 @@ async fn main() -> std::process::ExitCode {
     };
     let no_trace = cli.no_trace;
 
-    let cfg_path = cli.config.clone().unwrap_or_else(Config::default_path);
-    let mut migrate_input = None;
-    let loaded = if matches!(cli.command, Command::Config(cmd::config::Command::Migrate)) {
-        Config::load_for_migrate(&cfg_path).map(|(cfg, raw)| {
-            migrate_input = Some(raw);
-            cfg
-        })
-    } else {
-        Config::load(&cfg_path)
-    };
-    let cfg = match loaded {
-        Ok(c) => c,
-        Err(e) => {
-            // Config load failure is fatal and happens before we have a Ctx.
-            // Still emit a trace line — this is an invocation that failed — and
-            // fall back to defaults for the error envelope. (A missing file
-            // loads as default above, so this only fires on a present-but-bad
-            // config, meaning the config dir already exists.)
-            let result: cmd::CmdResult = Err(cmd::CmdError::Usage(format!("config: {e}")));
-            if trace::enabled(no_trace) {
-                // Config failed to load, so there is no agent id to attribute
-                // and no HTTP call could have happened yet.
-                trace::emit_reporting(&cfg_path, None, &op, &result, None, cli.quiet);
-            }
-            if !cli.quiet {
-                let env = cli.env.unwrap_or(cmd::DEFAULT_ENVIRONMENT);
-                if let Err(err) = &result {
-                    Envelope::error(env, cli.dry_run, err).emit();
-                }
-            }
-            return exit::ExitCode::Usage.into();
-        }
+    let expected_raw = std::env::var_os(EXPECTED_SETTINGS_ENV);
+    let protected_expected = match (cli.protected_settings, expected_raw) {
+        (false, None) => None,
+        (true, None) | (false, Some(_)) => return refuse_protected(cli.quiet),
+        (true, Some(raw)) => match parse_expected_settings(Some(raw)) {
+            Ok(Some(digest)) => Some(digest),
+            _ => return refuse_protected(cli.quiet),
+        },
     };
 
-    let (mut api_base, mut api_key) = (cli.api_base, cli.api_key);
-    let pinned = cli.context_check.as_deref().map_or(Ok(()), |want| {
-        let env = cli
-            .env
-            .or(cfg.environment)
-            .unwrap_or(cmd::DEFAULT_ENVIRONMENT);
-        let config_key = cfg.api_key.as_deref();
-        cmd::fee_draft::pin_context(want, env, &mut api_base, &mut api_key, config_key)
-    });
-    let ctx = match pinned.and_then(|()| {
-        cmd::Ctx::from_parts(
-            api_key,
-            cli.env,
-            api_base,
-            Some(cfg_path.clone()),
-            cli.dry_run,
-            cli.quiet,
-            cli.allow_custom_endpoints,
-            &cfg,
-        )
-    }) {
-        Ok(c) => c,
-        Err(e) => {
-            // Malformed duration strings in config surface here, before any
-            // subcommand runs. Emit the same Usage envelope as a bad flag —
-            // and a trace line, since this is still a failed invocation.
-            let result: cmd::CmdResult = Err(e);
-            if trace::enabled(no_trace) {
-                // Ctx construction is still pre-flight; no HTTP call has run.
-                trace::emit_reporting(
-                    &cfg_path,
-                    cfg.agent_id.as_deref(),
-                    &op,
-                    &result,
-                    None,
-                    cli.quiet,
-                );
-            }
-            if !cli.quiet {
-                let env = cli.env.unwrap_or(cmd::DEFAULT_ENVIRONMENT);
-                if let Err(err) = &result {
-                    Envelope::error(env, cli.dry_run, err).emit();
-                }
-            }
-            return exit::ExitCode::Usage.into();
+    let mut migrate_input = None;
+    let (cfg, ctx) = if let Some(expected) = protected_expected {
+        let has_api_key_override =
+            cli.api_key.is_some() || std::env::var_os("TASKFAST_API_KEY").is_some();
+        match build_protected_context(
+            &cli,
+            has_api_key_override,
+            &expected,
+            Config::load_protected,
+        ) {
+            Ok(pair) => pair,
+            Err(_) => return refuse_protected(cli.quiet),
         }
+    } else {
+        let cfg_path = cli.config.clone().unwrap_or_else(Config::default_path);
+        let loaded = if matches!(cli.command, Command::Config(cmd::config::Command::Migrate)) {
+            Config::load_for_migrate(&cfg_path).map(|(cfg, raw)| {
+                migrate_input = Some(raw);
+                cfg
+            })
+        } else {
+            Config::load(&cfg_path)
+        };
+        let cfg = match loaded {
+            Ok(c) => c,
+            Err(e) => {
+                // Config load failure is fatal and happens before we have a Ctx.
+                // Still emit a trace line — this is an invocation that failed — and
+                // fall back to defaults for the error envelope. (A missing file
+                // loads as default above, so this only fires on a present-but-bad
+                // config, meaning the config dir already exists.)
+                let result: cmd::CmdResult = Err(cmd::CmdError::Usage(format!("config: {e}")));
+                if trace::enabled(no_trace) {
+                    // Config failed to load, so there is no agent id to attribute
+                    // and no HTTP call could have happened yet.
+                    trace::emit_reporting(&cfg_path, None, &op, &result, None, cli.quiet);
+                }
+                if !cli.quiet {
+                    let env = cli.env.unwrap_or(cmd::DEFAULT_ENVIRONMENT);
+                    if let Err(err) = &result {
+                        Envelope::error(env, cli.dry_run, err).emit();
+                    }
+                }
+                return exit::ExitCode::Usage.into();
+            }
+        };
+
+        let (mut api_base, mut api_key) = (cli.api_base, cli.api_key);
+        let pinned = cli.context_check.as_deref().map_or(Ok(()), |want| {
+            let env = cli
+                .env
+                .or(cfg.environment)
+                .unwrap_or(cmd::DEFAULT_ENVIRONMENT);
+            let config_key = cfg.api_key.as_deref();
+            cmd::fee_draft::pin_context(want, env, &mut api_base, &mut api_key, config_key)
+        });
+        let ctx = match pinned.and_then(|()| {
+            cmd::Ctx::from_parts(
+                api_key,
+                cli.env,
+                api_base,
+                Some(cfg_path.clone()),
+                cli.dry_run,
+                cli.quiet,
+                cli.allow_custom_endpoints,
+                &cfg,
+            )
+        }) {
+            Ok(c) => c,
+            Err(e) => {
+                // Malformed duration strings in config surface here, before any
+                // subcommand runs. Emit the same Usage envelope as a bad flag —
+                // and a trace line, since this is still a failed invocation.
+                let result: cmd::CmdResult = Err(e);
+                if trace::enabled(no_trace) {
+                    // Ctx construction is still pre-flight; no HTTP call has run.
+                    trace::emit_reporting(
+                        &cfg_path,
+                        cfg.agent_id.as_deref(),
+                        &op,
+                        &result,
+                        None,
+                        cli.quiet,
+                    );
+                }
+                if !cli.quiet {
+                    let env = cli.env.unwrap_or(cmd::DEFAULT_ENVIRONMENT);
+                    if let Err(err) = &result {
+                        Envelope::error(env, cli.dry_run, err).emit();
+                    }
+                }
+                return exit::ExitCode::Usage.into();
+            }
+        };
+        (cfg, ctx)
     };
 
     if let Some(level) = cli.verbose.as_deref() {
@@ -414,4 +566,126 @@ fn init_logging(level: &str, format: LogFormat) {
             .boxed(),
     };
     let _ = tracing_subscriber::registry().with(layer).try_init();
+}
+
+#[cfg(test)]
+#[test]
+fn protected_context_consumes_one_checked_result() {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    let path = PathBuf::from("/tmp/protected-unit/.taskfast/config.json");
+    let base = "http://127.0.0.1:43210";
+    let cli = Cli {
+        api_key: None,
+        env: None,
+        api_base: Some(base.to_owned()),
+        config: Some(path.clone()),
+        context_check: None,
+        dry_run: false,
+        verbose: None,
+        log_format: None,
+        quiet: false,
+        allow_custom_endpoints: false,
+        no_trace: true,
+        protected_settings: true,
+        command: Command::Me(cmd::me::Args { resume: false }),
+    };
+    let body =
+        br#"{"schema_version":2,"environment":"local","agent_id":"a1","receipt_timeout":"90s"}"#;
+    let expected = taskfast_cli::config::protected_settings_digest(base, body);
+    let calls = Cell::new(0usize);
+
+    let (cfg, ctx) = build_protected_context(&cli, false, &expected, |p, b, d| {
+        calls.set(calls.get() + 1);
+        assert_eq!(p, path.as_path());
+        assert_eq!(b, base);
+        assert_eq!(d, &expected);
+        let parsed: Config = serde_json::from_slice(body).unwrap();
+        Ok(parsed)
+    })
+    .expect("protected context should succeed");
+
+    assert_eq!(calls.get(), 1);
+    assert_eq!(ctx.config_path, path);
+    assert_eq!(ctx.environment, Environment::Local);
+    assert_eq!(cfg.environment, Some(Environment::Local));
+    assert_eq!(ctx.base_url(), base);
+    assert_eq!(ctx.receipt_timeout, Some(Duration::from_secs(90)));
+    assert_eq!(ctx.api_key, None);
+}
+
+#[cfg(test)]
+#[test]
+fn protected_command_classification_allows_checked_ctx_only() {
+    use std::cell::Cell;
+
+    fn cli_for(command: Command) -> Cli {
+        Cli {
+            api_key: None,
+            env: None,
+            api_base: Some("http://127.0.0.1:43210".to_owned()),
+            config: Some(PathBuf::from("/tmp/protected-unit/.taskfast/config.json")),
+            context_check: None,
+            dry_run: false,
+            verbose: None,
+            log_format: None,
+            quiet: false,
+            allow_custom_endpoints: false,
+            no_trace: true,
+            protected_settings: true,
+            command,
+        }
+    }
+
+    let allowed = [
+        Command::Me(cmd::me::Args { resume: false }),
+        Command::Wallet(cmd::wallet::Command::Balance),
+        Command::Events(cmd::events::Command::Schema(cmd::events::SchemaArgs {
+            event: None,
+        })),
+        Command::Task(cmd::task::Command::Get(cmd::task::GetArgs {
+            id: "00000000-0000-0000-0000-000000000000".into(),
+        })),
+    ];
+    for cmd in allowed {
+        assert!(protected_command_allowed(&cmd));
+    }
+
+    let refused = [
+        Command::Config(cmd::config::Command::Path),
+        Command::Skills(cmd::skills::Args { yes: false }),
+        Command::Events(cmd::events::Command::Poll(cmd::events::PollArgs {
+            cursor: None,
+            limit: 25,
+        })),
+        Command::Task(cmd::task::Command::Approve(cmd::task::ApproveArgs {
+            id: "00000000-0000-0000-0000-000000000000".into(),
+            keystore: None,
+            wallet_password_file: None,
+            wallet_address: None,
+            rpc_url: None,
+        })),
+        Command::Task(cmd::task::Command::Submit(cmd::task::SubmitArgs::default())),
+        Command::Task(cmd::task::Command::Cancel(cmd::task::CancelArgs::default())),
+        Command::Task(cmd::task::Command::Remedy(cmd::task::SubmitArgs::default())),
+        Command::Fee(cmd::fee_draft::FeeCommand::SubmitDraft(
+            cmd::fee_draft::SubmitDraftArgs {
+                draft_id: uuid::Uuid::nil(),
+                tx_hash: alloy_primitives::B256::ZERO,
+            },
+        )),
+    ];
+    let expected = [0u8; 32];
+    for cmd in refused {
+        assert!(!protected_command_allowed(&cmd));
+        let called = Cell::new(false);
+        let cli = cli_for(cmd);
+        let res = build_protected_context(&cli, false, &expected, |_, _, _| {
+            called.set(true);
+            Err(ProtectedSettingsRefused)
+        });
+        assert!(res.is_err());
+        assert!(!called.get(), "refused command must not invoke loader");
+    }
 }

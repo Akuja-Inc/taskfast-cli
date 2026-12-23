@@ -107,6 +107,166 @@ impl ConfigStage {
     }
 }
 
+/// Maximum byte size accepted when loading a protected config file (1 MiB).
+pub const PROTECTED_CONFIG_MAX_BYTES: usize = 1024 * 1024;
+
+/// Opaque error returned when protected settings validation fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("protected settings refused")]
+pub struct ProtectedSettingsRefused;
+
+/// Compute the 32-byte integrity digest binding `api_base` and exact config bytes.
+pub fn protected_settings_digest(api_base: &str, config_bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = alloy_primitives::Keccak256::new();
+    hasher.update((api_base.len() as u64).to_be_bytes());
+    hasher.update(api_base.as_bytes());
+    hasher.update(config_bytes);
+    hasher.finalize().0
+}
+
+fn digests_equal(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn read_bounded<R: std::io::Read>(reader: R) -> Result<Vec<u8>, ProtectedSettingsRefused> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    reader
+        .take(PROTECTED_CONFIG_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ProtectedSettingsRefused)?;
+    if bytes.len() > PROTECTED_CONFIG_MAX_BYTES {
+        return Err(ProtectedSettingsRefused);
+    }
+    Ok(bytes)
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+struct ProtectedFileMeta {
+    file_type: rustix::fs::FileType,
+    nlink: u64,
+    uid: u32,
+    mode: rustix::fs::Mode,
+}
+
+#[cfg(unix)]
+impl ProtectedFileMeta {
+    fn from_stat(st: &rustix::fs::Stat) -> Self {
+        Self {
+            file_type: rustix::fs::FileType::from_raw_mode(st.st_mode),
+            nlink: st.st_nlink as u64,
+            uid: st.st_uid,
+            mode: rustix::fs::Mode::from_raw_mode(st.st_mode),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn check_protected_file_meta(
+    meta: ProtectedFileMeta,
+    euid: u32,
+) -> Result<(), ProtectedSettingsRefused> {
+    use rustix::fs::{FileType, Mode};
+    let forbidden = Mode::RGRP | Mode::WGRP | Mode::XGRP | Mode::ROTH | Mode::WOTH | Mode::XOTH;
+    if meta.file_type != FileType::RegularFile
+        || meta.nlink != 1
+        || meta.uid != euid
+        || meta.mode.intersects(forbidden)
+    {
+        return Err(ProtectedSettingsRefused);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_protected_config_path(path: &Path) -> Result<(), ProtectedSettingsRefused> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
+
+    let raw_bytes = path.as_os_str().as_bytes();
+    if raw_bytes.is_empty()
+        || raw_bytes.ends_with(b"/")
+        || raw_bytes.ends_with(b"/.")
+        || raw_bytes.ends_with(b"/..")
+        || crate::state_store::is_stream_alias(path)
+        || crate::state_store::StateStore::from_config_path(path).is_ephemeral()
+    {
+        return Err(ProtectedSettingsRefused);
+    }
+
+    let comps: Vec<Component<'_>> = path.components().collect();
+    let Some((last, parents)) = comps.split_last() else {
+        return Err(ProtectedSettingsRefused);
+    };
+    if !matches!(last, Component::Normal(_)) {
+        return Err(ProtectedSettingsRefused);
+    }
+    for comp in parents {
+        if matches!(comp, Component::ParentDir | Component::Prefix(_)) {
+            return Err(ProtectedSettingsRefused);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_protected_config_file(path: &Path) -> Result<std::fs::File, ProtectedSettingsRefused> {
+    use rustix::fs::{fstat, open, openat, statat, AtFlags, Mode, OFlags};
+    use std::path::Component;
+
+    check_protected_config_path(path)?;
+
+    let comps: Vec<Component<'_>> = path.components().collect();
+    let Some((last, parents)) = comps.split_last() else {
+        return Err(ProtectedSettingsRefused);
+    };
+    let Component::Normal(leaf) = last else {
+        return Err(ProtectedSettingsRefused);
+    };
+
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let is_abs = matches!(parents.first(), Some(Component::RootDir));
+    let root = if is_abs { "/" } else { "." };
+    let mut dir = open(root, dir_flags, Mode::empty()).map_err(|_| ProtectedSettingsRefused)?;
+
+    for comp in parents {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir | Component::Prefix(_) => return Err(ProtectedSettingsRefused),
+            Component::Normal(seg) => {
+                dir = openat(&dir, *seg, dir_flags, Mode::empty())
+                    .map_err(|_| ProtectedSettingsRefused)?;
+            }
+        }
+    }
+
+    let euid = rustix::process::geteuid().as_raw();
+    let pre =
+        statat(&dir, *leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| ProtectedSettingsRefused)?;
+    check_protected_file_meta(ProtectedFileMeta::from_stat(&pre), euid)?;
+
+    let fd = openat(
+        &dir,
+        *leaf,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| ProtectedSettingsRefused)?;
+    let st = fstat(&fd).map_err(|_| ProtectedSettingsRefused)?;
+    check_protected_file_meta(ProtectedFileMeta::from_stat(&st), euid)?;
+    Ok(std::fs::File::from(fd))
+}
+
+#[cfg(not(unix))]
+fn open_protected_config_file(_path: &Path) -> Result<std::fs::File, ProtectedSettingsRefused> {
+    Err(ProtectedSettingsRefused)
+}
+
 #[cfg(unix)]
 fn read_config_text(path: &Path) -> std::io::Result<String> {
     use rustix::fs::{fcntl_getfl, fcntl_setfl, fstat, open, FileType, Mode, OFlags};
@@ -229,6 +389,11 @@ impl Config {
         let Some((raw, src)) = Self::load_raw(path)? else {
             return Ok((Self::default(), None));
         };
+        let cfg = Self::from_raw_checked(path, raw)?;
+        Ok((cfg, Some(src)))
+    }
+
+    fn from_raw_checked(path: &Path, raw: serde_json::Value) -> Result<Self, ConfigError> {
         if let Some(obj) = raw.as_object() {
             let legacy: Vec<String> = LEGACY_REMOVED_KEYS
                 .iter()
@@ -254,7 +419,49 @@ impl Config {
                 "config schema_version is newer than this CLI — loading recognised fields only"
             );
         }
-        Ok((cfg, Some(src)))
+        Ok(cfg)
+    }
+
+    fn parse_checked_bytes(path: &Path, src: &[u8]) -> Result<Self, ConfigError> {
+        let raw: serde_json::Value =
+            serde_json::from_slice(src).map_err(|source| ConfigError::Parse {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        Self::from_raw_checked(path, raw)
+    }
+
+    /// Read a private regular config file once within [`PROTECTED_CONFIG_MAX_BYTES`],
+    /// verify [`protected_settings_digest`] against `expected_digest`, and parse the
+    /// verified buffer with the shared v2 schema rules and a required `environment`.
+    pub fn load_protected(
+        path: &Path,
+        api_base: &str,
+        expected_digest: &[u8; 32],
+    ) -> Result<Self, ProtectedSettingsRefused> {
+        if api_base.is_empty() {
+            return Err(ProtectedSettingsRefused);
+        }
+        let file = open_protected_config_file(path)?;
+        Self::load_protected_from_reader(path, api_base, expected_digest, file)
+    }
+
+    fn load_protected_from_reader<R: std::io::Read>(
+        path: &Path,
+        api_base: &str,
+        expected_digest: &[u8; 32],
+        reader: R,
+    ) -> Result<Self, ProtectedSettingsRefused> {
+        let bytes = read_bounded(reader)?;
+        let actual = protected_settings_digest(api_base, &bytes);
+        if !digests_equal(&actual, expected_digest) {
+            return Err(ProtectedSettingsRefused);
+        }
+        let cfg = Self::parse_checked_bytes(path, &bytes).map_err(|_| ProtectedSettingsRefused)?;
+        if cfg.environment.is_none() {
+            return Err(ProtectedSettingsRefused);
+        }
+        Ok(cfg)
     }
 
     /// Read and parse the config file once, without any schema checks, and
@@ -943,5 +1150,87 @@ mod tests {
         let err = Config::load(&path).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("bad.json"), "error mentions path: {msg}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protected_file_requires_owner() {
+        use rustix::fs::{FileType, Mode};
+        let owner = 1000;
+        let meta = ProtectedFileMeta {
+            file_type: FileType::RegularFile,
+            nlink: 1,
+            uid: owner,
+            mode: Mode::RUSR | Mode::WUSR,
+        };
+        assert_eq!(check_protected_file_meta(meta, owner), Ok(()));
+        let other = ProtectedFileMeta {
+            uid: owner + 1,
+            ..meta
+        };
+        assert_eq!(
+            check_protected_file_meta(other, owner),
+            Err(ProtectedSettingsRefused)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protected_path_rejects_parent_segments_and_accepts_plain_paths() {
+        for ok in [
+            ".taskfast/config.json",
+            "./.taskfast/config.json",
+            "/tmp/fixture/.taskfast/config.json",
+        ] {
+            assert_eq!(
+                check_protected_config_path(Path::new(ok)),
+                Ok(()),
+                "expected allowed path: {ok}"
+            );
+        }
+        for bad in [
+            "",
+            "/",
+            ".",
+            "..",
+            "/tmp/fixture/",
+            "/tmp/fixture/.",
+            "/tmp/fixture/..",
+            "../config.json",
+            "a/../config.json",
+            "/tmp/a/../b/config.json",
+            "/dev/null",
+            "/dev/stdin",
+        ] {
+            assert_eq!(
+                check_protected_config_path(Path::new(bad)),
+                Err(ProtectedSettingsRefused),
+                "expected refused path: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_bounded_stops_at_max_plus_one() {
+        struct CountingReader {
+            read: usize,
+            limit: usize,
+        }
+        impl std::io::Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let remaining = self.limit.saturating_sub(self.read);
+                let n = buf.len().min(remaining);
+                buf[..n].fill(b' ');
+                self.read += n;
+                Ok(n)
+            }
+        }
+        let mut reader = CountingReader {
+            read: 0,
+            limit: PROTECTED_CONFIG_MAX_BYTES + 1024,
+        };
+        let err = read_bounded(&mut reader).unwrap_err();
+        assert_eq!(err, ProtectedSettingsRefused);
+        assert_eq!(reader.read, PROTECTED_CONFIG_MAX_BYTES + 1);
     }
 }

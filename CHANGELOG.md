@@ -13,6 +13,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Added
+
+- Binary-only `--protected-settings` switch paired with the private `TASKFAST_EXPECTED_SETTINGS` environment variable (64 unprefixed hex digits of `keccak256(u64_be(base.len()) || base || config_bytes)`). On Unix, reads the private regular config file once (no `..` parent segments, symlink traversal, stream aliases, ephemeral paths, FIFOs, devices, hard links, group/other permissions, or non-owner files, capped at 1 MiB), rejects missing/invalid/legacy configs and configs without `environment`, refuses key overrides, `--context-check`, empty/missing API base, conflicting `--env`, and any command outside the checked-`Ctx` allowlist (allowing `me`, `ping`, `discover`, `dispute`, `agent`, `platform`, `wallet`, `message`, `review`, `payment`, `bid`, `artifact`, `webhook`, `events ack|schema`, and `task list|get|dispute|claim|refuse|concede|abort|bids|reopen|open|retry-fee|edit|files|file`; refusing `init`, `config`, `post`, `bond`, `cast`, `escalate`, `fee`, `escrow`, `skills`, `events poll|stream`, and `task submit|approve|cancel|remedy`), and dispatches only with that validated `(Config, Ctx)` pair. Every protected preflight refusal exits `2` with empty stdout and only `protected settings refused` on stderr (suppressed by `--quiet`), without emitting traces or logs. Non-Unix platforms refuse protected mode. Ordinary mode, stream migration, endpoint policy, and default state paths are unchanged. (Akuja-Inc/taskfast-cli#1007)
+
 ## [4.0.0] - 2026-12-23
 
 ### Added
