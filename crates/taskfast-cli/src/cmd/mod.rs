@@ -77,14 +77,12 @@ pub struct Ctx {
     /// `TASKFAST_CONFIG`). Subcommands that persist state (init,
     /// `config set`, etc.) write here; tests construct this directly.
     pub config_path: PathBuf,
-    /// Poster wallet address from config — fallback when no flag/env set
-    /// on `post`/`settle`/`escrow sign`. Persisted by `taskfast init`.
+    /// Wallet address from `taskfast init`, used when no flag or env is set.
     pub wallet_address: Option<String>,
-    /// Keystore path from config — fallback for the same trio.
+    /// Keystore path from config, used when no flag or env is set.
     pub keystore_path: Option<PathBuf>,
-    /// Stablecoin-units threshold above which mutating commands
-    /// (`post`, `settle`) require an explicit `--yes`. `None` = gate
-    /// disabled. Set via `confirm_above_budget` in the JSON config.
+    /// Stablecoin threshold above which `post` requires `--yes`.
+    /// `None` disables the gate. Set via `confirm_above_budget` in the config.
     pub confirm_above_budget: Option<String>,
     /// Default log format for `--verbose` output. `None` = text. Set
     /// via `log_format` in the JSON config or `TASKFAST_LOG_FORMAT` env.
@@ -223,8 +221,7 @@ impl Ctx {
     /// config, any mutation whose budget exceeds it must be opted into via
     /// `--yes`. By design there's no TTY prompt — automation-first stays
     /// intact; the gate just stops a fat-finger script before it broadcasts
-    /// an oversized ERC-20 approve. `verb` is the action ("post a task",
-    /// "settle this task") for the error message.
+    /// an oversized ERC-20 approve. `verb` names the action in the error message.
     pub fn enforce_budget_gate(
         &self,
         budget: Option<&str>,

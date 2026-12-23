@@ -125,8 +125,7 @@ pub struct Args {
     #[arg(long)]
     pub keystore_path: Option<PathBuf>,
 
-    /// Skip wallet provisioning entirely. Useful for workers that never
-    /// settle (rare) or for rebuilding config state without touching chain.
+    /// Skip wallet provisioning. Use to rebuild config without touching the chain.
     #[arg(long)]
     pub skip_wallet: bool,
 

@@ -57,7 +57,7 @@ pub(crate) async fn maybe_request_faucet(
 /// Build the end-of-init funding warning (gh#142). Fires when the faucet
 /// step failed or the wallet balance is zero — a funding gap must not sit
 /// quietly next to a successful init, because the next on-chain command
-/// (post, escrow sign, settle) would fail. Returns `None` on healthy or
+/// (such as `post` or `escrow sign`) would fail. Returns `None` on healthy or
 /// unknown states so the warning never becomes noise.
 pub(crate) fn build_funding_warning(
     faucet_error: Option<&str>,

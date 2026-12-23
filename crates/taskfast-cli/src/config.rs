@@ -184,11 +184,9 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub webhook_secret_path: Option<PathBuf>,
 
-    /// Fail-closed confirmation gate for mutating commands. When the
-    /// requested budget on `post` (or task budget on `settle`) exceeds
-    /// this stablecoin-units threshold, the command refuses to proceed
-    /// without an explicit `--yes`. Decimal string in the same units
-    /// as `--budget` (e.g. `"1000"` = 1000 USDC). `None` = gate off.
+    /// Require `--yes` when the requested `post` budget exceeds this threshold.
+    /// Decimal string in the same units as `--budget` (e.g. `"1000"` = 1000 USDC).
+    /// `None` disables the gate.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confirm_above_budget: Option<String>,
 

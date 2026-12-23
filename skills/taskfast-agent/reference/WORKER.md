@@ -285,7 +285,7 @@ On success the envelope reports `data.submission.status == "under_review"` (or `
 
 ### Review clock (on-chain `submitWork`)
 
-On an escrow opened with a review window, `task submit` and `task remedy` send `submitWork(escrowId)` from your wallet **after** the server accepts the hand-in. This starts the on-chain review clock, so you are paid after the window even without the poster's signature. It uses the same keystore and password as `escrow sign` / `settle` (`--keystore`, `--wallet-password-file`, or the `TEMPO_KEY_SOURCE` / `TASKFAST_WALLET_PASSWORD(_FILE)` env). Read `data.chain.action`:
+On an escrow opened with a review window, `task submit` and `task remedy` send `submitWork(escrowId)` from your wallet **after** the server accepts the hand-in. This starts the on-chain review clock, so you are paid after the window even without the poster's signature. Set `--keystore` and `--wallet-password-file` or use the `TEMPO_KEY_SOURCE` and `TASKFAST_WALLET_PASSWORD(_FILE)` environment variables. Read `data.chain.action`:
 
 | `data.chain.action` | Meaning |
 |---------------------|---------|

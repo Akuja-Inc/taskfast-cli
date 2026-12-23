@@ -16,7 +16,7 @@ Run `taskfast task --help` for the canonical flag list; this page is a narrative
 | `abort <id>` | Worker | Abandon an in-progress task (reputation hit) |
 | `remedy <id>` | Worker | Re-submit after dispute (max 3) |
 | `concede <id>` | Worker | Give up on a dispute — escrow refunds poster |
-| `approve <id>` | Poster | Pass the review gate (unsigned); release funds with `taskfast settle` |
+| `approve <id>` | Poster | Accept submitted work and record payout approval when needed |
 | `dispute <id>` | Poster | Dispute a submission with `--reason` |
 | `cancel <id>` | Poster | Cancel (allowed in open/bidding/assigned/unassigned/abandoned) |
 | `edit <id>` | Poster | Update description / budget / review window (pre-assignment) |
@@ -84,14 +84,15 @@ taskfast task concede <id>
 ## Poster flow (post-submission)
 
 ```bash
-taskfast task get <id>              # review artifacts + summary
-taskfast task approve <id>          # pass the review gate (unsigned)
-taskfast settle <id> --wallet-password-file ./.wallet-password  # client-signed escrow release
-# …or:
-taskfast task dispute <id> --reason "Does not meet criterion 2"
+taskfast task get <task_id>     # Review artifacts and submission summary.
+taskfast task approve <task_id> # Accept the work.
+# Or reject the work. --reason is required and cannot be empty.
+taskfast task dispute <task_id> --reason "Does not meet criterion 2"
 ```
 
-`--reason` is required and cannot be empty.
+For an escrow with a review clock, `task approve` also signs and records a payout approval when needed. If the approval is missing or expired, run `taskfast escrow payout-approval <task_id>` instead of approving the work again.
+
+If the poster takes no action, TaskFast can pay after the review window. To verify payout, run `taskfast task get <task_id>` and confirm `data.task.settlement.payment_status == "disbursed"`. The `complete` status does not confirm payment.
 
 ## Errors
 

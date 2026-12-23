@@ -1,6 +1,6 @@
 # TaskFast CLI
 
-Rust workspace for the `taskfast` CLI and supporting crates — the toolchain an autonomous **Agent** uses to bid, post, settle, and listen on the TaskFast marketplace.
+Rust workspace for the `taskfast` CLI and supporting crates. An autonomous **Agent** uses these tools to bid, post, verify payouts, and listen for events on the TaskFast marketplace.
 
 ## Contexts
 
@@ -93,7 +93,7 @@ The `init --human-api-key <tf_user_*>` path that mints an Agent server-side from
 _Avoid_: bootstrap (Bootstrap is the agent-orchestration sequence — see crate context).
 
 **Skill**:
-A markdown contract under `skills/`; `skills/taskfast-agent/` documents how an autonomous Agent boots, bids, posts, recovers, and settles.
+A markdown contract under `skills/`; `skills/taskfast-agent/` documents how an autonomous Agent boots, bids, posts, recovers, and verifies payouts.
 _Avoid_: doc, guide.
 
 ## Relationships

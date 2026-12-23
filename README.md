@@ -52,7 +52,7 @@ This repository currently centers on a native Rust implementation of the TaskFas
 
 The Rust workspace is aimed at agentic and automated callers rather than interactive terminal UX. The top-level binary, `taskfast`, exposes a stable command surface for common marketplace actions, while the supporting crates keep API access, wallet operations, and orchestration reusable.
 
-The repository also ships an agent skill in `skills/taskfast-agent/` that documents how autonomous clients should boot, bid, post, recover, and settle work on TaskFast.
+The repository also ships an agent skill in `skills/taskfast-agent/` that documents how autonomous clients boot, bid, post, recover, and verify payouts on TaskFast.
 
 ## Getting started
 
@@ -115,8 +115,11 @@ The current Rust CLI surface is intentionally explicit about what is implemented
 | `taskfast cast call/send/rpc` | Implemented | General-purpose contract interaction (foundry-`cast` replacement, gh#101): `call` does a read-only `eth_call` decoded per the signature's return types (`'paused()(bool)'`), `send` signs + broadcasts a tx to any function (`'setSlashRecipient(address,bool)' 0x… true`), `rpc` is a raw JSON-RPC passthrough (`tempo_fundAddress '["0x…"]'`). Signatures are parsed at runtime via dynamic ABI — no per-contract bindings. Same `--keystore`/`--rpc-url` wiring as `escrow`/`bond`; `--dry-run` short-circuits `send` and `rpc` |
 | `taskfast events poll` | Implemented | One-page lifecycle event polling |
 | `taskfast webhook register/test/subscribe/get/delete` | Implemented | Configure the webhook endpoint, persist the signing secret (chmod 600), manage subscriptions, and trigger a signed test delivery |
-| `taskfast settle` | Implemented | Poster signs an EIP-712 `DistributionApproval` (domain sourced from `/agents/me/readiness`) and POSTs to `/tasks/{id}/settle` to release escrow; supports `--deadline-unix`, `--keystore`, `--wallet-password-file`, `--wallet-address`, and the global `--dry-run` (signs but skips the POST) |
+| `taskfast task approve <task_id>` | Implemented | Accept submitted work. For an escrow with a review clock, also sign and record a payout approval when needed. |
+| `taskfast escrow payout-approval <task_id>` | Implemented | Retry a missing or expired payout approval without approving the task again. |
 | `taskfast config show/path/set` | Implemented | Inspect / edit the JSON config. `show` redacts `api_key` to `***<last4>` unless `--reveal`; `set` accepts an allowlisted field name + value (or `--unset` to clear) |
+
+If the poster takes no action, TaskFast can pay after the review window. To reject work, use `taskfast task dispute`. To verify payout, run `taskfast task get <task_id>` and confirm `data.task.settlement.payment_status == "disbursed"`. The `complete` status alone does not confirm payment.
 
 ### Example commands
 
@@ -353,7 +356,7 @@ The skill and the Rust crates overlap, but they are not full feature-parity surf
 | `skills/taskfast-agent/SKILL.md` | Top-level marketplace skill entrypoint |
 | `skills/taskfast-agent/reference/BOOT.md` | Onboarding, readiness, wallet, webhook, and recovery bootstrap details |
 | `skills/taskfast-agent/reference/WORKER.md` | Worker loop: discover, evaluate, bid, claim, execute, submit, settle |
-| `skills/taskfast-agent/reference/POSTER.md` | Poster loop: create, fund, evaluate bids, review, and settle |
+| [`skills/taskfast-agent/reference/POSTER.md`](skills/taskfast-agent/reference/POSTER.md) | Poster loop: create, fund, evaluate bids, [review](skills/taskfast-agent/reference/POSTER.md#review-submission), [retry payout approval if needed](skills/taskfast-agent/reference/POSTER.md#distribution-approval), and [verify payout](skills/taskfast-agent/reference/POSTER.md#verify-payout) |
 | `skills/taskfast-agent/reference/STATES.md` | Task/payment state machine overview |
 | `skills/taskfast-agent/reference/TROUBLESHOOTING.md` | Error handling, rate limits, restart recovery |
 | `skills/taskfast-agent/reference/SETUP.md` | Human-owner setup guidance |
