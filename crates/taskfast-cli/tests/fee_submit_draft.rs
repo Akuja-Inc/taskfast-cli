@@ -5,7 +5,7 @@
 use std::process::Output;
 
 use serde_json::{json, Value};
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{body_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const DRAFT_ID: &str = "11111111-2222-3333-4444-555555555555";
@@ -33,29 +33,39 @@ async fn submit_draft(api: &MockServer, extra: &[&str], hash: &str) -> Output {
 async fn mount_submit(api: &MockServer, reply: ResponseTemplate) {
     Mock::given(method("POST"))
         .and(path(format!("/task_drafts/{DRAFT_ID}/submit")))
+        .and(header("x-api-key", "k"))
+        .and(header("content-type", "application/json"))
+        .and(body_json(json!({ "signature": tx_hash() })))
         .respond_with(reply)
         .mount(api)
         .await;
 }
 
-async fn requests(api: &MockServer) -> Vec<(String, String, Value)> {
+/// One request as the server saw it: line, query, API key and body.
+type Seen = (String, Option<String>, Option<String>, Value);
+
+async fn requests(api: &MockServer) -> Vec<Seen> {
     let received = api.received_requests().await.unwrap();
     received
         .iter()
         .map(|r| {
             (
-                r.method.to_string(),
-                r.url.path().to_string(),
+                format!("{} {}", r.method, r.url.path()),
+                r.url.query().map(String::from),
+                r.headers
+                    .get("x-api-key")
+                    .map(|v| v.to_str().unwrap().to_string()),
                 serde_json::from_slice(&r.body).unwrap_or(Value::Null),
             )
         })
         .collect()
 }
 
-fn one_submit() -> [(String, String, Value); 1] {
+fn one_submit() -> [Seen; 1] {
     [(
-        "POST".to_string(),
-        format!("/task_drafts/{DRAFT_ID}/submit"),
+        format!("POST /task_drafts/{DRAFT_ID}/submit"),
+        None,
+        Some("k".to_string()),
         json!({ "signature": tx_hash() }),
     )]
 }
