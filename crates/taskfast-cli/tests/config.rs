@@ -1094,7 +1094,7 @@ async fn protected_refuses_unsafe_endpoint_and_redacts_errors() {
     .await
     .unwrap();
     assert_eq!(out.status.code(), Some(2));
-    assert!(out.stderr.is_empty());
+    assert_eq!(out.stderr, b"");
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["ok"], false);
     assert_eq!(v["environment"], "staging");
