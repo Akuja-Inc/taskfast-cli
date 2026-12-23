@@ -327,6 +327,7 @@ async fn post_whose_draft_submission_fails_after_a_paid_fee_keeps_the_voucher_an
     Mock::given(method("POST"))
         .and(path("/task_drafts"))
         .and(header("x-api-key", "k"))
+        .and(header("content-type", "application/json"))
         .and(body_partial_json(prepare_fields(&fx.address)))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "draft_id": DRAFT_ID,
@@ -404,6 +405,7 @@ async fn post_names_the_finish_command_on_stderr_before_it_waits() {
     Mock::given(method("POST"))
         .and(path("/task_drafts"))
         .and(header("x-api-key", "k"))
+        .and(header("content-type", "application/json"))
         .and(body_partial_json(prepare_fields(&fx.address)))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "draft_id": DRAFT_ID,
@@ -495,6 +497,7 @@ async fn printed_recovery_commands_reach_only_the_original_api() {
     Mock::given(method("POST"))
         .and(path("/task_drafts"))
         .and(header("x-api-key", KEY))
+        .and(header("content-type", "application/json"))
         .and(body_partial_json(prepare_fields(&fx.address)))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "draft_id": DRAFT_ID,
@@ -525,6 +528,16 @@ async fn printed_recovery_commands_reach_only_the_original_api() {
             "id": "99999999-2222-3333-4444-555555555555",
             "status": "open",
             "submission_fee_status": "pending_confirmation",
+        })))
+        .mount(&fx.api)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/agents/me/posted_tasks"))
+        .and(header("x-api-key", KEY))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [],
+            "meta": {"next_cursor": null, "has_more": false, "total_count": 0},
         })))
         .mount(&fx.api)
         .await;
@@ -575,7 +588,9 @@ async fn printed_recovery_commands_reach_only_the_original_api() {
         assert!(!refusal.contains(&decoy.uri()), "{refusal}");
         assert_eq!(requests(&fx.api).await.len(), before, "{command}");
 
-        binary(args, elsewhere.path().into(), shell(fx.api.uri())).await;
+        let replay = binary(args, elsewhere.path().into(), shell(fx.api.uri())).await;
+        let shown = String::from_utf8_lossy(&replay.stdout);
+        assert_eq!(replay.status.code(), Some(0), "{command}: {shown}");
         assert_eq!(requests(&fx.api).await.len(), before + 1, "{command}");
     }
     let submit = submit_of(KEY, &fx.local_hash());
@@ -644,6 +659,7 @@ async fn recovery_output_never_prints_a_custom_api_base() {
         Mock::given(method("POST"))
             .and(path(format!("/{SECRET}/task_drafts")))
             .and(header("x-api-key", KEY))
+            .and(header("content-type", "application/json"))
             .and(body_partial_json(prepare_fields(&fx.address)))
             .respond_with(ResponseTemplate::new(201).set_body_json(json!({
                 "draft_id": DRAFT_ID,

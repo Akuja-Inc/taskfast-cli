@@ -515,7 +515,7 @@ impl TaskFastClient {
 
     /// `POST /task_drafts/{draft_id}/submit`, like [`Self::call`], but a
     /// failure also carries the HTTP status (`None` when no reply arrived) and
-    /// the server's `Retry-After`, as seconds or as an HTTP date. A 429 reports
+    /// the server's `Retry-After` in seconds. A 429 reports
     /// that wait as `retry_after`.
     ///
     /// # Errors
@@ -532,7 +532,7 @@ impl TaskFastClient {
             Ok(v) => Ok(v.into_inner()),
             Err(api::Error::UnexpectedResponse(resp)) => {
                 let status = resp.status().as_u16();
-                let wait = retry_after_wait(resp.headers(), jiff::Timestamp::now());
+                let wait = parse_retry_after(resp.headers());
                 let mut err = classify_response(resp).await;
                 if let (Error::RateLimited { retry_after }, Some(wait)) = (&mut err, wait) {
                     *retry_after = wait;
@@ -872,23 +872,6 @@ struct ErrorBody {
     retry_after_seconds: Option<u64>,
 }
 
-/// [`parse_retry_after`], plus the three HTTP-date forms (RFC 9110 §5.6.7) as
-/// the time left from `now`.
-fn retry_after_wait(headers: &HeaderMap, now: jiff::Timestamp) -> Option<Duration> {
-    parse_retry_after(headers).or_else(|| {
-        let value = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
-        let date = [
-            "%a, %d %b %Y %H:%M:%S GMT",
-            "%A, %d-%b-%y %H:%M:%S GMT",
-            "%a %b %e %H:%M:%S %Y",
-        ]
-        .iter()
-        .find_map(|form| jiff::civil::DateTime::strptime(form, value.trim()).ok())?;
-        let at = jiff::tz::TimeZone::UTC.to_timestamp(date).ok()?;
-        Some(Duration::try_from(at.duration_since(now)).unwrap_or(Duration::ZERO))
-    })
-}
-
 /// Classify a non-2xx response by status code, reading the body to extract
 /// TaskFast's `{error, message}` envelope when relevant.
 ///
@@ -1039,26 +1022,4 @@ fn display_or_status<'a>(body: &'a ErrorBody, status: &'a str) -> &'a str {
 
 fn format_status(code: u16, detail: &str) -> String {
     format!("HTTP {code}: {detail}")
-}
-
-#[cfg(test)]
-mod tests {
-    /// The three literal examples of RFC 9110 §5.6.7, one hour ahead.
-    #[test]
-    fn retry_after_accepts_all_three_http_date_forms() {
-        let now: jiff::Timestamp = "1994-11-06T07:49:37Z".parse().unwrap();
-        for date in [
-            "Sun, 06 Nov 1994 08:49:37 GMT",
-            "Sunday, 06-Nov-94 08:49:37 GMT",
-            "Sun Nov  6 08:49:37 1994",
-        ] {
-            let mut headers = super::HeaderMap::new();
-            headers.insert(reqwest::header::RETRY_AFTER, date.parse().unwrap());
-            assert_eq!(
-                super::retry_after_wait(&headers, now),
-                Some(std::time::Duration::from_hours(1)),
-                "{date}"
-            );
-        }
-    }
 }

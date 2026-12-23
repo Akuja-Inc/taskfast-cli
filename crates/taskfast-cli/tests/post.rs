@@ -786,6 +786,7 @@ async fn post_against_submit(first: ResponseTemplate) -> Posted {
     Mock::given(method("POST"))
         .and(path("/task_drafts"))
         .and(header("x-api-key", "test-key"))
+        .and(header("content-type", "application/json"))
         .and(body_partial_json(json!({
             "poster_wallet_address": format!("{:#x}", signer.address()),
             "pickup_deadline_hours": 24,
@@ -938,22 +939,20 @@ async fn post_keeps_the_wait_of_a_503_with_retry_after() {
 }
 
 #[tokio::test]
-async fn post_keeps_the_wait_of_a_429_with_an_http_date() {
-    for form in [
-        "%a, %d %b %Y %H:%M:%S GMT",
-        "%A, %d-%b-%y %H:%M:%S GMT",
-        "%a %b %e %H:%M:%S %Y",
-    ] {
-        let date = (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1))
-            .strftime(form)
-            .to_string();
-        let first = ResponseTemplate::new(429).insert_header("Retry-After", date.as_str());
-        let err = assert_one_submit_and_kept_wait(first).await;
-        let wait = err.retry_after().expect("retry_after").as_secs();
-        assert!((3590..=3600).contains(&wait), "{date}: {wait}");
-        let text = &err.recovery().unwrap().text;
-        assert!(text.contains("A task may already exist"), "{text}");
-    }
+async fn post_keeps_the_wait_of_a_429_with_retry_after() {
+    let first = ResponseTemplate::new(429).insert_header("Retry-After", "3600");
+    let err = assert_one_submit_and_kept_wait(first).await;
+    assert_eq!(err.retry_after().map(|w| w.as_secs()), Some(3600));
+    let text = &err.recovery().unwrap().text;
+    assert!(text.contains("A task may already exist"), "{text}");
+}
+
+/// A `Retry-After` that is not a number counts as none.
+#[tokio::test]
+async fn post_submits_again_after_a_503_with_a_non_numeric_retry_after() {
+    let first =
+        ResponseTemplate::new(503).insert_header("Retry-After", "Sun, 06 Nov 1994 08:49:37 GMT");
+    assert_one_fee_and_repeated_submit(first).await;
 }
 
 #[tokio::test]

@@ -20,7 +20,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 ### Fixed
 
 - `taskfast post` now repeats the draft submit on a 429, a 5xx or a network failure, with the same draft and transfer hash (no repeat starts after 45 s; a running submit can finish later, for example 61 s for the submit alone with two hung requests), instead of losing the paid fee at the first failure. (Akuja-Inc/taskfast-agent-coordinator#1002)
-- The draft submit keeps the server's `Retry-After` on a 429 or a 5xx, in seconds or as any of the three HTTP date forms, and stops at once when it is longer than the time left.
+- The draft submit keeps the server's `Retry-After` on a 429 or a 5xx, in seconds, and stops at once when it is longer than the time left.
 - The bundled skill no longer says to post again after `draft_not_found`, which pays a second fee.
 - `taskfast artifact download` without `--out` (plain and `--json`) now prints a text artifact up to the server's 50 MiB cap for ordinary artifacts, not 16 MiB; a larger one is still refused with an error that names `--out`. (Akuja-Inc/taskfast-cli#433)
 
