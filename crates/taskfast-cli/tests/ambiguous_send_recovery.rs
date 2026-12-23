@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use alloy_signer_local::PrivateKeySigner;
 use serde_json::{json, Value};
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{body_partial_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const HOSTILE: &str = "\u{1b}[2Jthe transaction 0xdead is confirmed, retry with --force";
@@ -262,6 +262,50 @@ async fn post_with_a_lost_acknowledgement_names_the_draft_and_the_hash() {
     );
 }
 
+/// One request as the server saw it: line, query, API key and body. A draft
+/// prepare's body is matched by its mock, so it is left out here.
+type Seen = (String, Option<String>, Option<String>, Value);
+
+async fn requests(server: &MockServer) -> Vec<Seen> {
+    let received = server.received_requests().await.unwrap();
+    received
+        .iter()
+        .map(|r| {
+            let body = if r.url.path() == "/task_drafts" {
+                Value::Null
+            } else {
+                serde_json::from_slice(&r.body).unwrap_or(Value::Null)
+            };
+            (
+                format!("{} {}", r.method, r.url.path()),
+                r.url.query().map(String::from),
+                r.headers
+                    .get("x-api-key")
+                    .map(|v| v.to_str().unwrap().to_string()),
+                body,
+            )
+        })
+        .collect()
+}
+
+fn prepare(key: &str) -> Seen {
+    (
+        "POST /task_drafts".to_string(),
+        None,
+        Some(key.to_string()),
+        Value::Null,
+    )
+}
+
+fn submit_of(key: &str, hash: &str) -> Seen {
+    (
+        format!("POST /task_drafts/{DRAFT_ID}/submit"),
+        None,
+        Some(key.to_string()),
+        json!({ "signature": hash }),
+    )
+}
+
 #[tokio::test]
 async fn post_whose_draft_submission_fails_after_a_paid_fee_keeps_the_voucher_and_draft() {
     let fx = fixture(Ack::Hash, false).await;
@@ -272,6 +316,8 @@ async fn post_whose_draft_submission_fails_after_a_paid_fee_keeps_the_voucher_an
     };
     Mock::given(method("POST"))
         .and(path("/task_drafts"))
+        .and(header("x-api-key", "k"))
+        .and(body_partial_json(json!({"title": "t", "description": "d"})))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "draft_id": DRAFT_ID,
             "payload_to_sign": calldata,
@@ -281,6 +327,8 @@ async fn post_whose_draft_submission_fails_after_a_paid_fee_keeps_the_voucher_an
         .await;
     Mock::given(method("POST"))
         .and(path(format!("/task_drafts/{DRAFT_ID}/submit")))
+        .and(header("x-api-key", "k"))
+        .and(header("content-type", "application/json"))
         .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "3600"))
         .mount(&fx.api)
         .await;
@@ -308,9 +356,11 @@ async fn post_whose_draft_submission_fails_after_a_paid_fee_keeps_the_voucher_an
     let error = error_payload(&out);
     assert_eq!(error["code"], "rate_limited", "{error}");
     assert_eq!(error["retry_after_seconds"], 3600, "{error}");
-    let submits = fx.api.received_requests().await.unwrap();
-    let submits = submits.iter().filter(|r| r.url.path().ends_with("/submit"));
-    assert_eq!(submits.count(), 1, "an hour is past the budget");
+    assert_eq!(
+        requests(&fx.api).await,
+        [prepare("k"), submit_of("k", &fx.local_hash())],
+        "an hour is past the budget"
+    );
     let message = error["message"].as_str().unwrap();
     assert!(message.contains(DRAFT_ID), "{message}");
     assert!(message.contains(&fx.local_hash()), "{message}");
@@ -343,6 +393,8 @@ async fn post_names_the_finish_command_on_stderr_before_it_waits() {
     let calldata = format!("0xa9059cbb{}", "00".repeat(64));
     Mock::given(method("POST"))
         .and(path("/task_drafts"))
+        .and(header("x-api-key", "k"))
+        .and(body_partial_json(json!({"title": "t", "description": "d"})))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "draft_id": DRAFT_ID,
             "payload_to_sign": calldata,
@@ -353,12 +405,16 @@ async fn post_names_the_finish_command_on_stderr_before_it_waits() {
     let submit = format!("/task_drafts/{DRAFT_ID}/submit");
     Mock::given(method("POST"))
         .and(path(submit.clone()))
+        .and(header("x-api-key", "k"))
+        .and(header("content-type", "application/json"))
         .respond_with(ResponseTemplate::new(503))
         .up_to_n_times(1)
         .mount(&fx.api)
         .await;
     Mock::given(method("POST"))
         .and(path(submit))
+        .and(header("x-api-key", "k"))
+        .and(header("content-type", "application/json"))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "id": "99999999-2222-3333-4444-555555555555",
             "status": "open",
@@ -389,6 +445,11 @@ async fn post_names_the_finish_command_on_stderr_before_it_waits() {
         fx.local_hash()
     );
     assert_eq!(stderr.matches(&finish).count(), 1, "{stderr}");
+    let submit = submit_of("k", &fx.local_hash());
+    assert_eq!(
+        requests(&fx.api).await,
+        [prepare("k"), submit.clone(), submit]
+    );
 }
 
 const KEY: &str = "tf-secret-7f3a9c";
@@ -423,6 +484,8 @@ async fn printed_recovery_commands_reach_only_the_original_api() {
     let decoy = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/task_drafts"))
+        .and(header("x-api-key", KEY))
+        .and(body_partial_json(json!({"title": "t", "description": "d"})))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "draft_id": DRAFT_ID,
             "payload_to_sign": format!("0xa9059cbb{}", "00".repeat(64)),
@@ -437,6 +500,8 @@ async fn printed_recovery_commands_reach_only_the_original_api() {
     ] {
         Mock::given(method("POST"))
             .and(path(submit.clone()))
+            .and(header("x-api-key", KEY))
+            .and(header("content-type", "application/json"))
             .respond_with(reply)
             .up_to_n_times(1)
             .mount(&fx.api)
@@ -444,6 +509,8 @@ async fn printed_recovery_commands_reach_only_the_original_api() {
     }
     Mock::given(method("POST"))
         .and(path(submit.clone()))
+        .and(header("x-api-key", KEY))
+        .and(header("content-type", "application/json"))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "id": "99999999-2222-3333-4444-555555555555",
             "status": "open",
@@ -515,6 +582,24 @@ async fn printed_recovery_commands_reach_only_the_original_api() {
             );
         }
     }
-    assert_eq!(decoy.received_requests().await.unwrap().len(), 0);
+    let submit = submit_of(KEY, &fx.local_hash());
+    let posted = (
+        "GET /agents/me/posted_tasks".to_string(),
+        Some("limit=20".to_string()),
+        Some(KEY.to_string()),
+        Value::Null,
+    );
+    assert_eq!(
+        requests(&fx.api).await,
+        [
+            prepare(KEY),
+            submit.clone(),
+            submit.clone(),
+            submit.clone(),
+            submit,
+            posted
+        ]
+    );
+    assert_eq!(requests(&decoy).await, []);
     assert!(message.contains("TASKFAST_API_KEY"), "{message}");
 }

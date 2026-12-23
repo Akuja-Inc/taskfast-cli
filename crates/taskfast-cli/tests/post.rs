@@ -917,7 +917,28 @@ async fn post_does_not_repeat_a_refused_submit() {
 async fn assert_one_submit_and_kept_wait(first: ResponseTemplate) -> CmdError {
     let run = post_against_submit(first).await;
     assert_eq!(run.hashes.len(), 1, "one fee transfer");
-    assert_eq!(run.submits(), 1, "{:?}", run.requests);
+    let [config, prepare, submit] = &run.requests[..] else {
+        panic!("three requests: {:?}", run.requests)
+    };
+    let key = Some("test-key".to_string());
+    assert_eq!(
+        (&*config.0, &config.1),
+        ("GET /config/network", &None),
+        "{config:?}"
+    );
+    assert_eq!(
+        (&*prepare.0, &prepare.1, &prepare.2),
+        ("POST /task_drafts", &None, &key)
+    );
+    assert_eq!(
+        *submit,
+        (
+            format!("POST /task_drafts/{}/submit", run.draft_id),
+            None,
+            key,
+            json!({ "signature": run.hashes[0] }),
+        )
+    );
     let err = run.result.expect_err("the wait is past the budget");
     let recovery = err.recovery().expect("recovery");
     assert_eq!(
