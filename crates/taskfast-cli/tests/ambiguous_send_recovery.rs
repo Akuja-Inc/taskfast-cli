@@ -493,7 +493,7 @@ async fn printed_recovery_commands_reach_only_the_original_api() {
         key(),
         ("TASKFAST_API", decoy.uri()),
         ("TASKFAST_ENV", "prod".to_string()),
-        ("TASKFAST_ALLOW_CUSTOM_ENDPOINTS", "1".to_string()),
+        ("TASKFAST_ALLOW_CUSTOM_ENDPOINTS", "true".to_string()),
     ];
     let commands = [
         printed(&stderr, "taskfast fee submit-draft"),

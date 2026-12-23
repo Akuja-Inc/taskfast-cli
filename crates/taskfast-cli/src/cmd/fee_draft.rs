@@ -12,7 +12,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use alloy_primitives::B256;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum as _};
 use serde_json::json;
 use taskfast_client::api::types::{TaskDraftSubmitRequest, TaskDraftSubmitRequestSignature};
 use taskfast_client::retry::{Retry, Step};
@@ -21,6 +21,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::{fee, CmdError, CmdResult, Ctx};
+use crate::config::Config;
 use crate::envelope::Envelope;
 
 const SUBMIT_RETRY: Retry = Retry {
@@ -77,8 +78,75 @@ pub async fn run(ctx: &Ctx, cmd: FeeCommand) -> CmdResult {
     }
 }
 
-fn finish_command(draft_id: &str, tx_hash: &str) -> String {
-    format!("taskfast fee submit-draft {draft_id} --tx-hash {tx_hash}")
+/// One shell word, quoted only when it needs it.
+fn shell_word(s: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_./:-".contains(c);
+    if !s.is_empty() && s.chars().all(plain) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
+}
+
+/// The global flags that make a printed command reach the same API with the
+/// same config, whatever the shell that runs it has set. Never a credential.
+fn context_flags(ctx: &Ctx) -> String {
+    let env = ctx.environment.to_possible_value();
+    let env = env.as_ref().map_or("", |v| v.get_name());
+    let base = ctx.base_url();
+    // A URL with user info or a query can hold a secret.
+    let base = if base.contains(['@', '?', '#']) {
+        "<YOUR_API_BASE>".to_string()
+    } else {
+        shell_word(base)
+    };
+    let config = std::path::absolute(&ctx.config_path);
+    let config = config.as_deref().unwrap_or(&ctx.config_path);
+    let mut flags = format!(
+        "--env {env} --api-base {base} --config {}",
+        shell_word(&config.display().to_string())
+    );
+    if ctx.allow_custom_endpoints {
+        flags.push_str(" --allow-custom-endpoints");
+    }
+    flags
+}
+
+/// Where the API key came from, by name, so the caller can keep it.
+fn key_source(ctx: &Ctx) -> &'static str {
+    let key = ctx.api_key.as_deref();
+    if key.is_some() && std::env::var("TASKFAST_API_KEY").ok().as_deref() == key {
+        "the TASKFAST_API_KEY variable"
+    } else if key.is_some()
+        && Config::load(&ctx.config_path)
+            .ok()
+            .and_then(|c| c.api_key)
+            .as_deref()
+            == key
+    {
+        "the api_key in that --config file"
+    } else {
+        "the value you gave to --api-key"
+    }
+}
+
+/// The command that finishes a paid draft in this context.
+pub(super) fn finish_command(ctx: &Ctx, draft_id: &str, tx_hash: &str) -> String {
+    format!(
+        "taskfast fee submit-draft {draft_id} --tx-hash {tx_hash} {}",
+        context_flags(ctx)
+    )
+}
+
+/// What a caller needs next to [`finish_command`]: the posted-task lookup in
+/// the same context, and which API key to keep.
+pub(super) fn recovery_context(ctx: &Ctx) -> String {
+    format!(
+        "A task may already exist, even after a rate limit: check \
+         `taskfast task list --kind posted {}` first. Keep the same API key ({}).",
+        context_flags(ctx),
+        key_source(ctx)
+    )
 }
 
 /// Submit the draft, repeating a transient failure, and report the task.
@@ -104,14 +172,15 @@ pub(super) async fn submit_draft(
         // be out before the first one.
         || {
             eprintln!(
-                "taskfast: draft submit failed, trying again. If this process stops, run `{}`",
-                finish_command(&id, &tx_hash)
+                "taskfast: draft submit failed, trying again. If this process stops, run `{}`. {}",
+                finish_command(ctx, &id, &tx_hash),
+                recovery_context(ctx)
             );
         },
-        || client.call(|c| c.submit_task_draft(&draft_id, &body)),
+        || client.submit_task_draft_keeping_wait(&draft_id, &body),
     )
     .await
-    .map_err(|e| voucher_submit_failed(&id, &tx_hash, CmdError::from(e)))?;
+    .map_err(|(e, wait)| voucher_submit_failed(ctx, &id, &tx_hash, CmdError::from(e), wait))?;
 
     // gh#156: a task created at `blocked_on_submission_fee_debt` looks like a
     // stalled post unless the envelope says otherwise. The draft-submit
@@ -155,10 +224,10 @@ async fn submit_with_retry<T, F, Fut>(
     started: Instant,
     on_first_wait: impl Fn(),
     mut send: F,
-) -> Result<T, ClientError>
+) -> Result<T, (ClientError, Option<Duration>)>
 where
     F: FnMut() -> Fut,
-    Fut: Future<Output = Result<T, ClientError>>,
+    Fut: Future<Output = Result<T, (ClientError, Option<Duration>)>>,
 {
     SUBMIT_RETRY
         .run_noting(
@@ -173,16 +242,24 @@ where
                 let sent = send();
                 async move {
                     match sent.await {
-                        // The client reports 1 s for a 429 with no
-                        // `Retry-After`, so the schedule is the floor.
-                        Err(err @ ClientError::RateLimited { retry_after }) => Step::Retry {
-                            err,
-                            hint: Some(retry_after.max(SUBMIT_RETRY.delay(retry))),
-                        },
-                        Err(err @ (ClientError::Server(_) | ClientError::Network(_))) => {
-                            Step::Retry { err, hint: None }
+                        Err((err, wait)) => {
+                            let floor = SUBMIT_RETRY.delay(retry);
+                            let hint = match &err {
+                                // The client reports 1 s for a 429 with no
+                                // `Retry-After`, so the schedule is the floor.
+                                ClientError::RateLimited { retry_after } => {
+                                    Some(wait.unwrap_or(*retry_after).max(floor))
+                                }
+                                ClientError::Server(_) => wait.map(|w| w.max(floor)),
+                                ClientError::Network(_) => None,
+                                _ => return Step::Done(Err((err, wait))),
+                            };
+                            Step::Retry {
+                                err: (err, wait),
+                                hint,
+                            }
                         }
-                        done => Step::Done(done),
+                        Ok(done) => Step::Done(Ok(done)),
                     }
                 }
             },
@@ -190,8 +267,19 @@ where
         .await
 }
 
-fn voucher_submit_failed(draft_id: &str, tx_hash: &str, err: CmdError) -> CmdError {
-    let finish = finish_command(draft_id, tx_hash);
+fn voucher_submit_failed(
+    ctx: &Ctx,
+    draft_id: &str,
+    tx_hash: &str,
+    err: CmdError,
+    wait: Option<Duration>,
+) -> CmdError {
+    let finish = finish_command(ctx, draft_id, tx_hash);
+    let context = recovery_context(ctx);
+    // A 5xx has no `retry_after_seconds` in the envelope, so the text holds it.
+    let wait = wait.map_or_else(String::new, |w| {
+        format!(" The server asked for a wait of {} s.", w.as_secs())
+    });
     let (retry, then) = if matches!(err, CmdError::Decode(_)) {
         (
             "The reply could not be read: retry the submission of the same draft once",
@@ -205,10 +293,9 @@ fn voucher_submit_failed(draft_id: &str, tx_hash: &str, err: CmdError) -> CmdErr
     };
     let text = format!(
         "The fee transfer {tx_hash} for draft {draft_id} was sent, but submitting the draft \
-         failed or its response was lost. {retry}: `{finish}`. It signs and pays nothing.{then} \
-         A rate limit can be a daily one: the draft is kept, so run it after the wait. A task may \
-         already exist: check `taskfast task list --kind posted`. If the draft is gone (404 \
-         `draft_not_found`), escalate with the draft id and the hash. Do not run `taskfast post` \
+         failed or its response was lost.{wait} {context} {retry}: `{finish}`. It signs and pays \
+         nothing.{then} A rate limit can be a daily one: the draft is kept, so run it after the \
+         wait. If the draft is gone (404 `draft_not_found`), escalate with the draft id and the hash. Do not run `taskfast post` \
          again while the transfer or the draft outcome is unknown: it would create a new draft \
          and pay a second fee. Only if the transfer is confirmed reverted on chain and the API \
          created no task is a fresh `taskfast post` safe"
@@ -249,13 +336,34 @@ mod tests {
                 let err = error();
                 async move {
                     tokio::time::sleep(took).await;
-                    Err::<(), _>(err)
+                    Err::<(), _>((err, None))
                 }
             },
         )
         .await
-        .expect_err("every send fails");
+        .expect_err("every send fails")
+        .0;
         (at, started.elapsed().as_secs(), err)
+    }
+
+    fn failed(err: CmdError) -> CmdError {
+        voucher_submit_failed(&Ctx::default(), "draft-1", "0xabc", err, None)
+    }
+
+    #[test]
+    fn a_printed_command_quotes_paths_and_never_prints_a_url_secret() {
+        let ctx = Ctx {
+            api_base: Some("https://user:hunter2@example.test".into()),
+            config_path: "/a dir/it's.json".into(),
+            ..Ctx::default()
+        };
+        let command = finish_command(&ctx, "d", "0x1");
+        assert!(!command.contains("hunter2"), "{command}");
+        assert!(command.contains("--api-base <YOUR_API_BASE>"), "{command}");
+        assert!(
+            command.contains(r"--config '/a dir/it'\''s.json'"),
+            "{command}"
+        );
     }
 
     fn server_503() -> ClientError {
@@ -300,12 +408,12 @@ mod tests {
         let (at, _, err) = schedule(Duration::ZERO, decode).await;
         assert_eq!(at, [0], "never repeated automatically");
 
-        let err = voucher_submit_failed("draft-1", "0xabc", CmdError::from(err));
+        let err = failed(CmdError::from(err));
         let text = &err.recovery().expect("recovery").text;
         assert!(
             text.contains(
                 "could not be read: retry the submission of the same draft once: \
-                 `taskfast fee submit-draft draft-1 --tx-hash 0xabc`"
+                 `taskfast fee submit-draft draft-1 --tx-hash 0xabc --env "
             ),
             "{text}"
         );
@@ -317,7 +425,7 @@ mod tests {
 
     #[test]
     fn the_recovery_text_never_spells_a_status_that_did_not_happen() {
-        let err = voucher_submit_failed("draft-1", "0xabc", CmdError::from(server_503()));
+        let err = failed(CmdError::from(server_503()));
         let message = err.to_string();
         assert!(!message.contains("429"), "{message}");
         assert!(!message.contains("rate limited"), "{message}");

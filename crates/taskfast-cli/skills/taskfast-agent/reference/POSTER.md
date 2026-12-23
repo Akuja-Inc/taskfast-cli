@@ -126,7 +126,7 @@ Omitting criteria entirely is allowed but disarms the objective payout gate — 
 
 Initial task status after submit: `blocked_on_submission_fee_debt` (fee tx pending) or `pending_evaluation` (safety check).
 
-A paid draft whose submit did not finish: `taskfast post` repeats a transient failure for up to 45 s, then returns `error.partial` with the draft id and the hash. Finish it with `taskfast fee submit-draft <draft_id> --tx-hash <hash>`. The command needs no wallet, signs and pays nothing, and returns the same task when repeated. Do not run `taskfast post` again.
+A paid draft whose submit did not finish: `taskfast post` repeats a transient submit failure, then returns `error.partial` with the draft id and the hash. No new attempt starts more than 45 s after the command started, but an attempt that is already running can finish later: with two hung 30 s requests the command returns after 61 s. A longer `Retry-After` from the server ends the command at once. Finish it with `taskfast fee submit-draft <draft_id> --tx-hash <hash>`. Run it with the same API key, `--env`, `--api-base` and `--config` as the post; the error text prints the full command. The command needs no wallet and signs and pays nothing. A repeat returns the same task once the server has recorded it. A 429 can hide a task that already exists, so check `taskfast task list --kind posted` first. Do not run `taskfast post` again.
 
 ---
 

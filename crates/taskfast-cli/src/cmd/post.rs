@@ -216,9 +216,11 @@ pub async fn run(ctx: &Ctx, args: Args) -> CmdResult {
     // server-issued chain to compare it against, and the fee guards key on it.
     let session = conn.into_session(ctx, &wallet, "submission fee").await?;
     let draft_id = prep.draft_id.to_string();
+    let finish = fee_draft::finish_command(ctx, &draft_id, "<HASH>");
+    let context = fee_draft::recovery_context(ctx);
     let recovery = format!(
-        "This transfer pays the fee for draft {draft_id}; no task exists yet. Wait while it is pending. If it succeeded, run `taskfast fee submit-draft {draft_id} --tx-hash <HASH>` with this transaction's hash \
-         (if the draft is gone, escalate with the draft id and the hash) instead of running \
+        "This transfer pays the fee for draft {draft_id}; no task exists yet. Wait while it is pending. If it succeeded, run `{finish}` with this transaction's hash in place of <HASH> \
+         ({context} If the draft is gone, escalate with the draft id and the hash) instead of running \
          `taskfast post` again. If it reverted on chain and the draft was never submitted, a fresh `taskfast post` is safe"
     );
     let tx_hash = session
