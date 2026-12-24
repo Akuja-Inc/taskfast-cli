@@ -813,7 +813,10 @@ impl TempoSession {
     /// Deprecated: the caller vouches for the node, nothing pins its chain id
     /// and the endpoint guards are skipped. Build sessions through
     /// [`ChainConnection::resolve`] + [`ChainConnection::into_session`].
-    #[deprecated(note = "unpinned chain id; use ChainConnection::resolve + into_session")]
+    #[deprecated(
+        since = "1.0.0",
+        note = "unpinned chain id; use ChainConnection::resolve + into_session"
+    )]
     pub fn new(
         signer: PrivateKeySigner,
         keystore_path: Option<PathBuf>,
