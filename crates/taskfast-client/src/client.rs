@@ -481,8 +481,9 @@ impl TaskFastClient {
 
     #[doc = "`GET /bids/{bid_id}/escrow/quote`: the escrow terms that accepting"]
     #[doc = "one pending bid would fund, for its poster only. Sent once, never"]
-    #[doc = "cached. A body that names another bid, lacks a term or carries an"]
-    #[doc = "amount that is not a string of ASCII digits is [`Error::Decode`]."]
+    #[doc = "cached. A body that names another bid, lacks a term, or carries a"]
+    #[doc = "malformed address or an amount that is not a string of ASCII digits"]
+    #[doc = "is [`Error::Decode`]."]
     pub async fn escrow_quote(&self, bid_id: &uuid::Uuid) -> Result<EscrowQuote> {
         let url = format!("{}/bids/{bid_id}/escrow/quote", self.inner.baseurl());
         let resp = self.send(self.inner.client().get(url)).await?;
@@ -685,8 +686,10 @@ pub struct EscrowQuote {
     #[doc = "Bid the terms are for."]
     pub bid_id: uuid::Uuid,
     #[doc = "Wallet the server expects to fund the escrow."]
+    #[serde(deserialize_with = "address")]
     pub poster_address: String,
     #[doc = "Token contract to be debited."]
+    #[serde(deserialize_with = "address")]
     pub token_address: String,
     #[doc = "Chain the token lives on."]
     pub chain_id: u64,
@@ -699,6 +702,10 @@ pub struct EscrowQuote {
     #[doc = "network gas and the submission fee already paid."]
     #[serde(deserialize_with = "base_units")]
     pub total_debit_base: String,
+}
+
+fn address<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    api::types::WalletSetupRequestTempoWalletAddress::deserialize(d).map(String::from)
 }
 
 fn base_units<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
