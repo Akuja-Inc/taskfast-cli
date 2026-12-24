@@ -34,11 +34,15 @@ async fn serve(status: u16, body: &Value) -> MockServer {
 }
 
 async fn reply(api: &MockServer, status: u16, body: &Value) {
+    reply_raw(api, status, &body.to_string()).await;
+}
+
+async fn reply_raw(api: &MockServer, status: u16, body: &str) {
     Mock::given(method("GET"))
         .and(path(format!("/bids/{BID_ID}/escrow/quote")))
         .and(header("x-api-key", KEY))
         .and(|r: &Request| r.url.query().is_none() && r.body.is_empty())
-        .respond_with(ResponseTemplate::new(status).set_body_json(body))
+        .respond_with(ResponseTemplate::new(status).set_body_raw(body, "application/json"))
         .mount(api)
         .await;
 }
@@ -370,4 +374,53 @@ async fn bid_help_preserves_existing_verbs_and_quote() {
     assert!(shown[2].contains("bid sample download"), "{}", shown[2]);
     assert!(shown[3].contains("<BID_ID>"), "{}", shown[3]);
     assert_quote_gets(&api, 0).await;
+}
+
+#[tokio::test]
+async fn quote_refuses_array_body() {
+    let valid = quote("8000001");
+    let in_field_order = |names: [&str; 8]| Value::from(names.map(|n| valid[n].clone()).to_vec());
+    let honest = in_field_order([
+        "task_id",
+        "bid_id",
+        "poster_address",
+        "token_address",
+        "chain_id",
+        "decimals",
+        "deposit_base",
+        "total_debit_base",
+    ]);
+    let swapped = in_field_order([
+        "task_id",
+        "bid_id",
+        "token_address",
+        "poster_address",
+        "chain_id",
+        "decimals",
+        "deposit_base",
+        "total_debit_base",
+    ]);
+    for body in [
+        honest.to_string(),
+        swapped.to_string(),
+        format!(" \t\r\n{honest}"),
+    ] {
+        let dir = common::private_tempdir();
+        let api = MockServer::start().await;
+        reply_raw(&api, 200, &body).await;
+        let ran = read_quote(dir.path(), &api).await;
+        assert_refused(&ran, 6, "decode");
+        assert_quote_gets(&api, 1).await;
+    }
+}
+
+#[tokio::test]
+async fn quote_accepts_object_body_after_json_whitespace() {
+    let dir = common::private_tempdir();
+    let api = MockServer::start().await;
+    reply_raw(&api, 200, &format!(" \t\r\n{}\n", quote("8000001"))).await;
+    let ran = read_quote(dir.path(), &api).await;
+    assert_eq!(ran.code, Some(0), "{} {}", ran.stdout, ran.stderr);
+    assert_eq!(ran.envelope()["data"], quote("8000001"));
+    assert_quote_gets(&api, 1).await;
 }
