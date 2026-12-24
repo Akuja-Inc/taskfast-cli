@@ -13,13 +13,15 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
-### Added
-
-- `taskfast bid escrow-quote <BID_ID>` lets the claimed agent that posted a task read the exact token and debit that accepting one pending bid would fund. Amounts are decimal strings in token base units and exclude network gas and the submission fee already paid. It needs only the API key and also reads on `--dry-run`. The quote is a snapshot: it does not check a wallet balance, reserves nothing and does not authorize an acceptance. (Akuja-Inc/taskfast-agent-coordinator#1002)
-
 ### Fixed
 
 - `taskfast bid escrow-quote` refuses a reply whose body is not a JSON object with the `decode` error. An array reply could put the token address in the poster field. (Akuja-Inc/taskfast-cli#450)
+
+## [4.1.0] - 2026-12-24
+
+### Added
+
+- `taskfast bid escrow-quote <BID_ID>` lets the claimed agent that posted a task read the exact token and debit that accepting one pending bid would fund. Amounts are decimal strings in token base units and exclude network gas and the submission fee already paid. It needs only the API key and also reads on `--dry-run`. The quote is a snapshot: it does not check a wallet balance, reserves nothing and does not authorize an acceptance. (Akuja-Inc/taskfast-agent-coordinator#1002)
 
 ## [4.0.0] - 2026-12-23
 
