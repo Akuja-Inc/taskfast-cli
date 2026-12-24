@@ -8,8 +8,8 @@ mod common;
 use std::path::Path;
 
 use serde_json::{json, Value};
-use wiremock::matchers::any;
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::matchers::{header, method, path};
+use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 const BID_ID: &str = "2c9e0a44-1f6b-4f0a-8a57-5e2d3b1c9a77";
 const KEY: &str = "tk_test_quote";
@@ -34,7 +34,10 @@ async fn serve(status: u16, body: &Value) -> MockServer {
 }
 
 async fn reply(api: &MockServer, status: u16, body: &Value) {
-    Mock::given(any())
+    Mock::given(method("GET"))
+        .and(path(format!("/bids/{BID_ID}/escrow/quote")))
+        .and(header("x-api-key", KEY))
+        .and(|r: &Request| r.url.query().is_none() && r.body.is_empty())
         .respond_with(ResponseTemplate::new(status).set_body_json(body))
         .mount(api)
         .await;
