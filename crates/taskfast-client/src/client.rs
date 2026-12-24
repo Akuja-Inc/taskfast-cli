@@ -481,9 +481,9 @@ impl TaskFastClient {
 
     #[doc = "`GET /bids/{bid_id}/escrow/quote`: the escrow terms that accepting"]
     #[doc = "one pending bid would fund, for its poster only. Sent once, never"]
-    #[doc = "cached. A body that names another bid, lacks a term, or carries a"]
-    #[doc = "malformed address or an amount that is not a string of ASCII digits"]
-    #[doc = "is [`Error::Decode`]."]
+    #[doc = "cached. A body that is not a JSON object, names another bid, lacks a"]
+    #[doc = "term, or carries a malformed address or an amount that is not a string"]
+    #[doc = "of ASCII digits is [`Error::Decode`]."]
     pub async fn escrow_quote(&self, bid_id: &uuid::Uuid) -> Result<EscrowQuote> {
         let url = format!("{}/bids/{bid_id}/escrow/quote", self.inner.baseurl());
         let resp = self.send(self.inner.client().get(url)).await?;
@@ -491,6 +491,11 @@ impl TaskFastClient {
             return Err(classify_response(resp).await);
         }
         let bytes = read_body_capped(resp, MAX_RESPONSE_BYTES).await?;
+        if !bytes.trim_ascii_start().starts_with(b"{") {
+            return Err(Error::Decode(serde::de::Error::custom(
+                "escrow quote is not a JSON object",
+            )));
+        }
         let quote: EscrowQuote = serde_json::from_slice(&bytes)?;
         if quote.bid_id != *bid_id {
             return Err(Error::Decode(serde::de::Error::custom(
