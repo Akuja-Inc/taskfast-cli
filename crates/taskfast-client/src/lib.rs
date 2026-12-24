@@ -13,7 +13,7 @@ pub mod errors;
 pub mod retry;
 
 pub use client::{
-    keyless_http_client, put_presigned_upload, ArtifactUpload, NetworkConfigEntry,
+    keyless_http_client, put_presigned_upload, ArtifactUpload, EscrowQuote, NetworkConfigEntry,
     NetworkConfigResponse, NewAgentOutcome, TaskFastClient, UploadTarget, UserProfile,
 };
 // `record_corr` is the generated client's post-hook body (via the

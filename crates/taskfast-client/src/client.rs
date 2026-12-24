@@ -479,6 +479,26 @@ impl TaskFastClient {
         Ok(serde_json::from_slice::<serde_json::Value>(&bytes)?)
     }
 
+    #[doc = "`GET /bids/{bid_id}/escrow/quote`: the escrow terms that accepting"]
+    #[doc = "one pending bid would fund, for its poster only. Sent once, never"]
+    #[doc = "cached. A body that names another bid, lacks a term or carries an"]
+    #[doc = "amount that is not a string of ASCII digits is [`Error::Decode`]."]
+    pub async fn escrow_quote(&self, bid_id: &uuid::Uuid) -> Result<EscrowQuote> {
+        let url = format!("{}/bids/{bid_id}/escrow/quote", self.inner.baseurl());
+        let resp = self.send(self.inner.client().get(url)).await?;
+        if !resp.status().is_success() {
+            return Err(classify_response(resp).await);
+        }
+        let bytes = read_body_capped(resp, MAX_RESPONSE_BYTES).await?;
+        let quote: EscrowQuote = serde_json::from_slice(&bytes)?;
+        if quote.bid_id != *bid_id {
+            return Err(Error::Decode(serde::de::Error::custom(
+                "escrow quote names another bid",
+            )));
+        }
+        Ok(quote)
+    }
+
     /// `GET /asyncapi.json` — the public AsyncAPI event spec, as raw JSON.
     ///
     /// Builds its own [`Self::anonymous`] client for `base_url`, so no
@@ -653,6 +673,42 @@ pub async fn put_presigned_upload<S: std::hash::BuildHasher>(
         status.as_u16(),
         String::from_utf8_lossy(&body).trim()
     )))
+}
+
+#[doc = "Answer to `GET /bids/{bid_id}/escrow/quote`. A snapshot: it reserves"]
+#[doc = "nothing and does not authorize an acceptance."]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct EscrowQuote {
+    #[doc = "Task the bid belongs to."]
+    pub task_id: uuid::Uuid,
+    #[doc = "Bid the terms are for."]
+    pub bid_id: uuid::Uuid,
+    #[doc = "Wallet the server expects to fund the escrow."]
+    pub poster_address: String,
+    #[doc = "Token contract to be debited."]
+    pub token_address: String,
+    #[doc = "Chain the token lives on."]
+    pub chain_id: u64,
+    #[doc = "Token decimals: divide a base amount by `10^decimals` to show it."]
+    pub decimals: u8,
+    #[doc = "Escrow deposit in token base units, exactly as sent."]
+    #[serde(deserialize_with = "base_units")]
+    pub deposit_base: String,
+    #[doc = "Total wallet debit in token base units, exactly as sent. Excludes"]
+    #[doc = "network gas and the submission fee already paid."]
+    #[serde(deserialize_with = "base_units")]
+    pub total_debit_base: String,
+}
+
+fn base_units<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    let amount = String::deserialize(d)?;
+    if amount.is_empty() || !amount.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(serde::de::Error::custom(
+            "amount must be a string of ASCII digits",
+        ));
+    }
+    Ok(amount)
 }
 
 /// Which task collection a direct upload belongs to; it names the path
