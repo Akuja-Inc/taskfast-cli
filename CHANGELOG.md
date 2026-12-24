@@ -15,6 +15,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
+- A key clear right after `taskfast init` finishes no longer refuses with "`taskfast init` is minting for this config" because another process briefly held a copy of the lock descriptor. This could affect a program that embeds `taskfast-cli` and starts child processes. (Akuja-Inc/taskfast-cli#453)
 - `taskfast bid escrow-quote` refuses a reply whose body is not a JSON object with the `decode` error. An array reply could put the token address in the poster field. (Akuja-Inc/taskfast-cli#450)
 
 ## [4.1.0] - 2026-12-24

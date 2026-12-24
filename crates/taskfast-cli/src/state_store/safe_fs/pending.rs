@@ -265,6 +265,13 @@ pub(in crate::state_store) struct AttemptGuard {
     fd: OwnedFd,
 }
 
+// Closing alone is not enough: a forked child shares the lock until it execs.
+impl Drop for AttemptGuard {
+    fn drop(&mut self) {
+        let _ = flock(&self.fd, FlockOperation::Unlock);
+    }
+}
+
 pub(in crate::state_store) fn attempt_guard(
     root: &Path,
     config: &OsStr,
