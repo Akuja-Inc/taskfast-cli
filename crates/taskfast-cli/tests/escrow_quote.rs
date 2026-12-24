@@ -241,6 +241,35 @@ async fn quote_requires_complete_decimal_string_terms() {
 }
 
 #[tokio::test]
+async fn quote_requires_wallet_and_token_addresses() {
+    let dir = common::private_tempdir();
+    let valid = quote("8000001");
+    let api = serve(200, &valid).await;
+    let control = read_quote(dir.path(), &api).await;
+    assert_eq!(control.code, Some(0), "{}", control.stdout);
+    assert_eq!(control.envelope()["data"], valid);
+    for field in ["poster_address", "token_address"] {
+        for address in [
+            "",
+            "0x",
+            "1234567890123456789012345678901234567890",
+            "0x123456789012345678901234567890123456789",
+            "0x12345678901234567890123456789012345678901",
+            "0x123456789012345678901234567890123456789g",
+            " 0x1234567890123456789012345678901234567890",
+            "0x1234567890123456789012345678901234567890\n",
+        ] {
+            let mut body = valid.clone();
+            body[field] = json!(address);
+            let api = serve(200, &body).await;
+            let ran = read_quote(dir.path(), &api).await;
+            assert_refused(&ran, 6, "decode");
+            assert_quote_gets(&api, 1).await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn quote_rejects_another_bid() {
     let dir = common::private_tempdir();
     let mut body = quote("9007199254740993");
