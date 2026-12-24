@@ -682,8 +682,10 @@ pub async fn put_presigned_upload<S: std::hash::BuildHasher>(
 #[non_exhaustive]
 pub struct EscrowQuote {
     #[doc = "Task the bid belongs to."]
+    #[serde(deserialize_with = "hyphenated_uuid")]
     pub task_id: uuid::Uuid,
     #[doc = "Bid the terms are for."]
+    #[serde(deserialize_with = "hyphenated_uuid")]
     pub bid_id: uuid::Uuid,
     #[doc = "Wallet the server expects to fund the escrow."]
     #[serde(deserialize_with = "address")]
@@ -705,7 +707,26 @@ pub struct EscrowQuote {
 }
 
 fn address<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
-    api::types::WalletSetupRequestTempoWalletAddress::deserialize(d).map(String::from)
+    let address = String::deserialize(d)?;
+    let valid = address.strip_prefix("0x").is_some_and(|hex| {
+        hex.len() == 40 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    });
+    if !valid {
+        return Err(serde::de::Error::custom(
+            "address must be 0x and 40 lowercase hex digits",
+        ));
+    }
+    Ok(address)
+}
+
+fn hyphenated_uuid<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<uuid::Uuid, D::Error> {
+    let id = String::deserialize(d)?;
+    if id.len() != uuid::fmt::Hyphenated::LENGTH {
+        return Err(serde::de::Error::custom("id must be a hyphenated UUID"));
+    }
+    id.parse().map_err(serde::de::Error::custom)
 }
 
 fn base_units<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
