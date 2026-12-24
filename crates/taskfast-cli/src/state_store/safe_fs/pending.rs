@@ -262,7 +262,7 @@ fn open_lock_file(dir: &VerifiedDir, name: &OsStr, wait: bool) -> io::Result<Own
 }
 
 pub(in crate::state_store) struct AttemptGuard {
-    _fd: OwnedFd,
+    fd: OwnedFd,
 }
 
 pub(in crate::state_store) fn attempt_guard(
@@ -285,7 +285,7 @@ pub(in crate::state_store) fn attempt_guard(
         .map_err(|e| os_err(&shown, e))?;
     trusted_state_dir(&fd, &shown)?;
     let attempts = VerifiedDir(fd, shown, None);
-    open_lock_file(&attempts, config, false).map(|fd| AttemptGuard { _fd: fd })
+    open_lock_file(&attempts, config, false).map(|fd| AttemptGuard { fd })
 }
 
 fn remove_own(dir: &VerifiedDir, name: &OsStr, ident: &Stat) -> io::Result<()> {
@@ -2066,6 +2066,23 @@ mod tests {
         assert!(attempt_guard(&root, OsStr::new("b.json")).is_ok());
         drop(held);
         assert!(attempt_guard(&root, OsStr::new("a.json")).is_ok());
+    }
+
+    #[test]
+    fn a_dropped_attempt_guard_frees_the_lock_while_a_copy_of_its_descriptor_is_open() {
+        let tmp = private();
+        let root = root_in(tmp.path(), "root");
+        let held = attempt_guard(&root, OsStr::new("a.json")).unwrap();
+        // A child holds such a copy between fork and exec.
+        let _copy = held.fd.try_clone().unwrap();
+        let again = || {
+            attempt_guard(&root, OsStr::new("a.json"))
+                .map(drop)
+                .map_err(|e| e.kind())
+        };
+        assert_eq!(again(), Err(io::ErrorKind::WouldBlock));
+        drop(held);
+        assert_eq!(again(), Ok(()));
     }
 
     #[test]
