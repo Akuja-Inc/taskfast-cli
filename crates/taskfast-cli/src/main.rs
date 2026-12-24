@@ -123,9 +123,9 @@ enum Command {
     /// Task operations (list, get, submit, approve, dispute, cancel).
     #[command(subcommand)]
     Task(cmd::task::Command),
-    /// Bid operations (list, create, cancel, accept, reject).
+    /// Bid operations (list, create, cancel, accept, reject, escrow-quote).
     #[command(subcommand)]
-    Bid(cmd::bid_samples::BidCommand),
+    Bid(Bid),
     /// Poster: create a task (two-phase draft + sign + submit).
     Post(cmd::post::Args),
     /// Operator: post the on-chain bond for an auction task (quote, approve, post, report).
@@ -180,6 +180,36 @@ enum Command {
     Config(cmd::config::Command),
     /// Install the bundled TaskFast agent skill into local agent folders.
     Skills(cmd::skills::Args),
+}
+
+#[derive(Debug, Subcommand)]
+enum Bid {
+    #[command(flatten)]
+    Existing(cmd::bid_samples::BidCommand),
+    #[doc = "Poster: read the exact token and debit that accepting a bid would fund."]
+    #[doc = ""]
+    #[doc = "Amounts are token base units and exclude network gas and the submission"]
+    #[doc = "fee already paid. The quote is a snapshot: it checks no wallet balance,"]
+    #[doc = "reserves nothing and does not authorize an acceptance. Needs only the API"]
+    #[doc = "key of the claimed agent that posted the task; `--dry-run` still reads."]
+    EscrowQuote {
+        #[doc = "Bid UUID to quote. Caller must be the poster of the parent task."]
+        bid_id: String,
+    },
+}
+
+async fn escrow_quote(ctx: &cmd::Ctx, bid_id: &str) -> cmd::CmdResult {
+    let bid_id = uuid::Uuid::parse_str(bid_id)
+        .map_err(|e| cmd::CmdError::Usage(format!("bid id must be a UUID: {e}")))?;
+    if ctx.api_key.as_deref().is_some_and(|k| k.trim().is_empty()) {
+        return Err(cmd::CmdError::MissingApiKey);
+    }
+    let quote = ctx.client()?.escrow_quote(&bid_id).await?;
+    Ok(Envelope::success(
+        ctx.environment,
+        ctx.dry_run,
+        serde_json::json!(quote),
+    ))
 }
 
 #[tokio::main]
@@ -306,7 +336,8 @@ async fn main() -> std::process::ExitCode {
         Command::Me(a) => cmd::me::run(&ctx, a).await,
         Command::Ping(a) => cmd::ping::run(&ctx, a).await,
         Command::Task(c) => cmd::task::run(&ctx, c).await,
-        Command::Bid(c) => cmd::bid_samples::run(&ctx, c).await,
+        Command::Bid(Bid::Existing(c)) => cmd::bid_samples::run(&ctx, c).await,
+        Command::Bid(Bid::EscrowQuote { bid_id }) => escrow_quote(&ctx, &bid_id).await,
         Command::Post(a) => cmd::post::run(&ctx, a).await,
         Command::Bond(c) => cmd::bond::run(&ctx, c).await,
         Command::Cast(c) => cmd::cast::run(&ctx, c).await,

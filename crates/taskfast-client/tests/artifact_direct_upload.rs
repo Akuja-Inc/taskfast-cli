@@ -387,32 +387,47 @@ async fn complete_stops_retrying_at_expiry() {
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
-/// The 503 peer lives on the test's own single-thread runtime: with the clock
-/// paused, a peer on another thread (wiremock) is not ready when the runtime
-/// goes idle, so the clock jumps over the request timeout.
+/// Stop a paused clock from advancing by itself until the sender is dropped:
+/// tokio does not auto-advance while a blocking task runs.
+fn hold_clock() -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let task = tokio::task::spawn_blocking(move || {
+        let _ = held.recv();
+    });
+    (release, task)
+}
+
+/// The peer holds the paused clock during each request, however long the
+/// kernel takes to move the bytes, so a request never reaches its timeout.
+/// Test time passes only while the client waits to retry.
 #[tokio::test(start_paused = true)]
 async fn complete_stops_retrying_at_the_client_budget() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = hits.clone();
+    let (mut release, mut held) = hold_clock();
     tokio::spawn(async move {
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
             seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            // The client may close a connection before or while the reply
-            // goes out (seen on macOS); that must not stop the listener, or
-            // every later attempt gets ConnectionRefused.
-            let mut head = Vec::new();
-            while !head.ends_with(b"\r\n\r\n") {
-                match stream.read_u8().await {
-                    Ok(b) => head.push(b),
-                    Err(_) => break,
-                }
-            }
-            let _ = stream
+            read_request_head(&mut stream).await;
+            stream
                 .write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
-                .await;
+                .await
+                .unwrap();
+            // The client closes once it has the whole reply. An error here
+            // (reset, or already closed) means the same.
+            let _ = stream.shutdown().await;
+            let _ = stream.read_to_end(&mut Vec::new()).await;
+
+            // The released clock moves only when every task is idle, so after
+            // this sleep the client is in its retry wait (500 ms to 10 s).
+            drop(release);
+            held.await.unwrap();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            (release, held) = hold_clock();
+            tokio::time::advance(Duration::from_secs(10)).await;
         }
     });
     let started = tokio::time::Instant::now();
