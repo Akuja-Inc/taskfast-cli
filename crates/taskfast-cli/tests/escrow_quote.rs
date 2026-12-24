@@ -105,7 +105,7 @@ async fn assert_quote_gets(api: &MockServer, count: usize) {
         assert_eq!(r.url.path(), format!("/bids/{BID_ID}/escrow/quote"));
         assert_eq!(r.url.query(), None);
         assert_eq!(r.headers.get("x-api-key").unwrap(), KEY);
-        assert!(r.body.is_empty());
+        assert_eq!(r.body, b"");
     }
 }
 
