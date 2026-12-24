@@ -93,7 +93,7 @@ jobs:
       # rustsec/audit-check action used). That action was dropped: its check-run
       # bookkeeping fails intermittently with "Not Found - update-a-check-run"
       # (rustsec/audit-check#56) and it is no longer maintained.
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-audit
       # Transitive advisories we cannot remove (deep in the alloy / ark-*
