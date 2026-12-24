@@ -246,11 +246,14 @@ async fn quote_requires_complete_decimal_string_terms() {
 #[tokio::test]
 async fn quote_requires_wallet_and_token_addresses() {
     let dir = common::private_tempdir();
-    let valid = quote("8000001");
+    let mut valid = quote("8000001");
+    valid["poster_address"] = json!("0xabcdef7890123456789012345678901234567890");
+    valid["token_address"] = json!("0x20c000000000000000000000000000000000000f");
     let api = serve(200, &valid).await;
     let control = read_quote(dir.path(), &api).await;
     assert_eq!(control.code, Some(0), "{}", control.stdout);
     assert_eq!(control.envelope()["data"], valid);
+    assert_quote_gets(&api, 1).await;
     for field in ["poster_address", "token_address"] {
         for address in [
             "",
@@ -261,9 +264,33 @@ async fn quote_requires_wallet_and_token_addresses() {
             "0x123456789012345678901234567890123456789g",
             " 0x1234567890123456789012345678901234567890",
             "0x1234567890123456789012345678901234567890\n",
+            "0xAbcdef7890123456789012345678901234567890",
+            "0x20c000000000000000000000000000000000000F",
+            "0X1234567890123456789012345678901234567890",
         ] {
             let mut body = valid.clone();
             body[field] = json!(address);
+            let api = serve(200, &body).await;
+            let ran = read_quote(dir.path(), &api).await;
+            assert_refused(&ran, 6, "decode");
+            assert_quote_gets(&api, 1).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn quote_requires_hyphenated_ids() {
+    let dir = common::private_tempdir();
+    let valid = quote("8000001");
+    for field in ["task_id", "bid_id"] {
+        let id = valid[field].as_str().unwrap();
+        for other in [
+            id.replace('-', ""),
+            format!("{{{id}}}"),
+            format!("urn:uuid:{id}"),
+        ] {
+            let mut body = valid.clone();
+            body[field] = json!(other);
             let api = serve(200, &body).await;
             let ran = read_quote(dir.path(), &api).await;
             assert_refused(&ran, 6, "decode");
