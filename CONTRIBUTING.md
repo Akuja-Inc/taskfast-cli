@@ -27,6 +27,19 @@ MSRV is **Rust 1.97** (pinned in `rust-toolchain.toml`). CI tests on stable and
 `1.97`; do not use features newer than 1.97 without bumping `rust-version` in
 `Cargo.toml`.
 
+- Before the first push, run `cargo +stable clippy` with the flags above and the macOS-sensitive tests (on a Mac or in CI), and compare resolved paths in any test that prints a path.
+- Collect regression evidence with `cargo test --workspace --locked --no-fail-fast`, because Cargo otherwise stops at the first failed test binary.
+- Set one `CARGO_TARGET_DIR` per worktree before the first build, for tests, gates and pushes, and use a private tempdir in tests: test binaries hold checkout paths.
+- Put every path a filesystem test writes under a unique root outside any workspace, pass lookup helpers that root, and run once with a sentinel file and once with an in-tree `CARGO_TARGET_DIR`.
+- Before you code a command that rewrites a user file, list what it must preserve (unknown fields, big integers, config version, newer writes) and write one test per rule.
+- For each path a command creates or names, list its mode, reserved names, pending-directory parent, case folding and syncs; check local failures before a request that mints a one-time value, and test that zero requests are sent.
+- Validate the original path input first, then resolve it, then touch the disk. When a refused path has two valid spellings (bare and `file:`), refuse both unconditionally, also while the file is missing.
+- Check the exact path the writer uses, after its cleanup, only when the write will happen, and put a before-any-request check after every step that changes what the path means.
+- Put staging, locks and atomic writes in the shared `state_store` and `safe_fs` helpers, in their own PR, not in a refactor or hint PR.
+- For each string the CLI prints as advice, list its inputs in the plan and test a relative path, a space, a trailing slash and a non-UTF-8 path before the code.
+- Run every printed recovery step by hand in a test repository, and build the message from a function that already has a test.
+- Before you change a spec walker, write a fixture for each OpenAPI container, and check that the real spec still gives the `codegen.rs` hash of `main`, unless the change must alter it.
+
 ### Git hooks (opt-in)
 
 Run once after cloning to enable the same gates CI uses:
@@ -41,6 +54,8 @@ Run once after cloning to enable the same gates CI uses:
 - Set `TASKFAST_FULL_GATE=1` before `git push` to also run `cargo audit` +
   `cargo deny` locally (catches supply-chain fails before CI). Requires
   `cargo install cargo-audit cargo-deny`.
+- Before `cargo test` or a push, point `TMPDIR` at a mode-700 directory with no parent that others can write, unless that parent is sticky; the state-store tests fail elsewhere.
+- Run `gh pr create` only after `git ls-remote origin <branch>` shows your commit, because a failed hook stops the push.
 
 Bypass a hook with `--no-verify` (CI will still block).
 `make ci` runs the standard gate; `make ci-full` adds audit + deny.
@@ -115,6 +130,9 @@ include a `BREAKING CHANGE:` footer.
 - [ ] New public items have rustdoc (workspace warns on `missing_docs`)
 - [ ] Commits follow Conventional Commits
 - [ ] `CHANGELOG.md`: add an entry under `## Unreleased` for user-visible changes (or apply the `no-changelog` label and say why)
+- [ ] Before round 1, give the reviewer a scope line, name the pre-existing behaviors as out of scope and file them as issues; after round 3, stop and re-plan.
+- [ ] List the open PRs that touch the same functions up front, and expect renames at merge.
+- [ ] Compare with the remote head before a merge, and keep a fix on a bot branch as one cherry-pickable commit.
 
 ### Adding dependencies
 

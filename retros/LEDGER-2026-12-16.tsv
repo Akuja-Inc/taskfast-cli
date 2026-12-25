@@ -1,6 +1,6 @@
 date	source	theme	severity	repo	problem	fix	status	folded_to
 2026-12-16	trial707cli	regression-pin-too-weak	HIGH	taskfast-cli	Binary tests passed on unrelated failures before wallet access.	Assert exact exits and parsed error codes.	fixed	-
-2026-12-16	trial707cli	red-on-parent-shape	HIGH	taskfast-cli	Cargo stopped after one failed suite and hid the v4 failure.	Collect regression evidence with all test binaries enabled.	open	-
+2026-12-16	trial707cli	red-on-parent-shape	HIGH	taskfast-cli	Cargo stopped after one failed suite and hid the v4 failure.	Collect regression evidence with all test binaries enabled.	folded	CONTRIBUTING.md#Development loop @ "Collect regression evidence with `cargo test --workspace --locked --no-fail-fast`, because Cargo otherwise stops at the first failed test binary."
 2026-12-16	trial707cli	full-suite-economy	MEDIUM	taskfast-cli	Refusal tests encrypted unused keystores.	Use wallet-free fixtures for refusal tests.	fixed	-
 2026-12-16	trial707cli	regression-pin-too-weak	MEDIUM	taskfast-cli	The v4 tests omitted overrides for refusal and posted states.	Exercise both cases with and without overrides.	fixed	-
 2026-12-16	trial707cli	worktree-environment-hazards	MEDIUM	taskfast-cli	The worker used a predictable private directory and adjusted the file creation mask.	Document unique temporary directory creation and the required mask.	open	-
