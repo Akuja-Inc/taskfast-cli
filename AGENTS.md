@@ -30,6 +30,11 @@ These look like violations of the above but are intentional — don't "fix" them
 - Keep the public API of `taskfast-cli` and `taskfast-agent` stable: CI's `cargo-semver-checks` job fails a PR that breaks it, and a breaking change needs a version bump, which only `cargo xtask release` makes.
   - Put new behavior in a new module or command. Do not add a field to a public `*Args` struct or change the payload of a public enum.
   - Put a new contract function in its own `sol!` block (see `dispute_abi` in `crates/taskfast-agent/src/chain.rs`). A function added to an existing block adds a variant to its public `*Calls` enum (`enum_variant_added`).
+  - Make a change to a shared build-time crate (`taskfast-codegen`) opt-in or a new public function, and build the last published `taskfast-client` against the patched crate.
+- Check results and request counts in a test with a real socket, and check exact waits in a paused-clock test with no socket. A test that pauses the clock and uses real sockets must hold the clock during the I/O (`hold_clock` in `crates/taskfast-client/tests/artifact_direct_upload.rs`).
+- For a step that moves money, write down what the error says when the send may have landed, test that the hash survives, keep send-time checks inside the wallet lock, and never confirm success from chain state alone.
+- Name the response schema by path, line and commit in the plan, and compare each field with it before the first push. Before you vendor a spec, read every description it changes against the server code.
+- Before you write tests, code that writes user files, printed advice or a spec walker, read the rules in [CONTRIBUTING.md](CONTRIBUTING.md#development-loop).
 
 ## Reference knowledge
 

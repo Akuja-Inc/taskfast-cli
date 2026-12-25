@@ -39,6 +39,12 @@ To inspect exactly what the installer will hand to a user:
 make skill-preview        # copies the skill into a throwaway tempdir
 ```
 
+Also:
+
+- When recovery behavior changes, update `skills/taskfast-agent` and `crates/taskfast-cli/skills/taskfast-agent` and run `scripts/validate-skill.sh` in the same commit.
+- When an action is removed, check role summaries, diagrams and the installed skill too.
+- Before you publish role instructions, check the event recipients and read permissions in the pinned server code.
+
 ## CI enforcement
 
 `.github/workflows/skill-validate.yml` runs `scripts/validate-skill.sh` on any
