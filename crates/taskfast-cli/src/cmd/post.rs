@@ -187,7 +187,11 @@ pub async fn run(ctx: &Ctx, args: Args) -> CmdResult {
     let prep = if ctx.dry_run {
         None
     } else {
-        Some(client.call(|c| c.prepare_task_draft(&prep_body)).await?)
+        let prep = client.call(|c| c.prepare_task_draft(&prep_body)).await?;
+        let calldata = decode_0x_bytes(&prep.payload_to_sign).map_err(|e| {
+            CmdError::Server(format!("server returned invalid payload_to_sign: {e}"))
+        })?;
+        Some((prep, calldata))
     };
 
     // Unlock the keystore last, after the node is known good and the server
@@ -195,7 +199,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> CmdResult {
     // local validation or the node would have refused.
     let session = conn.unlock(ctx, &wallet, "submission fee")?;
 
-    let Some(prep) = prep else {
+    let Some((prep, calldata)) = prep else {
         return Ok(Envelope::success(
             ctx.environment,
             ctx.dry_run,
@@ -212,9 +216,6 @@ pub async fn run(ctx: &Ctx, args: Args) -> CmdResult {
             }),
         ));
     };
-
-    let calldata = decode_0x_bytes(&prep.payload_to_sign)
-        .map_err(|e| CmdError::Server(format!("server returned invalid payload_to_sign: {e}")))?;
 
     let draft_id = prep.draft_id.to_string();
     let finish = fee_draft::finish_command(ctx, &draft_id, "<HASH>");
