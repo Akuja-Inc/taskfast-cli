@@ -181,9 +181,10 @@ pub async fn run(ctx: &Ctx, args: Args) -> CmdResult {
     // Phase 1 — prepare. Server returns ERC-20 transfer calldata + draft_id.
     // Live only: a dry run must leave no draft behind, and it has nothing to
     // sign, so it never asks for one.
-    let prep = match ctx.dry_run {
-        true => None,
-        false => Some(client.call(|c| c.prepare_task_draft(&prep_body)).await?),
+    let prep = if ctx.dry_run {
+        None
+    } else {
+        Some(client.call(|c| c.prepare_task_draft(&prep_body)).await?)
     };
 
     // Unlock the keystore last, after the node is known good and the server

@@ -2,14 +2,19 @@
 //! Deep Tempo chain-session module: the one seam every on-chain command goes
 //! through to reach a chain and sign.
 //!
-//! [`ChainConnection::resolve`] picks the endpoint (an explicit override or the
-//! deployment's proxy, by environment network or by a server-issued chain id —
-//! L1 or a Tempo Zone venue) and enforces the endpoint guards and the
-//! env→network invariant. [`ChainConnection::into_session`] then unlocks the
-//! keystore, runs the wallet preflight, checks the node's `eth_chainId` (so
-//! every tx is signed for the chain that was actually verified; skipped under
-//! `--dry-run`) and picks the receipt timeout, yielding a [`TempoSession`]
-//! that serializes every broadcast under the exclusive [`wallet_lock`].
+//! [`ChainConnection::connect`] is the only way in. It picks the endpoint (an
+//! explicit override or the deployment's proxy, by environment network or by a
+//! server-issued chain id — L1 or a Tempo Zone venue), enforces the endpoint
+//! guards and the env→network invariant, then asks the node its `eth_chainId`
+//! and refuses any other chain, so every tx is signed for the chain that was
+//! actually verified. [`ChainConnection::unlock`] then unlocks the keystore,
+//! runs the wallet preflight and picks the receipt timeout, yielding a
+//! [`TempoSession`] that serializes every broadcast under the exclusive
+//! [`wallet_lock`].
+//!
+//! Every signing command opens its session in that one order, `--dry-run`
+//! included: check the node, read whatever decides the answer, then unlock
+//! (gh#459, `docs/adr/0005-one-signing-order.md`).
 //!
 //! `MockTempoRpc` (feature `test-support`, off in release builds) is an
 //! in-memory node: register one for an RPC URL with `register_mock_rpc` and
@@ -489,9 +494,9 @@ impl ChainConnection {
     ///   sign for if the deployment advertises it, and never when it is (or
     ///   is advertised as) the opposite L1 network; dry-run still signs.
     ///
-    /// Makes no node request; [`Self::into_session`] verifies the node unless
-    /// `--dry-run`.
-    pub async fn resolve(
+    /// Makes no node request: [`Self::connect`] adds the node check, and is
+    /// the only way a caller outside this module reaches a connection.
+    async fn resolve(
         ctx: &Ctx,
         client: &TaskFastClient,
         rpc_override: Option<&str>,
@@ -644,20 +649,6 @@ impl ChainConnection {
             .await
     }
 
-    /// An explicit `--rpc-url` with no deployment behind it: works without
-    /// TaskFast credentials, and nothing server-side pins the chain.
-    pub fn open_override(ctx: &Ctx, url: &str) -> Result<Self, CmdError> {
-        validate_override_rpc_url(url, ctx.environment.network(), ctx.allow_custom_endpoints)?;
-        let backend = TempoRpcBackend::for_override(ctx, url)?;
-        Ok(Self {
-            backend,
-            rpc_url: url.to_string(),
-            entry: None,
-            expected: None,
-            chain_id: None,
-        })
-    }
-
     /// RPC URL this connection talks to.
     pub fn rpc_url(&self) -> &str {
         &self.rpc_url
@@ -713,52 +704,6 @@ impl ChainConnection {
     ) -> Result<TempoSession, CmdError> {
         let (signer, keystore_path) = load_wallet(ctx, wallet, purpose)?;
         Ok(self.session(ctx, wallet, signer, keystore_path))
-    }
-
-    /// The live path for a signing command: unlock the keystore and run the
-    /// wallet-address preflight first (a bad wallet must fail before any node
-    /// I/O), then — unless `ctx.dry_run`, which must open no RPC, or the node
-    /// was already verified by [`Self::verify_node`] — check the node's
-    /// chain id and pin it. Last, pick the receipt timeout (flag > config >
-    /// chain-aware default).
-    pub async fn into_session(
-        self,
-        ctx: &Ctx,
-        wallet: &WalletOpts<'_>,
-        purpose: &str,
-    ) -> Result<TempoSession, CmdError> {
-        self.into_session_unless(ctx, wallet, purpose, ctx.dry_run)
-            .await
-    }
-
-    /// Like [`Self::into_session`], but the node is verified under
-    /// `--dry-run` too. For flows that read the chain before signing: the
-    /// reads must see a verified node, yet the wallet still comes first.
-    pub async fn into_verified_session(
-        self,
-        ctx: &Ctx,
-        wallet: &WalletOpts<'_>,
-        purpose: &str,
-    ) -> Result<TempoSession, CmdError> {
-        self.into_session_unless(ctx, wallet, purpose, false).await
-    }
-
-    /// Wallet first, then verify the node unless `skip_verify` or it was
-    /// already verified by [`Self::verify_node`].
-    async fn into_session_unless(
-        self,
-        ctx: &Ctx,
-        wallet: &WalletOpts<'_>,
-        purpose: &str,
-        skip_verify: bool,
-    ) -> Result<TempoSession, CmdError> {
-        let (signer, keystore_path) = load_wallet(ctx, wallet, purpose)?;
-        let this = if skip_verify || self.chain_id.is_some() {
-            self
-        } else {
-            self.verify_node().await?
-        };
-        Ok(this.session(ctx, wallet, signer, keystore_path))
     }
 
     fn session(
@@ -831,10 +776,10 @@ impl TempoSession {
     ///
     /// Deprecated: the caller vouches for the node, nothing pins its chain id
     /// and the endpoint guards are skipped. Build sessions through
-    /// [`ChainConnection::resolve`] + [`ChainConnection::into_session`].
+    /// [`ChainConnection::connect`] + [`ChainConnection::unlock`].
     #[deprecated(
         since = "1.0.0",
-        note = "unpinned chain id; use ChainConnection::resolve + into_session"
+        note = "unpinned chain id; use ChainConnection::connect + unlock"
     )]
     pub fn new(
         signer: PrivateKeySigner,
@@ -1351,27 +1296,15 @@ impl TempoRpcBackend {
         if let Some(mock) = registered_mock(rpc_url) {
             return Ok(Self::Mock(mock));
         }
-        Self::client_for(ctx, Some(client), rpc_url)
+        Self::client_for(ctx, client, rpc_url)
     }
 
-    /// [`Self::for_url`] for an explicit `--rpc-url` with no deployment
-    /// behind it. The proxy needs the `X-API-Key` header; a bare upstream
-    /// node must not receive it.
-    fn for_override(ctx: &Ctx, url: &str) -> Result<Self, CmdError> {
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(mock) = registered_mock(url) {
-            return Ok(Self::Mock(mock));
-        }
-        Self::client_for(ctx, None, url)
-    }
-
-    fn client_for(ctx: &Ctx, api: Option<&TaskFastClient>, url: &str) -> Result<Self, CmdError> {
+    /// The proxy needs the `X-API-Key` header, which only the deployment's own
+    /// client carries; a bare upstream node gets a fresh client and must
+    /// never receive the key.
+    fn client_for(ctx: &Ctx, api: &TaskFastClient, url: &str) -> Result<Self, CmdError> {
         let rpc = if is_proxy_rpc_url(url, ctx.base_url()) {
-            let http = match api {
-                Some(api) => api.http_client(),
-                None => ctx.client()?.http_client(),
-            };
-            TempoRpcClient::new(http, url)
+            TempoRpcClient::new(api.http_client(), url)
         } else {
             let http = reqwest::ClientBuilder::new()
                 .connect_timeout(Duration::from_secs(15))
@@ -2452,11 +2385,10 @@ mod tests {
             ..Default::default()
         };
         let session =
-            ChainConnection::resolve(&ctx, &client, None, ChainTarget::Network(Network::Testnet))
+            ChainConnection::connect(&ctx, &client, None, ChainTarget::Network(Network::Testnet))
                 .await
                 .unwrap()
-                .into_session(&ctx, &wallet, "test")
-                .await
+                .unlock(&ctx, &wallet, "test")
                 .unwrap();
         let tx = session
             .send_transaction_and_wait(
@@ -2518,7 +2450,8 @@ mod tests {
             allow_custom_endpoints: true,
             ..ctx
         };
-        ChainConnection::open_override(&ctx, &other.uri())
+        override_conn(&ctx, &other.uri())
+            .await
             .unwrap()
             .verify_node()
             .await
@@ -2682,19 +2615,6 @@ mod tests {
                 .unwrap()
                 .verify_node()
                 .await;
-
-        assert_redirect_refused_without_key(&target, &upstream, result).await;
-    }
-
-    #[tokio::test]
-    async fn open_override_refuses_redirects_and_sends_no_api_key() {
-        let (target, upstream) = redirecting_upstream().await;
-        let ctx = upstream_ctx();
-
-        let result = ChainConnection::open_override(&ctx, &upstream.uri())
-            .unwrap()
-            .verify_node()
-            .await;
 
         assert_redirect_refused_without_key(&target, &upstream, result).await;
     }
@@ -2872,9 +2792,18 @@ mod tests {
         }
     }
 
-    fn upstream_session(ctx: &Ctx, url: &str, receipt_timeout: Duration) -> TempoSession {
+    /// What an explicit `--rpc-url` with no deployment behind it resolves to.
+    /// [`ChainTarget::Node`] with an override consults no deployment, so the
+    /// client handed in is never used and needs no API key; the endpoint
+    /// guards still run.
+    async fn override_conn(ctx: &Ctx, url: &str) -> Result<ChainConnection, CmdError> {
+        let keyless = TaskFastClient::anonymous(ctx.base_url()).unwrap();
+        ChainConnection::resolve(ctx, &keyless, Some(url), ChainTarget::Node).await
+    }
+
+    async fn upstream_session(ctx: &Ctx, url: &str, receipt_timeout: Duration) -> TempoSession {
         TempoSession {
-            chain: ChainConnection::open_override(ctx, url).unwrap(),
+            chain: override_conn(ctx, url).await.unwrap(),
             signer: PrivateKeySigner::random(),
             keystore_path: None,
             receipt_timeout,
@@ -2895,7 +2824,8 @@ mod tests {
         let ctx = upstream_ctx();
 
         let result = drive(async {
-            ChainConnection::open_override(&ctx, &node.url)
+            override_conn(&ctx, &node.url)
+                .await
                 .unwrap()
                 .verify_node()
                 .await
@@ -2915,14 +2845,15 @@ mod tests {
         })
         .await;
         let ctx = upstream_ctx();
-        let session = upstream_session(&ctx, &node.url, Duration::from_mins(1));
+        let session = upstream_session(&ctx, &node.url, Duration::from_mins(1)).await;
         let (to, data) = to_and_data();
 
         let hash = drive(session.send_transaction(to, data))
             .await
             .expect("typed route");
         let raw = drive(async {
-            ChainConnection::open_override(&ctx, &node.url)
+            override_conn(&ctx, &node.url)
+                .await
                 .unwrap()
                 .raw_call("eth_sendRawTransaction", serde_json::json!(["0x01"]))
                 .await
@@ -2947,7 +2878,7 @@ mod tests {
         })
         .await;
         let ctx = upstream_ctx();
-        let session = upstream_session(&ctx, &node.url, Duration::from_mins(1));
+        let session = upstream_session(&ctx, &node.url, Duration::from_mins(1)).await;
         let (to, data) = to_and_data();
 
         let result = drive(session.send_transaction(to, data)).await;
@@ -2969,7 +2900,7 @@ mod tests {
         })
         .await;
         let ctx = upstream_ctx();
-        let session = upstream_session(&ctx, &node.url, Duration::from_mins(5));
+        let session = upstream_session(&ctx, &node.url, Duration::from_mins(5)).await;
         let (to, data) = to_and_data();
 
         let hash = drive(session.send_transaction_and_wait(to, data, "escrow sign", None))
@@ -2989,7 +2920,7 @@ mod tests {
         })
         .await;
         let ctx = upstream_ctx();
-        let session = upstream_session(&ctx, &node.url, Duration::from_secs(10));
+        let session = upstream_session(&ctx, &node.url, Duration::from_secs(10)).await;
         let (to, data) = to_and_data();
 
         let err = drive(session.send_transaction_and_wait(to, data, "escrow sign", None))
@@ -3015,7 +2946,7 @@ mod tests {
         })
         .await;
         let ctx = upstream_ctx();
-        let session = upstream_session(&ctx, &node.url, Duration::from_secs(10));
+        let session = upstream_session(&ctx, &node.url, Duration::from_secs(10)).await;
         let mut approved = None;
 
         let err = drive(session.ensure_allowance_recording(
@@ -3046,7 +2977,7 @@ mod tests {
         })
         .await;
         let ctx = upstream_ctx();
-        let session = upstream_session(&ctx, &node.url, Duration::from_secs(35));
+        let session = upstream_session(&ctx, &node.url, Duration::from_secs(35)).await;
         let (to, data) = to_and_data();
         let started = tokio::time::Instant::now();
 
@@ -3080,7 +3011,7 @@ mod tests {
         })
         .await;
         let ctx = upstream_ctx();
-        let conn = ChainConnection::open_override(&ctx, &node.url).unwrap();
+        let conn = override_conn(&ctx, &node.url).await.unwrap();
 
         let write = drive(conn.raw_call("tempo_fundAddress", serde_json::json!(["0xabc"]))).await;
         let read = drive(conn.raw_call("eth_chainId", serde_json::json!([]))).await;
@@ -3096,7 +3027,7 @@ mod tests {
     async fn a_standard_read_outside_the_typed_wrappers_times_out() {
         let node = spawn_node(|_, _| Reply::After(Duration::from_secs(45), "{}")).await;
         let ctx = upstream_ctx();
-        let conn = ChainConnection::open_override(&ctx, &node.url).unwrap();
+        let conn = override_conn(&ctx, &node.url).await.unwrap();
 
         let err = drive(conn.raw_call("eth_getProof", serde_json::json!(["0x01", [], "latest"])))
             .await
@@ -3116,7 +3047,7 @@ mod tests {
         })
         .await;
         let ctx = upstream_ctx();
-        let session = upstream_session(&ctx, &node.url, Duration::from_mins(1));
+        let session = upstream_session(&ctx, &node.url, Duration::from_mins(1)).await;
         let (to, data) = to_and_data();
 
         let err = drive(session.send_transaction_and_wait(to, data, "submit-work", None))
@@ -3146,7 +3077,7 @@ mod tests {
         })
         .await;
         let ctx = upstream_ctx();
-        let session = upstream_session(&ctx, &node.url, Duration::from_mins(1));
+        let session = upstream_session(&ctx, &node.url, Duration::from_mins(1)).await;
         let (to, data) = to_and_data();
 
         let err = drive(session.send_transaction(to, data))
@@ -3168,7 +3099,7 @@ mod tests {
         })
         .await;
         let ctx = upstream_ctx();
-        let session = upstream_session(&ctx, &node.url, Duration::from_mins(1));
+        let session = upstream_session(&ctx, &node.url, Duration::from_mins(1)).await;
         let (to, data) = to_and_data();
 
         let err = drive(session.send_transaction(to, data))
@@ -3186,7 +3117,7 @@ mod tests {
         })
         .await;
         let ctx = upstream_ctx();
-        let session = upstream_session(&ctx, &node.url, Duration::from_mins(1));
+        let session = upstream_session(&ctx, &node.url, Duration::from_mins(1)).await;
         let (to, data) = to_and_data();
         let started = tokio::time::Instant::now();
 
@@ -3212,7 +3143,7 @@ mod tests {
         })
         .await;
         let ctx = upstream_ctx();
-        let session = upstream_session(&ctx, &node.url, Duration::from_secs(5));
+        let session = upstream_session(&ctx, &node.url, Duration::from_secs(5)).await;
 
         let err = drive(session.ensure_allowance(
             Address::repeat_byte(0x01),
@@ -3236,7 +3167,7 @@ mod tests {
         })
         .await;
         let ctx = upstream_ctx();
-        let session = upstream_session(&ctx, &node.url, Duration::from_secs(5));
+        let session = upstream_session(&ctx, &node.url, Duration::from_secs(5)).await;
 
         let err = drive(session.ensure_allowance(
             Address::repeat_byte(0x01),
@@ -3260,7 +3191,7 @@ mod tests {
         })
         .await;
         let ctx = upstream_ctx();
-        let session = upstream_session(&ctx, &node.url, Duration::from_mins(1));
+        let session = upstream_session(&ctx, &node.url, Duration::from_mins(1)).await;
         let (to, data) = to_and_data();
 
         let hash = drive(session.send_transaction(to, data))
@@ -3279,7 +3210,7 @@ mod tests {
         })
         .await;
         let ctx = upstream_ctx();
-        let session = upstream_session(&ctx, &node.url, Duration::from_mins(1));
+        let session = upstream_session(&ctx, &node.url, Duration::from_mins(1)).await;
         let (to, data) = to_and_data();
 
         let err = drive(session.send_transaction(to, data))
