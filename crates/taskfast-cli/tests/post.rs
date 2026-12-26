@@ -273,15 +273,28 @@ async fn post_blocked_on_submission_fee_debt_renders_message_and_fee_status() {
     );
 }
 
+/// gh#459: a dry run rehearses the real post — it checks the node and opens
+/// the wallet it would sign with — but it must leave no draft behind. The
+/// keystore is now required, and so is the API key (the node is reached
+/// through the deployment's proxy).
 #[tokio::test]
-async fn post_dry_run_short_circuits_without_any_http() {
-    // No mocks — any network call fails the test.
+async fn post_dry_run_checks_the_node_and_the_wallet_but_prepares_no_draft() {
     let api_server = MockServer::start().await;
+    let (_proxy_url, node) = mount_network_config_mock(&api_server).await;
 
-    let args = base_args(
-        Some("0x0000000000000000000000000000000000000001".into()),
-        None, // keystore not required in dry-run
+    let signer = PrivateKeySigner::random();
+    let wallet_addr = format!("{:#x}", signer.address());
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let keystore_path = tmp.path().join("wallet.json");
+    taskfast_agent::keystore::save_signer(&signer, &keystore_path, "pw").expect("keystore");
+    let password_path = tmp.path().join("pw");
+    std::fs::write(&password_path, b"pw").unwrap();
+
+    let mut args = base_args(
+        Some(wallet_addr.clone()),
+        Some(keystore_path.display().to_string()),
     );
+    args.wallet_password_file = Some(password_path);
     let mut ctx = ctx_for(&api_server, Some("test-key"));
     ctx.dry_run = true;
 
@@ -291,8 +304,9 @@ async fn post_dry_run_short_circuits_without_any_http() {
     assert_eq!(v["data"]["action"], "would_post");
     assert_eq!(v["data"]["draft_id"], Value::Null);
     assert_eq!(v["data"]["title"], "test task");
-    // Dry-run predicts the proxy URL locally (no HTTP); shape is
-    // `{api_base}/rpc/{network}`.
+    assert_eq!(v["data"]["wallet_address"], wallet_addr);
+    // The URL now comes from the connection the node was checked on, not from
+    // a local guess; the shape is still `{api_base}/rpc/{network}`.
     assert!(
         v["data"]["rpc_url"]
             .as_str()
@@ -301,6 +315,32 @@ async fn post_dry_run_short_circuits_without_any_http() {
         "dry-run rpc_url: {}",
         v["data"]["rpc_url"]
     );
+    assert_eq!(node.request_count(), 1, "one eth_chainId, nothing else");
+    assert!(node.sent_transactions().is_empty());
+    let drafts: Vec<String> = api_server
+        .received_requests()
+        .await
+        .expect("request recording")
+        .iter()
+        .filter(|r| r.method.as_str() == "POST")
+        .map(|r| r.url.path().to_string())
+        .collect();
+    assert_eq!(drafts, Vec::<String>::new(), "no draft may be prepared");
+}
+
+/// gh#459: the node is reached through the deployment, so a dry run with no
+/// API key fails where it used to answer `would_post`.
+#[tokio::test]
+async fn post_dry_run_without_an_api_key_is_a_missing_key_error() {
+    let api_server = MockServer::start().await;
+    let mut ctx = ctx_for(&api_server, None);
+    ctx.dry_run = true;
+    let args = base_args(
+        Some("0x0000000000000000000000000000000000000001".into()),
+        None,
+    );
+    let err = run(&ctx, args).await.expect_err("a dry run needs the node");
+    assert!(matches!(err, CmdError::MissingApiKey), "got {err:?}");
 }
 
 #[tokio::test]
