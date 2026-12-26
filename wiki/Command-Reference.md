@@ -14,7 +14,7 @@ Complete top-level command surface. Run `taskfast <cmd> --help` for full flags o
 | `--allow-custom-endpoints` | `TASKFAST_ALLOW_CUSTOM_ENDPOINTS` | Opt-in for custom `--api-base` / `--rpc-url`; bypasses the env→network runtime invariant |
 | `--config <path>` | `TASKFAST_CONFIG` | Alternate config file (default `./.taskfast/config.json`) |
 | `--context-check <hex>` | — | Set by the recovery commands that `post` prints: use only the API base and key of that post, or send nothing |
-| `--dry-run` | — | Short-circuit mutations; reads still run. A signing command's dry run checks the RPC node, then opens the wallet, then stops, so it needs a reachable node and a usable keystore |
+| `--dry-run` | — | Short-circuit mutations; reads still run. Keep the output private: `escrow payout-approval` prints a real wallet signature, valid for 36 hours, and `escrow sign` on an older escrow (no v4 terms, no review window) prints one that is valid until the `deadline` it reports. A signing command's dry run checks the RPC node, then opens the wallet, then stops, so it needs a reachable node and a usable keystore |
 | `--verbose[=LEVEL]` | — | Tracing logs on stderr (`info`, `debug`, `taskfast_client=trace`, …) |
 | `--log-format <text\|json>` | `TASKFAST_LOG_FORMAT` | Log encoding (text for humans, json for Datadog/Loki) |
 | `--quiet` | — | Suppress envelope output; exit code still reflects outcome |

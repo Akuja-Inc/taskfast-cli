@@ -54,8 +54,11 @@ taskfast bid accept <bid_id>
 # open() + finalize voucher POST. Idempotent up to the finalize.
 taskfast escrow sign <bid_id>
 
-# Dry-run: checks the RPC node, then opens the wallet, reads the funding key, then
-# emits escrowId + open() calldata; no tx, no POST.
+# Keep the dry-run output private: on an older escrow (no v4 terms, no review
+# window) it prints a real wallet signature, valid until the `deadline` it reports.
+# The dry run checks the RPC node, reads the funding key (v4), then opens the wallet
+# and prints escrowId + open() calldata; no tx, no POST. A bid that is already
+# funded answers `already_funded` and opens no wallet.
 taskfast --dry-run escrow sign <bid_id>
 ```
 
