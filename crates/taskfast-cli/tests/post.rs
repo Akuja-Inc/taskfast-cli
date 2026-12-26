@@ -316,7 +316,7 @@ async fn post_dry_run_checks_the_node_and_the_wallet_but_prepares_no_draft() {
         v["data"]["rpc_url"]
     );
     assert_eq!(node.request_count(), 1, "one eth_chainId, nothing else");
-    assert!(node.sent_transactions().is_empty());
+    assert_eq!(node.sent_transactions().len(), 0);
     let drafts: Vec<String> = api_server
         .received_requests()
         .await

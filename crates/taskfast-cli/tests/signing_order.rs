@@ -766,7 +766,7 @@ async fn post_prepares_the_draft_after_the_node_check_and_before_the_unlock() {
         1,
         "the draft is prepared exactly once, before the unlock"
     );
-    assert!(good.node.sent_transactions().is_empty());
+    assert_eq!(good.node.sent_transactions().len(), 0);
     assert_eq!(good.posts_to("/submit").await, 0, "no draft was submitted");
 }
 
@@ -788,7 +788,7 @@ async fn nothing_to_sign_never_opens_the_wallet() {
             .await
             .unwrap_or_else(|e| panic!("dry_run={dry_run}: already funded is success: {e:?}"));
         assert_eq!(data_of(&env)["action"], "already_funded");
-        assert!(funded.node.sent_transactions().is_empty());
+        assert_eq!(funded.node.sent_transactions().len(), 0);
 
         // Control: the same absent keystore with an empty funding key must
         // fail on the wallet, which is what proves the keystore is absent.
@@ -1243,7 +1243,7 @@ async fn escrow_sign_dry_run_reports_but_does_not_judge_the_open_deadline() {
     let d = data_of(&env);
     assert_eq!(d["action"], "would_sign_escrow");
     assert_eq!(d["open_deadline"], OPEN_DEADLINE);
-    assert!(rig.node.sent_transactions().is_empty());
+    assert_eq!(rig.node.sent_transactions().len(), 0);
 
     let live = rig_for(Cmd::EscrowSign, CHAIN_ID).await;
     live.node.set_raw(
@@ -1254,7 +1254,7 @@ async fn escrow_sign_dry_run_reports_but_does_not_judge_the_open_deadline() {
         .await
         .expect_err("a live run refuses a doomed open");
     assert_eq!(code_of(&err), "funding_request_expiring");
-    assert!(live.node.sent_transactions().is_empty());
+    assert_eq!(live.node.sent_transactions().len(), 0);
 }
 
 // ─── X8 ───────────────────────────────────────────────────────────────────
