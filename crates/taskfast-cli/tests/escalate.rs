@@ -119,10 +119,31 @@ async fn mount_network(server: &MockServer, chain_id: i64) {
         .await;
 }
 
+/// gh#459 checks the node before the wallet under `--dry-run` too, so a
+/// dry-run fixture needs a node that answers.
+fn mock_node(chain_id: u64) -> (String, Arc<MockTempoRpc>) {
+    let url = format!("http://node-{}/", uuid::Uuid::new_v4().simple());
+    let node = Arc::new(MockTempoRpc::new());
+    node.set_chain_id(chain_id);
+    register_mock_rpc(&url, node.clone());
+    (url, node)
+}
+
 async fn dry_sign(server: &MockServer, keys: &Keys) -> Result<Envelope, CmdError> {
+    dry_sign_on(server, keys, CHAIN_ID as u64).await.0
+}
+
+/// [`dry_sign`] against a node on `node_chain`, returning it for the cases
+/// that count what it was asked.
+async fn dry_sign_on(
+    server: &MockServer,
+    keys: &Keys,
+    node_chain: u64,
+) -> (Result<Envelope, CmdError>, Arc<MockTempoRpc>) {
+    let (url, node) = mock_node(node_chain);
     let mut ctx = ctx_for(server);
     ctx.dry_run = true;
-    run(&ctx, Command::Sign(sign_args(keys, "http://rpc.invalid"))).await
+    (run(&ctx, Command::Sign(sign_args(keys, &url))).await, node)
 }
 
 async fn requests_to(server: &MockServer, prefix: &str) -> usize {
@@ -271,7 +292,8 @@ async fn sign_dry_run_builds_dispute_calldata_for_the_server_contract() {
     .await;
     mount_network(&server, CHAIN_ID).await;
 
-    let v = envelope_value(&dry_sign(&server, &keys).await.expect("dry-run"));
+    let (result, node) = dry_sign_on(&server, &keys, CHAIN_ID as u64).await;
+    let v = envelope_value(&result.expect("dry-run"));
     assert_eq!(v["dry_run"], true);
     assert_eq!(v["data"]["action"], "would_submit_dispute");
     assert_eq!(v["data"]["to"], CONTRACT);
@@ -282,11 +304,10 @@ async fn sign_dry_run_builds_dispute_calldata_for_the_server_contract() {
         v["data"]["calldata"],
         format!("0xadd98c70{}", &ESCROW_ID[2..])
     );
-    assert_eq!(
-        requests_to(&server, "/rpc").await,
-        0,
-        "dry-run must not touch RPC"
-    );
+    // gh#459: the dry run checks the node it would send to — one `eth_chainId`
+    // and nothing else, and no transaction.
+    assert_eq!(node.request_count(), 1, "one eth_chainId");
+    assert!(node.sent_transactions().is_empty(), "nothing was sent");
 }
 
 #[tokio::test]
@@ -394,7 +415,8 @@ async fn sign_refuses_keystore_that_differs_from_wallet_address_flag() {
     )
     .await;
     mount_network(&server, CHAIN_ID).await;
-    let mut args = sign_args(&keys, "http://rpc.invalid");
+    let (url, _node) = mock_node(CHAIN_ID as u64);
+    let mut args = sign_args(&keys, &url);
     args.wallet_address = Some(format!("{:#x}", PrivateKeySigner::random().address()));
     let mut ctx = ctx_for(&server);
     ctx.dry_run = true;
@@ -692,8 +714,11 @@ async fn timeout_resolve_refuses_when_node_id_differs() {
     assert_nothing_sent(&node);
 }
 
+/// gh#459 moved the wallet behind the chain reads that decide whether there
+/// is anything to send: the preflight no longer precedes node I/O, but it
+/// still precedes every send.
 #[tokio::test]
-async fn timeout_resolve_refuses_a_wallet_mismatch_before_any_node_io() {
+async fn timeout_resolve_refuses_a_wallet_mismatch_before_any_send() {
     let (server, keys, node) = ready(Chain {
         node_id: CHAIN_ID as u64,
         state: STATE_DISPUTED,
@@ -709,11 +734,7 @@ async fn timeout_resolve_refuses_a_wallet_mismatch_before_any_node_io() {
         CmdError::Usage(m) => assert!(m.contains("does not match"), "msg: {m}"),
         other => panic!("expected Usage, got {other:?}"),
     }
-    assert_eq!(
-        node.request_count(),
-        0,
-        "wallet preflight precedes node I/O"
-    );
+    assert_nothing_sent(&node);
 }
 
 #[tokio::test]
@@ -805,7 +826,8 @@ async fn sign_dry_run_on_a_zone_chain_targets_the_zone_contract() {
     )
     .await;
     mount_network_with_zone(&server).await;
-    let v = envelope_value(&dry_sign(&server, &keys).await.expect("dry-run"));
+    let (result, _node) = dry_sign_on(&server, &keys, ZONE_CHAIN_ID as u64).await;
+    let v = envelope_value(&result.expect("dry-run"));
     assert_eq!(v["data"]["to"], ZONE_CONTRACT);
     assert_eq!(v["data"]["chain_id"], ZONE_CHAIN_ID);
 }

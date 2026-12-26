@@ -241,8 +241,8 @@ async fn sign(ctx: &Ctx, args: SignArgs) -> CmdResult {
     let escrow_id = parse_escrow_id(raw_escrow_id).map_err(CmdError::Decode)?;
 
     // 2. Guard 2 + endpoint: the deployment must advertise the server-issued
-    //    chain (L1 or a Tempo Zone venue), the proxy must be same-host, and —
-    //    live only — the node must be on that chain.
+    //    chain (L1 or a Tempo Zone venue), the proxy must be same-host, and
+    //    the node must be on that chain — dry run or not (gh#459).
     let wallet = WalletOpts {
         keystore: args.keystore.as_deref(),
         password_file: args.wallet_password_file.as_deref(),
@@ -251,12 +251,11 @@ async fn sign(ctx: &Ctx, args: SignArgs) -> CmdResult {
         receipt_timeout: args.receipt_timeout,
     };
     let conn =
-        ChainConnection::resolve(ctx, &client, wallet.rpc_url, ChainTarget::ChainId(chain_id))
+        ChainConnection::connect(ctx, &client, wallet.rpc_url, ChainTarget::ChainId(chain_id))
             .await?;
 
-    // 3. Signer (guard 4) + guard 1. The node's chain id is verified here too
-    //    (`--dry-run` skips that).
-    let session = conn.into_session(ctx, &wallet, "escrow dispute").await?;
+    // 3. Signer (guard 4) + guard 1, once the node is known good.
+    let session = conn.unlock(ctx, &wallet, "escrow dispute")?;
     let mut warnings: Vec<SecurityWarning> = Vec::new();
     match params.poster_wallet_address.as_deref() {
         Some(poster) => {
@@ -348,9 +347,10 @@ async fn timeout_resolve(ctx: &Ctx, args: TimeoutResolveArgs) -> CmdResult {
     let target = chain_target(&task, "nothing to resolve")?;
     let (contract, escrow_id, chain_id) = (target.contract, target.escrow_id, target.chain_id);
 
-    // 2 + 3. Chain id vs the deployment's advertised chains, RPC url, wallet
-    //    preflight, node chain id — in that order. The reads below also run
-    //    under --dry-run (read-only), so the node is verified even then.
+    // 2 + 3. Chain id vs the deployment's advertised chains, RPC url, then the
+    //    node's own chain id. One order for every signing command (gh#459):
+    //    the reads below decide whether there is anything to send at all, so
+    //    they come before the wallet and a refusal costs no password.
     let wallet = WalletOpts {
         keystore: args.keystore.as_deref(),
         password_file: args.wallet_password_file.as_deref(),
@@ -358,13 +358,11 @@ async fn timeout_resolve(ctx: &Ctx, args: TimeoutResolveArgs) -> CmdResult {
         rpc_url: args.rpc_url.as_deref(),
         receipt_timeout: args.receipt_timeout,
     };
-    let session =
-        ChainConnection::resolve(ctx, &client, wallet.rpc_url, ChainTarget::ChainId(chain_id))
-            .await?
-            .into_verified_session(ctx, &wallet, "escrow timeout-resolve")
+    let conn =
+        ChainConnection::connect(ctx, &client, wallet.rpc_url, ChainTarget::ChainId(chain_id))
             .await?;
     let read = |what: &'static str, data: Vec<u8>| {
-        let rpc = &session;
+        let rpc = &conn;
         async move {
             rpc.eth_call(contract, &data.into())
                 .await
@@ -393,7 +391,7 @@ async fn timeout_resolve(ctx: &Ctx, args: TimeoutResolveArgs) -> CmdResult {
     }
     let eligible_at = disputed_at.saturating_add(timeout);
     // The contract compares block.timestamp, so we compare the latest block's.
-    let now = session.latest_block_timestamp().await?;
+    let now = conn.latest_block_timestamp().await?;
     if now < eligible_at {
         let at = i64::try_from(eligible_at)
             .ok()
@@ -409,8 +407,10 @@ async fn timeout_resolve(ctx: &Ctx, args: TimeoutResolveArgs) -> CmdResult {
         });
     }
 
-    // 4. Any wallet may send this call, so there is no "must be the worker"
+    // 4. Nothing on chain refuses it, so open the wallet that would send it.
+    //    Any wallet may send this call, so there is no "must be the worker"
     //    guard.
+    let session = conn.unlock(ctx, &wallet, "escrow timeout-resolve")?;
     let signer_address = session.address();
     let calldata: Bytes = timeout_resolve_calldata(escrow_id).into();
     let common = |action: &str| {
