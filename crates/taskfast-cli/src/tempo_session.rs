@@ -696,6 +696,25 @@ impl ChainConnection {
         })
     }
 
+    /// Open the wallet on this connection: unlock the keystore, run the
+    /// wallet-address preflight and pick the receipt timeout (flag > config >
+    /// chain-aware default).
+    ///
+    /// Asks the node nothing. Build the connection with [`Self::connect`],
+    /// which checks the node, so every signing command opens its session in
+    /// one order: node, then whatever reads the decision needs, then wallet.
+    /// `ctx` is borrowed rather than stored: a `Ctx` inside a `Debug` type
+    /// would carry the API key into every trace.
+    pub fn unlock(
+        self,
+        ctx: &Ctx,
+        wallet: &WalletOpts<'_>,
+        purpose: &str,
+    ) -> Result<TempoSession, CmdError> {
+        let (signer, keystore_path) = load_wallet(ctx, wallet, purpose)?;
+        Ok(self.session(ctx, wallet, signer, keystore_path))
+    }
+
     /// The live path for a signing command: unlock the keystore and run the
     /// wallet-address preflight first (a bad wallet must fail before any node
     /// I/O), then — unless `ctx.dry_run`, which must open no RPC, or the node
