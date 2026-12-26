@@ -443,8 +443,10 @@ async fn fee_retry_guards_disallowed_fee_token() {
     assert!(node.sent_transactions().is_empty(), "never signed");
 }
 
+/// gh#459: the dry run rehearses the real retry — one `eth_chainId` and the
+/// wallet it would sign with — and submits nothing.
 #[tokio::test]
-async fn fee_retry_dry_run_prints_payment_data_without_chain_or_submit() {
+async fn fee_retry_dry_run_prints_payment_data_after_the_node_check_and_submits_nothing() {
     let api_server = MockServer::start().await;
     let (rpc_url, node) = testnet_node();
     let wallet = create_test_wallet();
@@ -474,7 +476,16 @@ async fn fee_retry_dry_run_prints_payment_data_without_chain_or_submit() {
     assert_eq!(v["data"]["memo_hash"], MEMO_HASH);
     assert!(v["data"].get("memo").is_none());
 
-    assert_eq!(node.request_count(), 0, "no chain or submit");
+    assert_eq!(node.request_count(), 1, "one eth_chainId, nothing else");
+    assert!(node.sent_transactions().is_empty(), "nothing was signed");
+    let posts = api_server
+        .received_requests()
+        .await
+        .expect("request recording")
+        .iter()
+        .filter(|r| r.method.as_str() == "POST")
+        .count();
+    assert_eq!(posts, 0, "nothing was submitted");
 }
 
 #[tokio::test]
@@ -2195,6 +2206,8 @@ async fn a_saved_hash_mined_successfully_is_submitted_once() {
     assert_saved_hash_submitted_once(false).await;
 }
 
+/// gh#459: every other dry run now opens the wallet, this one still must not
+/// — there is nothing left to sign, so an absent keystore is no obstacle.
 #[tokio::test]
 async fn a_dry_run_with_a_saved_hash_asks_no_node() {
     let rig = Rig::new().await;
@@ -2203,8 +2216,14 @@ async fn a_dry_run_with_a_saved_hash_asks_no_node() {
     write_private(&rig.state.path().join("fee_retries.json"), &body);
     let mut ctx = rig.ctx();
     ctx.dry_run = true;
+    let no_keystore = retry_wallet(
+        "/nonexistent/keystore.json",
+        &rig.wallet.password_path,
+        &rig.wallet.address,
+        Some(rig.rpc_url.clone()),
+    );
 
-    run(&ctx, rig.cmd()).await.expect("a dry run previews");
+    run(&ctx, no_keystore).await.expect("a dry run previews");
     assert_eq!(rig.node.request_count(), 0);
     assert_eq!(rig.node.raw_calls().len(), 0);
     assert_eq!(rig.requests("POST").await, 0);
