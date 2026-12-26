@@ -55,6 +55,82 @@ pub(crate) fn refused_server() -> (String, tokio::net::TcpSocket) {
     (format!("http://{}", socket.local_addr().unwrap()), socket)
 }
 
+/// What a [`json_rpc_node`] was asked: the JSON-RPC method and the
+/// `x-api-key` header the request carried, if any.
+pub(crate) type RpcAsk = (String, Option<String>);
+
+/// A real loopback JSON-RPC node, for the cases an in-process `MockTempoRpc`
+/// cannot serve: a separate process, or an assertion about the request
+/// headers. Answers each method from `results` (a raw JSON result per method)
+/// and records every request it is sent.
+#[allow(dead_code)]
+pub(crate) fn json_rpc_node(
+    results: Vec<(&'static str, String)>,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<RpcAsk>>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for mut tcp in listener.incoming().flatten() {
+            let (head, body) = read_request(&mut tcp);
+            let api_key = head.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("x-api-key")
+                    .then(|| value.trim().to_string())
+            });
+            let method = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v["method"].as_str().map(str::to_string))
+                .unwrap_or_default();
+            log.lock().unwrap().push((method.clone(), api_key));
+            let reply = match results.iter().find(|(m, _)| *m == method) {
+                Some((_, result)) => format!(r#"{{"jsonrpc":"2.0","id":1,"result":{result}}}"#),
+                None => format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"error":{{"code":-32601,"message":"no scripted result for {method}"}}}}"#
+                ),
+            };
+            let _ = write!(
+                tcp,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+        }
+    });
+    (format!("http://127.0.0.1:{port}"), seen)
+}
+
+/// Read one HTTP request off `tcp`, honouring `Content-Length`.
+fn read_request(tcp: &mut std::net::TcpStream) -> (String, String) {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = tcp.read(&mut buf).unwrap_or(0);
+        raw.extend_from_slice(&buf[..n]);
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        match text.split_once("\r\n\r\n") {
+            Some((head, body)) => {
+                let want = content_length(head);
+                if body.len() >= want || n == 0 {
+                    return (head.to_string(), body.to_string());
+                }
+            }
+            None if n == 0 => return (text, String::new()),
+            None => {}
+        }
+    }
+}
+
+fn content_length(head: &str) -> usize {
+    head.lines()
+        .find_map(|line| {
+            line.to_ascii_lowercase()
+                .strip_prefix("content-length:")
+                .map(|v| v.trim().parse().unwrap_or(0))
+        })
+        .unwrap_or(0)
+}
+
 #[allow(dead_code)]
 pub(crate) fn lost_reply_server(
     lost_path: &'static str,

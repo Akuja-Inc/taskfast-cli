@@ -20,8 +20,11 @@
 //! on `send` (every replaced invocation targets a non-payable function).
 //!
 //! Every chain touch goes through [`ChainConnection`]: an explicit `--rpc-url`
-//! needs no TaskFast credentials, the deployment's proxy is same-host guarded,
-//! and `send` verifies the node's `eth_chainId` before signing.
+//! needs no TaskFast credentials and never receives the API key, the
+//! deployment's proxy is same-host guarded, and `call`, `send` and `rpc` all
+//! check the node's `eth_chainId` first — `send` before it opens the wallet,
+//! under `--dry-run` too. Only `rpc --dry-run` stays offline: a raw
+//! passthrough cannot tell a read from a broadcast.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -34,8 +37,9 @@ use serde_json::{json, Value};
 
 use super::{parse_duration, CmdError, CmdResult, Ctx};
 use crate::envelope::Envelope;
-use crate::tempo_session::validate_override_rpc_url;
-use crate::tempo_session::{load_wallet, rpc_failure, ChainConnection, ChainTarget, WalletOpts};
+use crate::tempo_session::{is_proxy_rpc_url, validate_override_rpc_url};
+use crate::tempo_session::{rpc_failure, ChainConnection, ChainTarget, WalletOpts};
+use taskfast_client::TaskFastClient;
 
 #[derive(Debug, clap::Subcommand)]
 pub enum Command {
@@ -164,8 +168,6 @@ async fn send(ctx: &Ctx, args: SendArgs) -> CmdResult {
     let values = coerce_args(&func, &args.args)?;
     let calldata = encode_calldata(&func, &values)?;
 
-    // Preflight the wallet before any network I/O — same order as `bond post`,
-    // so `--dry-run` still validates the keystore.
     let wallet = WalletOpts {
         keystore: args.keystore.as_deref(),
         password_file: args.wallet_password_file.as_deref(),
@@ -173,9 +175,14 @@ async fn send(ctx: &Ctx, args: SendArgs) -> CmdResult {
         rpc_url: args.rpc_url.as_deref(),
         receipt_timeout: args.receipt_timeout,
     };
+    // One order for every signing command (gh#459): the node, then the wallet.
+    // A dry run rehearses both — it is the same transaction, just not sent.
+    let session =
+        connect(ctx, wallet.rpc_url)
+            .await?
+            .unlock(ctx, &wallet, "cast send transaction")?;
+
     if ctx.dry_run {
-        validate_dry_run_override(ctx, wallet.rpc_url)?;
-        let (signer, _) = load_wallet(ctx, &wallet, "cast send transaction")?;
         return Ok(Envelope::success(
             ctx.environment,
             ctx.dry_run,
@@ -183,16 +190,11 @@ async fn send(ctx: &Ctx, args: SendArgs) -> CmdResult {
                 "action": "would_send",
                 "to": format!("{to:#x}"),
                 "sig": args.sig,
-                "from": format!("{:#x}", signer.address()),
+                "from": format!("{:#x}", session.address()),
                 "calldata": format!("0x{}", hex::encode(&calldata)),
             }),
         ));
     }
-
-    let session = connect(ctx, wallet.rpc_url)
-        .await?
-        .into_session(ctx, &wallet, "cast send transaction")
-        .await?;
 
     let tx_hash = session
         .send_transaction_and_wait(to, calldata, "", None)
@@ -250,15 +252,27 @@ async fn rpc(ctx: &Ctx, args: RpcArgs) -> CmdResult {
     ))
 }
 
-/// The chain-session seam's endpoint choice: an explicit `--rpc-url` goes
-/// through the endpoint guard and needs no TaskFast credentials; otherwise the
-/// deployment's `GET /config/network` supplies the same-host proxy for the
-/// environment's network. Makes no node request.
+/// The chain-session seam's endpoint choice, plus the node's `eth_chainId`:
+/// an explicit `--rpc-url` goes through the endpoint guard and needs no
+/// TaskFast credentials; otherwise the deployment's `GET /config/network`
+/// supplies the same-host proxy for the environment's network, and the node
+/// must be on the chain that entry advertises.
 async fn connect(ctx: &Ctx, override_url: Option<&str>) -> Result<ChainConnection, CmdError> {
     match override_url {
-        Some(url) => ChainConnection::open_override(ctx, url),
+        // A node off the deployment's own host consults no deployment, so the
+        // client it is handed is anonymous: `cast` against a custom node needs
+        // no API key, and none can reach that node.
+        Some(url) if !is_proxy_rpc_url(url, ctx.base_url()) => {
+            let keyless = TaskFastClient::anonymous(ctx.base_url())?;
+            ChainConnection::connect(ctx, &keyless, Some(url), ChainTarget::Node).await
+        }
+        // The deployment's own proxy, named explicitly: the authenticated
+        // client is what reaches it.
+        Some(url) => {
+            ChainConnection::connect(ctx, &ctx.client()?, Some(url), ChainTarget::Node).await
+        }
         None => {
-            ChainConnection::resolve(
+            ChainConnection::connect(
                 ctx,
                 &ctx.client()?,
                 None,

@@ -20,7 +20,10 @@
 //! payload — it's the encoded ERC-20 `transfer` calldata. We wrap it in a
 //! replay-safe legacy tx and broadcast via
 //! [`TempoSession::send_fee_transfer`](crate::tempo_session::TempoSession::send_fee_transfer),
-//! behind the chain-session seam (endpoint guards, node chain id, wallet).
+//! behind the chain-session seam. The order is the one every signing command
+//! keeps (gh#459): endpoint guards and the node's chain id, then the draft the
+//! server prepares, then the wallet. A `--dry-run` goes as far as the wallet
+//! and prepares no draft.
 
 use std::path::PathBuf;
 
@@ -160,17 +163,43 @@ pub async fn run(ctx: &Ctx, args: Args) -> CmdResult {
         title: args.title.clone(),
     };
 
-    // Dry-run must perform zero HTTP. Predict the proxy URL locally so the
-    // envelope still reports what the real path would have used.
-    if ctx.dry_run {
-        let rpc_url = match pre.rpc_url_override {
-            Some(override_url) => override_url,
-            None => format!(
-                "{}/rpc/{}",
-                ctx.base_url().trim_end_matches('/'),
-                ctx.environment.network().as_str()
-            ),
-        };
+    let client = ctx.client()?;
+
+    // Resolve the RPC endpoint through the chain-session seam and check the
+    // node, before anything else can cost the user something. Default path:
+    // the deployment's `GET /config/network` (public) proxy. Override path:
+    // the user-supplied `--rpc-url` / `TEMPO_RPC_URL` (already checked in
+    // preflight). No server-issued chain id here, so the node's own chain id
+    // is what the fee guards key on.
+    let wallet = WalletOpts {
+        keystore: args.keystore.as_deref(),
+        password_file: args.wallet_password_file.as_deref(),
+        wallet_address: Some(pre.wallet_address.as_str()),
+        rpc_url: pre.rpc_url_override.as_deref(),
+        receipt_timeout: None,
+    };
+    let conn = ChainConnection::connect(ctx, &client, wallet.rpc_url, ChainTarget::Node).await?;
+    let rpc_url = conn.rpc_url().to_string();
+
+    // Phase 1 — prepare. Server returns ERC-20 transfer calldata + draft_id.
+    // Live only: a dry run must leave no draft behind, and it has nothing to
+    // sign, so it never asks for one.
+    let prep = if ctx.dry_run {
+        None
+    } else {
+        let prep = client.call(|c| c.prepare_task_draft(&prep_body)).await?;
+        let calldata = decode_0x_bytes(&prep.payload_to_sign).map_err(|e| {
+            CmdError::Server(format!("server returned invalid payload_to_sign: {e}"))
+        })?;
+        Some((prep, calldata))
+    };
+
+    // Unlock the keystore last, after the node is known good and the server
+    // has prepared the draft — so no password is asked for a request that
+    // local validation or the node would have refused.
+    let session = conn.unlock(ctx, &wallet, "submission fee")?;
+
+    let Some((prep, calldata)) = prep else {
         return Ok(Envelope::success(
             ctx.environment,
             ctx.dry_run,
@@ -186,35 +215,8 @@ pub async fn run(ctx: &Ctx, args: Args) -> CmdResult {
                 "wallet_address": pre.wallet_address,
             }),
         ));
-    }
-
-    let client = ctx.client()?;
-
-    // Resolve the RPC endpoint through the chain-session seam. Default path:
-    // the deployment's `GET /config/network` (public) proxy. Override path:
-    // the user-supplied `--rpc-url` / `TEMPO_RPC_URL` (already checked in
-    // preflight). No server-issued chain id here, so the node's own chain id
-    // is what the fee guards key on.
-    let wallet = WalletOpts {
-        keystore: args.keystore.as_deref(),
-        password_file: args.wallet_password_file.as_deref(),
-        wallet_address: Some(pre.wallet_address.as_str()),
-        rpc_url: pre.rpc_url_override.as_deref(),
-        receipt_timeout: None,
     };
-    let conn = ChainConnection::resolve(ctx, &client, wallet.rpc_url, ChainTarget::Node).await?;
 
-    // Phase 1 — prepare. Server returns ERC-20 transfer calldata + draft_id.
-    let prep = client.call(|c| c.prepare_task_draft(&prep_body)).await?;
-
-    let calldata = decode_0x_bytes(&prep.payload_to_sign)
-        .map_err(|e| CmdError::Server(format!("server returned invalid payload_to_sign: {e}")))?;
-
-    // Unlock the keystore only after prepare succeeds — avoids prompting the
-    // user for a keystore password on a request that never leaves local
-    // validation. The node's chain id is pinned next: a `Node` target has no
-    // server-issued chain to compare it against, and the fee guards key on it.
-    let session = conn.into_session(ctx, &wallet, "submission fee").await?;
     let draft_id = prep.draft_id.to_string();
     let finish = fee_draft::finish_command(ctx, &draft_id, "<HASH>");
     let context = fee_draft::account_guidance(ctx);
@@ -261,7 +263,7 @@ fn problem_text(e: &CmdError) -> String {
 /// windows, endpoint-guard conflicts, the budget gate — is collected and
 /// reported in a single enumerated `Usage` error, so fixing one problem
 /// never reveals exactly one more. Runs before any HTTP, keystore prompt,
-/// or signing, and short-circuits `--dry-run` the same way.
+/// or signing, under `--dry-run` as much as on the live path.
 ///
 /// Error message texts are unchanged from the former sequential checks —
 /// orchestrators scraping them see the same strings, just together.

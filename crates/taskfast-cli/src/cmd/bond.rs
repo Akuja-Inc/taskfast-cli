@@ -27,7 +27,8 @@
 //! Every chain touch goes through [`ChainConnection`]: the deployment's entry
 //! for the environment's network supplies the token, the TaskBond contract and
 //! the proxy URL (same-host guarded); the node's `eth_chainId` must match the
-//! entry's advertised chain; the keystore unlocks behind the same seam.
+//! entry's advertised chain, dry run or not; and only then does the keystore
+//! unlock behind the same seam (gh#459).
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -217,9 +218,10 @@ async fn post(ctx: &Ctx, args: PostArgs) -> CmdResult {
         return Err(CmdError::Usage("bond amount resolves to 0".into()));
     }
 
-    // 4. Parse an explicit TaskBond override up front so a typo fails before
-    //    any signing or network round-trip; the server-advertised default is
-    //    resolved after the network-config fetch (step 6).
+    // 4. Parse the address flags up front so a typo fails before any signing
+    //    or network round-trip, the node check included (gh#459); the
+    //    server-advertised defaults are resolved after the network-config
+    //    fetch (step 6).
     let task_bond_override: Option<Address> = args
         .task_bond
         .as_deref()
@@ -231,10 +233,12 @@ async fn post(ctx: &Ctx, args: PostArgs) -> CmdResult {
             })
         })
         .transpose()?;
+    let token_override = parse_token_flag(args.token.as_deref())?;
 
     // 5 + 6. Resolve chain + token + contracts + RPC endpoint from the
-    //    deployment's network config (through the chain-session seam), and —
-    //    live only — refuse a node on another chain than the entry advertises.
+    //    deployment's network config (through the chain-session seam), and
+    //    refuse a node on another chain than the entry advertises — dry run or
+    //    not (gh#459).
     let wallet = WalletOpts {
         keystore: args.keystore.as_deref(),
         password_file: args.wallet_password_file.as_deref(),
@@ -263,10 +267,8 @@ async fn post(ctx: &Ctx, args: PostArgs) -> CmdResult {
             })?
         }
     };
-    let token: Address = match args.token.as_deref() {
-        Some(t) => t.parse().map_err(|e| {
-            CmdError::Usage(format!("--token `{t}` is not a valid EVM address: {e}"))
-        })?,
+    let token: Address = match token_override {
+        Some(t) => t,
         None => {
             let ds = default_stablecoin.ok_or_else(|| {
                 CmdError::Usage(
@@ -283,11 +285,10 @@ async fn post(ctx: &Ctx, args: PostArgs) -> CmdResult {
         }
     };
 
-    // Flags and deployment fields are validated first, so a mistyped
-    // --token or a missing contract fails before the wallet is opened or
-    // the node is asked anything. Unlocks the wallet (validated under
-    // --dry-run too), then verifies the node's chain id unless --dry-run.
-    let session = conn.into_session(ctx, &wallet, "bond post").await?;
+    // One order for every signing command (gh#459): the flags, then the
+    // deployment's config and the node (both inside `resolve_network`), then
+    // the deployment fields, then the wallet — under `--dry-run` too.
+    let session = conn.unlock(ctx, &wallet, "bond post")?;
 
     // 7. Derive taskRef (server verifier layout) + a random salt.
     let task_ref = compute_task_ref(task_id);
@@ -392,6 +393,17 @@ fn v4_refusal(flag: &str) -> CmdError {
     ))
 }
 
+/// `--token` as an address, before anything is asked of the node (gh#459).
+fn parse_token_flag(token: Option<&str>) -> Result<Option<Address>, CmdError> {
+    token
+        .map(|t| {
+            t.parse().map_err(|e| {
+                CmdError::Usage(format!("--token `{t}` is not a valid EVM address: {e}"))
+            })
+        })
+        .transpose()
+}
+
 fn served<T>(value: Option<T>, field: &str) -> Result<T, CmdError> {
     value.ok_or_else(|| {
         CmdError::Server(format!(
@@ -414,6 +426,7 @@ async fn post_v4(
     if args.amount.is_some_and(|a| a != recorded_amount) {
         return Err(v4_refusal("--amount"));
     }
+    let token_override = parse_token_flag(args.token.as_deref())?;
     let task_ref: B256 = served(quote.task_ref.as_ref(), "task_ref")?
         .parse()
         .map_err(|e| CmdError::Server(format!("served task_ref is not a bytes32: {e}")))?;
@@ -457,10 +470,7 @@ async fn post_v4(
         })?
         .parse()
         .map_err(|e| CmdError::Server(format!("deployment default_stablecoin is invalid: {e}")))?;
-    if let Some(t) = args.token.as_deref() {
-        let given: Address = t.parse().map_err(|e| {
-            CmdError::Usage(format!("--token `{t}` is not a valid EVM address: {e}"))
-        })?;
+    if let Some(given) = token_override {
         if given != token {
             return Err(CmdError::Usage(format!(
                 "--token {given:#x} not allowed v4 bond: the token is the deployment's \
@@ -468,7 +478,10 @@ async fn post_v4(
             )));
         }
     }
-    let session = conn.into_session(ctx, &wallet, "bond post").await?;
+    // One order for every signing command (gh#459): `resolve_network` checked
+    // the node, the operator check follows the unlock, and the dry run stops
+    // after that.
+    let session = conn.unlock(ctx, &wallet, "bond post")?;
 
     let operator = session.address();
     let accepted = quote.operator_wallets.as_deref().is_some_and(|ws| {
@@ -829,14 +842,16 @@ async fn poll_until_posted(
 }
 
 /// The deployment's `GET /config/network` entry for this environment's
-/// network, through the chain-session seam (override guard or same-host proxy).
+/// network, through the chain-session seam (override guard or same-host
+/// proxy), with the node checked against the chain that entry advertises —
+/// before any wallet is opened, `--dry-run` included (gh#459).
 async fn resolve_network(
     ctx: &Ctx,
     client: &taskfast_client::TaskFastClient,
     args: &PostArgs,
 ) -> Result<(ChainConnection, i64, Option<String>, Option<String>), CmdError> {
     let network = ctx.environment.network();
-    let conn = ChainConnection::resolve(
+    let conn = ChainConnection::connect(
         ctx,
         client,
         args.rpc_url.as_deref(),

@@ -13,6 +13,17 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Changed (breaking)
+
+- Every signing command now opens its wallet session in one order, `--dry-run` included: it **checks the RPC node, then opens the wallet**, with any read that can settle the answer in between. A node on the wrong chain or an unreachable one is reported as such instead of as a wallet problem, and a command with nothing to sign asks for no password. `post`, `bond post` (v3 and v4), `escrow sign`, `escalate sign`, `escalate timeout-resolve`, `fee retry` and `cast send` all moved; `escrow submit-work`, `escrow refund` and `escrow payout-approval` already had that order and are unchanged. See `docs/adr/0005-one-signing-order.md`. (Akuja-Inc/taskfast-cli#459)
+  - `ChainConnection::resolve` is private and `ChainConnection::into_session`, `ChainConnection::into_verified_session` and `ChainConnection::open_override` are removed. Use `ChainConnection::connect` (endpoint guards plus the node's `eth_chainId`) and then `ChainConnection::unlock` (keystore, wallet preflight, receipt timeout). `cargo-semver-checks` reports exactly these four removals; no version is bumped here.
+  - Every signing dry run now needs a reachable node on the right chain and a usable keystore where it used to need neither. It still signs nothing, broadcasts nothing and writes nothing to the server.
+  - **`post --dry-run` now needs an API key**, because it reaches the node through the deployment's proxy. It prepares no draft (no `POST /task_drafts`), and its `rpc_url` is the node it checked rather than a locally predicted URL.
+  - `escrow sign` answers `already_funded` from the funding key on chain with no wallet, dry run or not, and reports `funding_terms_mismatch` for changed terms before the wallet rather than after it. A dry run still reports `open_deadline` without judging it, so a bid near its deadline previews as `would_sign_escrow`.
+  - `escalate timeout-resolve` answers `escrow_not_disputed` and `dispute_timeout_not_elapsed` with no wallet. Its wallet-address preflight therefore runs after those read-only calls instead of before them; it still runs before every send.
+  - `fee retry` checks the served calldata, then the node, then the wallet, and a fresh retry's `--dry-run` takes no run lock and writes no state file. A retry that reuses a saved voucher still asks no node and opens no wallet.
+  - `cast call` and `cast rpc` check the node's `eth_chainId` before their own request. `cast rpc --dry-run` stays offline. A `--rpc-url` off the deployment's host still needs no API key and never receives one.
+
 ### Fixed
 
 - A key clear right after `taskfast init` finishes no longer refuses with "`taskfast init` is minting for this config" because another process briefly held a copy of the lock descriptor. This could affect a program that embeds `taskfast-cli` and starts child processes. (Akuja-Inc/taskfast-cli#453)

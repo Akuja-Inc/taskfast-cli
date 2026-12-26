@@ -96,7 +96,10 @@ Omitting criteria is allowed but disables the objective payout gate (workers rel
 taskfast --dry-run post --title "…" --description "…" --budget 5.00 …
 ```
 
-Short-circuits both the RPC broadcast and the `task_drafts/submit` call. Returns a `would_post` envelope with the resolved draft. No on-chain tx, no server commit.
+The dry run checks the RPC node, then opens the wallet, then stops. It needs an
+API key, a reachable node on the right chain and a usable keystore, and it
+prepares no draft: no `task_drafts` call, no on-chain tx, no server commit.
+Returns a `would_post` envelope whose `rpc_url` is the node it checked.
 
 ## Errors
 

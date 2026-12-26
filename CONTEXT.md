@@ -76,10 +76,14 @@ The persisted JSON file at `./.taskfast/config.json` (overridable via `--config`
 _Avoid_: settings, profile (Profile is the server identity).
 
 **Dry-run**:
-The `--dry-run` mode that short-circuits server mutations while preserving reads — asymmetric, not a no-op.
+The `--dry-run` mode that short-circuits server mutations while preserving reads — asymmetric, not a no-op. For a signing command it is a rehearsal, not a short circuit: it opens the same Signing session, so it needs a reachable node on the right chain and a usable keystore, and it signs nothing, broadcasts nothing and writes nothing.
 _Avoid_: preview, simulate.
 
 ### Lifecycle flows
+
+**Signing session**:
+The wallet session every signing command opens, through `ChainConnection::connect` then `ChainConnection::unlock` and no other way. It is opened in one order, `--dry-run` included: the command checks the RPC node, then opens the wallet, with any read that can settle the answer in between — so a wrong or dead node is never reported as a wallet problem and a command with nothing to sign asks for no password. See `docs/adr/0005-one-signing-order.md`.
+_Avoid_: chain session, connection (a `ChainConnection` is only its first half).
 
 **Two-phase post**:
 The `taskfast post` flow: prepare draft (`POST /api/task_drafts`) → locally sign+broadcast the ERC-20 submission-fee transfer → submit the draft using the resulting tx hash as Voucher.
@@ -102,6 +106,7 @@ _Avoid_: doc, guide.
 - **Environment** determines **API base** and the Tempo network; an override of either requires **Allow-custom-endpoints** unless the value is well-known.
 - **`taskfast me`** = Profile + Readiness; either can also be fetched in isolation via the underlying server endpoints.
 - **Two-phase post** is the only command that signs locally; everything else is API call + Envelope.
+- Every command that signs opens one **Signing session**, in one order; `post` is the only one that makes a server write (the draft prepare) between the node check and the unlock, because that write is what produces the calldata the wallet signs.
 
 ## Example dialogue
 

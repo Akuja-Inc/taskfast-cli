@@ -27,8 +27,9 @@
 //!
 //! Every chain touch goes through [`ChainConnection`]: the escrow params'
 //! `chain_id` selects the deployment's entry (L1 or a Tempo Zone venue), the
-//! proxy must be same-host, the node's `eth_chainId` must match, and the
-//! keystore unlocks behind the same seam.
+//! proxy must be same-host, the node's `eth_chainId` must match, and only
+//! then does the keystore unlock behind the same seam — dry run or not
+//! (gh#459).
 
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -352,7 +353,8 @@ async fn sign(ctx: &Ctx, args: SignArgs) -> CmdResult {
     let open_deadline = open_approval_deadline(&params)?;
 
     // 6. Resolve the chain endpoint (override or the deployment's same-host
-    //    proxy for `params.chain_id`) and unlock the wallet behind the seam.
+    //    proxy for `params.chain_id`), check the node, then unlock the wallet
+    //    behind the seam.
     let wallet = WalletOpts {
         keystore: args.keystore.as_deref(),
         password_file: args.wallet_password_file.as_deref(),
@@ -360,7 +362,7 @@ async fn sign(ctx: &Ctx, args: SignArgs) -> CmdResult {
         rpc_url: args.rpc_url.as_deref(),
         receipt_timeout: args.receipt_timeout,
     };
-    let conn = ChainConnection::resolve(
+    let conn = ChainConnection::connect(
         ctx,
         &client,
         wallet.rpc_url,
@@ -368,8 +370,8 @@ async fn sign(ctx: &Ctx, args: SignArgs) -> CmdResult {
     )
     .await?;
     let rpc_url = conn.rpc_url().to_string();
-    // Unlocks the wallet, then verifies the node's chain id unless --dry-run.
-    let session = conn.into_session(ctx, &wallet, "escrow approval").await?;
+    // The node is checked, then the wallet opens (gh#459).
+    let session = conn.unlock(ctx, &wallet, "escrow approval")?;
     let signer = session.signer();
 
     // 7. Derive random salt + predicted escrow_id. Must byte-match Solidity
@@ -428,8 +430,8 @@ async fn sign(ctx: &Ctx, args: SignArgs) -> CmdResult {
         ));
     }
 
-    // (Live only: the node's chain id was verified and pinned before the
-    // keystore was unlocked.)
+    // (The node's chain id was verified and pinned before the keystore was
+    // unlocked, dry run or not.)
 
     // 10. Live RPC: balance preflight, then allowance preflight + optional
     //     approve. TaskEscrow.open calls transferFrom for `deposit +
@@ -794,8 +796,9 @@ pub(super) async fn submit_work(
         decode_u256(&read("submittedAtOf", submitted_at_of_calldata(escrow_id).into()).await?)
             .map_err(|e| chain_read_err("submittedAtOf", e))?;
 
-    // Wallet unlock + address preflight, behind the same seam.
-    let session = conn.into_session(ctx, opts, "escrow submit-work").await?;
+    // Wallet unlock + address preflight, behind the same seam. The node was
+    // checked by `connect` above; this only opens the wallet (gh#459).
+    let session = conn.unlock(ctx, opts, "escrow submit-work")?;
     let signer_address = session.address();
 
     if worker != signer_address {
@@ -1035,7 +1038,7 @@ pub(super) async fn refund(
         }
     };
 
-    let session = conn.into_session(ctx, opts, "escrow refund").await?;
+    let session = conn.unlock(ctx, opts, "escrow refund")?;
     let signer_address = session.address();
     if request && poster != signer_address {
         return Err(CmdError::Validation {
@@ -1346,9 +1349,9 @@ async fn record_payout_approval(
         }));
     }
 
-    // The node is already verified; this only unlocks the wallet (no lock,
+    // The node is already checked; this only opens the wallet (no lock,
     // nothing is broadcast).
-    let session = conn.into_session(ctx, opts, "payout approval").await?;
+    let session = conn.unlock(ctx, opts, "payout approval")?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| CmdError::Signing(format!("system clock is before the epoch: {e}")))?

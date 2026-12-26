@@ -282,22 +282,6 @@ async fn retry(ctx: &Ctx, args: RetryArgs) -> CmdResult {
                 .await
                 .map_err(CmdError::from)?;
 
-            let Some(mut lease) = lease else {
-                return Ok(Envelope::success(
-                    ctx.environment,
-                    ctx.dry_run,
-                    json!({
-                        "action": "would_retry_fee",
-                        "task_id": task_id.to_string(),
-                        "token_address": payment.token_address,
-                        "recipient": payment.recipient,
-                        "amount": payment.amount,
-                        "memo_text": payment.memo_text,
-                        "memo_hash": payment.memo_hash,
-                    }),
-                ));
-            };
-
             let token_address_str = payment
                 .token_address
                 .as_deref()
@@ -334,10 +318,29 @@ async fn retry(ctx: &Ctx, args: RetryArgs) -> CmdResult {
                 rpc_url: args.rpc_url.as_deref(),
                 receipt_timeout: None,
             };
-            let session = ChainConnection::resolve(ctx, &client, wallet.rpc_url, ChainTarget::Node)
+            // One order for every signing command (gh#459): the node, then the
+            // reads and the calldata check above, then the wallet. A dry run
+            // rehearses all of it and stops before the broadcast.
+            let session = ChainConnection::connect(ctx, &client, wallet.rpc_url, ChainTarget::Node)
                 .await?
-                .into_session(ctx, &wallet, "submission fee")
-                .await?;
+                .unlock(ctx, &wallet, "submission fee")?;
+
+            let Some(mut lease) = lease else {
+                return Ok(Envelope::success(
+                    ctx.environment,
+                    ctx.dry_run,
+                    json!({
+                        "action": "would_retry_fee",
+                        "task_id": task_id.to_string(),
+                        "token_address": payment.token_address,
+                        "recipient": payment.recipient,
+                        "amount": payment.amount,
+                        "memo_text": payment.memo_text,
+                        "memo_hash": payment.memo_hash,
+                    }),
+                ));
+            };
+
             let mut record_signed = |hash| lease.record_signed(&FeeVoucher::from(hash));
             let tx_hash = match session
                 .send_fee_transfer_recorded(

@@ -84,10 +84,23 @@ fn base_args(keys: &Keys) -> SignArgs {
         keystore: Some(keys.keystore_path.display().to_string()),
         wallet_password_file: Some(keys.password_path.clone()),
         wallet_address: None,
-        rpc_url: Some("http://rpc.invalid".into()), // never hit in dry-run
+        rpc_url: Some(mock_node_url()),
         skip_allowance_check: false,
         receipt_timeout: None,
     }
+}
+
+/// A `--rpc-url` served by a fresh in-memory node on the params' chain. A dry
+/// run checks the node as the live path does (gh#459), so an override that
+/// nothing answers is no longer a free choice for a dry-run fixture. The host
+/// is deliberately not loopback, so the endpoint guards still judge it as a
+/// custom off-host endpoint.
+fn mock_node_url() -> String {
+    let url = format!("http://node-{}/", uuid::Uuid::new_v4().simple());
+    let node = Arc::new(MockTempoRpc::new());
+    node.set_chain_id(CHAIN_ID);
+    register_mock_rpc(&url, node);
+    url
 }
 
 fn escrow_params_json() -> Value {
@@ -288,7 +301,7 @@ async fn escrow_sign_bad_uuid_is_usage_error_without_http() {
 }
 
 #[tokio::test]
-async fn escrow_sign_wallet_address_mismatch_aborts_before_rpc() {
+async fn escrow_sign_wallet_address_mismatch_is_refused_before_any_send() {
     let server = MockServer::start().await;
     let keys = fresh_keys();
 

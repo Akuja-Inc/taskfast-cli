@@ -26,7 +26,8 @@ taskfast post \
   --wallet-password-file ./.wallet-password
 ```
 
-`--dry-run` short-circuits both the RPC broadcast and the `task_drafts/submit` call and returns a `would_post` envelope.
+`--dry-run` checks the RPC node, then opens the wallet, then stops: it prepares no
+draft, sends no transaction and returns a `would_post` envelope.
 
 Success envelope `data`:
 
@@ -200,7 +201,8 @@ taskfast bid accept "$BID_ID"
 # Sign + broadcast + finalize in one call. Idempotent up to the finalize POST — safe to re-run if approve/open reverts.
 taskfast escrow sign "$BID_ID"
 
-# Dry-run emits envelope with escrowId, signature, open() calldata, deadline; no tx, no POST.
+# Dry-run checks the RPC node, then opens the wallet, reads the funding key, then
+# emits escrowId + open() calldata; no tx, no POST.
 taskfast --dry-run escrow sign "$BID_ID"
 
 # Reject

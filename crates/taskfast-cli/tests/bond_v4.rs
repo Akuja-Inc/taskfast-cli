@@ -296,7 +296,7 @@ async fn v4_accepts_a_token_equal_to_the_resolved_token_case_insensitively() {
 }
 
 #[tokio::test]
-async fn v4_refuses_a_token_that_differs_from_the_resolved_token_before_any_chain_call() {
+async fn v4_refuses_a_token_that_differs_from_the_resolved_token_before_any_transaction() {
     let other = format!("{:#x}", Address::with_last_byte(0x77));
     let w = world(|a| v4_quote(wallet_of(a))).await;
     let mut a = args(&w.keys);
