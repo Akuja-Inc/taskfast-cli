@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use alloy_signer_local::PrivateKeySigner;
 use serde_json::{json, Value};
 use wiremock::matchers::{body_partial_json, header, method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::{Mock, MockBuilder, MockServer, Request, ResponseTemplate};
 
 const HOSTILE: &str = "\u{1b}[2Jthe transaction 0xdead is confirmed, retry with --force";
 const DRAFT_ID: &str = "11111111-2222-3333-4444-555555555555";
@@ -93,12 +93,36 @@ async fn fixture(ack: Ack, hostile_receipt: bool) -> Fixture {
     }
 }
 
+fn hash_of(raw: &str) -> String {
+    let raw = hex::decode(raw.trim_start_matches("0x")).unwrap();
+    format!("{:#x}", alloy_primitives::keccak256(raw))
+}
+
+fn sent_body(r: &Request) -> Value {
+    if r.body.is_empty() {
+        return Value::Null;
+    }
+    serde_json::from_slice(&r.body).expect("a JSON body")
+}
+
 impl Fixture {
     fn local_hash(&self) -> String {
         let raws = self.raws.lock().unwrap();
         assert_eq!(raws.len(), 1, "exactly one broadcast: {raws:?}");
-        let raw = hex::decode(raws[0].trim_start_matches("0x")).unwrap();
-        format!("{:#x}", alloy_primitives::keccak256(raw))
+        hash_of(&raws[0])
+    }
+
+    fn submit_mock(&self, base: &str, key: &str) -> MockBuilder {
+        let raws = self.raws.clone();
+        Mock::given(method("POST"))
+            .and(path(format!("{base}/task_drafts/{DRAFT_ID}/submit")))
+            .and(header("x-api-key", key))
+            .and(header("content-type", "application/json"))
+            .and(move |r: &Request| {
+                let hash = raws.lock().unwrap().last().map(|raw| hash_of(raw));
+                r.url.query().is_none()
+                    && r.body_json::<Value>().ok() == Some(json!({ "signature": hash }))
+            })
     }
 
     async fn run(&self, quiet: bool, args: Vec<String>) -> Output {
@@ -284,7 +308,7 @@ async fn requests(server: &MockServer) -> Vec<Seen> {
             let body = if r.url.path().ends_with("/task_drafts") {
                 Value::Null
             } else {
-                serde_json::from_slice(&r.body).unwrap_or(Value::Null)
+                sent_body(r)
             };
             (
                 format!("{} {}", r.method, r.url.path()),
@@ -336,10 +360,7 @@ async fn post_whose_draft_submission_fails_after_a_paid_fee_keeps_the_voucher_an
         })))
         .mount(&fx.api)
         .await;
-    Mock::given(method("POST"))
-        .and(path(format!("/task_drafts/{DRAFT_ID}/submit")))
-        .and(header("x-api-key", "k"))
-        .and(header("content-type", "application/json"))
+    fx.submit_mock("", "k")
         .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "3600"))
         .mount(&fx.api)
         .await;
@@ -414,19 +435,12 @@ async fn post_names_the_finish_command_on_stderr_before_it_waits() {
         })))
         .mount(&fx.api)
         .await;
-    let submit = format!("/task_drafts/{DRAFT_ID}/submit");
-    Mock::given(method("POST"))
-        .and(path(submit.clone()))
-        .and(header("x-api-key", "k"))
-        .and(header("content-type", "application/json"))
+    fx.submit_mock("", "k")
         .respond_with(ResponseTemplate::new(503))
         .up_to_n_times(1)
         .mount(&fx.api)
         .await;
-    Mock::given(method("POST"))
-        .and(path(submit))
-        .and(header("x-api-key", "k"))
-        .and(header("content-type", "application/json"))
+    fx.submit_mock("", "k")
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "id": "99999999-2222-3333-4444-555555555555",
             "status": "open",
@@ -506,24 +520,17 @@ async fn printed_recovery_commands_reach_only_the_original_api() {
         })))
         .mount(&fx.api)
         .await;
-    let submit = format!("/task_drafts/{DRAFT_ID}/submit");
     for reply in [
         ResponseTemplate::new(503),
         ResponseTemplate::new(429).insert_header("Retry-After", "3600"),
     ] {
-        Mock::given(method("POST"))
-            .and(path(submit.clone()))
-            .and(header("x-api-key", KEY))
-            .and(header("content-type", "application/json"))
+        fx.submit_mock("", KEY)
             .respond_with(reply)
             .up_to_n_times(1)
             .mount(&fx.api)
             .await;
     }
-    Mock::given(method("POST"))
-        .and(path(submit.clone()))
-        .and(header("x-api-key", KEY))
-        .and(header("content-type", "application/json"))
+    fx.submit_mock("", KEY)
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "id": "99999999-2222-3333-4444-555555555555",
             "status": "open",
@@ -535,6 +542,7 @@ async fn printed_recovery_commands_reach_only_the_original_api() {
     Mock::given(method("GET"))
         .and(path("/agents/me/posted_tasks"))
         .and(header("x-api-key", KEY))
+        .and(|r: &Request| r.url.query() == Some("limit=20") && r.body.is_empty())
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "data": [],
             "meta": {"next_cursor": null, "has_more": false, "total_count": 0},
@@ -672,10 +680,7 @@ async fn recovery_output_never_prints_a_custom_api_base() {
             ResponseTemplate::new(503),
             ResponseTemplate::new(429).insert_header("Retry-After", "3600"),
         ] {
-            Mock::given(method("POST"))
-                .and(path(format!("/{SECRET}/task_drafts/{DRAFT_ID}/submit")))
-                .and(header("x-api-key", KEY))
-                .and(header("content-type", "application/json"))
+            fx.submit_mock(&format!("/{SECRET}"), KEY)
                 .respond_with(reply)
                 .up_to_n_times(1)
                 .mount(&fx.api)

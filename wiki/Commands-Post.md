@@ -50,7 +50,7 @@ taskfast task get <task_id> | jq '.data.status'
 
 ## Finish a paid draft
 
-`post` repeats the submit on a 429, a 5xx or a network failure. No repeat starts after 45 s. A submit that is already running can finish later. For example, two hung 30 s submits take 61 s for the submit alone, not counting prepare and the transfer. A longer `Retry-After` from the server ends the command at once. If it still fails, the error carries the draft id and the transfer hash in `error.partial`:
+`post` repeats the submit on a 429, a 5xx or a network failure. No repeat starts after 45 s. A submit that is already running can finish later. For example, two hung 30 s submits take 61 s for the submit alone, not counting prepare and the transfer. A longer `Retry-After` from the server ends the command at once. `Retry-After` is read only as whole seconds: a date counts as no header. If it still fails, the error carries the draft id and the transfer hash in `error.partial`:
 
 ```bash
 taskfast fee submit-draft <draft_id> --tx-hash <hash>

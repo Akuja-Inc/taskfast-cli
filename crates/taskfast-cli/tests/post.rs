@@ -12,7 +12,7 @@ use std::sync::Arc;
 use alloy_signer_local::PrivateKeySigner;
 use serde_json::{json, Value};
 use wiremock::matchers::{body_partial_json, header, method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::{Mock, MockBuilder, MockServer, Request, ResponseTemplate};
 
 use taskfast_cli::tempo_session::{register_mock_rpc, MockTempoRpc};
 
@@ -47,6 +47,26 @@ fn testnet_node() -> (String, Arc<MockTempoRpc>) {
     node.set_chain_id(42431);
     register_mock_rpc(&url, node.clone());
     (url, node)
+}
+
+fn sent_body(r: &Request) -> Value {
+    if r.body.is_empty() {
+        return Value::Null;
+    }
+    serde_json::from_slice(&r.body).expect("a JSON body")
+}
+
+fn submit_mock(draft_id: uuid::Uuid, node: &Arc<MockTempoRpc>) -> MockBuilder {
+    let node = node.clone();
+    Mock::given(method("POST"))
+        .and(path(format!("/task_drafts/{draft_id}/submit")))
+        .and(header("x-api-key", "test-key"))
+        .and(header("content-type", "application/json"))
+        .and(move |r: &Request| {
+            let hash = node.tx_hashes().last().map(|h| format!("{h:#x}"));
+            r.url.query().is_none()
+                && r.body_json::<Value>().ok() == Some(json!({ "signature": hash }))
+        })
 }
 
 /// Build a minimal Args with sensible defaults for the happy path. Callers
@@ -141,8 +161,7 @@ async fn post_happy_path_end_to_end() {
         .mount(&api_server)
         .await;
 
-    Mock::given(method("POST"))
-        .and(path(format!("/task_drafts/{draft_id}/submit")))
+    submit_mock(draft_id, &node)
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "id": task_id,
             "status": "open",
@@ -209,7 +228,7 @@ async fn post_blocked_on_submission_fee_debt_renders_message_and_fee_status() {
     // post looks stalled; the envelope must say the task is waiting on
     // on-chain confirmation, not that the post failed.
     let api_server = MockServer::start().await;
-    let (rpc_url, _node) = testnet_node();
+    let (rpc_url, node) = testnet_node();
 
     let signer = PrivateKeySigner::random();
     let wallet_addr = format!("{:#x}", signer.address());
@@ -237,8 +256,7 @@ async fn post_blocked_on_submission_fee_debt_renders_message_and_fee_status() {
         .mount(&api_server)
         .await;
 
-    Mock::given(method("POST"))
-        .and(path(format!("/task_drafts/{draft_id}/submit")))
+    submit_mock(draft_id, &node)
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "id": task_id,
             "status": "blocked_on_submission_fee_debt",
@@ -506,7 +524,7 @@ async fn post_missing_api_key_errors_before_any_http() {
 #[tokio::test]
 async fn post_forwards_completion_criteria() {
     let api_server = MockServer::start().await;
-    let (rpc_url, _node) = testnet_node();
+    let (rpc_url, node) = testnet_node();
     let _ = mount_network_config_mock(&api_server).await;
 
     let signer = PrivateKeySigner::random();
@@ -543,8 +561,7 @@ async fn post_forwards_completion_criteria() {
         .mount(&api_server)
         .await;
 
-    Mock::given(method("POST"))
-        .and(path(format!("/task_drafts/{draft_id}/submit")))
+    submit_mock(draft_id, &node)
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "id": task_id,
             "status": "open",
@@ -584,7 +601,7 @@ async fn post_forwards_completion_criteria() {
 #[tokio::test]
 async fn post_forwards_settlement_venue() {
     let api_server = MockServer::start().await;
-    let (rpc_url, _node) = testnet_node();
+    let (rpc_url, node) = testnet_node();
     let _ = mount_network_config_mock(&api_server).await;
 
     let signer = PrivateKeySigner::random();
@@ -619,8 +636,7 @@ async fn post_forwards_settlement_venue() {
         .mount(&api_server)
         .await;
 
-    Mock::given(method("POST"))
-        .and(path(format!("/task_drafts/{draft_id}/submit")))
+    submit_mock(draft_id, &node)
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "id": task_id,
             "status": "open",
@@ -668,7 +684,7 @@ async fn post_bad_criterion_json_is_usage_error() {
 #[tokio::test]
 async fn post_criteria_file_merges_with_inline() {
     let api_server = MockServer::start().await;
-    let (rpc_url, _node) = testnet_node();
+    let (rpc_url, node) = testnet_node();
 
     let signer = PrivateKeySigner::random();
     let wallet_addr = format!("{:#x}", signer.address());
@@ -717,8 +733,7 @@ async fn post_criteria_file_merges_with_inline() {
         })))
         .mount(&api_server)
         .await;
-    Mock::given(method("POST"))
-        .and(path(format!("/task_drafts/{draft_id}/submit")))
+    submit_mock(draft_id, &node)
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "id": task_id,
             "status": "open",
@@ -840,12 +855,7 @@ async fn post_against_submit(first: ResponseTemplate) -> Posted {
         })))
         .mount(&api_server)
         .await;
-    let submit = || {
-        Mock::given(method("POST"))
-            .and(path(format!("/task_drafts/{draft_id}/submit")))
-            .and(header("x-api-key", "test-key"))
-            .and(header("content-type", "application/json"))
-    };
+    let submit = || submit_mock(draft_id, &node);
     submit()
         .respond_with(first)
         .up_to_n_times(1)
@@ -879,7 +889,7 @@ async fn post_against_submit(first: ResponseTemplate) -> Posted {
                 r.headers
                     .get("x-api-key")
                     .map(|v| v.to_str().unwrap().to_string()),
-                serde_json::from_slice(&r.body).unwrap_or(Value::Null),
+                sent_body(&r),
             )
         })
         .collect();
