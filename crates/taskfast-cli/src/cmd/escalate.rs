@@ -25,8 +25,8 @@
 //!  4. keystore address ≠ `--wallet-address` / configured wallet address.
 //!
 //! Every chain touch goes through [`ChainConnection`]: endpoint choice,
-//! same-host proxy guard, node `eth_chainId`, wallet unlock. `--dry-run` runs
-//! guards 1–4 except the node check (it opens no RPC).
+//! same-host proxy guard, node `eth_chainId`, then the wallet unlock.
+//! `--dry-run` runs all four guards, the node check included (gh#459).
 //!
 //! `escalate timeout-resolve <task_id>` is the worker's fallback when the
 //! arbitrator never rules: once `disputedAt + DISPUTE_TIMEOUT` (120 days) has
@@ -36,8 +36,9 @@
 //! correctly, gh#111) and the chain itself: escrow state, `disputedAt`,
 //! `DISPUTE_TIMEOUT` and the latest block time, which is what the contract
 //! compares, never the local clock. It refuses, sending nothing, on a wrong
-//! chain, a non-`Disputed` escrow, or a deadline still ahead. `--dry-run` makes
-//! read-only RPC calls so it can evaluate those refusals. The CLI does not say
+//! chain, a non-`Disputed` escrow, or a deadline still ahead — and it makes
+//! those reads before it opens the wallet, so a refusal asks for no password.
+//! `--dry-run` makes the same read-only RPC calls. The CLI does not say
 //! who gets paid (the contract decides by who raised the dispute) and writes
 //! nothing to the server: the reconciler mirrors the `EscrowDisputeTimedOut` log.
 

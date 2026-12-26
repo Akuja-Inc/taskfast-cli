@@ -6,6 +6,11 @@
 //! recomputes the id, refuses to sign on a poster or id mismatch, reads the
 //! funding key and the block clock before every prompt-worthy step, and
 //! reports "already funded" in place of a second `open`.
+//!
+//! In the one signing order (gh#459) the id check and the funding-key read
+//! come before the wallet, so an already-funded bid and changed terms are
+//! both answered without a password; the poster check follows the unlock,
+//! and the block clock is judged only on the live path.
 
 use alloy_primitives::{Address, Bytes, B256};
 use serde_json::json;

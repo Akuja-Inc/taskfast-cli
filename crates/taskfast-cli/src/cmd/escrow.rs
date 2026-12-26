@@ -27,8 +27,9 @@
 //!
 //! Every chain touch goes through [`ChainConnection`]: the escrow params'
 //! `chain_id` selects the deployment's entry (L1 or a Tempo Zone venue), the
-//! proxy must be same-host, the node's `eth_chainId` must match, and the
-//! keystore unlocks behind the same seam.
+//! proxy must be same-host, the node's `eth_chainId` must match, and only
+//! then does the keystore unlock behind the same seam — dry run or not
+//! (gh#459).
 
 use std::path::PathBuf;
 use std::str::FromStr;

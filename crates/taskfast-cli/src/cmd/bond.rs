@@ -27,7 +27,8 @@
 //! Every chain touch goes through [`ChainConnection`]: the deployment's entry
 //! for the environment's network supplies the token, the TaskBond contract and
 //! the proxy URL (same-host guarded); the node's `eth_chainId` must match the
-//! entry's advertised chain; the keystore unlocks behind the same seam.
+//! entry's advertised chain, dry run or not; and only then does the keystore
+//! unlock behind the same seam (gh#459).
 
 use std::path::PathBuf;
 use std::time::Duration;

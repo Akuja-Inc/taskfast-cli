@@ -20,7 +20,10 @@
 //! payload — it's the encoded ERC-20 `transfer` calldata. We wrap it in a
 //! replay-safe legacy tx and broadcast via
 //! [`TempoSession::send_fee_transfer`](crate::tempo_session::TempoSession::send_fee_transfer),
-//! behind the chain-session seam (endpoint guards, node chain id, wallet).
+//! behind the chain-session seam. The order is the one every signing command
+//! keeps (gh#459): endpoint guards and the node's chain id, then the draft the
+//! server prepares, then the wallet. A `--dry-run` goes as far as the wallet
+//! and prepares no draft.
 
 use std::path::PathBuf;
 
