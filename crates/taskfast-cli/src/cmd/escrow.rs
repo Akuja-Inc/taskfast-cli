@@ -795,8 +795,9 @@ pub(super) async fn submit_work(
         decode_u256(&read("submittedAtOf", submitted_at_of_calldata(escrow_id).into()).await?)
             .map_err(|e| chain_read_err("submittedAtOf", e))?;
 
-    // Wallet unlock + address preflight, behind the same seam.
-    let session = conn.into_session(ctx, opts, "escrow submit-work").await?;
+    // Wallet unlock + address preflight, behind the same seam. The node was
+    // checked by `connect` above; this only opens the wallet (gh#459).
+    let session = conn.unlock(ctx, opts, "escrow submit-work")?;
     let signer_address = session.address();
 
     if worker != signer_address {
@@ -1036,7 +1037,7 @@ pub(super) async fn refund(
         }
     };
 
-    let session = conn.into_session(ctx, opts, "escrow refund").await?;
+    let session = conn.unlock(ctx, opts, "escrow refund")?;
     let signer_address = session.address();
     if request && poster != signer_address {
         return Err(CmdError::Validation {
@@ -1347,9 +1348,9 @@ async fn record_payout_approval(
         }));
     }
 
-    // The node is already verified; this only unlocks the wallet (no lock,
+    // The node is already checked; this only opens the wallet (no lock,
     // nothing is broadcast).
-    let session = conn.into_session(ctx, opts, "payout approval").await?;
+    let session = conn.unlock(ctx, opts, "payout approval")?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| CmdError::Signing(format!("system clock is before the epoch: {e}")))?
