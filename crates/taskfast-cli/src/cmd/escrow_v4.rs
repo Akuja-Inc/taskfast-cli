@@ -15,7 +15,7 @@ use super::escrow::{decimal_to_u256, review_window_from, SignArgs};
 use super::{CmdError, CmdResult, Ctx};
 use crate::envelope::Envelope;
 use crate::tempo_session::{
-    chain_read_err, rpc_failure, ChainConnection, ChainTarget, Guarded, TempoSession, WalletOpts,
+    chain_read_err, rpc_failure, ChainConnection, ChainTarget, Guarded, WalletOpts,
 };
 use std::str::FromStr;
 
@@ -129,8 +129,10 @@ pub(super) fn already_funded(ctx: &Ctx, escrow_id: Option<B256>) -> Envelope {
     )
 }
 
-async fn holds_expected(session: &TempoSession, t: &Terms) -> Result<bool, CmdError> {
-    let raw = session
+/// Reads the funding key through the connection, not the session: whether a
+/// bid is already funded is decided before any wallet is opened (gh#459).
+async fn holds_expected(conn: &ChainConnection, t: &Terms) -> Result<bool, CmdError> {
+    let raw = conn
         .eth_call(
             t.id.contract,
             &obligation_escrow_calldata(t.id.poster, t.id.task_ref).into(),
@@ -141,8 +143,8 @@ async fn holds_expected(session: &TempoSession, t: &Terms) -> Result<bool, CmdEr
     Ok(key == t.expected)
 }
 
-async fn time_left(session: &TempoSession, t: &Terms) -> Result<i128, CmdError> {
-    let now = session.latest_block_timestamp().await?;
+async fn time_left(conn: &ChainConnection, t: &Terms) -> Result<i128, CmdError> {
+    let now = conn.latest_block_timestamp().await?;
     Ok(i128::from(t.open_deadline) - i128::try_from(now).unwrap_or(i128::MAX))
 }
 
@@ -169,11 +171,11 @@ fn approval_active(error: CmdError, approval_tx: Option<&str>) -> CmdError {
 }
 
 async fn require_time(
-    session: &TempoSession,
+    conn: &ChainConnection,
     t: &Terms,
     approval_tx: Option<&str>,
 ) -> Result<(), CmdError> {
-    let left = time_left(session, t)
+    let left = time_left(conn, t)
         .await
         .map_err(|e| approval_active(e, approval_tx))?;
     if left < i128::from(MARGIN_SECONDS) {
@@ -204,7 +206,22 @@ pub(super) async fn sign_v4(
         rpc_url: args.rpc_url.as_deref(),
         receipt_timeout: args.receipt_timeout,
     };
-    let conn = ChainConnection::resolve(
+    // The id check needs only the served terms, so it answers before any node
+    // or wallet work: changed terms are refused whatever the chain says.
+    let escrow_id = compute_escrow_id_v4(&t.id);
+    if escrow_id != t.expected {
+        return Err(refuse(
+            ESCROW_ID_MISMATCH,
+            format!(
+                "the escrow id computed from the served terms is {escrow_id:#x}, not the served \
+                 {:#x}; nothing was sent",
+                t.expected
+            ),
+        ));
+    }
+    // One order for every signing command (gh#459): the node, then the read
+    // that can settle the answer, then the wallet.
+    let conn = ChainConnection::connect(
         ctx,
         client,
         wallet.rpc_url,
@@ -212,7 +229,14 @@ pub(super) async fn sign_v4(
     )
     .await?;
     let rpc_url = conn.rpc_url().to_string();
-    let session = conn.into_session(ctx, &wallet, "escrow approval").await?;
+
+    // A bid whose funding key already holds this escrow is funded; answering
+    // that costs no password.
+    if holds_expected(&conn, &t).await? {
+        return Ok(already_funded(ctx, Some(escrow_id)));
+    }
+
+    let session = conn.clone().unlock(ctx, &wallet, "escrow approval")?;
 
     if session.address() != t.id.poster {
         return Err(refuse(
@@ -222,17 +246,6 @@ pub(super) async fn sign_v4(
                  to; nothing was sent",
                 session.address(),
                 t.id.poster
-            ),
-        ));
-    }
-    let escrow_id = compute_escrow_id_v4(&t.id);
-    if escrow_id != t.expected {
-        return Err(refuse(
-            ESCROW_ID_MISMATCH,
-            format!(
-                "the escrow id computed from the served terms is {escrow_id:#x}, not the served \
-                 {:#x}; nothing was sent",
-                t.expected
             ),
         ));
     }
@@ -262,10 +275,8 @@ pub(super) async fn sign_v4(
         ));
     }
 
-    if holds_expected(&session, &t).await? {
-        return Ok(already_funded(ctx, Some(escrow_id)));
-    }
-    require_time(&session, &t, None).await?;
+    // Live only, so a dry run never judges a deadline it would not act on.
+    require_time(&conn, &t, None).await?;
 
     let balance = session
         .erc20_balance_of(t.id.token, session.address())
@@ -280,7 +291,7 @@ pub(super) async fn sign_v4(
     if !args.skip_allowance_check {
         approval_tx = session
             .ensure_allowance_checked(t.id.token, t.id.contract, t.id.deposit, || {
-                require_time(&session, &t, None)
+                require_time(&conn, &t, None)
             })
             .await?
             .map(|h| format!("{h:#x}"));
@@ -292,14 +303,14 @@ pub(super) async fn sign_v4(
             calldata,
             "open",
             Some(" — finalize aborted"),
-            || require_time(&session, &t, approval_tx.as_deref()),
+            || require_time(&conn, &t, approval_tx.as_deref()),
         )
         .await
     {
         Ok(hash) => format!("{hash:#x}"),
         Err(Guarded::Refused(err)) => return Err(err),
         Err(Guarded::Failed(err)) => {
-            return after_failed_open(ctx, &session, &t, escrow_id, err).await;
+            return after_failed_open(ctx, &conn, &t, escrow_id, err).await;
         }
     };
 
@@ -341,16 +352,16 @@ pub(super) async fn sign_v4(
 
 async fn after_failed_open(
     ctx: &Ctx,
-    session: &TempoSession,
+    conn: &ChainConnection,
     t: &Terms,
     escrow_id: B256,
     err: CmdError,
 ) -> CmdResult {
     let may_have_landed = err.recovery().is_some();
-    match holds_expected(session, t).await {
+    match holds_expected(conn, t).await {
         Ok(true) => Ok(already_funded(ctx, Some(escrow_id))),
         Ok(false)
-            if !may_have_landed && time_left(session, t).await.is_ok_and(|left| left < 0) =>
+            if !may_have_landed && time_left(conn, t).await.is_ok_and(|left| left < 0) =>
         {
             Err(refuse(
                 "funding_request_expired",

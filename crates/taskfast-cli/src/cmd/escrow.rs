@@ -352,7 +352,8 @@ async fn sign(ctx: &Ctx, args: SignArgs) -> CmdResult {
     let open_deadline = open_approval_deadline(&params)?;
 
     // 6. Resolve the chain endpoint (override or the deployment's same-host
-    //    proxy for `params.chain_id`) and unlock the wallet behind the seam.
+    //    proxy for `params.chain_id`), check the node, then unlock the wallet
+    //    behind the seam.
     let wallet = WalletOpts {
         keystore: args.keystore.as_deref(),
         password_file: args.wallet_password_file.as_deref(),
@@ -360,7 +361,7 @@ async fn sign(ctx: &Ctx, args: SignArgs) -> CmdResult {
         rpc_url: args.rpc_url.as_deref(),
         receipt_timeout: args.receipt_timeout,
     };
-    let conn = ChainConnection::resolve(
+    let conn = ChainConnection::connect(
         ctx,
         &client,
         wallet.rpc_url,
@@ -368,8 +369,8 @@ async fn sign(ctx: &Ctx, args: SignArgs) -> CmdResult {
     )
     .await?;
     let rpc_url = conn.rpc_url().to_string();
-    // Unlocks the wallet, then verifies the node's chain id unless --dry-run.
-    let session = conn.into_session(ctx, &wallet, "escrow approval").await?;
+    // The node is checked, then the wallet opens (gh#459).
+    let session = conn.unlock(ctx, &wallet, "escrow approval")?;
     let signer = session.signer();
 
     // 7. Derive random salt + predicted escrow_id. Must byte-match Solidity
@@ -428,8 +429,8 @@ async fn sign(ctx: &Ctx, args: SignArgs) -> CmdResult {
         ));
     }
 
-    // (Live only: the node's chain id was verified and pinned before the
-    // keystore was unlocked.)
+    // (The node's chain id was verified and pinned before the keystore was
+    // unlocked, dry run or not.)
 
     // 10. Live RPC: balance preflight, then allowance preflight + optional
     //     approve. TaskEscrow.open calls transferFrom for `deposit +
