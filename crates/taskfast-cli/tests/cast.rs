@@ -15,6 +15,8 @@ use alloy_primitives::{keccak256, Address};
 use alloy_signer_local::PrivateKeySigner;
 use serde_json::{json, Value};
 
+use wiremock::MockServer;
+
 use taskfast_cli::tempo_session::{register_mock_rpc, MockTempoRpc};
 
 use taskfast_cli::cmd::cast::{run, CallArgs, Command, RpcArgs, SendArgs};
@@ -110,7 +112,8 @@ async fn call_decodes_declared_outputs() {
     let v = envelope_value(&env);
     assert_eq!(v["data"]["decoded"], json!([true]));
     assert_eq!(v["data"]["raw"], json!(word));
-    assert_eq!(node.request_count(), 1, "one eth_call, nothing else");
+    // gh#459: the node is checked first, so one eth_chainId then one eth_call.
+    assert_eq!(node.request_count(), 2, "eth_chainId then eth_call");
 }
 
 #[tokio::test]
@@ -192,16 +195,15 @@ async fn custom_rpc_url_requires_allow_flag() {
 
 // ---------------------------------------------------------------- send
 
+/// gh#459: a `send --dry-run` is the same transaction as the live one, just
+/// not broadcast — so it checks the node and opens the wallet first.
 #[tokio::test]
-async fn send_dry_run_builds_calldata_without_network() {
+async fn send_dry_run_builds_calldata_after_the_node_check() {
+    let (url, node) = node();
     let keys = fresh_keys();
-    // rpc.invalid is never resolved: dry-run short-circuits before I/O.
-    let env = run(
-        &ctx(true),
-        Command::Send(send_args(&keys, "http://rpc.invalid".into())),
-    )
-    .await
-    .expect("dry-run succeeds");
+    let env = run(&ctx(true), Command::Send(send_args(&keys, url)))
+        .await
+        .expect("dry-run succeeds");
 
     let v = envelope_value(&env);
     assert_eq!(v["data"]["action"], json!("would_send"));
@@ -210,6 +212,8 @@ async fn send_dry_run_builds_calldata_without_network() {
     assert!(calldata.starts_with("0x095ea7b3"), "calldata: {calldata}");
     // selector + 2 words, hex-encoded with 0x prefix.
     assert_eq!(calldata.len(), 2 + 2 * (4 + 64));
+    assert_eq!(node.request_count(), 1, "one eth_chainId, nothing else");
+    assert!(node.sent_transactions().is_empty(), "nothing was broadcast");
 }
 
 #[tokio::test]
@@ -254,8 +258,9 @@ async fn send_dry_run_still_enforces_endpoint_guard() {
 
 #[tokio::test]
 async fn send_rejects_wallet_address_mismatch() {
+    let (url, _node) = node();
     let keys = fresh_keys();
-    let mut args = send_args(&keys, "http://rpc.invalid".into());
+    let mut args = send_args(&keys, url);
     args.wallet_address = Some(HOLDER.into()); // random keystore ≠ fixed addr
     let err = run(&ctx(true), Command::Send(args)).await.unwrap_err();
     match err {
@@ -342,6 +347,66 @@ async fn rpc_rejects_malformed_params_json() {
     match err {
         CmdError::Usage(m) => assert!(m.contains("not valid JSON"), "msg: {m}"),
         other => panic!("expected Usage, got {other:?}"),
+    }
+}
+
+// ------------------------------------------------- explicit node, no API key
+
+/// C8/R12 (gh#459): checking the node first must not start charging `cast` a
+/// TaskFast API key when the node is not the deployment's. `call`, `rpc` and
+/// `send --dry-run` all work with no key and with one, the first thing each
+/// asks the node is `eth_chainId`, the key never leaves the host, and the
+/// TaskFast API is not contacted at all.
+#[tokio::test]
+async fn an_explicit_rpc_url_needs_no_api_key_and_never_receives_one() {
+    let word = format!("\"0x{}01\"", "00".repeat(31));
+    for api_key in [None, Some("secret-api-key")] {
+        for verb in ["call", "rpc", "send"] {
+            let case = format!("{verb} api_key={}", api_key.is_some());
+            // No mocks mounted: a request to the API base is a failure.
+            let api = MockServer::start().await;
+            let (url, asked) = common::json_rpc_node(vec![
+                ("eth_chainId", "\"0xa5bf\"".to_string()),
+                ("eth_call", word.clone()),
+                ("tempo_fundAddress", r#"{"funded": true}"#.to_string()),
+            ]);
+            let keys = fresh_keys();
+            let c = Ctx {
+                api_key: api_key.map(String::from),
+                api_base: Some(api.uri()),
+                dry_run: verb == "send",
+                ..ctx(false)
+            };
+
+            let cmd = match verb {
+                "call" => Command::Call(CallArgs {
+                    to: TARGET.into(),
+                    sig: "paused()(bool)".into(),
+                    args: vec![],
+                    rpc_url: Some(url),
+                }),
+                "rpc" => Command::Rpc(RpcArgs {
+                    method: "tempo_fundAddress".into(),
+                    params: Some(format!("[\"{HOLDER}\"]")),
+                    rpc_url: Some(url),
+                }),
+                _ => Command::Send(send_args(&keys, url)),
+            };
+            run(&c, cmd)
+                .await
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+
+            let asked = asked.lock().unwrap().clone();
+            assert_eq!(asked[0].0, "eth_chainId", "{case}: {asked:?}");
+            assert!(
+                asked.iter().all(|(_, key)| key.is_none()),
+                "{case}: the API key reached the node: {asked:?}"
+            );
+            assert!(
+                api.received_requests().await.expect("recording").is_empty(),
+                "{case}: the TaskFast API was contacted"
+            );
+        }
     }
 }
 
