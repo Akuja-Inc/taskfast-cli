@@ -21,6 +21,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use taskfast_cli::cmd::bond::{run, BondStakeSource, Command, PostArgs};
 use taskfast_cli::cmd::{CmdError, Ctx};
+use taskfast_cli::tempo_session::{register_mock_rpc, MockTempoRpc};
 use taskfast_cli::{Envelope, Environment};
 
 const TASK_ID: &str = "00112233-4455-6677-8899-aabbccddeeff";
@@ -75,11 +76,22 @@ fn args_with_wallet(keystore: Option<String>, password: Option<PathBuf>) -> Post
         keystore,
         wallet_password_file: password,
         wallet_address: None,
-        rpc_url: Some("http://rpc.invalid".into()), // never hit in dry-run
+        rpc_url: Some(mock_node_url()),
         skip_allowance_check: false,
         receipt_timeout: None,
         verify_timeout: None,
     }
+}
+
+/// A `--rpc-url` served by a fresh in-memory node on the advertised chain.
+/// gh#459 checks the node before the wallet under `--dry-run` too, so a
+/// dry-run fixture can no longer point at a URL nothing answers.
+fn mock_node_url() -> String {
+    let url = format!("http://node-{}/", uuid::Uuid::new_v4().simple());
+    let node = std::sync::Arc::new(MockTempoRpc::new());
+    node.set_chain_id(42_431);
+    register_mock_rpc(&url, node);
+    url
 }
 
 fn base_args(keys: &Keys) -> PostArgs {
@@ -479,6 +491,15 @@ async fn run_cli_with_bond_address(status: &str, bond_address: &str, dry_run: bo
         .respond_with(ResponseTemplate::new(200).set_body_json(network))
         .mount(&server)
         .await;
+    // gh#459: the node is checked before the wallet, dry run or not, and this
+    // case runs the real binary — so the proxy route has to answer as a node.
+    Mock::given(method("POST"))
+        .and(path("/rpc/testnet"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jsonrpc": "2.0", "id": 1, "result": "0xa5bf",
+        })))
+        .mount(&server)
+        .await;
     let home = tempfile::tempdir().expect("private home");
     let (api_base, bond_address, home_path) = (
         server.uri(),
@@ -564,11 +585,14 @@ async fn bond_address_env_is_read_by_the_binary_when_the_server_reports_posting(
     let good = run_cli_with_bond_address("posting", SYNTHETIC_BOND_ADDRESS, true).await;
     assert_eq!(good.code, Some(5), "{}", good.diagnostics());
     assert_eq!(good.error("good address")["code"], "keystore");
+    // gh#459: the node now answers before the keystore is opened, so the proxy
+    // route is in the trail too.
     assert_eq!(
         good.paths,
         vec![
             format!("GET /tasks/{TASK_ID}/stake/quote"),
-            "GET /config/network".to_string()
+            "GET /config/network".to_string(),
+            "POST /rpc/testnet".to_string(),
         ]
     );
 }
