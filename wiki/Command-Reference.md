@@ -14,7 +14,7 @@ Complete top-level command surface. Run `taskfast <cmd> --help` for full flags o
 | `--allow-custom-endpoints` | `TASKFAST_ALLOW_CUSTOM_ENDPOINTS` | Opt-in for custom `--api-base` / `--rpc-url`; bypasses the env→network runtime invariant |
 | `--config <path>` | `TASKFAST_CONFIG` | Alternate config file (default `./.taskfast/config.json`) |
 | `--context-check <hex>` | — | Set by the recovery commands that `post` prints: use only the API base and key of that post, or send nothing |
-| `--dry-run` | — | Short-circuit mutations; reads still run |
+| `--dry-run` | — | Short-circuit mutations; reads still run. A signing command's dry run checks the RPC node, then opens the wallet, then stops, so it needs a reachable node and a usable keystore |
 | `--verbose[=LEVEL]` | — | Tracing logs on stderr (`info`, `debug`, `taskfast_client=trace`, …) |
 | `--log-format <text\|json>` | `TASKFAST_LOG_FORMAT` | Log encoding (text for humans, json for Datadog/Loki) |
 | `--quiet` | — | Suppress envelope output; exit code still reflects outcome |

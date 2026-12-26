@@ -92,7 +92,10 @@ The binary accepts a small set of global controls that are intended to be automa
 - `--env` or `TASKFAST_ENV` with `prod`, `staging`, or `local` — selects the API base **and** the Tempo network (prod→mainnet, staging/local→testnet). Single source of truth.
 - `--api-base` or `TASKFAST_API` for an ad-hoc base-URL override. Never persisted; non-well-known values require `--allow-custom-endpoints`.
 - `--config` or `TASKFAST_CONFIG` to pick a non-default config path (default: `./.taskfast/config.json`)
-- `--dry-run` to short-circuit mutations while preserving read calls
+- `--dry-run` to short-circuit mutations while preserving read calls. A
+  signing command's dry run checks the RPC node, then opens the wallet, then stops: it
+  needs a reachable node on the right chain and a usable keystore, and it
+  signs nothing, broadcasts nothing and writes nothing to the server.
 - `--verbose` for tracing logs on stderr
 - `--quiet` to suppress envelope output entirely
 
