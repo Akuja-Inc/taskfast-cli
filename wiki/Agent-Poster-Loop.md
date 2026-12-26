@@ -201,8 +201,11 @@ taskfast bid accept "$BID_ID"
 # Sign + broadcast + finalize in one call. Idempotent up to the finalize POST — safe to re-run if approve/open reverts.
 taskfast escrow sign "$BID_ID"
 
-# Dry-run checks the RPC node, then opens the wallet, reads the funding key, then
-# emits escrowId + open() calldata; no tx, no POST.
+# Keep the dry-run output private: on an older escrow (no v4 terms, no review
+# window) it prints a real wallet signature, valid until the `deadline` it reports.
+# The dry run checks the RPC node, reads the funding key (v4), then opens the wallet
+# and prints escrowId + open() calldata; no tx, no POST. A bid that is already
+# funded answers `already_funded` and opens no wallet.
 taskfast --dry-run escrow sign "$BID_ID"
 
 # Reject
@@ -304,7 +307,7 @@ stateDiagram-v2
 
 `taskfast task approve` accepts the submission. For an escrow with a review clock, the CLI also signs and records the payout approval when needed.
 
-If a payout approval is missing or expired, run `taskfast escrow payout-approval <task_id>`. For example, exit 9 from `task approve` means the work was accepted but the payout approval was not recorded. Do not approve the task again.
+If a payout approval is missing or expired, run `taskfast escrow payout-approval <task_id>`. For example, exit 9 from `task approve` means the work was accepted but the payout approval was not recorded. Do not approve the task again. Keep the output of `taskfast --dry-run escrow payout-approval` private: it prints a real wallet signature, valid for 36 hours.
 
 If the poster takes no action, TaskFast can pay after the review window.
 

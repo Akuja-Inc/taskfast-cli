@@ -8,7 +8,7 @@ The order used to differ per command. `escrow sign`, `bond post`, `escalate sign
 
 A wrong or dead node was reported as a wallet problem. An agent with no keystore on a node misrouted to another chain was told to fix its keystore, which is not the fault.
 
-A password was asked for work that was already done. A bid whose funding key already holds the escrow, a refund already executed, an escrow that is not disputed — each read answers without a signature, but the prompt came first.
+A password was asked for work that was already done. A bid whose funding key already holds the escrow, an escrow that is not disputed — each read answers without a signature, but the prompt came first.
 
 A dry run proved less than it looked. It validated the keystore and built calldata, but it never asked the node, so `--dry-run` could pass on a chain the live run would refuse.
 
@@ -32,6 +32,6 @@ Anything that judges a deadline or needs the wallet address: `escrow sign`'s `MA
 
 ## Cost
 
-Each signing command makes one more `eth_chainId` request than before, and a dry run now needs a reachable node and a usable keystore. A `post --dry-run` additionally needs an API key, because the node is reached through the deployment's proxy.
+One more `eth_chainId` request than before is made by the dry runs of `post`, `bond post`, `escrow sign`, `escalate sign`, `fee retry` and `cast send`, by `cast call`, and by a live `cast rpc`. The other live runs already made that one request. A dry run now needs a reachable node and a usable keystore. A `post --dry-run` additionally needs an API key, because the node is reached through the deployment's proxy.
 
 Decided on Akuja-Inc/taskfast-cli#459.

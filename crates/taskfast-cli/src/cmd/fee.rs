@@ -318,8 +318,8 @@ async fn retry(ctx: &Ctx, args: RetryArgs) -> CmdResult {
                 rpc_url: args.rpc_url.as_deref(),
                 receipt_timeout: None,
             };
-            // One order for every signing command (gh#459): the node, then the
-            // reads and the calldata check above, then the wallet. A dry run
+            // One order for every signing command (gh#459): the payment read and
+            // the calldata check above, then the node, then the wallet. A dry run
             // rehearses all of it and stops before the broadcast.
             let session = ChainConnection::connect(ctx, &client, wallet.rpc_url, ChainTarget::Node)
                 .await?
