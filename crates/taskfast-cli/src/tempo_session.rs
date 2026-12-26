@@ -636,7 +636,7 @@ impl ChainConnection {
         })
     }
 
-    /// [`Self::resolve`] followed by [`Self::verify_node`]: the live path.
+    /// Choose the endpoint behind the guards, then [`Self::verify_node`] it.
     pub async fn connect(
         ctx: &Ctx,
         client: &TaskFastClient,
