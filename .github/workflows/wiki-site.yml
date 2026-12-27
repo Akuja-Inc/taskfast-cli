@@ -1,0 +1,64 @@
+name: Wiki site
+
+# Publishes /wiki/ as a static site on GitHub Pages after each release bump.
+# Separate from the built-in GitHub wiki (see wiki-sync.yml), which it never touches.
+#
+# Operator setup (one-time): Settings → Pages → Build and deployment →
+# Source: "GitHub Actions".
+#
+# `workflow_run` checks out `main`, which by then holds the release commit.
+# Nothing from the triggering run (artifacts, inputs) is used.
+
+on:
+  workflow_run:
+    workflows: ['Release bump']
+    types: [completed]
+    branches: [main]
+  # First publish, or a republish without cutting a release.
+  workflow_dispatch:
+
+concurrency:
+  group: wiki-site
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: >-
+      github.ref == 'refs/heads/main'
+      && (github.event_name == 'workflow_dispatch'
+      || github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: main
+          persist-credentials: false
+
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: mdbook@0.5.4
+
+      - name: Build the site
+        run: |
+          node scripts/build-wiki-site.mjs
+          mdbook build target/wiki-book
+
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: target/wiki-book/book
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
