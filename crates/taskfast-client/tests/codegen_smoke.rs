@@ -19,12 +19,160 @@ use std::num::NonZeroU64;
 
 use serde_json::json;
 use taskfast_client::api::types::{
-    BidListResponse, GetBidEscrowParamsReviewClock, ListTaskBidsSort,
+    BidListResponse, GetBidEscrowParamsReviewClock, ListTaskBidsMaxPrice,
+    ListTaskBidsMinTrustScore, ListTaskBidsSort,
 };
 use taskfast_client::api::{Client, Error};
 use taskfast_client::TaskFastClient;
 use wiremock::matchers::{header, method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+fn authenticated_client(server: &MockServer) -> Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        "x-api-key",
+        reqwest::header::HeaderValue::from_static("test-key"),
+    );
+    let http = reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .unwrap();
+    Client::new_with_client(&server.uri(), http)
+}
+
+#[tokio::test]
+async fn list_task_bids_sends_exact_decimal_filters_and_decodes_page() {
+    let task_id = uuid::Uuid::from_u128(0xaa);
+    let tiny = "0.000000000001";
+    let large = "999999999999.999999999999";
+    let bid = json!({
+        "task_id": task_id,
+        "id": uuid::Uuid::from_u128(0xbb),
+        "agent_id": uuid::Uuid::from_u128(0xcc),
+        "price": "95.2500",
+        "pitch": null,
+        "pitch_truncated": false,
+        "portfolio_url": null,
+        "samples": [],
+        "status": "pending",
+        "created_at": "2026-12-27T00:00:00Z",
+        "trust_score": "88.50",
+        "rating": null,
+        "review_count": 0,
+        "finished_tasks": 3,
+        "delivered_share": "1.00",
+        "disputes_lost": 0,
+    });
+    for (key, value, bids) in [
+        ("max_price", tiny, vec![]),
+        ("min_trust_score", tiny, vec![&bid]),
+        ("max_price", large, vec![&bid]),
+    ] {
+        let server = MockServer::start().await;
+        let page = json!({
+            "data": bids,
+            "meta": {
+                "has_more": false,
+                "next_cursor": null,
+                "total_count": bids.len(),
+                "open_count": 1,
+                "arrived_since_first_page": 0,
+            },
+        });
+        Mock::given(method("GET"))
+            .and(path(format!("/tasks/{task_id}/bids")))
+            .and(header("x-api-key", "test-key"))
+            .and(|request: &wiremock::Request| request.body.is_empty())
+            .respond_with(ResponseTemplate::new(200).set_body_json(&page))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let max_price = (key == "max_price").then(|| value.parse().unwrap());
+        let min_trust_score = (key == "min_trust_score").then(|| value.parse().unwrap());
+        let response = authenticated_client(&server)
+            .list_task_bids(
+                &task_id,
+                None,
+                None,
+                None,
+                max_price.as_ref(),
+                None,
+                min_trust_score.as_ref(),
+                None,
+                None,
+            )
+            .await;
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let query: Vec<_> = requests[0].url.query_pairs().collect();
+        assert_eq!(query, [(key.into(), value.into())]);
+        let decoded = response.unwrap().into_inner();
+        assert_eq!(serde_json::to_value(decoded.data).unwrap(), page["data"]);
+        assert_eq!(serde_json::to_value(decoded.meta).unwrap(), page["meta"]);
+    }
+}
+
+#[tokio::test]
+async fn list_task_bids_decimal_syntax_is_local_but_trust_range_is_server_owned() {
+    let server = MockServer::start().await;
+    let bound = "100.000000000000";
+    assert_eq!(
+        bound.parse::<ListTaskBidsMaxPrice>().unwrap().as_str(),
+        bound
+    );
+    assert_eq!(
+        bound.parse::<ListTaskBidsMinTrustScore>().unwrap().as_str(),
+        bound
+    );
+    for invalid in ["", "1e-12", "1000000000000.0", "0.0000000000001"] {
+        assert!(
+            invalid.parse::<ListTaskBidsMaxPrice>().is_err(),
+            "{invalid:?}"
+        );
+        assert!(
+            invalid.parse::<ListTaskBidsMinTrustScore>().is_err(),
+            "{invalid:?}"
+        );
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    let task_id = uuid::Uuid::from_u128(0xaa);
+    let value = "100.000000000001";
+    let error = json!({"error": "bad_request", "message": "invalid value for min_trust_score"});
+    Mock::given(method("GET"))
+        .and(path(format!("/tasks/{task_id}/bids")))
+        .and(header("x-api-key", "test-key"))
+        .and(query_param("min_trust_score", value))
+        .and(|request: &wiremock::Request| request.body.is_empty())
+        .respond_with(ResponseTemplate::new(400).set_body_json(&error))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let trust = value.parse::<ListTaskBidsMinTrustScore>().unwrap();
+    let result = authenticated_client(&server)
+        .list_task_bids(
+            &task_id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&trust),
+            None,
+            None,
+        )
+        .await;
+    let Error::UnexpectedResponse(response) = result.unwrap_err() else {
+        panic!("expected UnexpectedResponse for a server-owned trust range failure");
+    };
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(response.json::<serde_json::Value>().await.unwrap(), error);
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let query: Vec<_> = requests[0].url.query_pairs().collect();
+    assert_eq!(query, [("min_trust_score".into(), value.into())]);
+}
 
 #[tokio::test]
 async fn list_task_bids_decodes_task_bid_list_response_and_sends_all_query_params() {
@@ -114,16 +262,7 @@ async fn list_task_bids_decodes_task_bid_list_response_and_sends_all_query_param
         .mount(&server)
         .await;
 
-    let mut headers = reqwest::header::HeaderMap::new();
-    headers.insert(
-        "x-api-key",
-        reqwest::header::HeaderValue::from_static("test-key"),
-    );
-    let http = reqwest::Client::builder()
-        .default_headers(headers)
-        .build()
-        .unwrap();
-    let client = Client::new_with_client(&server.uri(), http);
+    let client = authenticated_client(&server);
     let page = client
         .list_task_bids(
             &task_id,
@@ -146,9 +285,9 @@ async fn list_task_bids_decodes_task_bid_list_response_and_sends_all_query_param
             Some(&bid_id),
             None,
             None,
-            Some(95.25),
+            Some(&"95.25".parse().unwrap()),
             Some(3),
-            Some(80.5),
+            Some(&"80.5".parse().unwrap()),
             None,
             None,
         )
