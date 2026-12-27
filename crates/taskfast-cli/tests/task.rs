@@ -322,11 +322,24 @@ async fn task_bids_maps_server_400_cursor_mismatch_and_403_errors() {
             "bad_request",
             "min_trust_score must be between 0 and 100",
         ),
+        (
+            ["--min-trust-score", "1e-12"],
+            400,
+            "bad_request",
+            "invalid value for min_trust_score",
+        ),
+        (
+            ["--max-price", "1e-12"],
+            400,
+            "bad_request",
+            "invalid value for max_price",
+        ),
         (["--status", "all"], 403, "forbidden", "not poster"),
     ] {
         let name = params[0].trim_start_matches("--").replace('-', "_");
         bids_request()
             .and(query_param(name, params[1]))
+            .and(|request: &wiremock::Request| request.body.is_empty())
             .respond_with(ResponseTemplate::new(status).set_body_json(json!({
                 "error": code, "message": message,
             })))
@@ -353,7 +366,7 @@ async fn task_bids_maps_server_400_cursor_mismatch_and_403_errors() {
         }
     }
     let requests = server.received_requests().await.unwrap();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 5);
     assert!(requests.iter().all(|r| r.url.query_pairs().count() == 1));
 }
 
