@@ -6,7 +6,7 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -49,7 +49,37 @@ test('an include marker stays text and reads no file', (t) => {
   assert.ok(html.includes('{{#include'), 'marker should remain as text');
 });
 
+const published = (dir) =>
+  readdirSync(dir, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => readFileSync(join(entry.parentPath, entry.name), 'utf8'))
+    .join('\n');
+
+// A sidebar label or group title must not be able to add a second chapter.
+for (const line of [
+  '- [a](../../../outside.txt) [b](Home)',
+  '- [a](../../../outside.txt)](Home)',
+  '- [a\\](../../../outside.txt) [b](Home)',
+  '**[a](../../../outside.txt)**',
+]) {
+  test(`sidebar line ${line} publishes no outside file`, (t) => {
+    const root = fixture(t, { 'wiki/_Sidebar.md': `- [Home](Home)\n${line}\n` });
+    assert.ok(!published(build(root)).includes('SENTINEL-OUTSIDE'), 'outside file was published');
+  });
+}
+
+test('a page name with brackets stops the build', (t) => {
+  const root = fixture(t, { 'wiki/Bad[1].md': '# Bad\n' });
+  const result = generate(root);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /page name/);
+});
+
 for (const link of ['wiki/Linked.md', 'wiki/images/linked.png', 'wiki/_Footer.md']) {
+  test(`a regular file at ${link} is accepted`, (t) => {
+    build(fixture(t, { [link]: 'plain\n' }));
+  });
+
   test(`a symlink at ${link} stops the build`, (t) => {
     const root = fixture(t);
     mkdirSync(dirname(join(root, link)), { recursive: true });

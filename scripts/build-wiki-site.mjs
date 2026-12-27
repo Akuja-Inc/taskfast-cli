@@ -32,6 +32,8 @@ const files = walk();
 const pages = files
   .filter((file) => dirname(file) === '.' && file.endsWith('.md') && !file.startsWith('_'))
   .map((file) => file.slice(0, -3));
+const odd = pages.find((page) => !/^[\w-]+$/.test(page));
+if (odd) throw new Error(`page name in wiki/ may hold only letters, digits, _ and -: ${odd}`);
 const images = files.filter((file) => /\.(png|jpe?g|gif|svg|webp)$/i.test(file));
 
 // GitHub wikis link pages by bare name; mdBook needs the file name.
@@ -45,7 +47,8 @@ const summary = ['# Summary', ''];
 const listed = new Set();
 for (const line of read(join(wiki, '_Sidebar.md')).split('\n')) {
   const group = line.match(/^\*\*(.+)\*\*\s*$/);
-  const entry = line.match(/^- \[(.+)\]\(([\w-]+)\)\s*$/);
+  // A label may hold no brackets, so a line has exactly one link.
+  const entry = line.match(/^- \[([^[\]\\]+)\]\(([\w-]+)\)\s*$/);
   if (group) summary.push('', `# ${group[1]}`, '');
   if (entry && pages.includes(entry[2])) {
     summary.push(`- [${entry[1]}](${entry[2]}.md)`);
