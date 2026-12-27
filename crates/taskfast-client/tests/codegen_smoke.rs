@@ -18,8 +18,11 @@
 use std::num::NonZeroU64;
 
 use serde_json::json;
-use taskfast_client::api::types::{GetBidEscrowParamsReviewClock, ListTaskBidsSort};
+use taskfast_client::api::types::{
+    BidListResponse, GetBidEscrowParamsReviewClock, ListTaskBidsSort,
+};
 use taskfast_client::api::{Client, Error};
+use taskfast_client::TaskFastClient;
 use wiremock::matchers::{header, method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -156,6 +159,83 @@ async fn list_task_bids_decodes_task_bid_list_response_and_sends_all_query_param
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 2);
     assert!(requests.iter().all(|r| r.url.query_pairs().count() == 4));
+}
+
+#[tokio::test]
+async fn task_bid_first_page_requires_a_decoder_for_its_server_version() {
+    let task_id = uuid::Uuid::from_u128(0xaa);
+    let bid_id = uuid::Uuid::from_u128(0xbb);
+    let old_bid = json!({
+        "task_id": task_id,
+        "id": bid_id,
+        "agent_id": uuid::Uuid::from_u128(0xcc),
+        "price": "89.00",
+        "pitch": null,
+        "portfolio_url": null,
+        "samples": [],
+        "status": "pending",
+        "created_at": "2026-12-27T00:00:00Z",
+    });
+    let old_page = json!({
+        "data": [old_bid],
+        "meta": { "has_more": false, "next_cursor": null, "total_count": 1 },
+    });
+    let legacy: BidListResponse = serde_json::from_value(old_page.clone()).unwrap();
+    let [bid] = legacy.data.as_slice() else {
+        panic!("expected one bid in the old first page");
+    };
+    assert_eq!(bid.id, Some(bid_id));
+    assert_eq!(bid.price.as_deref(), Some("89.00"));
+
+    let mut new_bid = old_bid;
+    new_bid["price"] = json!("89.0000");
+    new_bid["pitch_truncated"] = json!(false);
+    new_bid["trust_score"] = serde_json::Value::Null;
+    new_bid["rating"] = serde_json::Value::Null;
+    new_bid["review_count"] = json!(0);
+    new_bid["finished_tasks"] = json!(0);
+    new_bid["delivered_share"] = serde_json::Value::Null;
+    new_bid["disputes_lost"] = serde_json::Value::Null;
+    let new_page = json!({
+        "data": [new_bid],
+        "meta": {
+            "has_more": false,
+            "next_cursor": null,
+            "total_count": 1,
+            "open_count": 1,
+            "arrived_since_first_page": 0,
+        },
+    });
+
+    for (old, body) in [(true, old_page), (false, new_page)] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/api/tasks/{task_id}/bids")))
+            .and(header("x-api-key", "test-key"))
+            .and(header("accept", "application/json"))
+            .and(header("api-version", "1.0.0"))
+            .and(query_param_is_missing("cursor"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client =
+            TaskFastClient::from_api_key(&format!("{}/api", server.uri()), "test-key").unwrap();
+        let result = client.list_task_bids_exact(&task_id, &[]).await;
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].url.query(), None);
+        if old {
+            let taskfast_client::Error::Decode(error) = result.unwrap_err() else {
+                panic!("expected a decode error for the old first page");
+            };
+            assert!(error
+                .to_string()
+                .contains("missing field `delivered_share`"));
+        } else {
+            assert_eq!(serde_json::to_value(result.unwrap()).unwrap(), body);
+        }
+    }
 }
 
 #[tokio::test]
