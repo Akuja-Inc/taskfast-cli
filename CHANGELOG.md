@@ -36,6 +36,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
+- `taskfast-agent` now requires `rustix` 1.1.6 or newer, matching `taskfast-cli`, so the workspace resolves with direct minimal versions.
 - At a daily limit, `bid create`, `post` and `fee submit-draft` now show the server's sentence instead of `rate limited (retry in …)`, and a paid draft is not submitted again. `error.code` stays `rate_limited` and the exit code stays 4. `error.retry_after_seconds` is absent when the server names no wait. The agent guides say not to repeat the call before the wait has ended. (Akuja-Inc/taskfast#3489)
 - A key clear right after `taskfast init` finishes no longer refuses with "`taskfast init` is minting for this config" because another process briefly held a copy of the lock descriptor. This could affect a program that embeds `taskfast-cli` and starts child processes. (Akuja-Inc/taskfast-cli#453)
 - `taskfast bid escrow-quote` refuses a reply whose body is not a JSON object with the `decode` error. An array reply could put the token address in the poster field. (Akuja-Inc/taskfast-cli#450)
