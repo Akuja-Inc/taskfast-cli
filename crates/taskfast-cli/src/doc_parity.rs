@@ -5,8 +5,9 @@
 
 use std::path::{Path, PathBuf};
 
+use taskfast_chains::tempo::{TEMPO_MAINNET_CHAIN_ID, TEMPO_TESTNET_CHAIN_ID};
 use taskfast_cli::cmd::webhook::DEFAULT_WORKER_EVENTS;
-use taskfast_cli::Environment;
+use taskfast_cli::{Environment, Network};
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -14,6 +15,21 @@ fn repo() -> PathBuf {
 
 fn md(rel: &str) -> String {
     std::fs::read_to_string(repo().join(rel)).unwrap()
+}
+
+fn check_chain_id(env: Environment, cell: &str) -> Result<(), String> {
+    let expected = match env.network() {
+        Network::Mainnet => TEMPO_MAINNET_CHAIN_ID,
+        Network::Testnet => TEMPO_TESTNET_CHAIN_ID,
+    };
+    let actual = cell
+        .parse::<u64>()
+        .map_err(|_| format!("{} is not a decimal chain ID", cell))?;
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(format!("expected chain ID {expected}, found {actual}"))
+    }
 }
 
 #[test]
@@ -41,6 +57,7 @@ fn network_doc_matches_the_environment_mapping() {
             cells[0]
         );
         seen.push(*env);
+        check_chain_id(*env, &cells[2]).expect("docs/NETWORK.md chain-ID column");
         assert_eq!(
             cells[1],
             env.network().as_str(),
@@ -59,6 +76,34 @@ fn network_doc_matches_the_environment_mapping() {
         Environment::ALL.len(),
         "docs/NETWORK.md must have exactly one row per environment"
     );
+}
+
+#[test]
+fn a_wrong_network_chain_id_is_rejected() {
+    assert!(check_chain_id(Environment::Prod, "42431").is_err());
+    assert!(check_chain_id(Environment::Staging, "4217").is_err());
+    assert!(check_chain_id(Environment::Prod, "not-a-number").is_err());
+}
+
+#[test]
+fn readme_skill_reference_paths_exist() {
+    let text = md("README.md");
+    let section = text
+        .split("### Skill reference map")
+        .nth(1)
+        .and_then(|rest| rest.split("\n## ").next())
+        .expect("README skill reference map");
+    let mut checked = 0;
+    for path in section.split('`').skip(1).step_by(2) {
+        if path.starts_with("skills/taskfast-agent/") {
+            checked += 1;
+            assert!(
+                repo().join(path).is_file(),
+                "README skill reference points at missing file {path}"
+            );
+        }
+    }
+    assert!(checked >= 5, "only {checked} README skill paths checked");
 }
 
 #[test]

@@ -28,7 +28,6 @@ run_id	timestamp	condition	est_tokens	score	success_rate	cases	golden_failures	m
 1798340161-5b3967	2026-12-27T02:56:01+0000	minus_section:reference/WORKER.md:## CLI coverage	28241	2280	0.8125	16	0	glm-5.3-flash	glm-5.4	anthropic
 1798340161-c8af9f	2026-12-27T02:56:01+0000	minus_section:reference/POSTER.md:## Monetary flow	28417	3200	0.8125	16	0	glm-5.3-flash	glm-5.4	anthropic
 1798340161-7d575b	2026-12-27T02:56:01+0000	minus_section:reference/POSTER.md:## Monetary flow	28417	1700	0.9375	16	0	glm-5.3-flash	glm-5.4	anthropic
-1798340161-a23cc1	2026-12-27T02:56:01+0000	minus_section:reference/POSTER.md:## Monetary flow	28417	2700	0.875	16	0	glm-5.3-flash	glm-5.4	anthropic
 1798340161-584180	2026-12-27T02:56:01+0000	minus_section:reference/BOOT.md:## Manual fallback	28543	3200	0.8125	16	1	glm-5.3-flash	glm-5.4	anthropic
 1798340161-42926e	2026-12-27T02:56:01+0000	minus_section:reference/BOOT.md:## Manual fallback	28543	2200	0.875	16	0	glm-5.3-flash	glm-5.4	anthropic
 1798340161-e5b433	2026-12-27T02:56:01+0000	minus_section:reference/BOOT.md:## Manual fallback	28543	1500	0.875	16	1	glm-5.3-flash	glm-5.4	anthropic

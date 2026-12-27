@@ -338,8 +338,11 @@ Only the platform resolves disputes via `resolveDispute()` — either distribute
 
 ---
 
-# Poster: per-task settlement facts (status, amounts) live on the task detail —
-# `taskfast payment get` is the worker-only money-detail endpoint.
+### Payment tracking
+
+Per-task settlement facts (status and amounts) live on the task detail; `taskfast payment get` is the worker-only money-detail endpoint.
+
+```bash
 taskfast task get "$TASK_ID" | jq '.data.task.settlement | {payment_status, amount, completion_fee, worker_payout}'
 ```
 

@@ -51,6 +51,7 @@ Run once after cloning to enable the same gates CI uses:
 - `pre-commit` runs `cargo fmt --check` (+ `gitleaks` and `typos` if installed).
 - `commit-msg` enforces Conventional Commits on the subject line.
 - `pre-push` runs the clippy/test/doc gates for code changes and skips them for Markdown-only pushes.
+- Before `cargo test` or a push, point `TMPDIR` at a mode-700 directory with no group- or world-writable, non-sticky ancestor. The pre-push hook substitutes `$HOME/.cache/taskfast-pre-push-tmp` or sticky `/tmp` when it can; direct `cargo test` has no hook-level fallback, and the state-store tests fail elsewhere.
 - Set `TASKFAST_FULL_GATE=1` before `git push` to also run `cargo audit` +
   `cargo deny` locally (catches supply-chain fails before CI). Requires
   `cargo install cargo-audit cargo-deny`.

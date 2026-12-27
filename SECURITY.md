@@ -106,11 +106,9 @@ cosign verify-blob \
 
 ### Network
 
-- Pin `tempo_rpc_url` to a well-known HTTPS endpoint. The Tempo network is
-  derived from `--env` (prod|staging|local) and cannot be overridden
-  per-invocation; an API base or RPC URL outside the well-known set requires
-  `--allow-custom-endpoints` (the well-known-base guard is what relaxes this
-  for local development).
+- Pin `tempo_rpc_url` to a well-known HTTPS endpoint. The Tempo network is derived from `--env` (prod|staging|local).
+- Every explicit `--rpc-url` or `TEMPO_RPC_URL` override requires `--allow-custom-endpoints` (or `TASKFAST_ALLOW_CUSTOM_ENDPOINTS=1`), even on `--env local`. With that opt-in, mainnet still refuses plain-HTTP RPC unless the host is loopback; use HTTPS.
+- A non-well-known `--api-base` or `TASKFAST_API` override requires the same opt-in, or `--env local`. This API-base guard is separate from the RPC override rule and does not check the URL scheme, so use HTTPS yourself.
 - If you override `api_base`, expect auth tokens to flow there. Only do
   it pointing at `localhost` during development, and do so knowing the
   `security_warnings[]` array in your envelope will flag it.

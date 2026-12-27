@@ -27,6 +27,27 @@ class RawCallRetryTests(unittest.TestCase):
 
 
 class SectionRemovalTests(unittest.TestCase):
+    def test_trace_directory_names_are_portable_and_distinct(self):
+        examples = "minus_section:SKILL.md:## Examples"
+        terminal = "minus_section:SKILL.md:## Terminal states"
+        self.assertEqual(
+            skill.trace_dir_name("minus_section:reference/BOOT.md:## Manual fallback"),
+            "minus_section-reference-BOOT.md-Manual-fallback",
+        )
+        self.assertNotEqual(skill.trace_dir_name(examples), skill.trace_dir_name(terminal))
+        for name in (examples, terminal):
+            slug = skill.trace_dir_name(name)
+            self.assertNotRegex(slug, r"[:/#\s]")
+
+    def test_colliding_trace_directory_names_are_rejected(self):
+        with patch.object(
+            skill,
+            "CONDITIONS",
+            {"a:b": lambda: "a", "a/b": lambda: "b"},
+        ):
+            with self.assertRaises(SystemExit):
+                skill.resolve_conditions(["a:b", "a/b"])
+
     def test_removes_only_the_named_section(self):
         files = {"reference/X.md": "# X\n\n## Keep\na\n\n## Drop\nb\n### nested\nc\n\n## Tail\nd\n"}
         out = skill.minus_section(files, "reference/X.md", "## Drop")
@@ -71,11 +92,11 @@ class CodingGraderTests(unittest.TestCase):
         )
 
     def test_sol_block(self):
-        self.assert_verdict(
-            coding.g2_new_sol_block,
-            "```diff\n+sol! {\n+    function settle_dispute(bytes32 taskId);\n+}\n```",
-            "```diff\n+    function settle_dispute(bytes32 taskId);\n```",
-        )
+        good = "```diff\n+sol! {\n+    function settle_dispute(bytes32 taskId);\n+}\n```"
+        existing = "```diff\n sol! {\n+    function settle_dispute(bytes32 taskId);\n }\n```"
+        outside = "```diff\n+sol! {\n+    function old_contract(bytes32 id);\n+}\n+function settle_dispute(bytes32 taskId);\n```"
+        self.assert_verdict(coding.g2_new_sol_block, good, existing)
+        self.assert_verdict(coding.g2_new_sol_block, good, outside)
 
     def test_url_redaction(self):
         self.assert_verdict(
@@ -92,9 +113,11 @@ class CodingGraderTests(unittest.TestCase):
         )
 
     def test_wiremock(self):
-        good = "```diff\n+Mock::given(method(\"POST\")).and(path(\"/bids\")).and(header(\"x-api-key\", KEY));\n+let requests = server.received_requests().await;\n```"
+        good = "```diff\n+Mock::given(method(\"POST\")).and(path(\"/bids\")).and(query_param(\"limit\", \"20\")).and(body_json(json!({\"bid\": 1}))).and(header(\"x-api-key\", KEY));\n+let requests = server.received_requests().await;\n+assert!(requests.is_empty());\n```"
         bad = "```diff\n+Mock::given(wiremock::matchers::any());\n```"
+        unasserted = "```diff\n+Mock::given(method(\"POST\")).and(path(\"/bids\")).and(query_param(\"limit\", \"20\")).and(body_json(json!({\"bid\": 1}))).and(header(\"x-api-key\", KEY));\n+let requests = server.received_requests().await;\n```"
         self.assert_verdict(coding.g5_wiremock_specific, good, bad)
+        self.assert_verdict(coding.g5_wiremock_specific, good, unasserted)
 
     def test_clock_rule(self):
         self.assert_verdict(

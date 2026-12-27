@@ -8,7 +8,7 @@ modifying any locked file. Each variant is assembled in memory from
 driver (compaction lands later, via git, after the data is in).
 
 Token counts use the chars/4 convention (the plan's 114 KB ≈ 28.5 K tok).
-Output: per-run traces under `evaluation/ablation/traces/<condition>/`,
+Output: per-run traces under `evaluation/ablation/traces/<condition-slug>/`,
 per-run rows in `evaluation/ablation/summary.tsv`, and a per-condition
 aggregate printed at the end.
 
@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -55,6 +56,10 @@ SUMMARY_HEADER = [
     "run_id", "timestamp", "condition", "est_tokens", "score", "success_rate",
     "cases", "golden_failures", "model_agent", "model_optimizer", "endpoint",
 ]
+
+def trace_dir_name(condition: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", condition).strip("-")
+
 
 # One process-wide bound on concurrent model calls (rate-limit friendliness).
 _call_sem = threading.Semaphore(int(os.environ.get("ABLATION_CONCURRENCY_SEM", "8")))
@@ -172,6 +177,12 @@ def register_conditions() -> None:
 
 
 def resolve_conditions(names: list[str]) -> dict[str, str]:
+    slugs: dict[str, str] = {}
+    for name in names:
+        slug = trace_dir_name(name)
+        if slug in slugs and slugs[slug] != name:
+            raise SystemExit(f"conditions {slugs[slug]!r} and {name!r} collide in trace directory {slug!r}")
+        slugs[slug] = name
     texts: dict[str, str] = {}
     section = CONDITIONS.get("__section__")
     for name in names:
@@ -337,9 +348,9 @@ def main() -> int:
             "endpoint": endpoint,
             "cases": graded,
         }
-        out_dir = TRACES / cond
+        out_dir = TRACES / trace_dir_name(cond)
         if run_has_harness_error:
-            out_dir = TRACES / "_invalid_harness_error" / cond
+            out_dir = TRACES / "_invalid_harness_error" / trace_dir_name(cond)
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / f"{trace['run_id']}.json").write_text(json.dumps(trace, indent=2))
         if run_has_harness_error:

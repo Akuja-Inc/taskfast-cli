@@ -69,8 +69,7 @@ _Avoid_: preview, simulate.
 ### Lifecycle flows
 
 **Signing session** — every signing command opens one, in one order:
-node check → `ChainConnection::connect` → `ChainConnection::unlock`; `--dry-run`
-rehearses the same session and sends nothing. See
+`ChainConnection::connect` (endpoint guards, then the `eth_chainId` node check) → any read that decides the answer → `ChainConnection::unlock`. `--dry-run` rehearses the same session and sends nothing. See
 [ADR-0005](docs/adr/0005-one-signing-order.md) for the ordering rationale.
 _Avoid_: chain session, connection (a `ChainConnection` is only its first half).
 

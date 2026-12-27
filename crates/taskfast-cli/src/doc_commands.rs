@@ -71,14 +71,50 @@ fn code(text: &str) -> Vec<(usize, String)> {
     out
 }
 
+/// Split a shell invocation into words without treating quoted spaces as
+/// separators. Quote delimiters are not part of the resulting words.
+fn shell_words(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    for ch in text.chars() {
+        if quote == Some(ch) {
+            quote = None;
+        } else if quote.is_some() {
+            word.push(ch);
+        } else if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+        } else if ch.is_whitespace() {
+            if !word.is_empty() {
+                words.push(std::mem::take(&mut word));
+            }
+        } else {
+            word.push(ch);
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
+
+/// The command words in a supported Markdown invocation.
+fn invocation(snippet: &str) -> Option<&str> {
+    let snippet = snippet.trim_start().trim_start_matches("$ ");
+    snippet
+        .strip_prefix("taskfast ")
+        .or_else(|| snippet.split_once("$(taskfast ").map(|(_, rest)| rest))
+        .or_else(|| snippet.strip_prefix("cargo run -p taskfast-cli -- "))
+}
+
 /// The first unknown subcommand or flag in one invocation (words after `taskfast`).
 fn unknown(root: &clap::Command, words: &str) -> Option<String> {
     let mut command = root;
-    let mut tokens = words.split_whitespace();
+    let mut tokens = shell_words(words).into_iter();
     while let Some(token) = tokens.next() {
         // A shell operator, comment or prose dash ends the invocation.
         if matches!(
-            token,
+            token.as_str(),
             "|" | "||" | "&&" | ";" | "#" | ">" | "2>" | "→" | "—"
         ) {
             break;
@@ -138,10 +174,7 @@ fn documented_commands_exist() {
         let text = std::fs::read_to_string(&file).unwrap();
         let rel = file.strip_prefix(&repo).unwrap().display().to_string();
         for (line, snippet) in code(&text) {
-            let snippet = snippet.trim_start().trim_start_matches("$ ");
-            let invocation = snippet
-                .strip_prefix("taskfast ")
-                .or_else(|| snippet.split_once("$(taskfast ").map(|(_, rest)| rest));
+            let invocation = invocation(&snippet);
             if let Some(words) = invocation {
                 checked += 1;
                 if let Some(name) = unknown(&command, words) {
@@ -167,4 +200,15 @@ fn a_wrong_name_is_reported() {
         Some("--network".into())
     );
     assert_eq!(unknown(&command, "task get <task_id> --env prod"), None);
+    let cargo = invocation("cargo run -p taskfast-cli -- config frobnicate").unwrap();
+    assert_eq!(
+        unknown(&command, cargo),
+        Some("frobnicate".into()),
+        "cargo run examples must reach the command gate"
+    );
+    assert_eq!(
+        unknown(&command, "task get <task_id> --config \"a b\""),
+        None,
+        "a quoted flag value must not become a subcommand"
+    );
 }

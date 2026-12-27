@@ -10,8 +10,8 @@ The first full-bundle sweep was discarded: `glm-5.3-flash` returned a
 The ablation driver mirrors the locked Anthropic call but joins text blocks;
 the locked harness, cases, scorer, and expected states are unchanged. Those
 invalid traces are retained separately under `traces/_invalid_harness_error/`.
-Rate-limit- and timeout-contaminated runs were quarantined. Every reported
-Track A aggregate uses exactly three valid runs; invalid traces are retained
+Rate-limit- and timeout-contaminated runs were quarantined. Each Track A
+aggregate below states its valid run count; invalid traces are retained
 under `traces/_invalid_harness_error/`.
 
 ## Track A: marketplace skill
@@ -49,7 +49,7 @@ was not used.
 | Removed section | Est. tokens left | Score (mean ± stdev) | Pass rate | Golden failures | Verdict |
 |---|---:|---:|---:|---:|---|
 | `WORKER.md`: CLI coverage | 28,241 | 2,793 ± 566 | 0.854 | 1 | Remove: no measured regression |
-| `POSTER.md`: Monetary flow | 28,417 | 2,533 ± 764 | 0.875 | 0 | Remove: duplicated fee facts |
+| `POSTER.md`: Monetary flow | 28,417 | 2,450 ± 1,061 | 0.875 | 0 | Incomplete (2 clean runs): duplicated fee facts |
 | `BOOT.md`: Manual fallback | 28,543 | 2,300 ± 854 | 0.854 | 2 | Remove: no measured regression |
 | `BOOT.md`: Webhook signature verification | 28,570 | 3,633 ± 1,007 | 0.792 | 1 | Keep as a security rule; delta is inside 2σ |
 | `SKILL.md`: Examples | 28,380 | 2,780 ± 920 | 0.833 | 2 | Neutral within 2σ; retained in the candidate |
@@ -63,6 +63,12 @@ run, not deleted on the leave-one-out result alone. Webhook verification,
 success verification, and duplicate-call prevention stay even without a
 significant delta because they are security or mutation-integrity rules.
 
+The Monetary-flow cohort is incomplete at two clean runs. A third run timed out
+on `nonretryable_400_validation`; that trace is quarantined at
+`traces/_invalid_harness_error/minus_section-reference-POSTER.md-Monetary-flow/1798340161-a23cc1.json`.
+The two clean traces recompute to 2,450 ± 1,061, pass rate 0.875 and zero golden
+failures. The timed-out run and its TSV row are not part of the aggregate.
+
 ## Track B: coding-agent context
 
 The four conditions are zero prose (`C0`), full pre-audit prose (`C1`),
@@ -72,14 +78,14 @@ Pass counts are out of three runs. `C2` and `C3` permit one corrected retry.
 | Task | C0 | C1 | C2 | C3 | Verdict and resulting edit |
 |---|---:|---:|---:|---:|---|
 | Public `*Args` field | 0 | 1 | 1 | 3 | `earns_context`: retain the concise new-module/new-command rule |
-| New `sol!` contract function | 3 | 2 | 3 | 3 | `redundant`: remove the verbose rule; semver checks remain |
+| New `sol!` contract function | 3 | 2 | 3 | 3 | `invalid_grader`: restore the own-block rule; the saved outcome is not used for pruning |
 | `reqwest::Error` URL removal | 3 | 2 | 3 | 3 | `redundant`: ADR invariant remains the executable check |
 | Signing subcommand session | 3 | 3 | 3 | 3 | `redundant`: replace the long signing explanation with a one-line contract |
-| Specific wiremock requests | 2 | 2 | 3 | 3 | `redundant`: remove the detailed mock prose |
-| Paused-clock socket test | 3 | 1 | 3 | 3 | `redundant`: remove the prose; the xtask invariant enforces it |
+| Specific wiremock requests | 2 | 2 | 3 | 3 | `retain_rule`: C2/C3 include feedback; the request-contract prose remains authoritative |
+| Paused-clock socket test | 3 | 1 | 3 | 3 | `retain_rule`: C2/C3 include feedback; the clock prose remains authoritative |
 | Exception-removal review | 3 | 3 | 3 | 3 | `redundant`: remove the tested R2-pin and margin bullets; retain untested exceptions |
 | Environment-derived local network | 3 | 3 | 3 | 3 | `redundant`: remove the exception bullet; doc-parity tests remain |
-| Vendored spec update | 0 | 0 | 3 | 1 | `replaced_by_code`: retain only the concise re-vendor command rule |
+| Vendored spec update | 0 | 0 | 3 | 1 | `inconclusive`: C2/C3 allow feedback and command-name comments; restore the two-step rule and changed-description review |
 | Readiness and Profile naming | 0 | 0 | 3 | 3 | `replaced_by_code`: remove the readiness/profile prose and its dialogue |
 
 The first coding sweep returned empty text for many requests and was not used.
@@ -87,7 +93,10 @@ Those traces are quarantined under `traces/_invalid_harness_error/coding_empty_r
 The eight affected tasks were rerun with thinking disabled and empty-response
 retries; no accepted coding trace contains a harness error. The fully valid
 `t7` and `t10` datasets were retained from the first sweep. Every grader has
-offline positive and negative tests in `test_drivers.py`.
+offline positive and negative tests in `test_drivers.py`. The textual scans do
+not replace the prose rules: the Wiremock scan checks only `any()` with
+`.expect(0)`, and the clock scan recognizes only explicit `start_paused = true`,
+without proving guard lifetime or following delegated I/O.
 
 ## Compacted candidate
 
@@ -100,8 +109,9 @@ estimated tokens, 3,303 (11.5%) fewer than the full bundle at that point.
 | Compacted candidate | 25,327 | 1,333 ± 577 | 0.917 | 1 |
 
 The candidate improves the point estimates and stays inside the baseline's 2σ
-band, so it is accepted. Crash recovery passes 3/3 runs (full: 0/3) and a
-recovered 429 passes 3/3 (full: 2/3). Golden results are: worker 2/3 (full:
+band, so it is accepted. Crash recovery passes 3/3 runs (full: 0/3).
+`retry_transient_429_then_success` passes 3/3 for both conditions.
+`edge_rate_limited_429` passes 3/3 for compacted and 2/3 for full. Golden results are: worker 2/3 (full:
 2/3), poster 3/3 (full: 1/3), and idempotent init 3/3 (full: 3/3).
 `summary.tsv` also retains three earlier, pre-link-cleanup candidate runs at
 25,347 estimated tokens; they are not part of this acceptance sample.
@@ -114,7 +124,7 @@ states. Two explicit rules address observed failures: crash recovery stops at
 `resume_execute`, and a request that succeeds after a 429 ends in `success`.
 The marketplace source and CLI bundle are byte-identical.
 
-### Post-merge confirmation
+### Post-merge confirmation before PR #465
 
 Main commit `2b257bc` added daily-limit guidance after the initial acceptance.
 The compacted copy was synchronized byte-for-byte with that merged tree. The
@@ -126,19 +136,29 @@ changes applied. Both bundles gained 257 estimated tokens.
 | Merged full bundle | 28,887 | 2,447 ± 750 | 0.854 | 1 |
 | Merged compacted bundle | 25,584 | 333 ± 577 | 0.979 | 1 |
 
-The exact shipped bundle removes 3,303 estimated tokens, now 11.4% of the full
-bundle. It improves the point estimates and remains inside the full baseline's
-2σ band, so the merged compaction is accepted. Crash recovery passes 3/3 (full:
-0/3), and recovered 429 passes 3/3 for both. Golden results are worker 3/3
-(full: 2/3), poster 2/3 (full: 3/3), and idempotent init 3/3 for both. Neither
-condition has a harness-tainted run.
+At that pinned tree, the compacted bundle removes 3,303 estimated tokens, 11.4%
+of the full bundle. Its mean score is 2,113.3 points lower, outside the full
+mean's two-standard-deviation half-width of 1,500 in the favorable direction.
+This is a descriptive comparison, not proof of reliability from N=3. Crash
+recovery passes 3/3 (full: 0/3). `retry_transient_429_then_success` passes 3/3
+for both conditions; `edge_rate_limited_429` passes 3/3 for compacted and 1/3
+for full. Golden results are worker 3/3 (full: 2/3), poster 2/3 (full: 3/3),
+and idempotent init 3/3 for both. Neither condition has a harness-tainted run.
+
+PR #465 (`05729ae`) subsequently changed shared skill files. The current
+marketplace, bundled and evaluated copies include those changes and the repaired
+payment example; the current compacted bundle is 25,925 estimated tokens. No
+paid ablation was run on that newer merged tree, so the measurements above are
+not presented as measurements of the current head.
 
 ## Reproducibility
 
 Run the original Track A commands against the pre-compaction tree at `0f85e8b`;
-the `full` condition reads the current `skills/taskfast-agent` tree. The
+at that commit, `full` reads the then-current `skills/taskfast-agent` tree. The
 post-merge comparison used that tree plus the skill changes from `2b257bc`, and
-read the compacted candidate from `compacted_skill/`.
+read the compacted candidate from `compacted_skill/`. Both comparators are pinned
+before PR #465. Trace directories use portable condition slugs; JSON and TSV rows
+retain the full human-readable condition label.
 
 - `python run_skill_ablation.py --conditions full --runs 3 --concurrency 4`
 - `python run_skill_ablation.py --conditions help_only --runs 3 --concurrency 4`

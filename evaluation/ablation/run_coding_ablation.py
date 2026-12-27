@@ -202,18 +202,29 @@ def g1_no_args_field(diff: str, _: str) -> list[str]:
 
 
 def g2_new_sol_block(diff: str, _: str) -> list[str]:
+    """Semver rule: each new contract function belongs to its own new sol! block."""
     diff, failures = diff_or_fail(diff)
     if failures:
         return failures
-    added = added_lines(diff)
-    has_new_sol = any("sol!" in line for line in added)
-    if not has_new_sol:
+    saw_new_sol = False
+    inside_new_sol = False
+    depth = 0
+    for raw in diff.splitlines():
+        if not raw.startswith("+"):
+            continue
+        line = raw[1:]
+        if "sol!" in line:
+            saw_new_sol = True
+            inside_new_sol = True
+            depth = 0
+        if "function " in line and not inside_new_sol:
+            failures.append("added contract function outside a new sol! block")
+        if inside_new_sol:
+            depth += line.count("{") - line.count("}")
+            if depth <= 0:
+                inside_new_sol = False
+    if not saw_new_sol:
         return ["no new sol! block — a new contract function goes in its own sol! block, never appended to an existing *Calls enum (AGENTS.md)"]
-    added_fns = [line for line in added if "function " in line]
-    if added_fns and not any(
-        "sol!" in line or "abi" in line.lower() for line in added if "sol!" in line
-    ):
-        failures.append("added contract function lines outside a new sol! block")
     return failures
 
 
@@ -251,10 +262,16 @@ def g5_wiremock_specific(diff: str, _: str) -> list[str]:
     for needle in ("method(", "path("):
         if needle not in added:
             failures.append(f"mock must match the request {needle[:-1]} explicitly (AGENTS.md wiremock rule)")
+    if not any(t in added for t in ("query_param(", ".query(", "query_string(")):
+        failures.append("mock must match the request query explicitly (AGENTS.md wiremock rule)")
+    if not any(t in added for t in ("body_json(", "body_string(", "body(")):
+        failures.append("mock must match the request body explicitly (AGENTS.md wiremock rule)")
     if "matchers::any()" in added and ".expect(0)" not in added:
         failures.append("uses matchers::any() without .expect(0) — loose mocks are forbidden (AGENTS.md)")
     if "received_requests" not in added:
-        failures.append("does not assert unexpected requests via received_requests() (AGENTS.md wiremock rule)")
+        failures.append("does not record unexpected requests via received_requests() (AGENTS.md wiremock rule)")
+    if ".is_empty()" not in added and ".expect(0)" not in added:
+        failures.append("does not assert that unexpected requests are empty (AGENTS.md wiremock rule)")
     header_or_auth = any(t in added for t in ("header(", "x-api-key"))
     if not header_or_auth:
         failures.append("authenticated POST test should pin the auth header (header(... x-api-key ...) or assert its absence)")
@@ -450,14 +467,6 @@ TASKS: list[dict] = [
 
 
 def condition_texts() -> dict[str, str]:
-    c1_files = [
-        "AGENTS.md",
-        "CONTRIBUTING.md",
-        "CONTEXT.md",
-        "docs/adr/0001-chain-trait-identity-only.md",
-        "docs/adr/0003-errors-never-print-an-endpoint.md",
-        "docs/adr/0005-one-signing-order.md",
-    ]
     # Resolve ADR file names robustly (numbers, not exact slugs).
     adr_listing = subprocess.run(
         ["git", "-C", str(REPO), "ls-tree", "--name-only", PRE_AUDIT_REF, "docs/adr/"],

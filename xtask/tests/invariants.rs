@@ -196,7 +196,9 @@ fn adr_0005_private_key_signer_is_confined_to_wallet_creation_and_session() {
 
 /// AGENTS.md (wiremock rule): a mock that matches `any()` request asserts a
 /// request count, never a behavior — so it may only appear with `.expect(0)`
-/// (the zero-request guard) on the same builder chain.
+/// (the zero-request guard) on the same builder chain. This narrow scan does
+/// not check request values or assert unexpected requests; AGENTS.md remains
+/// authoritative for those duties.
 #[test]
 fn wiremock_any_matcher_is_only_used_with_expect_zero() {
     for dir in [
@@ -233,10 +235,10 @@ fn wiremock_any_matcher_is_only_used_with_expect_zero() {
 
 /// AGENTS.md (clock rule): check exact waits in a paused-clock test with no
 /// socket; a test that pauses the clock and uses real sockets must hold the
-/// clock during the I/O (`hold_clock`). Enforced over the integration-test
-/// crates. (Some `src` unit-test modules pair paused clocks with loopback
-/// nodes via tokio auto-advance; tightening those is tracked separately —
-/// this invariant guards the documented `tests/` surface.)
+/// clock during the I/O (`hold_clock`). This lexical scan covers only the
+/// explicit `start_paused = true` spelling in integration-test crates. It does
+/// not recognize other clock APIs, prove guard lifetime, or follow delegated I/O;
+/// the prose rule and behavioral tests remain authoritative.
 #[test]
 fn paused_clock_tests_over_real_sockets_hold_the_clock() {
     for dir in [
@@ -360,6 +362,30 @@ fn bundled_skill_matches_the_marketplace_bundle_byte_for_byte() {
     );
 }
 
+#[test]
+fn poster_payment_tracking_remains_a_visible_bash_example() {
+    for root in [
+        "skills/taskfast-agent",
+        "crates/taskfast-cli/skills/taskfast-agent",
+        "evaluation/ablation/compacted_skill",
+    ] {
+        let text = read(&format!("{root}/reference/POSTER.md"));
+        let section = text
+            .split("### Payment tracking")
+            .nth(1)
+            .and_then(|rest| rest.split("\n---").next())
+            .expect("POSTER payment-tracking section");
+        assert!(
+            section.contains("```bash"),
+            "{root}: payment example lost its opening fence"
+        );
+        assert!(
+            section.contains("taskfast task get \"$TASK_ID\" | jq '.data.task.settlement"),
+            "{root}: settlement query is not inside the payment example"
+        );
+    }
+}
+
 /// GitHub-style anchor slugs for the link-integrity check.
 fn slug(heading: &str) -> String {
     heading
@@ -448,6 +474,42 @@ fn skill_markdown_links_and_anchors_resolve() {
     }
 }
 
+/// Collect states only from production `Recovery` literals and direct
+/// `bond_recovery` construction calls; fixture text and unrelated slugs do
+/// not participate in the contract.
+fn production_recovery_states(src: &str) -> Vec<String> {
+    let production = src
+        .lines()
+        .take_while(|line| !line.trim_start().starts_with("#[cfg(test)]"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut states = Vec::new();
+    for (start, _) in production.match_indices("Recovery {") {
+        let open = start + "Recovery ".len();
+        for line in block(&production, open).lines() {
+            let Some((_, value)) = line.split_once("state:") else {
+                continue;
+            };
+            let value = value.trim();
+            if let Some(literal) = value.strip_prefix('"') {
+                if let Some((state, _)) = literal.split_once('"') {
+                    states.push(state.to_string());
+                }
+            }
+        }
+    }
+    for (start, _) in production.match_indices("bond_recovery(") {
+        let args = &production[start + "bond_recovery(".len()..];
+        let first_arg = args.split(')').next().unwrap_or("");
+        if let Some((_, rest)) = first_arg.split_once('"') {
+            if let Some((state, _)) = rest.split_once('"') {
+                states.push(state.to_string());
+            }
+        }
+    }
+    states
+}
+
 /// `Recovery::state` is machine-readable contract (`error.partial.state`).
 /// The slug list documented on the field must be exactly the set the CLI
 /// constructs — neither stale slugs in the doc, nor undocumented states in
@@ -485,24 +547,7 @@ fn recovery_state_documentation_matches_the_constructed_set() {
     let mut constructed: Vec<String> = Vec::new();
     for file in files {
         let src = fs::read_to_string(&file).unwrap();
-        if !src.contains("Recovery") && !src.contains("bond_recovery") {
-            continue;
-        }
-        // Include states reached through constants and helper arguments, not
-        // just literals adjacent to a `state:` field. These suffixes are the
-        // Recovery contract's state families; unrelated error slugs such as
-        // `retry_in_progress` and `draft_not_found` are deliberately excluded.
-        for (index, literal) in src.split('"').enumerate() {
-            if index % 2 == 0 {
-                continue;
-            }
-            let state_family = ["_unconfirmed", "_unobserved", "_failed", "_not_sent"]
-                .iter()
-                .any(|suffix| literal.ends_with(suffix));
-            if state_family && literal.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
-                constructed.push(literal.to_string());
-            }
-        }
+        constructed.extend(production_recovery_states(&src));
     }
     constructed.sort();
     constructed.dedup();
@@ -514,4 +559,234 @@ fn recovery_state_documentation_matches_the_constructed_set() {
         documented_sorted, constructed,
         "Recovery.state docs and construction sites disagree — update partial.rs and the sites together"
     );
+}
+
+#[test]
+fn recovery_state_scan_uses_production_construction_sites_only() {
+    let production = r#"
+        Recovery { operation: "op".into(), state: "brand_new", signed_tx_hash: String::new() }
+        bond_recovery("confirmed_report_failed", "hash", summary, text);
+        let unrelated = "fixture_failed";
+        #[cfg(test)]
+        Recovery { operation: "op".into(), state: "test_only", signed_tx_hash: String::new() }
+    "#;
+    let mut states = production_recovery_states(production);
+    states.sort();
+    assert_eq!(states, ["brand_new", "confirmed_report_failed"]);
+}
+
+#[cfg(unix)]
+mod pre_push_fixture {
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    fn git(repo: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_AUTHOR_NAME", "fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {:?} failed", args);
+    }
+
+    fn commit(repo: &Path, message: &str) {
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-m", message]);
+    }
+
+    fn run_hook(repo: &Path, records: &str, tmpdir: &Path) -> (std::process::Output, String) {
+        let stub = tempfile::tempdir().unwrap();
+        let cargo = stub.path().join("cargo");
+        fs::write(
+            &cargo,
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$TMPDIR\" > \"$CARGO_MARKER\"\nexit 42\n",
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&cargo).unwrap().permissions();
+        permissions.set_mode(0o700);
+        fs::set_permissions(&cargo, permissions).unwrap();
+        let marker = stub.path().join("cargo-was-called");
+        let mut child = Command::new("bash")
+            .arg(super::repo().join(".githooks/pre-push"))
+            .current_dir(repo)
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    stub.path().display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            )
+            .env("HOME", stub.path())
+            .env("TMPDIR", tmpdir)
+            .env("CARGO_MARKER", &marker)
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("spawn pre-push");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(records.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().expect("pre-push exits");
+        let selected = fs::read_to_string(marker).unwrap_or_default();
+        (output, selected)
+    }
+
+    #[test]
+    fn rust_to_markdown_rename_runs_the_cargo_gate() {
+        let fixture = tempfile::tempdir().unwrap();
+        let repo = fixture.path().join("repo");
+        fs::create_dir_all(repo.join("crates")).unwrap();
+        git(&repo, &["init", "--quiet"]);
+        fs::write(repo.join("crates/example.rs"), "fn main() {}\n").unwrap();
+        commit(&repo, "base");
+        let base = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        git(&repo, &["mv", "crates/example.rs", "example.md"]);
+        commit(&repo, "rename source to Markdown");
+        let head = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        let (output, selected) = run_hook(
+            &repo,
+            &format!("refs/heads/main {head} refs/heads/main {base}\n"),
+            &std::env::temp_dir(),
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(42),
+            "rename skipped Cargo: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_ne!(selected, "", "the Rust half of the rename must run Cargo");
+    }
+
+    #[test]
+    fn markdown_only_multi_ref_push_still_skips_cargo() {
+        let fixture = tempfile::tempdir().unwrap();
+        let repo = fixture.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "--quiet"]);
+        fs::write(repo.join("a.md"), "a\n").unwrap();
+        fs::write(repo.join("guide with space.md"), "guide\n").unwrap();
+        commit(&repo, "base");
+        let base = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        fs::write(repo.join("a.md"), "changed\n").unwrap();
+        fs::write(repo.join("guide with space.md"), "changed guide\n").unwrap();
+        commit(&repo, "Markdown only");
+        let head = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        let record = format!("refs/heads/main {head} refs/heads/main {base}\n");
+        let (output, selected) =
+            run_hook(&repo, &format!("{record}{record}"), &std::env::temp_dir());
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(selected, "", "Markdown-only pushes must not run Cargo");
+    }
+
+    #[test]
+    fn nonsticky_group_write_tmpdir_uses_a_safe_fallback() {
+        let fixture = tempfile::tempdir().unwrap();
+        let repo = fixture.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "--quiet"]);
+        fs::write(repo.join("guide.md"), "guide\n").unwrap();
+        commit(&repo, "base");
+        let base = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        fs::write(repo.join("crates"), "not markdown\n").unwrap();
+        commit(&repo, "non-Markdown change");
+        let head = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        let shared = fixture.path().join("group-shared");
+        fs::create_dir(&shared).unwrap();
+        let mut mode = fs::metadata(&shared).unwrap().permissions();
+        mode.set_mode(0o770);
+        fs::set_permissions(&shared, mode).unwrap();
+        let unsafe_tmp = shared.join("tmp");
+        fs::create_dir(&unsafe_tmp).unwrap();
+        let mut mode = fs::metadata(&unsafe_tmp).unwrap().permissions();
+        mode.set_mode(0o700);
+        fs::set_permissions(&unsafe_tmp, mode).unwrap();
+        let (output, selected) = run_hook(
+            &repo,
+            &format!("refs/heads/main {head} refs/heads/main {base}\n"),
+            &unsafe_tmp,
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(42),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_ne!(selected.trim(), unsafe_tmp.display().to_string());
+        assert_ne!(selected.trim(), "");
+    }
 }

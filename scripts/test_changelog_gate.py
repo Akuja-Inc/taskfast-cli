@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: MIT
+"""Offline fixtures for the pull-request changelog gate."""
+
+from pathlib import Path
+import os
+import subprocess
+import tempfile
+import unittest
+
+import changelog_gate
+
+
+class ChangelogGateTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.repo = Path(self.temp.name) / "repo"
+        self.repo.mkdir()
+        self.git("init", "--quiet")
+        (self.repo / "crates").mkdir()
+        (self.repo / "crates/a.rs").write_text("fn a() {}\n")
+        (self.repo / "CHANGELOG.md").write_text(
+            "# Changelog\n\n## Unreleased\n\n## [1.0.0] - 2026-01-01\n\n- old release note\n"
+        )
+        self.commit("merge base")
+        self.base = self.head()
+        self.git("branch", "pr")
+        (self.repo / "CHANGELOG.md").write_text(
+            (self.repo / "CHANGELOG.md").read_text().replace("old release", "new release")
+        )
+        self.commit("main edits released note")
+        self.base_tip = self.head()
+        self.git("switch", "--quiet", "pr")
+
+    def git(self, *args):
+        subprocess.run(
+            ["git", *args],
+            cwd=self.repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    def commit(self, message):
+        self.git("add", ".")
+        self.git("-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", message)
+
+    def head(self):
+        return subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=self.repo, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    def gate(self):
+        previous = Path.cwd()
+        os.chdir(self.repo)
+        try:
+            return changelog_gate.main([self.base_tip, self.head()])
+        finally:
+            os.chdir(previous)
+
+    def test_base_only_released_note_change_does_not_reject_valid_pr(self):
+        (self.repo / "crates/b.rs").write_text("fn b() {}\n")
+        path = self.repo / "CHANGELOG.md"
+        path.write_text(path.read_text().replace("## Unreleased\n", "## Unreleased\n\n- b\n"))
+        self.commit("valid PR entry")
+        self.assertEqual(self.gate(), 0)
+
+    def test_entry_under_released_heading_is_rejected(self):
+        (self.repo / "crates/b.rs").write_text("fn b() {}\n")
+        path = self.repo / "CHANGELOG.md"
+        path.write_text(path.read_text() + "- wrongly released entry\n")
+        self.commit("wrong section")
+        self.assertEqual(self.gate(), 1)
+
+    def test_code_change_without_changelog_is_rejected(self):
+        (self.repo / "crates/b.rs").write_text("fn b() {}\n")
+        self.commit("code without note")
+        self.assertEqual(self.gate(), 1)
+
+    def test_rust_to_markdown_rename_still_requires_changelog(self):
+        self.git("mv", "crates/a.rs", "guide.md")
+        self.commit("rename code to docs")
+        self.assertEqual(self.gate(), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

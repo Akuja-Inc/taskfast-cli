@@ -26,9 +26,9 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     # A new branch has a zero remote_sha — diff it against origin/main, and
     # if even that baseline is unavailable run the gate.
     if [[ "$remote_sha" == "0000000000000000000000000000000000000000" ]]; then
-        ref_changed=$(git diff --name-only origin/main..."$local_sha" 2>/dev/null) || complete_diff=0
+        ref_changed=$(git diff --no-renames --name-only origin/main..."$local_sha" 2>/dev/null) || complete_diff=0
     else
-        ref_changed=$(git diff --name-only "$remote_sha" "$local_sha" 2>/dev/null) || complete_diff=0
+        ref_changed=$(git diff --no-renames --name-only "$remote_sha" "$local_sha" 2>/dev/null) || complete_diff=0
     fi
     if [[ -n "$ref_changed" ]]; then
         changed+="${changed:+$'\n'}$ref_changed"
@@ -39,9 +39,9 @@ if (( complete_diff )) && [[ -n "$changed" ]] && ! grep -qv '\.md$' <<<"$changed
     exit 0
 fi
 
-# File-state checks reject a temp path under a world-writable, non-sticky
-# ancestor (e.g. a shared scratch mount), so vet TMPDIR and every ancestor
-# before the cargo steps — this automates the old "set TMPDIR" prose rule.
+# File-state checks reject a temp path under a group- or world-writable,
+# non-sticky ancestor (e.g. a shared scratch mount), so vet TMPDIR and every
+# ancestor before the cargo steps — this automates the old "set TMPDIR" prose rule.
 tmpdir_mode() {
     if [[ "$(uname -s)" == "Darwin" ]]; then
         stat -f '%p' "$1"
@@ -54,7 +54,7 @@ tmpdir_is_safe() {
     local dir=${1%/} mode
     while [[ -n "$dir" && "$dir" != "/" && "$dir" != "." ]]; do
         mode=$(tmpdir_mode "$dir")
-        if (( (8#$mode & 0002) != 0 && (8#$mode & 01000) == 0 )); then
+        if (( (8#$mode & 0022) != 0 && (8#$mode & 01000) == 0 )); then
             return 1
         fi
         dir=$(dirname "$dir")
@@ -72,7 +72,7 @@ if ! tmpdir_is_safe "$tmp"; then
     elif (( (8#$(tmpdir_mode /tmp) & 01000) != 0 )); then
         export TMPDIR=/tmp
     else
-        echo "pre-push: '$tmp' (or an ancestor) is world-writable without the sticky bit and no safe TMPDIR fallback worked; set TMPDIR to a 0700 directory." >&2
+        echo "pre-push: '$tmp' (or an ancestor) is group- or world-writable without the sticky bit and no safe TMPDIR fallback worked; set TMPDIR to a 0700 directory." >&2
         exit 1
     fi
 fi

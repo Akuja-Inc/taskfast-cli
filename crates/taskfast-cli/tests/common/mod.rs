@@ -22,16 +22,16 @@ pub(crate) fn private_tempdir() -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
-    // A temp path under a world-writable, non-sticky ancestor (e.g. a shared
-    // /mnt scratch mount) fails the file-state tests, so vet the whole
-    // ancestor chain, not just the leaf.
+    // A temp path under a group- or world-writable, non-sticky ancestor
+    // (e.g. a shared /mnt scratch mount) fails the file-state tests, so vet
+    // the whole ancestor chain, not just the leaf.
     fn is_private_enough(path: &Path) -> bool {
         for dir in path.ancestors() {
             let mode = match std::fs::metadata(dir) {
                 Ok(meta) => meta.permissions().mode(),
                 Err(_) => return false,
             };
-            if mode & 0o002 != 0 && mode & 0o1000 == 0 {
+            if mode & 0o022 != 0 && mode & 0o1000 == 0 {
                 return false;
             }
         }
@@ -70,7 +70,7 @@ pub(crate) fn private_tempdir() -> tempfile::TempDir {
         }
     }
     panic!(
-        "no private temp directory available; set TMPDIR to a 0700 directory whose ancestors are not world-writable without the sticky bit"
+        "no private temp directory available; set TMPDIR to a 0700 directory whose ancestors are not group- or world-writable without the sticky bit"
     );
 }
 

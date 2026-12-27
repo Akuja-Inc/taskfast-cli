@@ -21,13 +21,16 @@ These look like violations of the above but are intentional — don't "fix" them
   - Before you write a test for a rule, read the code against the rule text and note each mismatch. A mismatch gets a GitHub issue or an operator ruling before any fix.
   - Name the rule that each test checks, in the test name or the PR body: a `spec/` file, a `docs/` or `wiki/` page, the server API contract or an AGENTS.md line.
   - For each valid case, start with a passing example. If the case has independent preconditions, break one at a time and check the expected result.
+  - Make a fake or mock server match the method, path, query, body and any headers the rule requires or forbids (for example `crates/taskfast-client/tests/keyless_client.rs` checks that `x-api-key` is absent). Record each request it does not expect, for example with wiremock `received_requests()`, and assert after the call that there were none.
   - `cargo-mutants` stays a weekly, advisory run and never gates a PR (CONTRIBUTING.md, "Mutation testing"). In the PR, record the one-line change and which rule test failed. Restore the line and confirm that test passes. Call a missed mutant "equivalent" only if you can show why no input can change the behavior the rule requires. Otherwise add a distinguishing test or record an "accepted gap".
 - A PR touching `crates/**` or `spec/**` needs a `CHANGELOG.md` entry under `## Unreleased` (Keep a Changelog) or CI's `changelog-entry` job fails. Add it in the same PR before pushing; pure refactors/CI plumbing get the `no-changelog` label instead.
 - Keep the public API of `taskfast-cli` and `taskfast-agent` stable: CI's `cargo-semver-checks` job fails a PR that breaks it, and a breaking change needs a version bump, which only `cargo xtask release` makes.
   - Put new behavior in a new module or command. Do not add a field to a public `*Args` struct or change the payload of a public enum.
+  - Put a new contract function in its own `sol!` block (see `dispute_abi` in `crates/taskfast-agent/src/chain.rs`). A function added to an existing block adds a variant to its public `*Calls` enum (`enum_variant_added`).
   - Make a change to a shared build-time crate (`taskfast-codegen`) opt-in or a new public function, and build the last published `taskfast-client` against the patched crate.
+- Check results and request counts in a test with a real socket, and check exact waits in a paused-clock test with no socket. A test that pauses the clock and uses real sockets must hold the clock during the I/O (`hold_clock` in `crates/taskfast-client/tests/artifact_direct_upload.rs`).
 - For a step that moves money, write down what the error says when the send may have landed, test that the hash survives, keep send-time checks inside the wallet lock, and never confirm success from chain state alone.
-- Name the response schema by path, line and commit in the plan, and compare each field with it before the first push. Re-vendor through `scripts/vendor-spec.sh` or `cargo xtask sync-spec`; never hand-edit `spec/openapi.yaml`.
+- Name the response schema by path, line and commit in the plan, and compare each field with it before the first push. Vendor with `scripts/vendor-spec.sh`, then normalize with `cargo xtask sync-spec`; never hand-edit `spec/openapi.yaml`. Before vendoring, read every description that changes against the server code.
 - Before you write tests, code that writes user files, printed advice or a spec walker, read the rules in [CONTRIBUTING.md](CONTRIBUTING.md#development-loop).
 
 ## Reference knowledge
