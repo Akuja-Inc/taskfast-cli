@@ -37,7 +37,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Changed
 
-- Raised the minimum versions of `alloy-signer`, `alloy-signer-local`, `alloy-consensus` and `alloy-eips` from 2.5.0 to 2.9.1.
+- Raised the minimum versions of `alloy-consensus` and `alloy-eips` from 2.5.0 to 2.9.1.
 
 ### Fixed
 
