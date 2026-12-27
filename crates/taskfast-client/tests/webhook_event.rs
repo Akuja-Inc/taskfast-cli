@@ -123,4 +123,22 @@ fn incomplete_auction_webhooks_keep_the_legacy_fallback() {
     let mut malformed_count = auction_notice();
     malformed_count["data"]["bid_count"] = json!("43");
     expect_test(read_webhook(&malformed_count), Some("auction_ended"));
+
+    let mut unexpected = Vec::new();
+    for (parent, field) in [("", "timestamp"), ("/data", "task_id"), ("/data", "status")] {
+        let mut body = auction_notice();
+        body.pointer_mut(parent)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        match read_webhook(&body) {
+            WebhookEvent::Test(test) => assert_eq!(test.event.as_deref(), Some("auction_ended")),
+            other => unexpected.push((field, other)),
+        }
+    }
+    assert!(
+        unexpected.is_empty(),
+        "expected Test for each missing field, got {unexpected:?}"
+    );
 }

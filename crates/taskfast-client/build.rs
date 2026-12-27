@@ -258,13 +258,17 @@ fn install_webhook_decoder(sdk: &mut syn::File) {
         ) -> Result<WebhookAuctionEnded, D::Error> {
             let auction = <WebhookAuctionEnded as ::serde::Deserialize>::deserialize(deserializer)?;
             if auction.event.as_deref() == Some("auction_ended")
+                && auction.timestamp.is_some()
                 && auction.data.as_ref().is_some_and(|data| {
-                    data.bid_count.is_some() && data.bids_url.is_some()
+                    data.task_id.is_some()
+                        && data.status.is_some()
+                        && data.bid_count.is_some()
+                        && data.bids_url.is_some()
                 })
             {
                 Ok(auction)
             } else {
-                Err(::serde::de::Error::custom("expected auction_ended with bid_count and bids_url"))
+                Err(::serde::de::Error::custom("expected a complete auction_ended notice"))
             }
         }
     };

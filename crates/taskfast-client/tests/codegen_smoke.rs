@@ -214,7 +214,7 @@ async fn task_bid_first_page_requires_a_decoder_for_its_server_version() {
             .and(header("x-api-key", "test-key"))
             .and(header("accept", "application/json"))
             .and(header("api-version", "1.0.0"))
-            .and(query_param_is_missing("cursor"))
+            .and(|request: &wiremock::Request| request.url.query().is_none())
             .respond_with(ResponseTemplate::new(200).set_body_json(&body))
             .expect(1)
             .mount(&server)
