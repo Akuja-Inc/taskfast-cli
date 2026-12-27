@@ -250,6 +250,87 @@ async fn create_happy_path_posts_price_and_pitch() {
     assert_eq!(v["data"]["bid"]["status"], "pending");
 }
 
+const BID_LIMIT: &str = "Daily bid placement limit reached. It resets at 00:00 UTC.";
+
+async fn mount_bid_refusal(server: &MockServer, message: &str) {
+    Mock::given(method("POST"))
+        .and(path(format!("/tasks/{TASK_ID}/bids")))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("Retry-After", "41234")
+                .set_body_json(json!({
+                    "error": "velocity_limit",
+                    "message": message,
+                    "retry_after_seconds": 41234,
+                })),
+        )
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn create_at_the_daily_limit_shows_the_server_sentence_and_the_wait() {
+    let server = MockServer::start().await;
+    mount_bid_refusal(&server, BID_LIMIT).await;
+    let ctx = ctx_for(&server, Some("test-key"));
+    let args = CreateArgs {
+        task_id: TASK_ID.into(),
+        price: "75.00".into(),
+        pitch: None,
+    };
+    let err = run(&ctx, Command::Create(args))
+        .await
+        .expect_err("the daily limit refuses the bid");
+
+    let v = Envelope::error(ctx.environment, false, &err).error_json(&err);
+    assert_eq!(v["error"]["message"], BID_LIMIT);
+    assert_eq!(v["error"]["code"], "rate_limited");
+    assert_eq!(v["error"]["retry_after_seconds"], 41234);
+    assert_eq!(err.exit_code(), taskfast_cli::exit::ExitCode::RateLimited);
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+async fn bid_binary_at_the_limit(message: &str) -> (std::process::Output, usize) {
+    let server = MockServer::start().await;
+    mount_bid_refusal(&server, message).await;
+    let home = tempfile::tempdir().unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"));
+    command
+        .current_dir(home.path())
+        .env_clear()
+        .args(["--no-trace", "--env", "local", "--allow-custom-endpoints"])
+        .args(["--api-base", &server.uri(), "--api-key", "test-key"])
+        .args(["bid", "create", TASK_ID, "--price", "75.00"]);
+    let output = tokio::task::spawn_blocking(move || command.output().unwrap())
+        .await
+        .unwrap();
+    (output, server.received_requests().await.unwrap().len())
+}
+
+#[tokio::test]
+async fn the_binary_prints_the_daily_limit_of_a_bid_and_exits_4() {
+    let (output, sent) = bid_binary_at_the_limit(BID_LIMIT).await;
+    assert_eq!(output.status.code(), Some(4));
+    let v: serde_json::Value = serde_json::from_slice(&output.stdout).expect("one JSON object");
+    assert_eq!(v["error"]["message"], BID_LIMIT);
+    assert_eq!(v["error"]["code"], "rate_limited");
+    assert_eq!(v["error"]["retry_after_seconds"], 41234);
+    assert_eq!(sent, 1);
+}
+
+#[tokio::test]
+async fn the_binary_prints_no_raw_escape_byte_from_a_daily_limit_message() {
+    let message = "limit \u{1b}[2J\nreached";
+    let (output, _) = bid_binary_at_the_limit(message).await;
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(!stdout.contains('\u{1b}'), "{stdout}");
+    assert_eq!(stdout.trim_end().lines().count(), 1, "{stdout}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("reached"), "{stderr}");
+    let v: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON object");
+    assert_eq!(v["error"]["message"], message);
+}
+
 #[tokio::test]
 async fn create_omits_pitch_when_none() {
     let server = MockServer::start().await;

@@ -57,3 +57,9 @@ run_id	timestamp	condition	est_tokens	score	success_rate	cases	golden_failures	m
 1798348452-4bdb93	2026-12-27T05:14:12+0000	compacted	25327	2000	0.875	16	1	glm-5.3-flash	glm-5.4	anthropic
 1798348452-09a102	2026-12-27T05:14:12+0000	compacted	25327	1000	0.9375	16	0	glm-5.3-flash	glm-5.4	anthropic
 1798348452-9799a8	2026-12-27T05:14:12+0000	compacted	25327	1000	0.9375	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798358326-fac55d	2026-12-27T07:58:46+0000	full	28887	2440	0.8125	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798358326-458e60	2026-12-27T07:58:46+0000	full	28887	3200	0.8125	16	1	glm-5.3-flash	glm-5.4	anthropic
+1798358326-7a365b	2026-12-27T07:58:46+0000	full	28887	1700	0.9375	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798358326-f51a70	2026-12-27T07:58:46+0000	compacted	25584	1000	0.9375	16	1	glm-5.3-flash	glm-5.4	anthropic
+1798358326-377751	2026-12-27T07:58:46+0000	compacted	25584	0	1.0	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798358326-f8e8c9	2026-12-27T07:58:46+0000	compacted	25584	0	1.0	16	0	glm-5.3-flash	glm-5.4	anthropic

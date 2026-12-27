@@ -255,3 +255,99 @@ async fn fetch_network_config_tolerates_null_zone_urls() {
     assert!(zone.wss_url.is_none());
     assert!(zone.explorer_url.is_none());
 }
+
+const POSTING_LIMIT: &str = "Daily task posting limit reached. It resets at 00:00 UTC.";
+
+async fn refusal(header: Option<&str>, body: &str) -> Error {
+    let server = MockServer::start().await;
+    let mut reply = ResponseTemplate::new(429).set_body_string(body);
+    if let Some(value) = header {
+        reply = reply.insert_header("retry-after", value);
+    }
+    Mock::given(method("GET"))
+        .and(path("/platform/config"))
+        .respond_with(reply)
+        .mount(&server)
+        .await;
+    let client = fixture_client(&server.uri());
+    client.call(|c| c.get_platform_config()).await.unwrap_err()
+}
+
+fn daily_limit(err: Error) -> (String, Option<u64>) {
+    match err {
+        Error::DailyLimit {
+            message,
+            retry_after,
+        } => (message, retry_after.map(|w| w.as_secs())),
+        other => panic!("expected DailyLimit, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_daily_limit_429_keeps_the_sentence_and_the_wait() {
+    let body = serde_json::json!({
+        "error": "velocity_limit",
+        "message": POSTING_LIMIT,
+        "retry_after_seconds": 7,
+    })
+    .to_string();
+    assert_eq!(
+        daily_limit(refusal(Some("41234"), &body).await),
+        (POSTING_LIMIT.to_string(), Some(41234))
+    );
+}
+
+#[tokio::test]
+async fn a_daily_limit_reads_the_body_wait_and_never_invents_one() {
+    const BID: &str = "Daily bid placement limit reached";
+    let old = format!(r#"{{"error":"velocity_limit","message":"{BID}"}}"#);
+    let cases = [
+        (
+            None,
+            r#"{"error":"velocity_limit","message":"m","retry_after_seconds":41234}"#,
+            "m",
+            Some(41234),
+        ),
+        (None, old.as_str(), BID, None),
+        (
+            Some("Sun, 06 Nov 1994 08:49:37 GMT"),
+            old.as_str(),
+            BID,
+            None,
+        ),
+        (
+            None,
+            r#"{"error":"velocity_limit","message":""}"#,
+            "Daily limit reached",
+            None,
+        ),
+    ];
+    for (header, body, message, wait) in cases {
+        assert_eq!(
+            daily_limit(refusal(header, body).await),
+            (message.to_string(), wait),
+            "{header:?} {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_429_that_is_not_a_readable_daily_limit_stays_rate_limited() {
+    let bodies = [
+        r#"{"error":"rate_limited","message":"slow down"}"#,
+        "",
+        "<html>velocity_limit</html>",
+        r#"{"error":"VELOCITY_LIMIT","message":"m"}"#,
+        r#"{"error":"velocity_limit","message":"m","retry_after_seconds":"41234"}"#,
+    ];
+    for body in bodies {
+        for (header, wait) in [(Some("7"), 7), (None, 1)] {
+            match refusal(header, body).await {
+                Error::RateLimited { retry_after } => {
+                    assert_eq!(retry_after, Duration::from_secs(wait), "{body}");
+                }
+                other => panic!("expected RateLimited for {body}, got {other:?}"),
+            }
+        }
+    }
+}

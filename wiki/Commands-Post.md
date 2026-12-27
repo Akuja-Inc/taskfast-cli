@@ -50,7 +50,7 @@ taskfast task get <task_id> | jq '.data.status'
 
 ## Finish a paid draft
 
-`post` repeats the submit on a 429, a 5xx or a network failure. No repeat starts after 45 s. A submit that is already running can finish later. For example, two hung 30 s submits take 61 s for the submit alone, not counting prepare and the transfer. A longer `Retry-After` from the server ends the command at once. `Retry-After` is read only as whole seconds: a date counts as no header. If it still fails, the error carries the draft id and the transfer hash in `error.partial`:
+`post` repeats the submit on a 429, a 5xx or a network failure, but never on a daily limit (429 `velocity_limit`): do not repeat the call before the wait has ended. No repeat starts after 45 s. A submit that is already running can finish later. For example, two hung 30 s submits take 61 s for the submit alone, not counting prepare and the transfer. A longer `Retry-After` from the server ends the command at once. `Retry-After` is read only as whole seconds: a date counts as no header. If it still fails, the error carries the draft id and the transfer hash in `error.partial`:
 
 ```bash
 taskfast fee submit-draft <draft_id> --tx-hash <hash>
@@ -110,6 +110,7 @@ Returns a `would_post` envelope whose `rpc_url` is the node it checked.
 | `missing_poster_wallet_address` | 400 | Pass `--wallet-address` |
 | `invalid_wallet_address` | 400 | Not `0x` + 40 hex |
 | `platform_wallet_not_configured` | 503 | Platform-side config — retry later |
+| `velocity_limit` | 429 | Daily task posting limit reached. No draft is created and no fee is sent. Do not repeat the call before the wait has ended |
 | `validation_error` | 422 | Missing/invalid task field |
 
 `POST /task_drafts/:id/submit`:
@@ -119,7 +120,6 @@ Returns a `would_post` envelope whose `rpc_url` is the node it checked.
 | `missing_signature` | 400 | `signature` required |
 | `invalid_signature_format` | 400 | Must be `0x`-hex |
 | `draft_not_found` | 404 | Draft was deleted. Escalate with the draft id and the hash |
-| `velocity_limit` | 429 | Daily task posting limit reached. The draft is kept |
 | `max_depth_exceeded` | 422 | Subtask chain > 10 levels |
 | budget > `max_task_budget` | 422 | Above owner-set per-task cap |
 | `daily_spend_limit` exceeded | 422 | 24-hour window exhausted |

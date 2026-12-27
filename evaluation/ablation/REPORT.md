@@ -91,8 +91,8 @@ offline positive and negative tests in `test_drivers.py`.
 
 ## Compacted candidate
 
-The exact shipped candidate was rerun N=3 after link cleanup. It uses 25,327
-estimated tokens, 3,303 (11.5%) fewer than the full bundle.
+The pre-merge candidate was rerun N=3 after link cleanup. It uses 25,327
+estimated tokens, 3,303 (11.5%) fewer than the full bundle at that point.
 
 | Condition | Est. tokens | Score (mean ± stdev) | Pass rate | Golden failures |
 |---|---:|---:|---:|---:|
@@ -114,7 +114,31 @@ states. Two explicit rules address observed failures: crash recovery stops at
 `resume_execute`, and a request that succeeds after a 429 ends in `success`.
 The marketplace source and CLI bundle are byte-identical.
 
+### Post-merge confirmation
+
+Main commit `2b257bc` added daily-limit guidance after the initial acceptance.
+The compacted copy was synchronized byte-for-byte with that merged tree. The
+full comparator was reconstructed from `0f85e8b` with only that commit's skill
+changes applied. Both bundles gained 257 estimated tokens.
+
+| Condition | Est. tokens | Score (mean ± stdev) | Pass rate | Golden failures |
+|---|---:|---:|---:|---:|
+| Merged full bundle | 28,887 | 2,447 ± 750 | 0.854 | 1 |
+| Merged compacted bundle | 25,584 | 333 ± 577 | 0.979 | 1 |
+
+The exact shipped bundle removes 3,303 estimated tokens, now 11.4% of the full
+bundle. It improves the point estimates and remains inside the full baseline's
+2σ band, so the merged compaction is accepted. Crash recovery passes 3/3 (full:
+0/3), and recovered 429 passes 3/3 for both. Golden results are worker 3/3
+(full: 2/3), poster 2/3 (full: 3/3), and idempotent init 3/3 for both. Neither
+condition has a harness-tainted run.
+
 ## Reproducibility
+
+Run the original Track A commands against the pre-compaction tree at `0f85e8b`;
+the `full` condition reads the current `skills/taskfast-agent` tree. The
+post-merge comparison used that tree plus the skill changes from `2b257bc`, and
+read the compacted candidate from `compacted_skill/`.
 
 - `python run_skill_ablation.py --conditions full --runs 3 --concurrency 4`
 - `python run_skill_ablation.py --conditions help_only --runs 3 --concurrency 4`
