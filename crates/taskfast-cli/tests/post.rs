@@ -966,6 +966,87 @@ async fn post_does_not_repeat_a_refused_submit() {
     );
 }
 
+fn error_json(err: &CmdError) -> Value {
+    Envelope::error(Environment::Local, false, err).error_json(err)
+}
+
+#[tokio::test]
+async fn post_at_the_daily_limit_sends_one_prepare_and_no_fee() {
+    const LIMIT: &str = "Daily task posting limit reached. It resets at 00:00 UTC.";
+    let api_server = MockServer::start().await;
+    let (_proxy_url, node) = mount_network_config_mock(&api_server).await;
+    let signer = PrivateKeySigner::random();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let keystore_path = tmp.path().join("wallet.json");
+    taskfast_agent::keystore::save_signer(&signer, &keystore_path, "pw").expect("keystore");
+    let password_path = tmp.path().join("pw");
+    std::fs::write(&password_path, b"pw").unwrap();
+    Mock::given(method("POST"))
+        .and(path("/task_drafts"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("Retry-After", "41234")
+                .set_body_json(json!({
+                    "error": "velocity_limit",
+                    "message": LIMIT,
+                    "retry_after_seconds": 41234,
+                })),
+        )
+        .mount(&api_server)
+        .await;
+    let mut args = base_args(
+        Some(format!("{:#x}", signer.address())),
+        Some(keystore_path.display().to_string()),
+    );
+    args.wallet_password_file = Some(password_path);
+
+    let err = run(&ctx_for(&api_server, Some("test-key")), args)
+        .await
+        .expect_err("the daily limit refuses the post");
+
+    let sent: Vec<_> = api_server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| format!("{} {}", r.method, r.url.path()))
+        .collect();
+    assert_eq!(sent, ["GET /config/network", "POST /task_drafts"]);
+    assert_eq!(node.tx_hashes(), Vec::<alloy_primitives::B256>::new());
+    let v = error_json(&err);
+    assert_eq!(v["error"]["message"], LIMIT);
+    assert_eq!(v["error"]["code"], "rate_limited");
+    assert_eq!(v["error"]["retry_after_seconds"], 41234);
+    assert!(v["error"].get("partial").is_none());
+    assert_eq!(err.exit_code(), taskfast_cli::exit::ExitCode::RateLimited);
+}
+
+#[tokio::test]
+async fn post_does_not_repeat_a_submit_at_the_daily_limit() {
+    let first = ResponseTemplate::new(429).set_body_json(json!({
+        "error": "velocity_limit",
+        "message": "Daily task posting limit reached",
+    }));
+    let run = post_against_submit(first).await;
+
+    assert_requests(&run, 1);
+    let err = run.result.expect_err("the daily limit is final");
+    let v = error_json(&err);
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("Daily task posting limit reached"),
+        "{message}"
+    );
+    assert!(v["error"].get("retry_after_seconds").is_none());
+    let recovery = err.recovery().expect("recovery");
+    assert_eq!(
+        recovery.draft_id.as_deref(),
+        Some(&*run.draft_id.to_string())
+    );
+    assert_eq!(recovery.signed_tx_hash, run.hashes[0]);
+    assert!(v["error"].get("partial").is_some(), "{v}");
+}
+
 /// F1.2: the server's wait ends the post at once and reaches the caller.
 async fn assert_one_submit_and_kept_wait(first: ResponseTemplate) -> CmdError {
     let run = post_against_submit(first).await;

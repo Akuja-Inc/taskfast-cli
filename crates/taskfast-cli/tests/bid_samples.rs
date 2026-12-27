@@ -687,6 +687,43 @@ async fn a_429_after_uploads_carries_the_sample_ids_in_the_json_error() {
 }
 
 #[tokio::test]
+async fn a_daily_limit_after_uploads_keeps_the_sentence_the_wait_and_the_sample_ids() {
+    const LIMIT: &str = "Daily bid placement limit reached. It resets at 00:00 UTC.";
+    let server = MockServer::start().await;
+    mount_sample_flow(&server, UPLOAD_A, SAMPLE_A, "a.png").await;
+    Mock::given(method("POST"))
+        .and(path(format!("/tasks/{TASK}/bids")))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "41234")
+                .set_body_json(json!({
+                    "error": "velocity_limit",
+                    "message": LIMIT,
+                    "retry_after_seconds": 41234,
+                })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let a = file(dir.path(), "a.png", PNG);
+    let ctx = ctx_for(&server);
+    let err = run(&ctx, BidCommand::Create(create_args(None, &[&a], &[])))
+        .await
+        .expect_err("daily limit");
+    let v = Envelope::error(ctx.environment, false, &err).error_json(&err);
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(message.starts_with(LIMIT), "{message}");
+    assert!(
+        message.contains(&format!("--sample-id {SAMPLE_A}")),
+        "{message}"
+    );
+    assert!(!message.contains("the bid may already exist"), "{message}");
+    assert_eq!(v["error"]["sample_ids"], json!([SAMPLE_A]));
+    assert_eq!(v["error"]["retry_after_seconds"], 41234);
+}
+
+#[tokio::test]
 async fn an_uncertain_create_failure_says_to_check_bid_list_first() {
     let dir = tempfile::tempdir().unwrap();
     let a = file(dir.path(), "a.png", PNG);

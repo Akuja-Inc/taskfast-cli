@@ -320,8 +320,9 @@ where
                 async move {
                     match sent.await {
                         Err((err, status, wait)) => {
-                            let transient = matches!(status, Some(429 | 500..=599))
-                                || matches!(err, ClientError::Network(_));
+                            let transient = !matches!(err, ClientError::DailyLimit { .. })
+                                && (matches!(status, Some(429 | 500..=599))
+                                    || matches!(err, ClientError::Network(_)));
                             if !transient {
                                 return Step::Done(Err((err, status, wait)));
                             }
@@ -419,7 +420,9 @@ mod tests {
                     tokio::time::sleep(took).await;
                     let status = match err {
                         ClientError::Server(_) => Some(503),
-                        ClientError::RateLimited { .. } => Some(429),
+                        ClientError::RateLimited { .. } | ClientError::DailyLimit { .. } => {
+                            Some(429)
+                        }
                         _ => None,
                     };
                     Err::<(), _>((err, status, None))
@@ -505,6 +508,18 @@ mod tests {
         assert_eq!(at, [0]);
         assert_eq!(total, 0);
         assert!(matches!(err, ClientError::RateLimited { retry_after } if retry_after == hour));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_daily_limit_is_never_repeated_even_when_it_ends_inside_the_budget() {
+        let (at, total, err) = schedule(Duration::ZERO, || ClientError::DailyLimit {
+            message: "Daily task posting limit reached".into(),
+            retry_after: Some(Duration::from_secs(5)),
+        })
+        .await;
+        assert_eq!(at, [0]);
+        assert_eq!(total, 0);
+        assert!(matches!(err, ClientError::DailyLimit { .. }));
     }
 
     #[tokio::test(start_paused = true)]

@@ -15,6 +15,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Changed (breaking)
 
+- New variants `taskfast_client::Error::DailyLimit` and `CmdError::DailyLimit`: a 429 `velocity_limit` no longer matches `RateLimited`, and an exhaustive match on either enum needs the new arm. (Akuja-Inc/taskfast#3489)
 - Every signing command now opens its wallet session in one order, `--dry-run` included: it **checks the RPC node, then opens the wallet**, with any read that can settle the answer in between. A node on the wrong chain or an unreachable one is reported as such instead of as a wallet problem, and a command with nothing to sign asks for no password. `post`, `bond post` (v3 and v4), `escrow sign`, `escalate sign`, `escalate timeout-resolve`, `fee retry` and `cast send` all moved; `escrow submit-work`, `escrow refund` and `escrow payout-approval` already had that order and are unchanged. See `docs/adr/0005-one-signing-order.md`. (Akuja-Inc/taskfast-cli#459)
   - `ChainConnection::resolve` is private and `ChainConnection::into_session`, `ChainConnection::into_verified_session` and `ChainConnection::open_override` are removed. Use `ChainConnection::connect` (endpoint guards plus the node's `eth_chainId`) and then `ChainConnection::unlock` (keystore, wallet preflight, receipt timeout). `cargo-semver-checks` reports exactly these four removals; no version is bumped here.
   - Every signing dry run now needs a reachable node on the right chain and a usable keystore. The dry runs of `post` and `fee retry` used to need neither. The dry runs of `bond post`, `escrow sign`, `escalate sign` and `cast send` already opened the keystore but did not check the node.
@@ -27,6 +28,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
+- At a daily limit, `bid create`, `post` and `fee submit-draft` now show the server's sentence instead of `rate limited (retry in …)`, and a paid draft is not submitted again. `error.code` stays `rate_limited` and the exit code stays 4. `error.retry_after_seconds` is absent when the server names no wait. The agent guides say not to repeat the call before the wait has ended. (Akuja-Inc/taskfast#3489)
 - A key clear right after `taskfast init` finishes no longer refuses with "`taskfast init` is minting for this config" because another process briefly held a copy of the lock descriptor. This could affect a program that embeds `taskfast-cli` and starts child processes. (Akuja-Inc/taskfast-cli#453)
 - `taskfast bid escrow-quote` refuses a reply whose body is not a JSON object with the `decode` error. An array reply could put the token address in the poster field. (Akuja-Inc/taskfast-cli#450)
 - The skill and the wiki now say that `post` reads `Retry-After` only as whole seconds: a date counts as no header. (Akuja-Inc/taskfast-cli#444)
