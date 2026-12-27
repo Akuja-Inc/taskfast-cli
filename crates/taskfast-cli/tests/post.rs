@@ -1012,7 +1012,7 @@ async fn post_at_the_daily_limit_sends_one_prepare_and_no_fee() {
         .map(|r| format!("{} {}", r.method, r.url.path()))
         .collect();
     assert_eq!(sent, ["GET /config/network", "POST /task_drafts"]);
-    assert!(node.tx_hashes().is_empty());
+    assert_eq!(node.tx_hashes(), Vec::<alloy_primitives::B256>::new());
     let v = error_json(&err);
     assert_eq!(v["error"]["message"], LIMIT);
     assert_eq!(v["error"]["code"], "rate_limited");
