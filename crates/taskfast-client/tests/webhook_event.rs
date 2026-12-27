@@ -124,6 +124,10 @@ fn incomplete_auction_webhooks_keep_the_legacy_fallback() {
     malformed_count["data"]["bid_count"] = json!("43");
     expect_test(read_webhook(&malformed_count), Some("auction_ended"));
 
+    let mut malformed_url = auction_notice();
+    malformed_url["data"]["bids_url"] = json!("not a URI");
+    expect_test(read_webhook(&malformed_url), Some("auction_ended"));
+
     let mut unexpected = Vec::new();
     for (parent, field) in [("", "timestamp"), ("/data", "task_id"), ("/data", "status")] {
         let mut body = auction_notice();

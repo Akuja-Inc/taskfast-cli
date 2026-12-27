@@ -263,7 +263,7 @@ fn install_webhook_decoder(sdk: &mut syn::File) {
                     data.task_id.is_some()
                         && data.status.is_some()
                         && data.bid_count.is_some()
-                        && data.bids_url.is_some()
+                        && data.bids_url.as_deref().is_some_and(|url| ::reqwest::Url::parse(url).is_ok())
                 })
             {
                 Ok(auction)
