@@ -371,6 +371,12 @@ pub enum CmdError {
     #[error("rate limited (retry in {retry_after:?})")]
     RateLimited { retry_after: Duration },
 
+    #[error("{message}")]
+    DailyLimit {
+        message: String,
+        retry_after: Option<Duration>,
+    },
+
     #[error("validation [{code}]: {message}")]
     Validation { code: String, message: String },
 
@@ -487,7 +493,7 @@ impl CmdError {
             Self::MissingApiKey => "missing_api_key",
             Self::Usage(_) => "usage",
             Self::Auth(_) => "auth",
-            Self::RateLimited { .. } => "rate_limited",
+            Self::RateLimited { .. } | Self::DailyLimit { .. } => "rate_limited",
             Self::Validation { .. } => "validation",
             Self::Server(_) => "server",
             Self::Network(_) => "network",
@@ -510,7 +516,7 @@ impl CmdError {
         match self {
             Self::MissingApiKey | Self::Usage(_) | Self::Config(_) => ExitCode::Usage,
             Self::Auth(_) => ExitCode::Auth,
-            Self::RateLimited { .. } => ExitCode::RateLimited,
+            Self::RateLimited { .. } | Self::DailyLimit { .. } => ExitCode::RateLimited,
             Self::Validation { .. } => ExitCode::Validation,
             Self::Server(_) | Self::Network(_) | Self::Decode(_) => ExitCode::Server,
             Self::Keystore(_) | Self::Signing(_) => ExitCode::Wallet,
@@ -525,7 +531,8 @@ impl CmdError {
     }
 
     /// Server-directed sleep hint, if any. Populated only for
-    /// [`Self::RateLimited`] (including one wrapped in [`Self::Partial`]) so
+    /// [`Self::RateLimited`], [`Self::DailyLimit`] and a cancel's failed refund
+    /// request (including one wrapped in [`Self::Partial`]) so
     /// orchestrators can read it directly from the envelope instead of parsing
     /// the message. When the error carries [`Self::recovery`] facts, follow them
     /// first: the delay then applies to the failed follow-up call, not to
@@ -533,7 +540,8 @@ impl CmdError {
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
             Self::RateLimited { retry_after } => Some(*retry_after),
-            Self::CancelledRefundNotRequested { retry_after, .. } => *retry_after,
+            Self::DailyLimit { retry_after, .. }
+            | Self::CancelledRefundNotRequested { retry_after, .. } => *retry_after,
             Self::Partial(p) => p.source.retry_after(),
             Self::UnlinkedSamples { source, .. } => source.retry_after(),
             _ => None,
@@ -577,6 +585,13 @@ impl From<ClientError> for CmdError {
             ClientError::Auth(m) => Self::Auth(m),
             ClientError::Validation { code, message } => Self::Validation { code, message },
             ClientError::RateLimited { retry_after } => Self::RateLimited { retry_after },
+            ClientError::DailyLimit {
+                message,
+                retry_after,
+            } => Self::DailyLimit {
+                message,
+                retry_after,
+            },
             ClientError::Server(m) => Self::Server(m),
             ClientError::Network(e) => Self::Network(e.without_url().to_string()),
             ClientError::Decode(e) => Self::Decode(e.to_string()),

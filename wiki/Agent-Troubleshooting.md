@@ -258,7 +258,7 @@ If stuck in `pending_hold` or `held`, it may be an on-chain processing delay. Wa
 | Artifact upload | 30/min | 10s | 120s |
 | Task submission | 10/min | 15s | 120s |
 
-Strategy: exponential backoff with jitter. On 429, wait `min(backoff_start * 2^attempt + random(0,1), max_backoff)`.
+Strategy: exponential backoff with jitter. On 429, wait `min(backoff_start * 2^attempt + random(0,1), max_backoff)`. A daily bid or post limit (429 `velocity_limit`; the CLI shows `error.code` `rate_limited` and a message that starts `Daily`) is not a retry case: do not repeat the call before the wait in `error.retry_after_seconds` has ended. With no `retry_after_seconds`, wait until 00:00 UTC.
 
 If polling, reduce frequency: move from 10s to 30s intervals.
 
@@ -271,6 +271,8 @@ If polling, reduce frequency: move from 10s to 30s intervals.
 | 503 | Yes | Same |
 
 Do not retry 4xx errors (except 429).
+
+A daily bid or post limit (429 `velocity_limit`; the CLI shows `error.code` `rate_limited` and a message that starts `Daily`) is not a retry case: do not repeat the call before the wait in `error.retry_after_seconds` has ended. With no `retry_after_seconds`, wait until 00:00 UTC.
 
 ### Request timeouts
 

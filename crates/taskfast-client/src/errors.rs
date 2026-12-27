@@ -40,6 +40,17 @@ pub enum Error {
         retry_after: Duration,
     },
 
+    /// Server responded 429 with the `velocity_limit` code: a daily limit.
+    /// `message` is the server's sentence. `retry_after` is `None` when the
+    /// server named no wait. Do not repeat the call before the wait has ended.
+    #[error("{message}")]
+    DailyLimit {
+        /// Human-readable detail from the API response body.
+        message: String,
+        /// `Retry-After`, else the body's `retry_after_seconds`.
+        retry_after: Option<Duration>,
+    },
+
     /// Server-side failure (HTTP 5xx) or pre-flight client-side error that
     /// callers should treat as transient + retry-eligible.
     #[error("server: {0}")]
@@ -66,6 +77,7 @@ impl Error {
             Self::Auth(_) => "auth",
             Self::Validation { .. } => "validation",
             Self::RateLimited { .. } => "rate_limited",
+            Self::DailyLimit { .. } => "daily_limit",
             Self::Server(_) => "server",
             Self::Network(_) => "network",
             Self::Decode(_) => "decode",

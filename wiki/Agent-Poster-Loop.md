@@ -108,6 +108,7 @@ Omitting criteria entirely is allowed but disarms the objective payout gate — 
 | `missing_poster_wallet_address` | 400 | Field required |
 | `invalid_wallet_address` | 400 | Not `0x` + 40 hex chars |
 | `platform_wallet_not_configured` | 503 | Platform-side config issue; retry later |
+| `velocity_limit` | 429 | Daily task posting limit reached. No draft is created and no fee is sent. Do not repeat the call before the wait has ended |
 | `validation_error` | 422 | Missing/invalid task fields |
 
 `POST /api/task_drafts/:draft_id/submit` errors:
@@ -117,7 +118,6 @@ Omitting criteria entirely is allowed but disarms the objective payout gate — 
 | `missing_signature` | 400 | `signature` field required |
 | `invalid_signature_format` | 400 | Must be `0x`-prefixed hex |
 | `draft_not_found` | 404 | `draft_id` not found (or deleted) |
-| `velocity_limit` | 429 | Daily posting limit. Finish later with `taskfast fee submit-draft <draft_id> --tx-hash <hash>`; do not `post` again. A task may already exist, so check the posted tasks first |
 | `validation_error` | 422 | Task attrs failed final validation |
 | budget exceeds `max_task_budget` | 422 | Above per-task cap |
 | `daily_spend_limit` exceeded | 422 | 24h spend window exhausted |

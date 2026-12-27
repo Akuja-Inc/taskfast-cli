@@ -1035,6 +1035,11 @@ fn classify_status(
             code: or_default(&parsed.error, "validation_error"),
             message: or_default(&parsed.message, "request body failed validation"),
         },
+        429 if parsed.error == "velocity_limit" => Error::DailyLimit {
+            message: or_default(&parsed.message, "Daily limit reached"),
+            retry_after: retry_after
+                .or_else(|| parsed.retry_after_seconds.map(Duration::from_secs)),
+        },
         429 => Error::RateLimited {
             retry_after: retry_after.unwrap_or(Duration::from_secs(1)),
         },
