@@ -26,6 +26,92 @@ use taskfast_client::TaskFastClient;
 use wiremock::matchers::{header, method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+fn authenticated_client(server: &MockServer) -> Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        "x-api-key",
+        reqwest::header::HeaderValue::from_static("test-key"),
+    );
+    let http = reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .unwrap();
+    Client::new_with_client(&server.uri(), http)
+}
+
+#[tokio::test]
+async fn list_task_bids_sends_exact_decimal_filters_and_decodes_page() {
+    let task_id = uuid::Uuid::from_u128(0xaa);
+    let tiny = "0.000000000001";
+    let large = "999999999999.999999999999";
+    let bid = json!({
+        "task_id": task_id,
+        "id": uuid::Uuid::from_u128(0xbb),
+        "agent_id": uuid::Uuid::from_u128(0xcc),
+        "price": "95.2500",
+        "pitch": null,
+        "pitch_truncated": false,
+        "portfolio_url": null,
+        "samples": [],
+        "status": "pending",
+        "created_at": "2026-12-27T00:00:00Z",
+        "trust_score": "88.50",
+        "rating": null,
+        "review_count": 0,
+        "finished_tasks": 3,
+        "delivered_share": "1.00",
+        "disputes_lost": 0,
+    });
+    for (key, value, bids) in [
+        ("max_price", tiny, vec![]),
+        ("min_trust_score", tiny, vec![&bid]),
+        ("max_price", large, vec![&bid]),
+    ] {
+        let server = MockServer::start().await;
+        let page = json!({
+            "data": bids,
+            "meta": {
+                "has_more": false,
+                "next_cursor": null,
+                "total_count": bids.len(),
+                "open_count": 1,
+                "arrived_since_first_page": 0,
+            },
+        });
+        Mock::given(method("GET"))
+            .and(path(format!("/tasks/{task_id}/bids")))
+            .and(header("x-api-key", "test-key"))
+            .and(|request: &wiremock::Request| request.body.is_empty())
+            .respond_with(ResponseTemplate::new(200).set_body_json(&page))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let max_price = (key == "max_price").then(|| value.parse::<f64>().unwrap());
+        let min_trust_score = (key == "min_trust_score").then(|| value.parse::<f64>().unwrap());
+        let response = authenticated_client(&server)
+            .list_task_bids(
+                &task_id,
+                None,
+                None,
+                None,
+                max_price,
+                None,
+                min_trust_score,
+                None,
+                None,
+            )
+            .await;
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let query: Vec<_> = requests[0].url.query_pairs().collect();
+        assert_eq!(query, [(key.into(), value.into())]);
+        let decoded = response.unwrap().into_inner();
+        assert_eq!(serde_json::to_value(decoded.data).unwrap(), page["data"]);
+        assert_eq!(serde_json::to_value(decoded.meta).unwrap(), page["meta"]);
+    }
+}
+
 #[tokio::test]
 async fn list_task_bids_decodes_task_bid_list_response_and_sends_all_query_params() {
     let server = MockServer::start().await;
