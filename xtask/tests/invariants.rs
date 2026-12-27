@@ -583,8 +583,19 @@ mod pre_push_fixture {
     use std::path::Path;
     use std::process::{Command, Stdio};
 
+    fn isolated_command(program: &str) -> Command {
+        let mut command = Command::new(program);
+        // A pre-push hook exports Git variables that would redirect fixture operations.
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("GIT_") {
+                command.env_remove(key);
+            }
+        }
+        command
+    }
+
     fn git(repo: &Path, args: &[&str]) {
-        let status = Command::new("git")
+        let status = isolated_command("git")
             .args(args)
             .current_dir(repo)
             .env("GIT_AUTHOR_NAME", "fixture")
@@ -613,7 +624,8 @@ mod pre_push_fixture {
         permissions.set_mode(0o700);
         fs::set_permissions(&cargo, permissions).unwrap();
         let marker = stub.path().join("cargo-was-called");
-        let mut child = Command::new("bash")
+        let mut command = isolated_command("bash");
+        let mut child = command
             .arg(super::repo().join(".githooks/pre-push"))
             .current_dir(repo)
             .env(
@@ -650,7 +662,7 @@ mod pre_push_fixture {
         fs::write(repo.join("crates/example.rs"), "fn main() {}\n").unwrap();
         commit(&repo, "base");
         let base = String::from_utf8(
-            Command::new("git")
+            isolated_command("git")
                 .args(["rev-parse", "HEAD"])
                 .current_dir(&repo)
                 .output()
@@ -663,7 +675,7 @@ mod pre_push_fixture {
         git(&repo, &["mv", "crates/example.rs", "example.md"]);
         commit(&repo, "rename source to Markdown");
         let head = String::from_utf8(
-            Command::new("git")
+            isolated_command("git")
                 .args(["rev-parse", "HEAD"])
                 .current_dir(&repo)
                 .output()
@@ -697,7 +709,7 @@ mod pre_push_fixture {
         fs::write(repo.join("guide with space.md"), "guide\n").unwrap();
         commit(&repo, "base");
         let base = String::from_utf8(
-            Command::new("git")
+            isolated_command("git")
                 .args(["rev-parse", "HEAD"])
                 .current_dir(&repo)
                 .output()
@@ -711,7 +723,7 @@ mod pre_push_fixture {
         fs::write(repo.join("guide with space.md"), "changed guide\n").unwrap();
         commit(&repo, "Markdown only");
         let head = String::from_utf8(
-            Command::new("git")
+            isolated_command("git")
                 .args(["rev-parse", "HEAD"])
                 .current_dir(&repo)
                 .output()
@@ -742,7 +754,7 @@ mod pre_push_fixture {
         fs::write(repo.join("guide.md"), "guide\n").unwrap();
         commit(&repo, "base");
         let base = String::from_utf8(
-            Command::new("git")
+            isolated_command("git")
                 .args(["rev-parse", "HEAD"])
                 .current_dir(&repo)
                 .output()
@@ -755,7 +767,7 @@ mod pre_push_fixture {
         fs::write(repo.join("crates"), "not markdown\n").unwrap();
         commit(&repo, "non-Markdown change");
         let head = String::from_utf8(
-            Command::new("git")
+            isolated_command("git")
                 .args(["rev-parse", "HEAD"])
                 .current_dir(&repo)
                 .output()
