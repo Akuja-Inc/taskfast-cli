@@ -1,7 +1,7 @@
 # Spec: credential lifecycle for one-time keys and secrets
 
 Issue: #308. Part of #267. Follows #269 S2b (PR 307).
-Status: **draft. D1 to D4 decided (2026-11-29). No code until the spec is approved.**
+Status: **implemented (D1 to D4); covered by crates/taskfast-cli/tests/credential_lifecycle.rs and crates/taskfast-cli/tests/key_resume.rs.**
 
 ## Why
 

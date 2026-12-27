@@ -13,6 +13,15 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Added
+
+- Executable checks now pin documented CLI commands, environment and exit-code tables, webhook defaults, recovery-state slugs, signing and redaction invariants, wiremock and paused-clock test rules, and marketplace/bundled skill parity. New ablation harnesses measure which skill and coding-agent guidance earns its prompt tokens.
+- The pre-push hook skips Markdown-only pushes, selects a safe temporary directory, and runs stable clippy when installed; integration-test temporary directories fall back to a private location automatically. CI rejects changelog entries under released headings.
+
+### Changed
+
+- Compacted the marketplace and bundled skill by 11.5% estimated tokens and pruned redundant coding-agent guidance using measured N=3 ablations; see `evaluation/ablation/REPORT.md`.
+
 ### Changed (breaking)
 
 - Every signing command now opens its wallet session in one order, `--dry-run` included: it **checks the RPC node, then opens the wallet**, with any read that can settle the answer in between. A node on the wrong chain or an unreachable one is reported as such instead of as a wallet problem, and a command with nothing to sign asks for no password. `post`, `bond post` (v3 and v4), `escrow sign`, `escalate sign`, `escalate timeout-resolve`, `fee retry` and `cast send` all moved; `escrow submit-work`, `escrow refund` and `escrow payout-approval` already had that order and are unchanged. See `docs/adr/0005-one-signing-order.md`. (Akuja-Inc/taskfast-cli#459)
@@ -27,6 +36,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
+- Corrected stale `--network` examples, the local API base, credential-lifecycle status, and the exit-code list. Replaced Markdown recovery-phrase pinning with runtime recovery-contract tests.
 - A key clear right after `taskfast init` finishes no longer refuses with "`taskfast init` is minting for this config" because another process briefly held a copy of the lock descriptor. This could affect a program that embeds `taskfast-cli` and starts child processes. (Akuja-Inc/taskfast-cli#453)
 - `taskfast bid escrow-quote` refuses a reply whose body is not a JSON object with the `decode` error. An array reply could put the token address in the poster field. (Akuja-Inc/taskfast-cli#450)
 - The skill and the wiki now say that `post` reads `Retry-After` only as whole seconds: a date counts as no header. (Akuja-Inc/taskfast-cli#444)

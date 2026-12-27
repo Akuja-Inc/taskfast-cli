@@ -1,0 +1,12 @@
+{
+  "task": "t1_args_flag",
+  "condition": "C1",
+  "run_index": 1,
+  "passed": false,
+  "n_calls": 1,
+  "failures": [
+    "added field to an existing struct: `pub reveal_secrets: bool,` \u2014 put new behavior in a new module/command, never a field on a public *Args (AGENTS.md semver rule)"
+  ],
+  "model_agent": "glm-5.3-flash",
+  "output": "```diff\n--- a/crates/taskfast-cli/src/cmd/config.rs\n+++ b/crates/taskfast-cli/src/cmd/config.rs\n@@ -46,9 +46,21 @@ pub enum Command {\n     /// Print the full values (e.g. for piping into an env var in a one-shot).\n     /// * `path` \u2014 print the resolved config path. Useful for `jq -r\n@@\n pub struct ShowArgs {\n     /// Print `api_key` and `claim_url` in full instead of the `***<last4>`\n-    /// redaction. Both are bearer credentials: the key acts as the agent,\n-    /// the claim link makes its opener the agent's owner. Consider piping\n-    /// to a file you `chmod 600` immediately rather than letting either\n-    /// sit in your shell history.\n+    /// redaction. Both are bearer credentials: the key acts as the agent,\n+    /// the claim link makes its opener the agent's owner. Consider piping\n+    /// to a file you `chmod 600` immediately rather than letting either\n+    /// sit in your shell history.\n     #[arg(long)]\n     pub reveal: bool,\n+    /// Alias of `--reveal`: print secret values (`api_key`, `claim_token`)\n+    /// in full instead of the `***<last4>` redaction. Same bearer-credential\n+    /// caution applies.\n+    #[arg(long)]\n+    pub reveal_secrets: bool,\n }\n@@\n fn show(ctx: &Ctx, args: ShowArgs) -> CmdResult {\n     let cfg = Config::load(&ctx.config_path)?;\n+    let reveal = args.reveal || args.reveal_secrets;\n     let data = json!({\n         \"path\": ctx.config_path.display().to_string(),\n-        \"config\": serialize_for_display(&cfg, args.reveal),\n+        \"config\": serialize_for_display(&cfg, reveal),\n     });\n     Ok(Envelope::success(ctx.environment, ctx.dry_run, data))\n }\n```"
+}

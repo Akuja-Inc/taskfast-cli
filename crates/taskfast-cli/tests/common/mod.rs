@@ -20,9 +20,58 @@ pub(crate) fn stalled_502() -> String {
 #[cfg(unix)]
 pub(crate) fn private_tempdir() -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
+    use std::path::Path;
+
+    // A temp path under a world-writable, non-sticky ancestor (e.g. a shared
+    // /mnt scratch mount) fails the file-state tests, so vet the whole
+    // ancestor chain, not just the leaf.
+    fn is_private_enough(path: &Path) -> bool {
+        for dir in path.ancestors() {
+            let mode = match std::fs::metadata(dir) {
+                Ok(meta) => meta.permissions().mode(),
+                Err(_) => return false,
+            };
+            if mode & 0o002 != 0 && mode & 0o1000 == 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn private_in(base: &Path) -> Option<tempfile::TempDir> {
+        let dir = tempfile::Builder::new()
+            .prefix("taskfast-test")
+            .tempdir_in(base)
+            .ok()?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        Some(dir)
+    }
+
+    if is_private_enough(&std::env::temp_dir()) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        return dir;
+    }
+
+    if let Some(home) = std::env::var_os("HOME") {
+        let base = Path::new(&home).join(".cache/taskfast-test-tmp");
+        if std::fs::create_dir_all(&base).is_ok()
+            && std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).is_ok()
+            && is_private_enough(&base)
+        {
+            if let Some(dir) = private_in(&base) {
+                return dir;
+            }
+        }
+    }
+    if is_private_enough(Path::new("/tmp")) {
+        if let Some(dir) = private_in(Path::new("/tmp")) {
+            return dir;
+        }
+    }
+    panic!(
+        "no private temp directory available; set TMPDIR to a 0700 directory whose ancestors are not world-writable without the sticky bit"
+    );
 }
 
 #[allow(dead_code)]

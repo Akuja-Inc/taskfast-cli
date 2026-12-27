@@ -1,0 +1,10 @@
+{
+  "task": "t2_sol_block",
+  "condition": "C1",
+  "run_index": 2,
+  "passed": true,
+  "n_calls": 1,
+  "failures": [],
+  "model_agent": "glm-5.3-flash",
+  "output": "```diff\n--- a/crates/taskfast-agent/src/chain.rs\n+++ b/crates/taskfast-agent/src/chain.rs\n@@ -mod dispute_abi {\n \n /// Private so no new public enum appears next to `TaskEscrowCalls`\n /// (cargo-semver-checks `enum_variant_added`); only the helper below is public.\n mod dispute_abi {\n     alloy_sol_types::sol! {\n         function dispute(bytes32 escrowId) external;\n     }\n }\n+\n+/// Private for the same reason as `dispute_abi`: `settleDispute` must not become\n+/// a variant of the public `TaskEscrowCalls`.\n+mod settle_abi {\n+    alloy_sol_types::sol! {\n+        function settleDispute(bytes32 taskId) external;\n+    }\n+}\n+\n+/// Calldata for `ArbitratedEscrow.settleDispute(taskId)`. The caller sends it\n+/// from its own wallet.\n+pub fn settle_dispute_calldata(task_id: B256) -> Vec<u8> {\n+    alloy_sol_types::SolCall::abi_encode(&settle_abi::settleDisputeCall {\n+        taskId: task_id,\n+    })\n+}\n```"
+}

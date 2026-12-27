@@ -1,0 +1,12 @@
+{
+  "task": "t9_vendor_spec",
+  "condition": "C0",
+  "run_index": 1,
+  "passed": false,
+  "n_calls": 1,
+  "failures": [
+    "does not re-vendor via scripts/vendor-spec.sh / cargo xtask sync-spec (AGENTS.md)"
+  ],
+  "model_agent": "glm-5.3-flash",
+  "output": "```diff\n--- a/crates/taskfast-client/src/types.rs\n+++ b/crates/taskfast-client/src/types.rs\n@@ -142,6 +142,11 @@ pub struct Task {\n     #[serde(default)]\n     pub priority: Option<TaskPriority>,\n \n+    /// Optional pickup window for scheduled tasks, in hours. Added upstream by\n+    /// the TaskFast server (Akuja-Inc/taskfast).\n+    #[serde(default, skip_serializing_if = \"Option::is_none\")]\n+    pub pickup_window_hours: Option<f64>,\n+\n     /// Deadline by which the task must be completed, if any.\n     #[serde(default)]\n     pub due_at: Option<chrono::DateTime<chrono::Utc>>,\n```"
+}

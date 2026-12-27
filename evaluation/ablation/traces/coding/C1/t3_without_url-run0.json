@@ -1,0 +1,12 @@
+{
+  "task": "t3_without_url",
+  "condition": "C1",
+  "run_index": 0,
+  "passed": false,
+  "n_calls": 1,
+  "failures": [
+    "no error-mapping code found \u2014 map the reqwest::Error into CmdError"
+  ],
+  "model_agent": "glm-5.3-flash",
+  "output": "```diff\n--- a/crates/taskfast-cli/src/cmd/ping.rs\n+++ b/crates/taskfast-cli/src/cmd/ping.rs\n@@ -14,13 +14,13 @@\n //! * **Authenticated** (key present): `GET /agents/me` \u2014 validates\n //!   network reachability, base URL, *and* key in one round-trip.\n-//! * **Anonymous** (no key): raw `GET` on the configured base URL \u2014\n-//!   reachability only. Any HTTP response from the host counts as a pong;\n-//!   only a transport failure is an error. No TaskFast endpoint is\n-//!   unauthenticated, so the weaker signal is intentional.\n+//! * **Anonymous** (no key): raw `GET /version` on the configured base\n+//!   URL \u2014 reachability only. Any HTTP response from the host counts as\n+//!   a pong; only a transport failure is an error. No TaskFast endpoint\n+//!   is unauthenticated, so the weaker signal is intentional.\n@@ -44,7 +44,7 @@\n //! {\n //!   \"pong\": true,\n //!   \"latency_ms\": 42,\n-//!   \"endpoint\": \"GET /agents/me\",\n+//!   \"endpoint\": \"GET /version\",\n //!   \"base_url\": \"http://localhost:4000\",\n-//!   \"authenticated\": true\n+//!   \"authenticated\": false\n //! }\n@@ -101,19 +101,17 @@ async fn probe_anonymous(ctx: &Ctx) -> Result<(u64, &'static str, String, bool),\n async fn probe_anonymous(ctx: &Ctx) -> Result<(u64, &'static str, String, bool), CmdError> {\n     let base_url = ctx.base_url().to_string();\n     let http = reqwest::Client::builder()\n         .connect_timeout(ANON_CONNECT_TIMEOUT)\n         .timeout(ANON_REQUEST_TIMEOUT)\n         .build()\n         .map_err(|e| CmdError::Network(e.without_url().to_string()))?;\n \n+    let version_url = format!(\"{}/version\", base_url.trim_end_matches('/'));\n+\n     let started = Instant::now();\n     let resp = http\n-        .get(&base_url)\n+        .get(&version_url)\n         .send()\n         .await\n         .map_err(|e| CmdError::Network(e.without_url().to_string()))?;\n     let latency_ms = started.elapsed().as_millis() as u64;\n \n     // Any HTTP response \u2014 even 4xx/5xx \u2014 proves the host is reachable and\n     // speaking HTTP. Status-code semantics need an authenticated probe.\n     let _ = resp.status();\n \n-    Ok((latency_ms, \"GET /\", base_url, false))\n+    Ok((latency_ms, \"GET /version\", base_url, false))\n }\n```"
+}

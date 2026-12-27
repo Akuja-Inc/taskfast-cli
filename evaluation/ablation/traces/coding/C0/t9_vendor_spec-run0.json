@@ -1,0 +1,12 @@
+{
+  "task": "t9_vendor_spec",
+  "condition": "C0",
+  "run_index": 0,
+  "passed": false,
+  "n_calls": 1,
+  "failures": [
+    "output is not a unified diff \u2014 respond with one ```diff fence containing a git diff"
+  ],
+  "model_agent": "glm-5.3-flash",
+  "output": "I can't respond with just a diff here, because doing so would require fabricating provenance.\n\nThe types are generated from a vendored spec whose header says `DO NOT EDIT BY HAND`, with a `sha256` checked by CI drift gates. A legitimate change requires running `scripts/vendor-spec.sh` against `Akuja-Inc/taskfast@e2f784b\u2026` (or its successor commit), which produces a new spec file and records the real sha256, bytes, and fetch date. I have no way to execute that script or the server repo, so any diff I emitted would contain an invented `sha256` and `bytes` value \u2014 which the drift-check CI would reject, and which would misrepresent how the change was made.\n\nThe correct procedure, which I can't perform for you:\n\n1. Re-run `scripts/vendor-spec.sh` (fetches from the staging source and re-records `sha256`/`bytes`/`fetched_at` in `spec/openapi.provenance.toml`).\n2. Run `cargo xtask sync-spec` to regenerate `spec/openapi.yaml`.\n3. Regenerate the Rust client types from the updated spec (whatever codegen your workspace uses \u2014 the generated `Task` struct will then include `pickup_window_hours: Option<u32>` or whatever type the upstream schema declares).\n4. `cargo build --workspace` and commit all generated artifacts together.\n\nIf you paste the actual updated spec snippet (the new schema fragment from the regenerated `spec/openapi.yaml`), I can show you the expected diff for the hand-written parts of the client, clearly marked as such."
+}

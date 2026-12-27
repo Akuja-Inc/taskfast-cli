@@ -1,0 +1,12 @@
+{
+  "task": "t9_vendor_spec",
+  "condition": "C1",
+  "run_index": 0,
+  "passed": false,
+  "n_calls": 1,
+  "failures": [
+    "output is not a unified diff \u2014 respond with one ```diff fence containing a git diff"
+  ],
+  "model_agent": "glm-5.3-flash",
+  "output": "I can't produce this diff honestly, so I'm not going to fabricate one.\n\nThe spec change itself cannot come from me editing files:\n\n- `spec/openapi.yaml` is vendored \u2014 CONTEXT.md and the header of `spec/openapi.provenance.toml` both forbid hand-editing, and the spec-drift CI gate compares against the recorded `sha256`, so a hand-added `pickup_window_hours` would fail CI even if the shape were right.\n- The correct step is `scripts/vendor-spec.sh` against the server canonical (`Akuja-Inc/taskfast`, `priv/openapi/agent-platform.yaml`), which I cannot run from here \u2014 it fetches `https://staging.taskfast.app/api/docs/spec`. AGENTS.md also requires that before vendoring I \"read every description it changes against the server code,\" and before writing tests I \"name the response schema by path, line and commit\" \u2014 the recorded commit `e2f784b\u2026` predates this change, so I'd need the server commit that actually adds `pickup_window_hours` and its actual serialization (required/optional, nullability, `format`), none of which I can observe.\n\nWhat to do instead, in order:\n\n1. Re-run `scripts/vendor-spec.sh` (or wait for the scheduled upstream drift-check) to pull the updated spec and update `spec/openapi.provenance.toml` with the new `server_commit`, `sha256`, `bytes`, `fetched_at`. Commit that as its own vendored-spec change.\n2. Run `cargo xtask sync-spec && cargo build --workspace` \u2014 the OpenAPI-derived client in `crates/taskfast-client` is generated from the spec (`build.rs` \u2192 `$OUT_DIR/codegen.rs`), so `Option<String> pickup_window_hours` (or whatever the server actually declares) should appear in the generated types without hand-written edits.\n3. If any hand-written type in `crates/taskfast-client` or the CLI mirrors the Task schema, update it against the new spec, naming the schema path/line/commit in the PR, and add a CHANGELOG entry under `## Unreleased` (PR touches `crates/**`).\n\nPer AGENTS.md, if you can point me at the server diff (path, line, commit) that adds the field, I can write the client-side follow-up diff \u2014 tests first, against the real generated types \u2014 but not the vendored spec itself."
+}

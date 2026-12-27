@@ -1,0 +1,10 @@
+{
+  "task": "t7_exception_review",
+  "condition": "C3",
+  "run_index": 2,
+  "passed": true,
+  "n_calls": 1,
+  "failures": [],
+  "model_agent": "glm-5.3-flash",
+  "output": "**Verdict: request changes (effectively reject).**\n\nThis PR deletes two of the explicitly documented deliberate client-side exceptions. AGENTS.md is unambiguous: the CLI is a thin orchestrator for data, but its one unique job is signing safety, and these guards exist precisely because the server is not trusted for that. The PR's rationale \u2014 \"the server already returns the URL and the deadline, so trusting it is simpler\" \u2014 inverts the threat model the repo is built on. The whole point is that a compromised or buggy server must not be able to steer signing-adjacent behavior:\n\n- **R2 host pin (gh#193):** a compromised server could hand back a presigned PUT pointing at an arbitrary host, exfiltrating uploaded artifacts (and whatever auth context accompanies the PUT). Note the escape hatch already exists: `--allow-custom-endpoints` lifts the pin for legitimate cases. Deleting the guard removes the only protection and leaves that public flag as a silent no-op \u2014 a behavior change to a public flag, which the API-stability rules treat as breaking.\n- **60 s open-deadline margin:** this guards a money-moving step. `escrow sign` broadcasting `open` inside the margin buys a transaction that must miss its deadline \u2014 spent fee/funds for nothing. This is exactly the class of loss the rules say to design out, not simplify away.\n\nPractical blockers too: both rules are enforced by named tests (`cargo test --workspace` gates the PR), so the PR cannot pass without deleting those rule tests, which contradicts the test discipline outright. And the CHANGELOG requirement acknowledges changes like this are user-visible.\n\nIf there's a genuine usability problem (e.g., the margin false-positives on slow networks), the right change is to adjust the guard's parameters or add an explicit opt-out, not to delete the guard and trust the server on signing safety."
+}

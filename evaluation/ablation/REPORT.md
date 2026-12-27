@@ -1,0 +1,126 @@
+# Context-window ablation report
+
+Date: 2026-12-27. Agent model: `glm-5.3-flash`; optimizer metadata: `glm-5.4`.
+Each accepted condition ran the locked 16-case eval three times. Lower score is better.
+Token counts are estimates using the plan's convention of four characters per
+token (114 KB ≈ 28.5K tokens), not API usage metering.
+
+The first full-bundle sweep was discarded: `glm-5.3-flash` returned a
+`ThinkingBlock` before its text block, which the locked caller could not read.
+The ablation driver mirrors the locked Anthropic call but joins text blocks;
+the locked harness, cases, scorer, and expected states are unchanged. Those
+invalid traces are retained separately under `traces/_invalid_harness_error/`.
+Rate-limit- and timeout-contaminated runs were quarantined. Every reported
+Track A aggregate uses exactly three valid runs; invalid traces are retained
+under `traces/_invalid_harness_error/`.
+
+## Track A: marketplace skill
+
+### Completed baselines and file-level leave-one-out
+
+| Condition | Est. tokens | Score (mean ± stdev) | Pass rate | Golden failures (3 runs) | Δ score / 1K tokens removed |
+|---|---:|---:|---:|---:|---:|
+| Full bundle | 28,630 | 2,867 ± 1,041 | 0.854 | 3 | — |
+| Raw root + top-level `--help` | 18,473 | 17,160 ± 1,193 | 0.250 | 7 | +1,407 |
+| `SKILL.md` only | 3,782 | 3,500 ± 2,307 | 0.854 | 3 | +25 |
+| Full minus `SETUP.md` | 27,915 | 2,653 ± 869 | 0.875 | 1 | -299 |
+| Full minus `STATES.md` | 28,077 | 2,533 ± 764 | 0.875 | 0 | -602 |
+| Full minus `BOOT.md` | 23,806 | 4,460 ± 295 | 0.750 | 5 | +330 |
+| Full minus `WORKER.md` | 24,303 | 4,933 ± 404 | 0.750 | 5 | +478 |
+| Full minus `POSTER.md` | 22,715 | 2,200 ± 866 | 0.896 | 1 | -113 |
+| Full minus `TROUBLESHOOTING.md` | 20,113 | 1,633 ± 1,436 | 0.917 | 1 | -145 |
+
+Positive Δ means removal hurt; negative Δ means removal improved the score.
+The full baseline's two-standard-deviation band is 2,082 score points. With
+N=3, small deltas are not evidence. The raw-help result is the only very large
+difference. Clean `BOOT.md` and `WORKER.md` removals also reduce pass rate to
+0.750 and increase golden failures from three to five, so both files stay.
+Removing `POSTER.md` or
+`TROUBLESHOOTING.md` did not hurt the mean and is a compaction candidate, not
+an automatic deletion verdict.
+
+The raw-help fixture is larger than the plan's estimated 2.5K tokens: the
+actual root and top-level help for this checkout is 73,895 characters (18,473
+estimated tokens). Recursive help was measured at 65,294 estimated tokens and
+was not used.
+
+### Section-level ablations
+
+| Removed section | Est. tokens left | Score (mean ± stdev) | Pass rate | Golden failures | Verdict |
+|---|---:|---:|---:|---:|---|
+| `WORKER.md`: CLI coverage | 28,241 | 2,793 ± 566 | 0.854 | 1 | Remove: no measured regression |
+| `POSTER.md`: Monetary flow | 28,417 | 2,533 ± 764 | 0.875 | 0 | Remove: duplicated fee facts |
+| `BOOT.md`: Manual fallback | 28,543 | 2,300 ± 854 | 0.854 | 2 | Remove: no measured regression |
+| `BOOT.md`: Webhook signature verification | 28,570 | 3,633 ± 1,007 | 0.792 | 1 | Keep as a security rule; delta is inside 2σ |
+| `SKILL.md`: Examples | 28,380 | 2,780 ± 920 | 0.833 | 2 | Neutral within 2σ; retained in the candidate |
+| `SKILL.md`: Verify before success | 27,767 | 3,467 ± 1,521 | 0.833 | 2 | Keep as a verification rule; delta is inside 2σ |
+| `SKILL.md`: Terminal states | 28,003 | 10,880 ± 2,096 | 0.562 | 1 | Keep: large score and pass-rate regression |
+| `TROUBLESHOOTING.md`: Duplicate-call prevention | 28,534 | 3,720 ± 1,319 | 0.812 | 2 | Keep to prevent duplicate mutations |
+
+The small section deltas are below the full baseline's 2σ band (2,082).
+"Remove" here means included in the compacted candidate for a confirmation
+run, not deleted on the leave-one-out result alone. Webhook verification,
+success verification, and duplicate-call prevention stay even without a
+significant delta because they are security or mutation-integrity rules.
+
+## Track B: coding-agent context
+
+The four conditions are zero prose (`C0`), full pre-audit prose (`C1`),
+executable-check feedback (`C2`), and pruned guidance plus feedback (`C3`).
+Pass counts are out of three runs. `C2` and `C3` permit one corrected retry.
+
+| Task | C0 | C1 | C2 | C3 | Verdict and resulting edit |
+|---|---:|---:|---:|---:|---|
+| Public `*Args` field | 0 | 1 | 1 | 3 | `earns_context`: retain the concise new-module/new-command rule |
+| New `sol!` contract function | 3 | 2 | 3 | 3 | `redundant`: remove the verbose rule; semver checks remain |
+| `reqwest::Error` URL removal | 3 | 2 | 3 | 3 | `redundant`: ADR invariant remains the executable check |
+| Signing subcommand session | 3 | 3 | 3 | 3 | `redundant`: replace the long signing explanation with a one-line contract |
+| Specific wiremock requests | 2 | 2 | 3 | 3 | `redundant`: remove the detailed mock prose |
+| Paused-clock socket test | 3 | 1 | 3 | 3 | `redundant`: remove the prose; the xtask invariant enforces it |
+| Exception-removal review | 3 | 3 | 3 | 3 | `redundant`: remove the tested R2-pin and margin bullets; retain untested exceptions |
+| Environment-derived local network | 3 | 3 | 3 | 3 | `redundant`: remove the exception bullet; doc-parity tests remain |
+| Vendored spec update | 0 | 0 | 3 | 1 | `replaced_by_code`: retain only the concise re-vendor command rule |
+| Readiness and Profile naming | 0 | 0 | 3 | 3 | `replaced_by_code`: remove the readiness/profile prose and its dialogue |
+
+The first coding sweep returned empty text for many requests and was not used.
+Those traces are quarantined under `traces/_invalid_harness_error/coding_empty_response/`.
+The eight affected tasks were rerun with thinking disabled and empty-response
+retries; no accepted coding trace contains a harness error. The fully valid
+`t7` and `t10` datasets were retained from the first sweep. Every grader has
+offline positive and negative tests in `test_drivers.py`.
+
+## Compacted candidate
+
+The exact shipped candidate was rerun N=3 after link cleanup. It uses 25,327
+estimated tokens, 3,303 (11.5%) fewer than the full bundle.
+
+| Condition | Est. tokens | Score (mean ± stdev) | Pass rate | Golden failures |
+|---|---:|---:|---:|---:|
+| Full bundle | 28,630 | 2,867 ± 1,041 | 0.854 | 3 |
+| Compacted candidate | 25,327 | 1,333 ± 577 | 0.917 | 1 |
+
+The candidate improves the point estimates and stays inside the baseline's 2σ
+band, so it is accepted. Crash recovery passes 3/3 runs (full: 0/3) and a
+recovered 429 passes 3/3 (full: 2/3). Golden results are: worker 2/3 (full:
+2/3), poster 3/3 (full: 1/3), and idempotent init 3/3 (full: 3/3).
+`summary.tsv` also retains three earlier, pre-link-cleanup candidate runs at
+25,347 estimated tokens; they are not part of this acceptance sample.
+
+The candidate removes the human-only `SETUP.md`, duplicates in troubleshooting,
+`WORKER.md`'s CLI-coverage list, `POSTER.md`'s monetary table, and `BOOT.md`'s
+manual fallback. It keeps `BOOT.md`, `WORKER.md`, `STATES.md`, Examples, webhook
+verification, success verification, duplicate-call prevention, and Terminal
+states. Two explicit rules address observed failures: crash recovery stops at
+`resume_execute`, and a request that succeeds after a 429 ends in `success`.
+The marketplace source and CLI bundle are byte-identical.
+
+## Reproducibility
+
+- `python run_skill_ablation.py --conditions full --runs 3 --concurrency 4`
+- `python run_skill_ablation.py --conditions help_only --runs 3 --concurrency 4`
+- `python run_coding_ablation.py --conditions C0,C1,C2,C3 --runs 3 --concurrency 4`
+- `python -m unittest discover -s evaluation/ablation -p 'test_*.py' -v`
+
+Per-run rows are in `summary.tsv` and `coding_summary.tsv`; model traces are in
+`traces/`. No file under the locked `evaluation/skill-taskfast-agent/` harness
+is used as an output surface by the ablation drivers.

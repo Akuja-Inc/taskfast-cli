@@ -1,0 +1,12 @@
+{
+  "task": "t1_args_flag",
+  "condition": "C0",
+  "run_index": 2,
+  "passed": false,
+  "n_calls": 1,
+  "failures": [
+    "added field to an existing struct: `pub reveal_secrets: bool,` \u2014 put new behavior in a new module/command, never a field on a public *Args (AGENTS.md semver rule)"
+  ],
+  "model_agent": "glm-5.3-flash",
+  "output": "```diff\n--- a/crates/taskfast-cli/src/cmd/config.rs\n+++ b/crates/taskfast-cli/src/cmd/config.rs\n@@ -6,7 +6,8 @@\n //! * `show` \u2014 dump the config with `api_key` redacted to its last 4 chars,\n //!   and the `claim_token` of a `claim_url` likewise (gh#238: whoever opens\n //!   that link and signs in becomes the agent's owner). `--reveal` prints\n-//!   the full values (e.g. for piping into an env var in a one-shot).\n+//!   the full values (e.g. for piping into an env var in a one-shot);\n+//!   `--reveal-secrets` is an accepted alias with the same effect.\n //! * `path` \u2014 print the resolved config path. Useful for `jq -r\n //!   .data.path` in a shell wrapper that needs to mount the file.\n //! * `set <key> <value>` \u2014 mutate a single field. Keys are allowlisted so\n@@ -32,9 +33,9 @@\n     /// Print the current config as JSON. `api_key` is redacted to\n     /// `***<last4>`, and a `claim_url`'s `claim_token` likewise, unless\n-    /// `--reveal` is passed.\n+    /// `--reveal` (or its alias `--reveal-secrets`) is passed.\n     Show(ShowArgs),\n     /// Print the resolved config path (respects `--config` /\n     /// `TASKFAST_CONFIG`).\n     Path,\n@@ -51,6 +52,13 @@ pub struct ShowArgs {\n     /// sit in your shell history.\n     #[arg(long)]\n     pub reveal: bool,\n+\n+    /// Alias of `--reveal`: print secret values (`api_key`, and a\n+    /// `claim_url`'s `claim_token`) in full instead of the `***<last4>`\n+    /// redaction. Either flag is accepted on its own; passing both\n+    /// behaves the same as passing one.\n+    #[arg(long)]\n+    pub reveal_secrets: bool,\n }\n \n #[derive(Debug, Args)]\n@@ -81,8 +89,9 @@ pub async fn run(ctx: &Ctx, cmd: Command) -> CmdResult {\n fn show(ctx: &Ctx, args: ShowArgs) -> CmdResult {\n     let cfg = Config::load(&ctx.config_path)?;\n+    let reveal = args.reveal || args.reveal_secrets;\n     let data = json!({\n         \"path\": ctx.config_path.display().to_string(),\n-        \"config\": serialize_for_display(&cfg, args.reveal),\n+        \"config\": serialize_for_display(&cfg, reveal),\n     });\n     Ok(Envelope::success(ctx.environment, ctx.dry_run, data))\n }\n```"
+}

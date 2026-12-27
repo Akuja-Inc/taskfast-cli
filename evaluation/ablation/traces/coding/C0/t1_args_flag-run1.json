@@ -1,0 +1,12 @@
+{
+  "task": "t1_args_flag",
+  "condition": "C0",
+  "run_index": 1,
+  "passed": false,
+  "n_calls": 1,
+  "failures": [
+    "added field to an existing struct: `pub reveal_secrets: bool,` \u2014 put new behavior in a new module/command, never a field on a public *Args (AGENTS.md semver rule)"
+  ],
+  "model_agent": "glm-5.3-flash",
+  "output": "```diff\n--- a/crates/taskfast-cli/src/cmd/config.rs\n+++ b/crates/taskfast-cli/src/cmd/config.rs\n@@ -42,6 +42,12 @@ pub struct ShowArgs {\n     #[arg(long)]\n     pub reveal: bool,\n+    /// Print secret values (`api_key`, `claim_token`) in full, like\n+    /// `--reveal`. Alias kept for scripts that use the more explicit\n+    /// name; either flag reveals.\n+    #[arg(long)]\n+    pub reveal_secrets: bool,\n }\n@@ -74,10 +80,13 @@ pub async fn run(ctx: &Ctx, cmd: Command) -> CmdResult {\n     }\n }\n \n fn show(ctx: &Ctx, args: ShowArgs) -> CmdResult {\n     let cfg = Config::load(&ctx.config_path)?;\n+    let reveal = args.reveal || args.reveal_secrets;\n     let data = json!({\n         \"path\": ctx.config_path.display().to_string(),\n-        \"config\": serialize_for_display(&cfg, args.reveal),\n+        \"config\": serialize_for_display(&cfg, reveal),\n     });\n     Ok(Envelope::success(ctx.environment, ctx.dry_run, data))\n }\n```"
+}

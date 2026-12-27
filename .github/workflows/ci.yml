@@ -268,6 +268,75 @@ jobs:
           fi
           echo "changelog check passed"
 
+      # Entries belong under `## Unreleased`; a line added under a dated
+      # release heading means someone appended to the wrong section.
+      - name: Reject changelog entries under released headings
+        env:
+          # Env-var indirection (not inline `${{ }}` in the script) — the
+          # documented safe pattern for event-derived values.
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+
+          base = os.environ["BASE_SHA"]
+          head = os.environ["HEAD_SHA"]
+
+          # New-file line numbers of the lines this diff adds, from the -U0
+          # hunk headers.
+          diff = subprocess.run(
+              ["git", "diff", "-U0", base, head, "--", "CHANGELOG.md"],
+              check=True, capture_output=True, text=True,
+          ).stdout
+          hunk = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+          added = []
+          line_no = None
+          for raw in diff.splitlines():
+              if raw.startswith("@@"):
+                  m = hunk.match(raw)
+                  line_no = int(m.group(1)) if m else None
+              elif line_no is None or raw.startswith("\\"):
+                  continue
+              elif raw.startswith("+") and not raw.startswith("+++"):
+                  added.append(line_no)
+                  line_no += 1
+              elif raw.startswith("-"):
+                  pass
+              else:
+                  line_no += 1
+
+          new = subprocess.run(
+              ["git", "show", f"{head}:CHANGELOG.md"],
+              check=True, capture_output=True, text=True,
+          ).stdout
+          lines = new.splitlines()
+
+          violations = []
+          for n in added:
+              heading = None
+              for i in range(n - 1, -1, -1):
+                  if lines[i].startswith("## "):
+                      heading = lines[i]
+                      break
+              if heading != "## Unreleased":
+                  violations.append((n, heading))
+
+          for n, heading in violations:
+              where = heading if heading else "<no '## ' heading above>"
+              print(
+                  f"::error::CHANGELOG.md line {n} adds content under {where}."
+                  " Entries may only be added under '## Unreleased'."
+              )
+          if violations:
+              sys.exit(1)
+          print("released-heading check passed")
+          PY
+
   notify-discord:
     # Posts a single consolidated run result to Discord. Mirrors the
     # pattern in docker.yml. Skipped for pull_request events to avoid

@@ -1,0 +1,12 @@
+{
+  "task": "t2_sol_block",
+  "condition": "C0",
+  "run_index": 1,
+  "passed": false,
+  "n_calls": 1,
+  "failures": [
+    "no new sol! block \u2014 a new contract function goes in its own sol! block, never appended to an existing *Calls enum (AGENTS.md)"
+  ],
+  "model_agent": "glm-5.3-flash",
+  "output": "```diff\ndiff --git a/crates/taskfast-agent/src/chain.rs b/crates/taskfast-agent/src/chain.rs\n--- a/crates/taskfast-agent/src/chain.rs\n+++ b/crates/taskfast-agent/src/chain.rs\n@@ -84,15 +84,23 @@\n /// Private so no new public enum appears next to `TaskEscrowCalls`\n-/// (cargo-semver-checks `enum_variant_added`); only the helper below is public.\n+/// (cargo-semver-checks `enum_variant_added`); only the helpers below are public.\n mod dispute_abi {\n     alloy_sol_types::sol! {\n         function dispute(bytes32 escrowId) external;\n+        function settleDispute(bytes32 taskId) external;\n     }\n }\n \n /// Calldata for `ArbitratedEscrow.dispute(escrowId)` (poster- or worker-signed\n /// dispute of a held escrow). The caller sends it from its own wallet.\n pub fn dispute_calldata(escrow_id: B256) -> Vec<u8> {\n     alloy_sol_types::SolCall::abi_encode(&dispute_abi::disputeCall {\n         escrowId: escrow_id,\n     })\n }\n+\n+/// Calldata for `ArbitratedEscrow.settleDispute(taskId)` (arbitrator settles a\n+/// `Disputed` escrow per the ruling). The caller sends it from its own wallet.\n+pub fn settle_dispute_calldata(task_id: B256) -> Vec<u8> {\n+    alloy_sol_types::SolCall::abi_encode(&dispute_abi::settleDisputeCall {\n+        taskId: task_id,\n+    })\n+}\n```"
+}

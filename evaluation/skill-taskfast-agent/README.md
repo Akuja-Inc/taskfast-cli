@@ -11,8 +11,8 @@ pip install -r requirements.txt
 export ZAI_API_KEY=...                # required
 # optional:
 export ZAI_ENDPOINT_STYLE=anthropic    # default; openai requires paas/v4 billing bucket
-export AGENT_MODEL=glm-5-turbo
-export OPTIMIZER_MODEL=glm-5.1
+export AGENT_MODEL=glm-5.3-flash
+export OPTIMIZER_MODEL=glm-5.4
 
 # Baseline (3 runs, records per-run rows)
 python run_eval.py --baseline --runs 3

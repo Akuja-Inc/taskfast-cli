@@ -27,7 +27,7 @@ MSRV is **Rust 1.97** (pinned in `rust-toolchain.toml`). CI tests on stable and
 `1.97`; do not use features newer than 1.97 without bumping `rust-version` in
 `Cargo.toml`.
 
-- Before the first push, run `cargo +stable clippy` with the flags above; before review, run the macOS-sensitive tests (on a Mac or in CI), and compare resolved paths in any test that prints a path.
+- Before review, run the macOS-sensitive tests (on a Mac or in CI), and compare resolved paths in any test that prints a path.
 - Collect regression evidence with `cargo test --workspace --locked --no-fail-fast`, because Cargo otherwise stops at the first failed test binary.
 - Set one `CARGO_TARGET_DIR` per worktree before the first build, for tests, gates and pushes, and use a private tempdir in tests: test binaries hold checkout paths.
 - Put every path a filesystem test writes under a unique root outside any workspace, pass lookup helpers that root, and run once with a sentinel file and once with an in-tree `CARGO_TARGET_DIR`.
@@ -50,11 +50,10 @@ Run once after cloning to enable the same gates CI uses:
 
 - `pre-commit` runs `cargo fmt --check` (+ `gitleaks` and `typos` if installed).
 - `commit-msg` enforces Conventional Commits on the subject line.
-- `pre-push` runs `cargo clippy -D warnings`, `cargo test`, and `cargo doc -D warnings`.
+- `pre-push` runs the clippy/test/doc gates for code changes and skips them for Markdown-only pushes.
 - Set `TASKFAST_FULL_GATE=1` before `git push` to also run `cargo audit` +
   `cargo deny` locally (catches supply-chain fails before CI). Requires
   `cargo install cargo-audit cargo-deny`.
-- Before `cargo test` or a push, point `TMPDIR` at a mode-700 directory with no parent that its group or others can write, unless that parent is sticky; the state-store tests fail elsewhere.
 - Run `gh pr create` only after `git ls-remote origin <branch>` shows your commit, because a failed hook stops the push.
 
 Bypass a hook with `--no-verify` (CI will still block).

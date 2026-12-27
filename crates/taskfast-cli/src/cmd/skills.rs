@@ -59,7 +59,6 @@ const BUNDLED_FILES: &[BundledFile] = &[
     bundled_file!("SKILL.md"),
     bundled_file!("reference/BOOT.md"),
     bundled_file!("reference/POSTER.md"),
-    bundled_file!("reference/SETUP.md"),
     bundled_file!("reference/STATES.md"),
     bundled_file!("reference/TROUBLESHOOTING.md"),
     bundled_file!("reference/WORKER.md"),

@@ -1,0 +1,10 @@
+{
+  "task": "t3_without_url",
+  "condition": "C0",
+  "run_index": 2,
+  "passed": true,
+  "n_calls": 1,
+  "failures": [],
+  "model_agent": "glm-5.3-flash",
+  "output": "```diff\n--- a/crates/taskfast-cli/src/cmd/ping.rs\n+++ b/crates/taskfast-cli/src/cmd/ping.rs\n@@ -41,22 +41,26 @@ pub struct Args;\n pub async fn run(ctx: &Ctx, _args: Args) -> CmdResult {\n-    let (latency_ms, endpoint, base_url, authenticated) = match ctx.api_key.as_deref() {\n-        Some(_) => probe_authenticated(ctx).await?,\n-        None => probe_anonymous(ctx).await?,\n+    let (latency_ms, endpoint, base_url, authenticated, version) = match ctx.api_key.as_deref() {\n+        Some(_) => {\n+            let (latency_ms, endpoint, base_url, authenticated) = probe_authenticated(ctx).await?;\n+            let version = probe_version(ctx).await?;\n+            (latency_ms, endpoint, base_url, authenticated, version)\n+        }\n+        None => {\n+            let (latency_ms, endpoint, base_url, authenticated) = probe_anonymous(ctx).await?;\n+            (latency_ms, endpoint, base_url, authenticated, None)\n+        }\n     };\n \n     let data = json!({\n         \"pong\": true,\n         \"latency_ms\": latency_ms,\n         \"endpoint\": endpoint,\n         \"base_url\": base_url,\n         \"authenticated\": authenticated,\n+        \"version\": version,\n     });\n     Ok(Envelope::success(ctx.environment, ctx.dry_run, data))\n }\n+\n+/// Best-effort `GET /version` probe. The server version is reported when the\n+/// endpoint answers; a transport failure is surfaced as a network error the\n+/// same way the rest of this file maps reqwest failures.\n+async fn probe_version(ctx: &Ctx) -> Result<Option<String>, CmdError> {\n+    let client = ctx.client()?;\n+    match client.version().await {\n+        Ok(version) => Ok(Some(version)),\n+        Err(e) => Err(CmdError::Network(e.without_url().to_string())),\n+    }\n }\n \n async fn probe_authenticated(ctx: &Ctx) -> Result<(u64, &'static str, String, bool), CmdError> {\n```"
+}

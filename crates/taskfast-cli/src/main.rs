@@ -446,3 +446,9 @@ fn init_logging(level: &str, format: LogFormat) {
     };
     let _ = tracing_subscriber::registry().with(layer).try_init();
 }
+
+#[cfg(test)]
+mod doc_commands;
+
+#[cfg(test)]
+mod doc_parity;

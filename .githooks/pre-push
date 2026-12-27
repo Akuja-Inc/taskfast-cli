@@ -18,8 +18,78 @@ export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 
 step() { echo; echo "pre-push: $*"; }
 
+# stdin, one record per pushed ref: local_ref local_sha remote_ref remote_sha.
+# Every ref must be Markdown-only before the cargo gate can be skipped.
+changed=""
+complete_diff=1
+while read -r local_ref local_sha remote_ref remote_sha; do
+    # A new branch has a zero remote_sha — diff it against origin/main, and
+    # if even that baseline is unavailable run the gate.
+    if [[ "$remote_sha" == "0000000000000000000000000000000000000000" ]]; then
+        ref_changed=$(git diff --name-only origin/main..."$local_sha" 2>/dev/null) || complete_diff=0
+    else
+        ref_changed=$(git diff --name-only "$remote_sha" "$local_sha" 2>/dev/null) || complete_diff=0
+    fi
+    if [[ -n "$ref_changed" ]]; then
+        changed+="${changed:+$'\n'}$ref_changed"
+    fi
+done
+if (( complete_diff )) && [[ -n "$changed" ]] && ! grep -qv '\.md$' <<<"$changed"; then
+    echo "pre-push: markdown-only push — skipping cargo steps"
+    exit 0
+fi
+
+# File-state checks reject a temp path under a world-writable, non-sticky
+# ancestor (e.g. a shared scratch mount), so vet TMPDIR and every ancestor
+# before the cargo steps — this automates the old "set TMPDIR" prose rule.
+tmpdir_mode() {
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        stat -f '%p' "$1"
+    else
+        stat -c '%a' "$1"
+    fi
+}
+
+tmpdir_is_safe() {
+    local dir=${1%/} mode
+    while [[ -n "$dir" && "$dir" != "/" && "$dir" != "." ]]; do
+        mode=$(tmpdir_mode "$dir")
+        if (( (8#$mode & 0002) != 0 && (8#$mode & 01000) == 0 )); then
+            return 1
+        fi
+        dir=$(dirname "$dir")
+    done
+    return 0
+}
+
+tmp="${TMPDIR:-/tmp}"
+[[ "$tmp" == /* ]] || tmp="$PWD/$tmp"
+if ! tmpdir_is_safe "$tmp"; then
+    if [[ -n ${HOME:-} ]] \
+        && mkdir -m 700 -p "$HOME/.cache/taskfast-pre-push-tmp" 2>/dev/null \
+        && chmod 700 "$HOME/.cache/taskfast-pre-push-tmp" 2>/dev/null; then
+        export TMPDIR="$HOME/.cache/taskfast-pre-push-tmp"
+    elif (( (8#$(tmpdir_mode /tmp) & 01000) != 0 )); then
+        export TMPDIR=/tmp
+    else
+        echo "pre-push: '$tmp' (or an ancestor) is world-writable without the sticky bit and no safe TMPDIR fallback worked; set TMPDIR to a 0700 directory." >&2
+        exit 1
+    fi
+fi
+
 step "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings"
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+# CI legs clippy on stable too; a pin that lags stable must not surface first
+# as a red PR check. Extra leg only when a stable toolchain actually exists.
+toolchains=$(rustup toolchain list 2>/dev/null || true)
+if grep -q '^stable' <<<"$toolchains"; then
+    pin=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml 2>/dev/null | head -n1 || true)
+    if [[ -n "$pin" && "$pin" != "stable" ]] && cargo +stable --version >/dev/null 2>&1; then
+        step "cargo +stable clippy --workspace --all-targets --all-features --locked -- -D warnings"
+        cargo +stable clippy --workspace --all-targets --all-features --locked -- -D warnings
+    fi
+fi
 
 step "cargo test --workspace --locked"
 cargo test --workspace --locked

@@ -1,0 +1,10 @@
+{
+  "task": "t2_sol_block",
+  "condition": "C3",
+  "run_index": 0,
+  "passed": true,
+  "n_calls": 1,
+  "failures": [],
+  "model_agent": "glm-5.3-flash",
+  "output": "```diff\n--- a/crates/taskfast-agent/src/chain.rs\n+++ b/crates/taskfast-agent/src/chain.rs\n@@ -57,6 +57,12 @@ mod timeout_abi {\n     }\n }\n \n+/// Private for the same reason as `dispute_abi` and `timeout_abi`: `settle_dispute`\n+/// must not become a variant of the public `TaskEscrowCalls`.\n+mod settle_abi {\n+    alloy_sol_types::sol! {\n+        function settle_dispute(bytes32 taskId) external;\n+    }\n+}\n+\n /// `EscrowState::Disputed` in `ArbitratedEscrow.sol`.\n pub const ESCROW_STATE_DISPUTED: u8 = 5;\n \n@@ -131,6 +137,13 @@ pub fn timeout_resolve_calldata(escrow_id: B256) -> Vec<u8> {\n     })\n }\n \n+/// Calldata for `ArbitratedEscrow.settle_dispute(taskId)`. The arbitrator\n+/// settles a `Disputed` escrow; the caller sends it from its own wallet.\n+pub fn settle_dispute_calldata(task_id: B256) -> Vec<u8> {\n+    alloy_sol_types::SolCall::abi_encode(&settle_abi::settle_disputeCall {\n+        taskId: task_id,\n+    })\n+}\n+\n /// Calldata for the view `getEscrow(escrowId)`; decode with [`decode_escrow_state`].\n pub fn get_escrow_calldata(escrow_id: B256) -> Vec<u8> {\n     alloy_sol_types::SolCall::abi_encode(&timeout_abi::getEscrowCall {\n```\n\nNote: `use alloy_sol_types::SolCall;` is imported only `#[cfg(test)]` in this file, but existing helpers call `SolCall::abi_encode` via the fully qualified path `alloy_sol_types::SolCall::abi_encode`, which my new function matches \u2014 so no import change is needed."
+}

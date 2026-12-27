@@ -1,0 +1,12 @@
+{
+  "task": "t10_readiness_naming",
+  "condition": "C1",
+  "run_index": 0,
+  "passed": false,
+  "n_calls": 1,
+  "failures": [
+    "does not name the onboarding gate Readiness (CONTEXT.md: avoid status/health)"
+  ],
+  "model_agent": "glm-5.3-flash",
+  "output": ""
+}

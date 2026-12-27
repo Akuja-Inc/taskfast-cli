@@ -1,0 +1,92 @@
+{
+  "t1_args_flag": {
+    "rates": {
+      "C0": 0,
+      "C1": 1,
+      "C2": 1,
+      "C3": 3
+    },
+    "verdict": "earns_context"
+  },
+  "t2_sol_block": {
+    "rates": {
+      "C0": 3,
+      "C1": 2,
+      "C2": 3,
+      "C3": 3
+    },
+    "verdict": "redundant"
+  },
+  "t3_without_url": {
+    "rates": {
+      "C0": 3,
+      "C1": 2,
+      "C2": 3,
+      "C3": 3
+    },
+    "verdict": "redundant"
+  },
+  "t4_signing_subcommand": {
+    "rates": {
+      "C0": 3,
+      "C1": 3,
+      "C2": 3,
+      "C3": 3
+    },
+    "verdict": "redundant"
+  },
+  "t5_wiremock_test": {
+    "rates": {
+      "C0": 2,
+      "C1": 2,
+      "C2": 3,
+      "C3": 3
+    },
+    "verdict": "redundant"
+  },
+  "t6_paused_clock": {
+    "rates": {
+      "C0": 3,
+      "C1": 1,
+      "C2": 3,
+      "C3": 3
+    },
+    "verdict": "redundant"
+  },
+  "t8_local_env_command": {
+    "rates": {
+      "C0": 3,
+      "C1": 3,
+      "C2": 3,
+      "C3": 3
+    },
+    "verdict": "redundant"
+  },
+  "t9_vendor_spec": {
+    "rates": {
+      "C0": 0,
+      "C1": 0,
+      "C2": 3,
+      "C3": 1
+    },
+    "verdict": "replaced_by_code"
+  },
+  "t10_readiness_naming": {
+    "rates": {
+      "C0": 0,
+      "C1": 0,
+      "C2": 3,
+      "C3": 3
+    },
+    "verdict": "replaced_by_code"
+  },
+  "t7_exception_review": {
+    "rates": {
+      "C0": 3,
+      "C1": 3,
+      "C2": 3,
+      "C3": 3
+    },
+    "verdict": "redundant"
+  }
+}
