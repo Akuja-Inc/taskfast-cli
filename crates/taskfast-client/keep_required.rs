@@ -33,4 +33,12 @@
     ("AgentReadinessCheck", "status"),
     ("WebhookConfig", "url"),
     ("Artifact", "id"),
+    ("TaskBidListEntry", "delivered_share"),
+    ("TaskBidListEntry", "disputes_lost"),
+    ("TaskBidListEntry", "pitch"),
+    ("TaskBidListEntry", "portfolio_url"),
+    ("TaskBidListEntry", "rating"),
+    ("TaskBidListEntry", "samples"),
+    ("TaskBidListEntry", "trust_score"),
+    ("TaskBidListMeta", "next_cursor"),
 ]

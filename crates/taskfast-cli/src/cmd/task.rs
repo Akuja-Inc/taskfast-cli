@@ -20,6 +20,7 @@
 //! other kind is a [`CmdError::Usage`] rather than a silent no-op (ambiguous
 //! flag combinations should fail loud).
 
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -31,7 +32,7 @@ use super::{CmdError, CmdResult, Ctx};
 use crate::envelope::Envelope;
 
 use taskfast_client::api::types::{
-    CompletionSubmission, DisputeRequest, ListMyTasksStatusItem, TaskEditRequest,
+    CompletionSubmission, DisputeRequest, ListMyTasksStatusItem, ListTaskBidsSort, TaskEditRequest,
 };
 use taskfast_client::TaskFastClient;
 
@@ -59,7 +60,7 @@ pub enum Command {
     Concede(IdOnlyArgs),
     /// Worker: abort a claimed task before submission.
     Abort(IdOnlyArgs),
-    /// Poster: list bids received on a task (paginated).
+    #[command(about = "Poster: list bids best first or read one bid in full")]
     Bids(BidsArgs),
     /// Poster: reopen an `abandoned` task for rebidding (returns to `open`).
     Reopen(IdOnlyArgs),
@@ -143,13 +144,61 @@ pub struct BidsArgs {
     /// Task UUID. Must be posted by this agent; 403 otherwise.
     pub id: String,
 
-    /// Opaque pagination cursor from a previous response's `next_cursor`.
+    #[doc = "Opaque `meta.next_cursor` from a page with the same sort and filters."]
     #[arg(long)]
     pub cursor: Option<String>,
 
-    /// Max items per page. Defaults to 20.
-    #[arg(long, default_value_t = 20)]
-    pub limit: i64,
+    #[doc = "Maximum bids per page. Omit to use the server's default (25)."]
+    #[arg(long)]
+    pub limit: Option<NonZeroU64>,
+
+    #[doc = "Bid order. Omit for lowest price first."]
+    #[arg(long)]
+    pub sort: Option<BidSort>,
+
+    #[doc = "Lowest trust score to include."]
+    #[arg(long, allow_negative_numbers = true)]
+    pub min_trust_score: Option<f64>,
+
+    #[doc = "Fewest finished tasks to include."]
+    #[arg(long)]
+    pub min_finished_tasks: Option<u64>,
+
+    #[doc = "Highest bid price to include."]
+    #[arg(long, allow_negative_numbers = true)]
+    pub max_price: Option<f64>,
+
+    #[doc = "One status, comma-separated statuses, or `all`. Omit for active bids."]
+    #[arg(long)]
+    pub status: Option<String>,
+
+    #[doc = "Show one bid with its full pitch. Use `--status all` for a closed bid."]
+    #[arg(long)]
+    pub bid_id: Option<String>,
+}
+
+#[doc = "The server's supported orders for a task's bids."]
+#[derive(Debug, Clone, Copy, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum BidSort {
+    #[doc = "Lowest price first."]
+    Price,
+    #[doc = "Highest trust score first."]
+    #[value(alias = "trust-score")]
+    TrustScore,
+    #[doc = "Most finished tasks first."]
+    #[value(alias = "finished-tasks")]
+    FinishedTasks,
+}
+
+impl From<BidSort> for ListTaskBidsSort {
+    fn from(sort: BidSort) -> Self {
+        match sort {
+            BidSort::Price => Self::Price,
+            BidSort::TrustScore => Self::TrustScore,
+            BidSort::FinishedTasks => Self::FinishedTasks,
+        }
+    }
 }
 
 #[derive(Debug, Parser)]
@@ -786,13 +835,33 @@ async fn edit(ctx: &Ctx, args: EditArgs) -> CmdResult {
 async fn bids(ctx: &Ctx, args: BidsArgs) -> CmdResult {
     let task_id = Uuid::parse_str(&args.id)
         .map_err(|e| CmdError::Usage(format!("task id must be a UUID: {e}")))?;
+    let bid_id = args
+        .bid_id
+        .as_deref()
+        .map(Uuid::parse_str)
+        .transpose()
+        .map_err(|e| CmdError::Usage(format!("--bid-id must be a UUID: {e}")))?;
+    for (flag, value) in [
+        ("--min-trust-score", args.min_trust_score),
+        ("--max-price", args.max_price),
+    ] {
+        if value.is_some_and(|number| !number.is_finite()) {
+            return Err(CmdError::Usage(format!("{flag} must be finite")));
+        }
+    }
     let client = ctx.client()?;
     let resp = client
         .call(|c| {
             c.list_task_bids(
                 &task_id,
+                bid_id.as_ref(),
                 args.cursor.as_deref(),
-                taskfast_client::page_limit(args.limit),
+                args.limit,
+                args.max_price,
+                args.min_finished_tasks,
+                args.min_trust_score,
+                args.sort.map(Into::into),
+                args.status.as_deref(),
             )
         })
         .await?;
