@@ -35,6 +35,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   - `fee retry` checks the served calldata, then the node, then the wallet, and a fresh retry's `--dry-run` takes no run lock and writes no state file. A retry that reuses a saved voucher still asks no node and opens no wallet.
   - `cast call` and `cast rpc` check the node's `eth_chainId` before their own request. `cast rpc --dry-run` stays offline. A `--rpc-url` off the deployment's host still needs no API key and never receives one.
 
+### Changed
+
+- Raised the minimum versions of `alloy-signer`, `alloy-signer-local`, `alloy-consensus` and `alloy-eips` from 2.5.0 to 2.9.1.
+
 ### Fixed
 
 - `taskfast-agent` now requires `rustix` 1.1.6 or newer, matching `taskfast-cli`, so the workspace resolves with direct minimal versions.
