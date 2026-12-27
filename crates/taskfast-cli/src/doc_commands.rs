@@ -99,18 +99,33 @@ fn shell_words(text: &str) -> Vec<String> {
 }
 
 /// The command words in a supported Markdown invocation.
-fn invocation(snippet: &str) -> Option<&str> {
+fn invocation(snippet: &str) -> Option<String> {
     let snippet = snippet.trim_start().trim_start_matches("$ ");
-    snippet
-        .strip_prefix("taskfast ")
-        .or_else(|| snippet.split_once("$(taskfast ").map(|(_, rest)| rest))
-        .or_else(|| snippet.strip_prefix("cargo run -p taskfast-cli -- "))
+    if let Some(rest) = snippet.strip_prefix("taskfast ") {
+        return Some(rest.to_string());
+    }
+    if let Some((_, rest)) = snippet.split_once("$(taskfast ") {
+        return Some(rest.to_string());
+    }
+    let words = shell_words(snippet);
+    if words.first().is_some_and(|word| word == "cargo")
+        && words.get(1).is_some_and(|word| word == "run")
+    {
+        let separator = words.iter().position(|word| word == "--")?;
+        let has_package = words[..separator].windows(2).any(|pair| {
+            matches!(pair[0].as_str(), "-p" | "--package") && pair[1] == "taskfast-cli"
+        });
+        if has_package && separator + 1 < words.len() {
+            return Some(words[separator + 1..].join(" "));
+        }
+    }
+    None
 }
 
 /// The first unknown subcommand or flag in one invocation (words after `taskfast`).
 fn unknown(root: &clap::Command, words: &str) -> Option<String> {
     let mut command = root;
-    let mut tokens = shell_words(words).into_iter();
+    let mut tokens = shell_words(words).into_iter().peekable();
     while let Some(token) = tokens.next() {
         // A shell operator, comment or prose dash ends the invocation.
         if matches!(
@@ -138,7 +153,16 @@ fn unknown(root: &clap::Command, words: &str) -> Option<String> {
                 return Some(format!("--{flag}"));
             };
             if !inline && arg.get_action().takes_values() {
-                tokens.next();
+                let optional_value = tokens.peek().is_some_and(|next| {
+                    !next.starts_with('-')
+                        && !matches!(
+                            next.as_str(),
+                            "|" | "||" | "&&" | ";" | "#" | ">" | "2>" | "→" | "—"
+                        )
+                });
+                if optional_value {
+                    tokens.next();
+                }
             }
         } else if command.has_subcommands() {
             // `approve|dispute` and `approve/dispute` name several commands.
@@ -177,7 +201,7 @@ fn documented_commands_exist() {
             let invocation = invocation(&snippet);
             if let Some(words) = invocation {
                 checked += 1;
-                if let Some(name) = unknown(&command, words) {
+                if let Some(name) = unknown(&command, &words) {
                     wrong.push(format!("{rel}:{line}: `{name}` in `taskfast {words}`"));
                 }
             }
@@ -202,10 +226,16 @@ fn a_wrong_name_is_reported() {
     assert_eq!(unknown(&command, "task get <task_id> --env prod"), None);
     let cargo = invocation("cargo run -p taskfast-cli -- config frobnicate").unwrap();
     assert_eq!(
-        unknown(&command, cargo),
+        unknown(&command, &cargo),
         Some("frobnicate".into()),
         "cargo run examples must reach the command gate"
     );
+    let markdown = "```bash\n$ cargo run --locked -p taskfast-cli -- config frobnicate\n$ cargo run -p taskfast-cli -- config --verbose --frobnicate\n```";
+    let mut snippets = code(markdown).into_iter();
+    let first = invocation(&snippets.next().unwrap().1).unwrap();
+    assert_eq!(unknown(&command, &first), Some("frobnicate".into()));
+    let second = invocation(&snippets.next().unwrap().1).unwrap();
+    assert_eq!(unknown(&command, &second), Some("--frobnicate".into()));
     assert_eq!(
         unknown(&command, "task get <task_id> --config \"a b\""),
         None,

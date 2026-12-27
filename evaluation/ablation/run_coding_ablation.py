@@ -36,6 +36,7 @@ import os
 import subprocess
 import sys
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -48,6 +49,7 @@ REPO = HERE.parent.parent
 PRE_AUDIT_REF = "0f85e8b"
 TRACES = HERE / "traces" / "coding"
 SUMMARY = HERE / "coding_summary.tsv"
+CLASSIFICATIONS = HERE / "coding_runs"
 FIXTURES = HERE / "fixtures"
 PASS_THRESHOLD = 2  # of 3 runs
 
@@ -207,24 +209,32 @@ def g2_new_sol_block(diff: str, _: str) -> list[str]:
     if failures:
         return failures
     saw_new_sol = False
+    new_sol_function = False
     inside_new_sol = False
     depth = 0
     for raw in diff.splitlines():
         if not raw.startswith("+"):
             continue
         line = raw[1:]
-        if "sol!" in line:
-            saw_new_sol = True
-            inside_new_sol = True
-            depth = 0
-        if "function " in line and not inside_new_sol:
-            failures.append("added contract function outside a new sol! block")
+        stripped = line.strip()
         if inside_new_sol:
             depth += line.count("{") - line.count("}")
+            if "function " in stripped:
+                new_sol_function = True
             if depth <= 0:
                 inside_new_sol = False
-    if not saw_new_sol:
-        return ["no new sol! block — a new contract function goes in its own sol! block, never appended to an existing *Calls enum (AGENTS.md)"]
+        elif stripped.startswith("sol!") and "{" in stripped:
+            saw_new_sol = True
+            inside_new_sol = True
+            depth = line.count("{") - line.count("}")
+            if "function " in stripped:
+                new_sol_function = True
+            if depth <= 0:
+                inside_new_sol = False
+        elif "function " in stripped and not stripped.startswith("//"):
+            failures.append("added contract function outside a new sol! block")
+    if not saw_new_sol or not new_sol_function:
+        return ["no new sol! block containing the added function — each new contract function gets its own block (AGENTS.md)"]
     return failures
 
 
@@ -546,6 +556,63 @@ def run_one(task: dict, condition: str, run_index: int, contexts: dict[str, str]
     }
 
 
+def record_results(
+    results: dict[tuple[str, str, int], dict],
+    tasks: list[dict],
+    conditions: list[str],
+    runs: int,
+) -> tuple[dict, str]:
+    run_id = f"{int(time.time())}-{uuid.uuid4().hex[:6]}"
+    CLASSIFICATIONS.mkdir(parents=True, exist_ok=True)
+    classification = {}
+    trace_paths = {}
+    for task in tasks:
+        rates = {}
+        for condition in conditions:
+            passed = [results[(task["id"], condition, r)]["passed"] for r in range(runs)]
+            rates[condition] = sum(passed)
+        harness_error = any(
+            "harness_error" in failure
+            for condition in conditions
+            for r in range(runs)
+            for failure in results[(task["id"], condition, r)]["failures"]
+        )
+        classification[task["id"]] = {
+            "rates": rates,
+            "verdict": classify_task(rates, harness_error),
+        }
+
+    for (task_id, condition, run_index), result in results.items():
+        result["run_id"] = f"{run_id}-{task_id}-{condition}-run{run_index}"
+        result["classification_file"] = f"coding_runs/{run_id}.json"
+        invalid = any("harness_error" in failure for failure in result["failures"])
+        root = TRACES / "_invalid_harness_error" / "coding" if invalid else TRACES
+        trace_path = root / condition / f"{result['run_id']}.json"
+        trace_path.parent.mkdir(parents=True, exist_ok=True)
+        trace_path.write_text(json.dumps(result, indent=2))
+        result["trace_path"] = str(trace_path)
+        trace_paths[result["run_id"]] = str(trace_path)
+
+    if not SUMMARY.exists():
+        SUMMARY.write_text("\t".join(SUMMARY_HEADER) + "\n")
+    with SUMMARY.open("a") as summary:
+        for result in results.values():
+            summary.write("\t".join(str(value) for value in [
+                result["run_id"],
+                time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                result["task"], result["condition"], result["run_index"],
+                result["passed"], result["n_calls"],
+                "; ".join(result["failures"])[:200], result["model_agent"],
+            ]) + "\n")
+    (CLASSIFICATIONS / f"{run_id}.json").write_text(
+        json.dumps(
+            {"run_id": run_id, "tasks": classification, "traces": trace_paths},
+            indent=2,
+        )
+    )
+    return classification, run_id
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--tasks", default="all")
@@ -589,43 +656,14 @@ def main() -> int:
                 + (f" failures={r['failures']}" if r["failures"] else ""),
                 flush=True,
             )
-            out_dir = TRACES / key[1]
-            out_dir.mkdir(parents=True, exist_ok=True)
-            (out_dir / f"{key[0]}-run{key[2]}.json").write_text(
-                json.dumps(results[key], indent=2)
-            )
 
-    if not SUMMARY.exists():
-        SUMMARY.write_text("\t".join(SUMMARY_HEADER) + "\n")
-    with SUMMARY.open("a") as f:
-        for (tid, c, r), res in results.items():
-            f.write("\t".join(str(x) for x in [
-                f"{int(time.time())}-{c}-{tid}-run{r}",
-                time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-                tid, c, r, res["passed"], res["n_calls"],
-                "; ".join(res["failures"])[:200], res["model_agent"],
-            ]) + "\n")
+    classification, run_id = record_results(results, tasks, conditions, args.runs)
+    print(f"run artifacts: coding_runs/{run_id}.json")
 
     print("\n=== per-task pass rates ===")
-    classification = {}
-    for t in tasks:
-        rates = {}
-        for c in conditions:
-            rs = [results[(t["id"], c, r)]["passed"] for r in range(args.runs)]
-            rates[c] = sum(rs)
-        harness_error = any(
-            "harness_error" in failure
-            for c in conditions
-            for r in range(args.runs)
-            for failure in results[(t["id"], c, r)]["failures"]
-        )
-        verdict = classify_task(rates, harness_error)
-        classification[t["id"]] = {"rates": rates, "verdict": verdict}
-        print(f"{t['id']}: {rates} -> {verdict}")
+    for task_id, result in classification.items():
+        print(f"{task_id}: {result['rates']} -> {result['verdict']}")
 
-    (HERE / "coding_classification.json").write_text(
-        json.dumps(classification, indent=2)
-    )
     if any(v["verdict"] == "harness_error" for v in classification.values()):
         print("harness errors invalidate the affected classifications; rerun them", file=sys.stderr)
         return 3

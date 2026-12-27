@@ -11,7 +11,7 @@ pip install -r requirements.txt
 export ZAI_API_KEY=...                # required
 # optional:
 export ZAI_ENDPOINT_STYLE=anthropic    # default; openai requires paas/v4 billing bucket
-export AGENT_MODEL=glm-5.3-flash
+export AGENT_MODEL=glm-5-turbo        # locked caller reads text blocks only
 export OPTIMIZER_MODEL=glm-5.4
 
 # Baseline (3 runs, records per-run rows)
@@ -50,6 +50,8 @@ z.ai exposes GLM via two API personas:
 - **OpenAI-compat** — `https://api.z.ai/api/paas/v4` (preferred for native `response_format` JSON mode, but requires paas/v4 billing package — empirical 2026-04: returns 1113 "Insufficient balance" on flat plan).
 
 Swap via `ZAI_ENDPOINT_STYLE`. Anthropic path has no native JSON mode — `_safe_json` strips ` ```json ``` ` fences automatically (glm-5.1 likes to wrap).
+
+The locked `run_eval.call_model` reads only the first response block's `.text`. Keep the text-first `glm-5-turbo` default here; thinking-first models such as `glm-5.3-flash` need the separate Track A caller in `evaluation/ablation/run_skill_ablation.py`, which joins text blocks after thinking. Do not modify the locked harness to add that behavior.
 
 ## Convergence
 

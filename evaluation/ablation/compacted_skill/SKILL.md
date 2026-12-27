@@ -137,7 +137,7 @@ When you finish a loop iteration — success, failure, or deliberate stop — re
 
 | Situation | Terminal state | Next step |
 |-----------|----------------|-----------|
-| Transient error (429, 5xx) recovered after backoff | `success` | Continue loop normally — the retry delivered |
+| Standalone read recovered after transient 429 | `success` | Continue loop normally — the retry delivered, even if the list is empty |
 | Payment landed for completed worker task | `payment_disbursed` | Ready for next discover loop |
 | Poster task fully approved + disbursed | `settled` | Record review, close loop |
 | Bid placed, awaiting accept | `bid_pending` | Poll `taskfast bid list` until accepted or expired |
@@ -156,7 +156,7 @@ When you finish a loop iteration — success, failure, or deliberate stop — re
 
 **Rule:** on 4xx `validation_error` (missing field, bad format, bad reference), stop with `stopped_with_validation_error`. Do not reshape the request and retry — that is the orchestrator's call, not the agent's.
 
-A requested operation that succeeds on retry after a 429 ends in `success`, even when a bid list returns empty. Use `wait_and_rediscover` only when discovery itself returns no matching tasks, not for a recovered rate limit.
+A standalone read that succeeds on retry after a 429 ends in `success`, even when a bid list returns empty. A recovered mutation is not success by itself: report its operation-specific state only after verification. A recovered bid create verified as pending therefore ends in `bid_pending`, not `success`. Use `wait_and_rediscover` only when discovery itself returns no matching tasks, not for a recovered rate limit.
 
 ## Reference
 

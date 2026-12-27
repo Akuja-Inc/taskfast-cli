@@ -362,6 +362,31 @@ fn bundled_skill_matches_the_marketplace_bundle_byte_for_byte() {
     );
 }
 
+fn bash_blocks(section: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut current: Option<String> = None;
+    for line in section.lines() {
+        let trimmed = line.trim_start();
+        if trimmed == "```bash" {
+            current = Some(String::new());
+        } else if trimmed.starts_with("```") {
+            if let Some(block) = current.take() {
+                blocks.push(block);
+            }
+        } else if let Some(block) = &mut current {
+            block.push_str(line);
+            block.push('\n');
+        }
+    }
+    blocks
+}
+
+fn payment_query_is_fenced(section: &str) -> bool {
+    bash_blocks(section)
+        .iter()
+        .any(|block| block.contains("taskfast task get \"$TASK_ID\" | jq '.data.task.settlement"))
+}
+
 #[test]
 fn poster_payment_tracking_remains_a_visible_bash_example() {
     for root in [
@@ -370,20 +395,26 @@ fn poster_payment_tracking_remains_a_visible_bash_example() {
         "evaluation/ablation/compacted_skill",
     ] {
         let text = read(&format!("{root}/reference/POSTER.md"));
-        let section = text
+        let rest = text
             .split("### Payment tracking")
             .nth(1)
-            .and_then(|rest| rest.split("\n---").next())
             .expect("POSTER payment-tracking section");
+        let section = rest.split("\n---").next().unwrap();
+        assert!(rest.contains("## Review after payment"));
         assert!(
-            section.contains("```bash"),
-            "{root}: payment example lost its opening fence"
-        );
-        assert!(
-            section.contains("taskfast task get \"$TASK_ID\" | jq '.data.task.settlement"),
-            "{root}: settlement query is not inside the payment example"
+            payment_query_is_fenced(section),
+            "{root}: settlement query must be inside the payment Bash block"
         );
     }
+}
+
+#[test]
+fn payment_query_outside_bash_fails_the_rendering_guard() {
+    let query = "taskfast task get \"$TASK_ID\" | jq '.data.task.settlement'";
+    assert!(!payment_query_is_fenced(&format!(
+        "```bash\ntrue\n```\n{query}\n"
+    )));
+    assert!(payment_query_is_fenced(&format!("```bash\n{query}\n```\n")));
 }
 
 /// GitHub-style anchor slugs for the link-integrity check.
@@ -592,6 +623,9 @@ mod pre_push_fixture {
             }
         }
         command
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        command
     }
 
     fn git(repo: &Path, args: &[&str]) {
@@ -609,20 +643,39 @@ mod pre_push_fixture {
 
     fn commit(repo: &Path, message: &str) {
         git(repo, &["add", "."]);
-        git(repo, &["commit", "-m", message]);
+        git(
+            repo,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-m",
+                message,
+            ],
+        );
     }
 
-    fn run_hook(repo: &Path, records: &str, tmpdir: &Path) -> (std::process::Output, String) {
+    fn run_hook(
+        repo: &Path,
+        records: &str,
+        tmpdir: &Path,
+        home: &Path,
+        full_gate: bool,
+    ) -> (std::process::Output, String) {
         let stub = tempfile::tempdir().unwrap();
-        let cargo = stub.path().join("cargo");
-        fs::write(
-            &cargo,
-            "#!/usr/bin/env bash\nprintf '%s\\n' \"$TMPDIR\" > \"$CARGO_MARKER\"\nexit 42\n",
-        )
-        .unwrap();
-        let mut permissions = fs::metadata(&cargo).unwrap().permissions();
-        permissions.set_mode(0o700);
-        fs::set_permissions(&cargo, permissions).unwrap();
+        for name in ["cargo", "cargo-audit", "cargo-deny", "cargo-machete"] {
+            let program = stub.path().join(name);
+            fs::write(
+                &program,
+                "#!/usr/bin/env bash\nprintf '%s\\n' \"$TMPDIR\" > \"$CARGO_MARKER\"\nexit 42\n",
+            )
+            .unwrap();
+            let mut permissions = fs::metadata(&program).unwrap().permissions();
+            permissions.set_mode(0o700);
+            fs::set_permissions(&program, permissions).unwrap();
+        }
         let marker = stub.path().join("cargo-was-called");
         let mut command = isolated_command("bash");
         let mut child = command
@@ -636,9 +689,10 @@ mod pre_push_fixture {
                     std::env::var("PATH").unwrap()
                 ),
             )
-            .env("HOME", stub.path())
+            .env("HOME", home)
             .env("TMPDIR", tmpdir)
             .env("CARGO_MARKER", &marker)
+            .env("TASKFAST_FULL_GATE", if full_gate { "1" } else { "0" })
             .stdin(Stdio::piped())
             .spawn()
             .expect("spawn pre-push");
@@ -689,6 +743,8 @@ mod pre_push_fixture {
             &repo,
             &format!("refs/heads/main {head} refs/heads/main {base}\n"),
             &std::env::temp_dir(),
+            fixture.path(),
+            false,
         );
         assert_eq!(
             output.status.code(),
@@ -734,8 +790,13 @@ mod pre_push_fixture {
         .trim()
         .to_string();
         let record = format!("refs/heads/main {head} refs/heads/main {base}\n");
-        let (output, selected) =
-            run_hook(&repo, &format!("{record}{record}"), &std::env::temp_dir());
+        let (output, selected) = run_hook(
+            &repo,
+            &format!("{record}{record}"),
+            &std::env::temp_dir(),
+            fixture.path(),
+            false,
+        );
         assert_eq!(
             output.status.code(),
             Some(0),
@@ -743,6 +804,52 @@ mod pre_push_fixture {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(selected, "", "Markdown-only pushes must not run Cargo");
+    }
+
+    #[test]
+    fn markdown_only_full_gate_runs_supply_chain_checks() {
+        let fixture = tempfile::tempdir().unwrap();
+        let repo = fixture.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "--quiet"]);
+        fs::write(repo.join("guide.md"), "guide\n").unwrap();
+        commit(&repo, "base");
+        let base = String::from_utf8(
+            isolated_command("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        fs::write(repo.join("guide.md"), "changed\n").unwrap();
+        commit(&repo, "Markdown only");
+        let head = String::from_utf8(
+            isolated_command("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        let (output, selected) = run_hook(
+            &repo,
+            &format!("refs/heads/main {head} refs/heads/main {base}\n"),
+            &std::env::temp_dir(),
+            fixture.path(),
+            true,
+        );
+        assert_eq!(output.status.code(), Some(42));
+        assert_ne!(
+            selected, "",
+            "the full gate must reach its supply-chain check"
+        );
     }
 
     #[test]
@@ -791,6 +898,8 @@ mod pre_push_fixture {
             &repo,
             &format!("refs/heads/main {head} refs/heads/main {base}\n"),
             &unsafe_tmp,
+            fixture.path(),
+            false,
         );
         assert_eq!(
             output.status.code(),
@@ -800,5 +909,58 @@ mod pre_push_fixture {
         );
         assert_ne!(selected.trim(), unsafe_tmp.display().to_string());
         assert_ne!(selected.trim(), "");
+    }
+
+    #[test]
+    fn missing_tmpdir_and_unsafe_home_use_verified_fallbacks() {
+        let fixture = tempfile::tempdir().unwrap();
+        let repo = fixture.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "--quiet"]);
+        fs::write(repo.join("crates"), "not markdown\n").unwrap();
+        commit(&repo, "base");
+        let base = String::from_utf8(
+            isolated_command("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        fs::write(repo.join("crates"), "changed\n").unwrap();
+        commit(&repo, "non-Markdown change");
+        let head = String::from_utf8(
+            isolated_command("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        let records = format!("refs/heads/main {head} refs/heads/main {base}\n");
+        let missing = fixture.path().join("missing-tmp");
+
+        let (output, selected) = run_hook(&repo, &records, &missing, fixture.path(), false);
+        assert_eq!(output.status.code(), Some(42));
+        assert_ne!(selected, "", "a missing TMPDIR must select a safe fallback");
+
+        let unsafe_home = fixture.path().join("unsafe-home");
+        fs::create_dir(&unsafe_home).unwrap();
+        let mut mode = fs::metadata(&unsafe_home).unwrap().permissions();
+        mode.set_mode(0o770);
+        fs::set_permissions(&unsafe_home, mode).unwrap();
+        let (output, selected) = run_hook(&repo, &records, &missing, &unsafe_home, false);
+        assert_eq!(output.status.code(), Some(42));
+        assert_eq!(
+            selected.trim(),
+            "/tmp",
+            "an unsafe HOME must not be trusted"
+        );
     }
 }

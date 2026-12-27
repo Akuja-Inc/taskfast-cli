@@ -103,6 +103,19 @@ fn readme_skill_reference_paths_exist() {
             );
         }
     }
+    for line in section.lines() {
+        for target in line.split("](").skip(1) {
+            let target = target.split(')').next().unwrap_or_default();
+            let path = target.split('#').next().unwrap_or_default();
+            if path.starts_with("skills/taskfast-agent/") {
+                checked += 1;
+                assert!(
+                    repo().join(path).is_file(),
+                    "README link target points at missing file {path}"
+                );
+            }
+        }
+    }
     assert!(checked >= 5, "only {checked} README skill paths checked");
 }
 
@@ -155,7 +168,12 @@ fn boot_webhook_event_list_matches_default_worker_events() {
     // The `webhook register` fenced example is the first fence in the section.
     let fence_start = section.find("```").expect("fenced register example") + 3;
     let fence_end = section[fence_start..].find("```").expect("closing fence") + fence_start;
-    let block = section[fence_start..fence_end].replace("\\\n", " ");
+    let block = section[fence_start..fence_end]
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace("\\\n", " ");
 
     let mut doc_events: Vec<&str> = Vec::new();
     let mut words = block.split_whitespace();

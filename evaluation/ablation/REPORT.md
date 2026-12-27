@@ -1,7 +1,7 @@
 # Context-window ablation report
 
 Date: 2026-12-27. Agent model: `glm-5.3-flash`; optimizer metadata: `glm-5.4`.
-Each accepted condition ran the locked 16-case eval three times. Lower score is better.
+Each accepted condition ran the locked 16-case eval three times unless its table explicitly states fewer clean runs. Lower score is better.
 Token counts are estimates using the plan's convention of four characters per
 token (114 KB ≈ 28.5K tokens), not API usage metering.
 
@@ -14,6 +14,12 @@ Rate-limit- and timeout-contaminated runs were quarantined. Each Track A
 aggregate below states its valid run count; invalid traces are retained
 under `traces/_invalid_harness_error/`.
 
+The saved traces contain 22 empty plans across 17 accepted runs, including
+all three original full-bundle golden misses. They cannot prove whether the
+provider returned no text or the model produced `{}`. Historical outcomes are
+retained, but comparisons affected by empty plans are uncertain; the drivers
+now reject and retry empty text.
+
 ## Track A: marketplace skill
 
 ### Completed baselines and file-level leave-one-out
@@ -23,8 +29,8 @@ under `traces/_invalid_harness_error/`.
 | Full bundle | 28,630 | 2,867 ± 1,041 | 0.854 | 3 | — |
 | Raw root + top-level `--help` | 18,473 | 17,160 ± 1,193 | 0.250 | 7 | +1,407 |
 | `SKILL.md` only | 3,782 | 3,500 ± 2,307 | 0.854 | 3 | +25 |
-| Full minus `SETUP.md` | 27,915 | 2,653 ± 869 | 0.875 | 1 | -299 |
-| Full minus `STATES.md` | 28,077 | 2,533 ± 764 | 0.875 | 0 | -602 |
+| Full minus `SETUP.md` | 27,915 | 2,653 ± 869 | 0.875 | 1 | -298 |
+| Full minus `STATES.md` | 28,077 | 2,533 ± 764 | 0.875 | 0 | -603 |
 | Full minus `BOOT.md` | 23,806 | 4,460 ± 295 | 0.750 | 5 | +330 |
 | Full minus `WORKER.md` | 24,303 | 4,933 ± 404 | 0.750 | 5 | +478 |
 | Full minus `POSTER.md` | 22,715 | 2,200 ± 866 | 0.896 | 1 | -113 |
@@ -74,6 +80,9 @@ failures. The timed-out run and its TSV row are not part of the aggregate.
 The four conditions are zero prose (`C0`), full pre-audit prose (`C1`),
 executable-check feedback (`C2`), and pruned guidance plus feedback (`C3`).
 Pass counts are out of three runs. `C2` and `C3` permit one corrected retry.
+These are historical grader outputs, not current-head validation. Nine complete
+old passing Wiremock outputs lack the query matcher now required. C2/C3 retries
+use scripted corrective model feedback, not a repository naming or request check.
 
 | Task | C0 | C1 | C2 | C3 | Verdict and resulting edit |
 |---|---:|---:|---:|---:|---|
@@ -86,7 +95,7 @@ Pass counts are out of three runs. `C2` and `C3` permit one corrected retry.
 | Exception-removal review | 3 | 3 | 3 | 3 | `redundant`: remove the tested R2-pin and margin bullets; retain untested exceptions |
 | Environment-derived local network | 3 | 3 | 3 | 3 | `redundant`: remove the exception bullet; doc-parity tests remain |
 | Vendored spec update | 0 | 0 | 3 | 1 | `inconclusive`: C2/C3 allow feedback and command-name comments; restore the two-step rule and changed-description review |
-| Readiness and Profile naming | 0 | 0 | 3 | 3 | `replaced_by_code`: remove the readiness/profile prose and its dialogue |
+| Readiness and Profile naming | 0 | 0 | 3 | 3 | `retain_rule`: C2/C3 used scripted corrective feedback, not a repository naming check; restore the concise distinction |
 
 The first coding sweep returned empty text for many requests and was not used.
 Those traces are quarantined under `traces/_invalid_harness_error/coding_empty_response/`.
@@ -147,23 +156,33 @@ and idempotent init 3/3 for both. Neither condition has a harness-tainted run.
 
 PR #465 (`05729ae`) subsequently changed shared skill files. The current
 marketplace, bundled and evaluated copies include those changes and the repaired
-payment example; the current compacted bundle is 25,925 estimated tokens. No
+payment example and the round-2 documentation repairs; the current compacted bundle is 26,199 estimated tokens. No
 paid ablation was run on that newer merged tree, so the measurements above are
 not presented as measurements of the current head.
 
 ## Reproducibility
 
-Run the original Track A commands against the pre-compaction tree at `0f85e8b`;
-at that commit, `full` reads the then-current `skills/taskfast-agent` tree. The
-post-merge comparison used that tree plus the skill changes from `2b257bc`, and
-read the compacted candidate from `compacted_skill/`. Both comparators are pinned
-before PR #465. Trace directories use portable condition slugs; JSON and TSV rows
-retain the full human-readable condition label.
+The pinned `0f85e8b` tree contains the historical full bundle but no ablation
+driver. Use driver revision `cb771be` in scratch copies so saved outputs remain
+untouched:
 
-- `python run_skill_ablation.py --conditions full --runs 3 --concurrency 4`
-- `python run_skill_ablation.py --conditions help_only --runs 3 --concurrency 4`
-- `python run_coding_ablation.py --conditions C0,C1,C2,C3 --runs 3 --concurrency 4`
-- `python -m unittest discover -s evaluation/ablation -p 'test_*.py' -v`
+1. In a fresh scratch directory, export the driver, locked primitives and
+   compacted candidate without checking out or modifying any worktree:
+   `git archive cb771be evaluation/ablation evaluation/skill-taskfast-agent | tar -x -C "$SCRATCH"`.
+2. Export `skills/taskfast-agent` from `0f85e8b` into `$SCRATCH/skills/`. In
+   that directory, apply only the later daily-limit guidance:
+   `git diff 0f85e8b 2b257bc -- skills/taskfast-agent | git apply`.
+3. The driver now writes only inside this fresh scratch tree. Confirm the
+   inputs differ without a model call: `diff -qr <full-skill> <compacted-skill>`
+   must report differences, and
+   `python "$SCRATCH/evaluation/ablation/run_skill_ablation.py" --list` must
+   print `full` at 28,887 estimated tokens and `compacted` at 25,584.
+4. Only then run the paid command if a rerun is intended:
+   `python "$SCRATCH/evaluation/ablation/run_skill_ablation.py" --conditions full,compacted --runs 3 --concurrency 4`.
+
+Trace directories use portable condition slugs; JSON and TSV rows retain the
+full human-readable condition label. Track B writes each execution to a unique
+trace and `coding_runs/<run-id>.json`; reruns do not replace earlier evidence.
 
 Per-run rows are in `summary.tsv` and `coding_summary.tsv`; model traces are in
 `traces/`. No file under the locked `evaluation/skill-taskfast-agent/` harness

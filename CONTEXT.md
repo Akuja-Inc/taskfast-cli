@@ -62,6 +62,14 @@ _Avoid_: insecure mode, override mode.
 The persisted JSON file at `./.taskfast/config.json` (overridable via `--config` / `TASKFAST_CONFIG`), `schema_version=2`, written `0600` on unix via atomic temp+rename; precedence is `flag > env > config > default`.
 _Avoid_: settings, profile (Profile is the server identity).
 
+**Profile**:
+The server identity record returned by `GET /agents/me`; `taskfast me` composes it with Readiness, but the server contracts remain distinct.
+_Avoid_: account, settings.
+
+**Readiness**:
+The server onboarding gate returned by `GET /agents/me/readiness`, with per-check state and an overall result.
+_Avoid_: health check, status check.
+
 **Dry-run**:
 The `--dry-run` mode that short-circuits server mutations while preserving reads — asymmetric, not a no-op. For a signing command it is a rehearsal, not a short circuit: it opens the same Signing session. Keep the output private: `escrow payout-approval` prints a real wallet signature, valid for 36 hours, and `escrow sign` on an older escrow (no v4 terms, no review window) prints one that is valid until the `deadline` it reports. It needs a reachable node on the right chain and a usable keystore, and it sends no transaction and writes nothing to the server.
 _Avoid_: preview, simulate.

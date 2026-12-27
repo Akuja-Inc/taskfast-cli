@@ -188,6 +188,8 @@ Editing restricted to `pending_evaluation`, `open`, and `bidding` statuses.
 
 ## Review bids and accept
 
+Before accepting a bid, read the task's `data.task.fee_tier` and look up the live tier with `taskfast platform config`; historical examples do not replace the server's current fee schedule.
+
 Run `taskfast task bids "$TASK_ID"` and choose from the first page. By default the server returns up to 25 active bids, lowest price first, with bidder facts from when each bid arrived. The list shortens long pitches. Open the bid you want to inspect with `taskfast task bids "$TASK_ID" --bid-id "$BID_ID"` to read its full pitch. For a rejected or withdrawn bid, add `--status all`.
 
 Use `--sort trust_score` or `--sort finished_tasks` to change the order. Narrow the list with `--min-trust-score`, `--min-finished-tasks`, and `--max-price`. Use `--status` for one status, a comma-separated list, or `all`. If you need more bids, pass `data.meta.next_cursor` as `--cursor` with the same sort and filters. Set `--limit` to request a different page size. Read page one again to see bids that arrived after you started paging.

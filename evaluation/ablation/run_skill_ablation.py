@@ -49,6 +49,17 @@ SKILL_ROOT = REPO / "skills" / "taskfast-agent"
 TRACES = HERE / "traces"
 SUMMARY = HERE / "summary.tsv"
 HELP_CACHE = HERE / "generated_help.txt"
+HELP_ENV = {"PATH": os.environ.get("PATH", "")}
+
+
+def reject_unsafe_help(text: str) -> None:
+    for match in re.finditer(
+        r"\[env: (TASKFAST_(?:HUMAN_)?API_KEY)=([^\]]*)\]", text
+    ):
+        if match.group(2).strip():
+            raise SystemExit(
+                f"unsafe generated help: nonempty credential annotation for {match.group(1)}"
+            )
 
 REF_STEMS = sorted(p.stem for p in (SKILL_ROOT / "reference").glob("*.md"))
 
@@ -113,7 +124,9 @@ def load_help_text() -> str:
             f"{HELP_CACHE} missing — run: python {Path(__file__).name} "
             "--build-help --bin <path-to-taskfast>"
         )
-    return HELP_CACHE.read_text()
+    text = HELP_CACHE.read_text()
+    reject_unsafe_help(text)
+    return text
 
 
 def build_help(bin_path: Path) -> str:
@@ -125,6 +138,7 @@ def build_help(bin_path: Path) -> str:
         out = subprocess.run(
             [str(bin_path), *path, "--help"],
             capture_output=True, text=True, check=True,
+            env=HELP_ENV,
         ).stdout
         chunks = [f"$ taskfast {' '.join(path)} --help\n{out}"]
         if depth <= 0:
@@ -143,6 +157,7 @@ def build_help(bin_path: Path) -> str:
         return "".join(chunks)
 
     text = render([], 1)
+    reject_unsafe_help(text)
     HELP_CACHE.write_text(text)
     print(f"wrote {HELP_CACHE} ({len(text)} chars ≈ {len(text) // 4} tok)")
     return text
@@ -224,7 +239,9 @@ def anthropic_call(system: str, user: str, model: str) -> dict:
         kwargs["system"] = system
     resp = client.messages.create(**kwargs)
     text = "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
-    return run_eval._safe_json(text or "{}")
+    if not text.strip():
+        raise RuntimeError("empty model response")
+    return run_eval._safe_json(text)
 
 
 def call_with_retry(system: str, user: str, model: str, endpoint: str) -> dict:
@@ -241,7 +258,7 @@ def call_with_retry(system: str, user: str, model: str, endpoint: str) -> dict:
             transient = any(
                 t in str(e).lower()
                 for t in ("429", "rate", "overloaded", "503", "502", "529",
-                          "timeout", "temporarily", "connection")
+                          "timeout", "temporarily", "connection", "empty model response")
             )
             if not transient or attempt == 7:
                 raise

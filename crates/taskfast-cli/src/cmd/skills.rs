@@ -59,6 +59,7 @@ const BUNDLED_FILES: &[BundledFile] = &[
     bundled_file!("SKILL.md"),
     bundled_file!("reference/BOOT.md"),
     bundled_file!("reference/POSTER.md"),
+    bundled_file!("reference/SETUP.md"),
     bundled_file!("reference/STATES.md"),
     bundled_file!("reference/TROUBLESHOOTING.md"),
     bundled_file!("reference/WORKER.md"),
@@ -217,6 +218,10 @@ fn install_into(destination: &Path) -> Result<(), CmdError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|error| io_error("create install directory", parent, error))?;
+        }
+        // Keep an owner's existing setup notes when upgrading the bundled skill.
+        if file.relative_path == "reference/SETUP.md" && path.exists() {
+            continue;
         }
         fs::write(&path, file.contents)
             .map_err(|error| io_error("write bundled skill file", &path, error))?;
@@ -407,12 +412,14 @@ mod tests {
         let skill_root = target_path(&tmp, ".claude/skills");
         let bundled_skill = skill_root.join("SKILL.md");
         let local_note = skill_root.join("local-note.md");
+        let old_setup = skill_root.join("reference/SETUP.md");
         let sibling = tmp.path().join(".claude/skills/other-skill/SKILL.md");
 
         fs::create_dir_all(skill_root.join("reference")).expect("skill dir");
         fs::create_dir_all(sibling.parent().expect("sibling parent")).expect("sibling dir");
         fs::write(&bundled_skill, "stale").expect("seed bundled file");
         fs::write(&local_note, "keep").expect("seed local file");
+        fs::write(&old_setup, "owner notes").expect("seed owner setup");
         fs::write(&sibling, "other").expect("seed sibling file");
 
         run_with_prompter(
@@ -429,6 +436,10 @@ mod tests {
             BUNDLED_FILES[0].contents
         );
         assert_eq!(fs::read_to_string(&local_note).expect("local note"), "keep");
+        assert_eq!(
+            fs::read_to_string(&old_setup).expect("preserved owner setup"),
+            "owner notes"
+        );
         assert_eq!(
             fs::read_to_string(&sibling).expect("sibling skill"),
             "other"

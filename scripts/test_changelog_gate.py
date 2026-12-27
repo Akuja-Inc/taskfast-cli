@@ -32,6 +32,15 @@ class ChangelogGateTests(unittest.TestCase):
         self.base_tip = self.head()
         self.git("switch", "--quiet", "pr")
 
+    def git_env(self):
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("GIT_")
+        }
+        env.update({"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"})
+        return env
+
     def git(self, *args):
         subprocess.run(
             ["git", *args],
@@ -39,15 +48,21 @@ class ChangelogGateTests(unittest.TestCase):
             check=True,
             capture_output=True,
             text=True,
+            env=self.git_env(),
         )
 
     def commit(self, message):
         self.git("add", ".")
-        self.git("-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", message)
+        self.git(
+            "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+            "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+            "commit", "-qm", message,
+        )
 
     def head(self):
         return subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=self.repo, check=True, capture_output=True, text=True
+            ["git", "rev-parse", "HEAD"], cwd=self.repo, check=True,
+            capture_output=True, text=True, env=self.git_env(),
         ).stdout.strip()
 
     def gate(self):
@@ -63,6 +78,29 @@ class ChangelogGateTests(unittest.TestCase):
         path = self.repo / "CHANGELOG.md"
         path.write_text(path.read_text().replace("## Unreleased\n", "## Unreleased\n\n- b\n"))
         self.commit("valid PR entry")
+        self.assertEqual(self.gate(), 0)
+
+    def test_valid_bot_note_passes(self):
+        (self.repo / "crates/b.rs").write_text("fn b() {}\n")
+        path = self.repo / "CHANGELOG.md"
+        path.write_text(
+            path.read_text().replace(
+                "## Unreleased\n", "## Unreleased\n\n### Changed\n\n- b\n"
+            )
+        )
+        self.commit("bot note")
+        self.assertEqual(self.gate(), 0)
+
+    def test_link_only_repair_under_released_heading_passes(self):
+        path = self.repo / "CHANGELOG.md"
+        path.write_text(path.read_text() + "[fixture]: https://example.invalid\n")
+        self.commit("link repair")
+        self.assertEqual(self.gate(), 0)
+
+    def test_blank_line_only_edit_passes(self):
+        path = self.repo / "CHANGELOG.md"
+        path.write_text(path.read_text() + "\n\n")
+        self.commit("blank line repair")
         self.assertEqual(self.gate(), 0)
 
     def test_entry_under_released_heading_is_rejected(self):

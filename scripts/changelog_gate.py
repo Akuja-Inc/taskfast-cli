@@ -40,6 +40,9 @@ def released_heading_violations(base: str, head: str) -> list[tuple[int, str]]:
     lines = git("show", f"{head}:CHANGELOG.md").splitlines()
     violations = []
     for number in added_changelog_lines(base, head):
+        entry = lines[number - 1].lstrip()
+        if not re.match(r"^(?:[-+*]|\d+\.)\s+\S", entry):
+            continue
         heading = next(
             (line for line in reversed(lines[:number]) if line.startswith("## ")),
             None,

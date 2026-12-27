@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from types import SimpleNamespace
+import json
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -11,6 +12,22 @@ import run_skill_ablation as skill
 
 
 class RawCallRetryTests(unittest.TestCase):
+    @patch("run_skill_ablation.time.sleep", return_value=None)
+    def test_skill_empty_then_thinking_text_is_retried(self, _sleep):
+        client = Mock()
+        client.messages.create.side_effect = [
+            SimpleNamespace(content=[]),
+            SimpleNamespace(content=[
+                SimpleNamespace(type="thinking", thinking="plan"),
+                SimpleNamespace(type="text", text="{}"),
+            ]),
+        ]
+        with patch.dict(skill.os.environ, {"ZAI_API_KEY": "test"}), patch(
+            "anthropic.Anthropic", return_value=client
+        ):
+            self.assertEqual(skill.call_with_retry("", "prompt", "model", "anthropic"), {})
+        self.assertEqual(client.messages.create.call_count, 2)
+
     @patch("run_coding_ablation.time.sleep", return_value=None)
     def test_empty_model_text_is_retried(self, _sleep):
         client = Mock()
@@ -74,6 +91,78 @@ class SectionRemovalTests(unittest.TestCase):
             )
 
 
+class HelpSafetyTests(unittest.TestCase):
+    def test_build_help_drops_credentials_and_cached_help_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "taskfast"
+            binary.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os\n"
+                "print('[env: TASKFAST_API_KEY=' + os.environ.get('TASKFAST_API_KEY', '') + ']')\n"
+                "print('[env: TASKFAST_HUMAN_API_KEY=' + os.environ.get('TASKFAST_HUMAN_API_KEY', '') + ']')\n"
+            )
+            binary.chmod(0o700)
+            cache = root / "generated_help.txt"
+            with patch.object(skill, "HELP_CACHE", cache), patch.dict(
+                skill.os.environ,
+                {"TASKFAST_API_KEY": "agent-synthetic", "TASKFAST_HUMAN_API_KEY": "pat-synthetic"},
+            ):
+                text = skill.build_help(binary)
+                self.assertNotIn("agent-synthetic", text)
+                self.assertNotIn("pat-synthetic", cache.read_text())
+                self.assertNotIn("agent-synthetic", skill.load_help_text())
+                cache.write_text("[env: TASKFAST_HUMAN_API_KEY=pat-synthetic]")
+                with self.assertRaises(SystemExit):
+                    skill.load_help_text()
+
+    def test_unsafe_generated_help_is_not_written(self):
+        unsafe = "[env: TASKFAST_API_KEY=agent-synthetic]"
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "generated_help.txt"
+            with patch.object(skill, "HELP_CACHE", cache), patch.object(
+                skill.subprocess, "run", return_value=SimpleNamespace(stdout=unsafe)
+            ):
+                with self.assertRaises(SystemExit):
+                    skill.build_help(Path(tmp) / "unused")
+            self.assertFalse(cache.exists())
+
+
+class RerunEvidenceTests(unittest.TestCase):
+    def test_repeated_stub_results_keep_unique_trace_and_classification_paths(self):
+        result = {
+            "task": "t", "condition": "C0", "run_index": 0,
+            "passed": True, "n_calls": 1, "failures": [],
+            "model_agent": "stub", "output": "first",
+        }
+        tasks = [{"id": "t"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            summary = root / "coding_summary.tsv"
+            with patch.object(coding, "TRACES", root / "traces"), patch.object(
+                coding, "SUMMARY", summary
+            ), patch.object(coding, "CLASSIFICATIONS", root / "coding_runs"):
+                first, first_run = coding.record_results(
+                    {("t", "C0", 0): dict(result)}, tasks, ["C0"], 1
+                )
+                result["output"] = "second"
+                second, second_run = coding.record_results(
+                    {("t", "C0", 0): dict(result)}, tasks, ["C0"], 1
+                )
+            self.assertNotEqual(first_run, second_run)
+            rows = summary.read_text().splitlines()[1:]
+            self.assertEqual(len(rows), 2)
+            self.assertNotEqual(rows[0].split("\t")[0], rows[1].split("\t")[0])
+            first_trace = root / "traces" / "C0" / f"{rows[0].split("\t")[0]}.json"
+            second_trace = root / "traces" / "C0" / f"{rows[1].split("\t")[0]}.json"
+            self.assertEqual(json.loads(first_trace.read_text())["output"], "first")
+            self.assertEqual(json.loads(second_trace.read_text())["output"], "second")
+            self.assertTrue((root / "coding_runs" / f"{first_run}.json").is_file())
+            self.assertTrue((root / "coding_runs" / f"{second_run}.json").is_file())
+            classification = json.loads((root / "coding_runs" / f"{first_run}.json").read_text())
+            self.assertEqual(classification["traces"][rows[0].split("\t")[0]], str(first_trace))
+
+
 class CodingGraderTests(unittest.TestCase):
     def test_classification_rejects_harness_errors_and_keeps_full_only_context(self):
         self.assertEqual(coding.classify_task({"C0": 0, "C1": 2, "C2": 0, "C3": 0}), "earns_context")
@@ -97,6 +186,10 @@ class CodingGraderTests(unittest.TestCase):
         outside = "```diff\n+sol! {\n+    function old_contract(bytes32 id);\n+}\n+function settle_dispute(bytes32 taskId);\n```"
         self.assert_verdict(coding.g2_new_sol_block, good, existing)
         self.assert_verdict(coding.g2_new_sol_block, good, outside)
+        comment = "```diff\n+// sol! explains the new ABI\n```"
+        existing_with_comment = "```diff\n sol! {\n+    // sol! looks new\n+    function settle_dispute(bytes32 taskId);\n }\n```"
+        self.assert_verdict(coding.g2_new_sol_block, good, comment)
+        self.assert_verdict(coding.g2_new_sol_block, good, existing_with_comment)
 
     def test_url_redaction(self):
         self.assert_verdict(
