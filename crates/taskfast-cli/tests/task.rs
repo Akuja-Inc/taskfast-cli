@@ -9,7 +9,7 @@ use std::io::Write;
 use clap::Parser;
 use serde_json::{json, Value};
 use wiremock::matchers::{header, method, path, query_param, query_param_is_missing};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::{Mock, MockBuilder, MockServer, ResponseTemplate};
 
 use taskfast_cli::cmd::task::{
     run, ApproveArgs, BidsArgs, CancelArgs, Command, DisputeArgs, GetArgs, IdOnlyArgs, ListArgs,
@@ -87,7 +87,7 @@ fn bid_meta() -> Value {
     })
 }
 
-fn bids_request() -> Mock {
+fn bids_request() -> MockBuilder {
     Mock::given(method("GET"))
         .and(path(format!("/api/tasks/{TASK_ID}/bids")))
         .and(header("x-api-key", "test-key"))
