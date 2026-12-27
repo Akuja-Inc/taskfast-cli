@@ -19,7 +19,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Changed (breaking)
 
-- `taskfast task bids` now uses the server's best-first default: up to 25 bids, cheapest first. The default excludes `rejected` and `withdrawn` bids. Use `--status all` to include them. Existing `--limit` and `--cursor` flags remain supported. `taskfast_cli::cmd::task::BidsArgs::limit` changed from `i64` to `Option<NonZeroU64>`, and `BidsArgs` gained `sort`, `min_trust_score`, `min_finished_tasks`, `max_price`, `status`, and `bid_id` fields.
+- `taskfast task bids` now uses the server's best-first default: up to 25 bids, cheapest first. The default excludes `rejected` and `withdrawn` bids. Use `--status all` to include them. Existing `--limit` and `--cursor` flags remain supported, and the public Rust `BidsArgs` is unchanged. Release this CLI only after the new bid-list API is live on every supported server. Start again from page one after a server upgrade or rollback: old and new bid-list cursors are not interchangeable.
 - `taskfast_client::api::Client::list_task_bids` takes the new query options and returns `TaskBidListResponse` instead of `BidListResponse`. The generated `WebhookEvent` enum gained `AuctionEnded`.
 - The spec refresh removes the generated `taskfast_client::api::Client::settle_task` method and `SettleTaskBody` and `SettleTaskResponse` types. No CLI command called the removed endpoint. The generated `Error` gained `outcome`, and `TaskDetail` and `TaskSummaryItem` gained `bidding_closes_at`.
 

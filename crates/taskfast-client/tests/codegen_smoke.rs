@@ -20,7 +20,7 @@ use std::num::NonZeroU64;
 use serde_json::json;
 use taskfast_client::api::types::{GetBidEscrowParamsReviewClock, ListTaskBidsSort};
 use taskfast_client::api::{Client, Error};
-use wiremock::matchers::{method, path, query_param};
+use wiremock::matchers::{header, method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[tokio::test]
@@ -67,19 +67,20 @@ async fn list_task_bids_decodes_task_bid_list_response_and_sends_all_query_param
         "meta": {
             "has_more": false,
             "next_cursor": null,
-            "total_count": 2,
-            "open_count": 8,
+            "total_count": 12,
+            "open_count": 14,
             "arrived_since_first_page": 1,
         },
     });
-    Mock::given(method("GET"))
-        .and(path(format!("/tasks/{task_id}/bids")))
-        .and(query_param("bid_id", bid_id.to_string()))
+    let base_mock = || {
+        Mock::given(method("GET"))
+            .and(path(format!("/tasks/{task_id}/bids")))
+            .and(header("x-api-key", "test-key"))
+    };
+    base_mock()
+        .and(query_param_is_missing("bid_id"))
         .and(query_param("cursor", "page+1"))
         .and(query_param("limit", "10"))
-        .and(query_param("max_price", "95.25"))
-        .and(query_param("min_finished_tasks", "3"))
-        .and(query_param("min_trust_score", "80.5"))
         .and(query_param("sort", "trust_score"))
         .and(query_param("status", "pending,accepted"))
         .respond_with(ResponseTemplate::new(200).set_body_json(&body))
@@ -87,26 +88,74 @@ async fn list_task_bids_decodes_task_bid_list_response_and_sends_all_query_param
         .mount(&server)
         .await;
 
-    let decoded = Client::new(&server.uri())
-        .unwrap()
+    let mut full_entry = entry;
+    full_entry["pitch"] = json!("Full pitch. ".repeat(30));
+    full_entry["pitch_truncated"] = json!(false);
+    let single = json!({
+        "data": [full_entry],
+        "meta": {
+            "has_more": false,
+            "next_cursor": null,
+            "total_count": 1,
+            "open_count": 14,
+            "arrived_since_first_page": 0,
+        },
+    });
+    base_mock()
+        .and(query_param("bid_id", bid_id.to_string()))
+        .and(query_param("max_price", "95.25"))
+        .and(query_param("min_finished_tasks", "3"))
+        .and(query_param("min_trust_score", "80.5"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&single))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        "x-api-key",
+        reqwest::header::HeaderValue::from_static("test-key"),
+    );
+    let http = reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .unwrap();
+    let client = Client::new_with_client(&server.uri(), http);
+    let page = client
         .list_task_bids(
             &task_id,
-            Some(&bid_id),
+            None,
             Some("page+1"),
             NonZeroU64::new(10),
-            Some(95.25),
-            Some(3),
-            Some(80.5),
+            None,
+            None,
+            None,
             Some(ListTaskBidsSort::TrustScore),
             Some("pending,accepted"),
         )
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(serde_json::to_value(decoded).unwrap(), body);
+    assert_eq!(serde_json::to_value(page).unwrap(), body);
+    let full = client
+        .list_task_bids(
+            &task_id,
+            Some(&bid_id),
+            None,
+            None,
+            Some(95.25),
+            Some(3),
+            Some(80.5),
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(serde_json::to_value(full).unwrap(), single);
     let requests = server.received_requests().await.unwrap();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].url.query_pairs().count(), 8);
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|r| r.url.query_pairs().count() == 4));
 }
 
 #[tokio::test]

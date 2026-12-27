@@ -14,6 +14,8 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
 use taskfast_cli::{cmd, config::Config, exit, trace, Envelope, Environment};
 
+mod task_bids;
+
 /// `--log-format` selector. `Text` is the human-friendly default for
 /// interactive use; `Json` emits `tracing_subscriber::fmt::json()` lines
 /// so logs can be shipped to a structured sink without regex parsing.
@@ -122,7 +124,7 @@ enum Command {
     Ping(cmd::ping::Args),
     /// Task operations (list, get, submit, approve, dispute, cancel).
     #[command(subcommand)]
-    Task(cmd::task::Command),
+    Task(task_bids::Task),
     /// Bid operations (list, create, cancel, accept, reject, escrow-quote).
     #[command(subcommand)]
     Bid(Bid),
@@ -335,7 +337,8 @@ async fn main() -> std::process::ExitCode {
         Command::Init(a) => cmd::init::run(&ctx, a).await,
         Command::Me(a) => cmd::me::run(&ctx, a).await,
         Command::Ping(a) => cmd::ping::run(&ctx, a).await,
-        Command::Task(c) => cmd::task::run(&ctx, c).await,
+        Command::Task(task_bids::Task::Existing(c)) => cmd::task::run(&ctx, c).await,
+        Command::Task(task_bids::Task::Bids(args)) => task_bids::run(&ctx, args).await,
         Command::Bid(Bid::Existing(c)) => cmd::bid_samples::run(&ctx, c).await,
         Command::Bid(Bid::EscrowQuote { bid_id }) => escrow_quote(&ctx, &bid_id).await,
         Command::Post(a) => cmd::post::run(&ctx, a).await,
