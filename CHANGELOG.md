@@ -13,6 +13,8 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+## [5.0.0] - 2026-12-27
+
 ### Added
 
 - `taskfast task bids` accepts server-side sort and filter options and `--bid-id` for a full pitch. The poster guide explains how to choose from the first page and read one `auction_ended` notice per auction. Webhooks subscribed to `bid_received` also get `auction_ended`. (Akuja-Inc/taskfast#3542)
