@@ -41,6 +41,9 @@ jobs:
         with:
           tool: mdbook@0.5.4
 
+      - name: Check nothing outside wiki/ can be published
+        run: node --test scripts/build-wiki-site.test.mjs
+
       - name: Build the site
         run: |
           node scripts/build-wiki-site.mjs

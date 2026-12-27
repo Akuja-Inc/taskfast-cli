@@ -7,7 +7,7 @@
 //
 // The site lands in target/wiki-book/book/. Navigation comes from wiki/_Sidebar.md.
 
-import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -16,9 +16,23 @@ const wiki = join(root, 'wiki');
 const book = join(root, 'target', 'wiki-book');
 const read = (path) => readFileSync(path, 'utf8');
 
-const pages = readdirSync(wiki)
-  .filter((file) => file.endsWith('.md') && !file.startsWith('_'))
+// Every file under wiki/, as a relative path. A symlink could publish a file from
+// outside wiki/, so any symlink stops the build.
+const walk = (dir = '') =>
+  readdirSync(join(wiki, dir), { withFileTypes: true }).flatMap((entry) => {
+    const path = join(dir, entry.name);
+    if (entry.isSymbolicLink()) throw new Error(`symlink in wiki/: ${path}`);
+    if (entry.isDirectory()) return walk(path);
+    return entry.isFile() ? [path] : [];
+  });
+
+if (lstatSync(wiki).isSymbolicLink()) throw new Error('wiki/ is a symlink');
+const files = walk();
+// Pages are top-level only, as in a GitHub wiki. Images may sit in folders.
+const pages = files
+  .filter((file) => dirname(file) === '.' && file.endsWith('.md') && !file.startsWith('_'))
   .map((file) => file.slice(0, -3));
+const images = files.filter((file) => /\.(png|jpe?g|gif|svg|webp)$/i.test(file));
 
 // GitHub wikis link pages by bare name; mdBook needs the file name.
 const relink = (markdown) =>
@@ -55,6 +69,10 @@ mkdirSync(join(book, 'src'), { recursive: true });
 for (const page of pages) {
   writeFileSync(join(book, 'src', `${page}.md`), relink(read(join(wiki, `${page}.md`))));
 }
+for (const image of images) {
+  mkdirSync(dirname(join(book, 'src', image)), { recursive: true });
+  copyFileSync(join(wiki, image), join(book, 'src', image));
+}
 writeFileSync(join(book, 'src', 'SUMMARY.md'), `${summary.join('\n')}\n`);
 writeFileSync(
   join(book, 'book.toml'),
@@ -64,6 +82,8 @@ language = "en"
 
 [build]
 create-missing = false
+# The default "links" preprocessor lets a page include any file on the runner.
+use-default-preprocessors = false
 
 [output.html]
 git-repository-url = "https://github.com/Akuja-Inc/taskfast-cli"

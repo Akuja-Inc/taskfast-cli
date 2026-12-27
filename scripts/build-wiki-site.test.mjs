@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: MIT
+//
+// node --test scripts/build-wiki-site.test.mjs   (needs mdbook on PATH)
+//
+// Rule under test: the published site holds only what is inside wiki/.
+
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const script = join(dirname(fileURLToPath(import.meta.url)), 'build-wiki-site.mjs');
+
+// A throwaway repo: the real script, a version, a one-page wiki and a file outside it.
+const fixture = (t, files = {}) => {
+  const root = mkdtempSync(join(tmpdir(), 'wiki-site-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const put = (path, body) => {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), body);
+  };
+  mkdirSync(join(root, 'scripts'));
+  copyFileSync(script, join(root, 'scripts', 'build-wiki-site.mjs'));
+  put('Cargo.toml', '[workspace.package]\nversion = "9.9.9"\n');
+  put('outside.txt', 'SENTINEL-OUTSIDE\n');
+  put('wiki/_Sidebar.md', '- [Home](Home)\n');
+  put('wiki/Home.md', '# Home\n');
+  for (const [path, body] of Object.entries(files)) put(path, body);
+  return root;
+};
+
+const generate = (root) =>
+  spawnSync(process.execPath, [join(root, 'scripts', 'build-wiki-site.mjs')], { encoding: 'utf8' });
+
+const build = (root) => {
+  const result = generate(root);
+  assert.equal(result.status, 0, result.stderr);
+  execFileSync('mdbook', ['build', join(root, 'target', 'wiki-book')], { stdio: 'pipe' });
+  return join(root, 'target', 'wiki-book', 'book');
+};
+
+test('an include marker stays text and reads no file', (t) => {
+  const root = fixture(t, { 'wiki/Home.md': '# Home\n\n{{#include ../../../outside.txt}}\n' });
+  const html = readFileSync(join(build(root), 'index.html'), 'utf8');
+  assert.ok(!html.includes('SENTINEL-OUTSIDE'), 'outside file was published');
+  assert.ok(html.includes('{{#include'), 'marker should remain as text');
+});
+
+for (const link of ['wiki/Linked.md', 'wiki/images/linked.png', 'wiki/_Footer.md']) {
+  test(`a symlink at ${link} stops the build`, (t) => {
+    const root = fixture(t);
+    mkdirSync(dirname(join(root, link)), { recursive: true });
+    symlinkSync(join(root, 'outside.txt'), join(root, link));
+    const result = generate(root);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /symlink/);
+  });
+}
+
+test('a symlinked wiki/ directory stops the build', (t) => {
+  const root = fixture(t);
+  rmSync(join(root, 'wiki'), { recursive: true });
+  mkdirSync(join(root, 'elsewhere'));
+  writeFileSync(join(root, 'elsewhere', 'Home.md'), '# Home\n');
+  writeFileSync(join(root, 'elsewhere', '_Sidebar.md'), '- [Home](Home)\n');
+  symlinkSync(join(root, 'elsewhere'), join(root, 'wiki'));
+  const result = generate(root);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /symlink/);
+});
+
+test('local images are copied into the site', (t) => {
+  const root = fixture(t, {
+    'wiki/Home.md': '# Home\n\n![logo](images/logo.svg)\n',
+    'wiki/images/logo.svg': '<svg xmlns="http://www.w3.org/2000/svg"/>\n',
+  });
+  assert.ok(existsSync(join(build(root), 'images', 'logo.svg')));
+});
