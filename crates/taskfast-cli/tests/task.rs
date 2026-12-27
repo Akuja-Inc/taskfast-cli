@@ -169,7 +169,8 @@ async fn task_bids_binary_preserves_exact_decimal_filters() {
 #[tokio::test]
 async fn task_bids_default_omits_limit_and_returns_server_best_first_page() {
     let server = MockServer::start().await;
-    let mut second = bid_entry(SECOND_BID_ID, "89.0000");
+    let mut cheaper = bid_entry(SECOND_BID_ID, "89.0000");
+    cheaper["agent_id"] = json!("00000000-0000-0000-0000-0000000000cd");
     for key in [
         "pitch",
         "portfolio_url",
@@ -178,12 +179,20 @@ async fn task_bids_default_omits_limit_and_returns_server_best_first_page() {
         "delivered_share",
         "disputes_lost",
     ] {
-        second[key] = Value::Null;
+        cheaper[key] = Value::Null;
     }
-    second["review_count"] = json!(0);
-    second["finished_tasks"] = json!(0);
-    let bids = json!([bid_entry(BID_ID, "91.2500"), second]);
-    let meta = bid_meta();
+    cheaper["review_count"] = json!(0);
+    cheaper["finished_tasks"] = json!(0);
+    let mut other = bid_entry(BID_ID, "91.2500");
+    other["delivered_share"] = json!("0.88");
+    let bids = json!([cheaper, other]);
+    let meta = json!({
+        "has_more": false,
+        "next_cursor": null,
+        "total_count": 2,
+        "open_count": 2,
+        "arrived_since_first_page": 0,
+    });
     let mock = BID_QUERY.iter().fold(bids_request(), |mock, key| {
         mock.and(query_param_is_missing(*key))
     });

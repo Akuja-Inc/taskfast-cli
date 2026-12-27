@@ -57,11 +57,12 @@ fn main() {
 
     println!("cargo:rerun-if-changed=keep_required.rs");
     let keep_required: &[(&str, &str)] = include!("keep_required.rs");
-    let rendered = render(&raw, keep_required);
-    fs::write(&out_path, rendered)
+    let mut sdk = generate(&raw, keep_required);
+    install_webhook_decoder(&mut sdk);
+    fs::write(&out_path, prettyplease::unparse(&sdk))
         .unwrap_or_else(|e| panic!("write codegen.rs at {}: {e}", out_path.display()));
 
-    let fixture = render(DATE_FIXTURE, &[]);
+    let fixture = prettyplease::unparse(&generate(DATE_FIXTURE, &[]));
     fs::write(out_dir.join("date_fixture.rs"), fixture)
         .unwrap_or_else(|e| panic!("write date_fixture.rs: {e}"));
     // Cargo's own answer for where this package's workspace lives (the package
@@ -164,7 +165,7 @@ components:
             - {type: string, format: date, nullable: true, enum: ['2026-01-01', '2026-01-02']}
 "#;
 
-fn render(raw: &str, keep_required: &[(&str, &str)]) -> String {
+fn generate(raw: &str, keep_required: &[(&str, &str)]) -> syn::File {
     let (normalized, _) = taskfast_codegen::normalize_spec(raw, keep_required)
         .unwrap_or_else(|e| panic!("normalize spec: {e:#}"));
     let normalized = taskfast_codegen::annotate_jiff_dates(&normalized)
@@ -199,7 +200,91 @@ fn render(raw: &str, keep_required: &[(&str, &str)]) -> String {
 
     // Format via syn + prettyplease so the generated file is human-readable
     // when inspecting via `cargo expand` or target/.
-    let ast: syn::File =
-        syn::parse2(tokens).unwrap_or_else(|e| panic!("parse generated tokens: {e}"));
-    prettyplease::unparse(&ast)
+    syn::parse2(tokens).unwrap_or_else(|e| panic!("parse generated tokens: {e}"))
+}
+
+fn install_webhook_decoder(sdk: &mut syn::File) {
+    use syn::{parse_quote, Item};
+
+    let types = sdk
+        .items
+        .iter_mut()
+        .find_map(|item| match item {
+            Item::Mod(module) if module.ident == "types" => module.content.as_mut(),
+            _ => None,
+        })
+        .map(|(_, items)| items)
+        .expect("generated types module");
+    let (index, event) = types
+        .iter_mut()
+        .enumerate()
+        .find_map(|(index, item)| match item {
+            Item::Enum(event) if event.ident == "WebhookEvent" => Some((index, event)),
+            _ => None,
+        })
+        .expect("generated WebhookEvent enum");
+    let derives = event
+        .attrs
+        .iter_mut()
+        .find(|attr| attr.path().is_ident("derive"))
+        .expect("generated WebhookEvent derives");
+    let mut paths = derives
+        .parse_args_with(syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated)
+        .expect("parse WebhookEvent derives");
+    paths = paths
+        .into_iter()
+        .filter(|path| {
+            path.segments
+                .last()
+                .is_none_or(|segment| segment.ident != "Deserialize")
+        })
+        .collect();
+    *derives = parse_quote!(#[derive(#paths)]);
+
+    let variants = &event.variants;
+    let names: Vec<_> = variants.iter().map(|variant| &variant.ident).collect();
+    let reader: Item = parse_quote! {
+        #[derive(::serde::Deserialize)]
+        #[serde(untagged, expecting = "data did not match any variant of untagged enum WebhookEvent")]
+        enum WebhookEventWire {
+            #[serde(deserialize_with = "read_named_auction")]
+            NamedAuction(WebhookAuctionEnded),
+            #variants
+        }
+    };
+    let read_named_auction: Item = parse_quote! {
+        fn read_named_auction<'de, D: ::serde::Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<WebhookAuctionEnded, D::Error> {
+            let auction = <WebhookAuctionEnded as ::serde::Deserialize>::deserialize(deserializer)?;
+            if auction.event.as_deref() == Some("auction_ended")
+                && auction.timestamp.is_some()
+                && auction.data.as_ref().is_some_and(|data| {
+                    data.task_id.is_some()
+                        && data.status.is_some()
+                        && data.bid_count.is_some()
+                        && data.bids_url.as_deref().is_some_and(|url| ::reqwest::Url::parse(url).is_ok())
+                })
+            {
+                Ok(auction)
+            } else {
+                Err(::serde::de::Error::custom("expected a complete auction_ended notice"))
+            }
+        }
+    };
+    let deserialize: Item = parse_quote! {
+        impl<'de> ::serde::Deserialize<'de> for WebhookEvent {
+            fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                match WebhookEventWire::deserialize(deserializer)? {
+                    WebhookEventWire::NamedAuction(auction) => Ok(Self::AuctionEnded(auction)),
+                    #(WebhookEventWire::#names(value) => Ok(Self::#names(value)),)*
+                }
+            }
+        }
+    };
+    let insert_at = index + 1;
+    types.splice(
+        insert_at..insert_at,
+        [reader, read_named_auction, deserialize],
+    );
 }
