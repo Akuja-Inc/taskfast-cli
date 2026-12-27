@@ -93,6 +93,72 @@ fn bids_request() -> MockBuilder {
         .and(header("x-api-key", "test-key"))
 }
 
+async fn run_task_bids_binary(server: &MockServer, args: &[&str]) -> std::process::Output {
+    let home = tempfile::tempdir().unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"));
+    command
+        .current_dir(home.path())
+        .env_clear()
+        .args(["--no-trace", "--env", "local", "--allow-custom-endpoints"])
+        .args([
+            "--api-base",
+            &server.uri(),
+            "--api-key",
+            "test-key",
+            "task",
+            "bids",
+        ])
+        .args(args);
+    tokio::task::spawn_blocking(move || command.output().unwrap())
+        .await
+        .unwrap()
+}
+
+fn bid_binary_success(output: &std::process::Output) -> Value {
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["ok"], true);
+    envelope
+}
+
+#[tokio::test]
+async fn task_bids_binary_preserves_exact_decimal_filters() {
+    let small = "0.000000000001";
+    let large = "999999999999.999999999999";
+    for (flag, key, threshold) in [
+        ("--min-trust-score", "min_trust_score", small),
+        ("--max-price", "max_price", small),
+        ("--max-price", "max_price", large),
+    ] {
+        let server = MockServer::start().await;
+        let bids = json!([bid_entry(BID_ID, "0.000000000001")]);
+        let meta = bid_meta();
+        bids_request()
+            .and(query_param(key, threshold))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": bids, "meta": meta,
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let output = run_task_bids_binary(&server, &[TASK_ID, flag, threshold]).await;
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let actual: Vec<_> = requests[0].url.query_pairs().collect();
+        assert_eq!(actual, [(key.into(), threshold.into())]);
+        assert_eq!(
+            bid_binary_success(&output)["data"],
+            json!({"task_id": TASK_ID, "bids": bids, "meta": meta})
+        );
+    }
+}
+
 #[tokio::test]
 async fn task_bids_default_omits_limit_and_returns_server_best_first_page() {
     let server = MockServer::start().await;
