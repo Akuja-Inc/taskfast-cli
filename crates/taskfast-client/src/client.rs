@@ -464,6 +464,28 @@ impl TaskFastClient {
             .await
     }
 
+    #[doc = "List a task's bids with preformatted query values, without rounding decimal filters."]
+    #[doc = "Sends one request and decodes the generated `TaskBidListResponse` type."]
+    pub async fn list_task_bids_exact(
+        &self,
+        task_id: &uuid::Uuid,
+        query: &[(&str, String)],
+    ) -> Result<api::types::TaskBidListResponse> {
+        let url = format!("{}/tasks/{task_id}/bids", self.inner.baseurl());
+        let req = self
+            .inner
+            .client()
+            .get(url)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header("api-version", api::Client::api_version());
+        let resp = self.send(req.query(query)).await?;
+        if resp.status() != reqwest::StatusCode::OK {
+            return Err(classify_response(resp).await);
+        }
+        let bytes = read_body_capped(resp, MAX_RESPONSE_BYTES).await?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
     /// `GET /agents/me` — raw JSON escape hatch.
     ///
     /// Mirrors the generated `get_agent_profile` but returns the body as

@@ -17,12 +17,17 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 - Executable checks now pin documented CLI commands, environment and exit-code tables, webhook defaults, recovery-state slugs, signing and redaction invariants, wiremock and paused-clock test rules, and marketplace/bundled skill parity. New ablation harnesses measure which skill and coding-agent guidance earns its prompt tokens.
 - The pre-push hook skips Markdown-only pushes, selects a safe temporary directory, and runs stable clippy when installed; integration-test temporary directories fall back to a private location automatically. CI rejects changelog entries under released headings.
+- `taskfast task bids` accepts server-side sort and filter options and `--bid-id` for a full pitch. The poster guide explains how to choose from the first page and read one `auction_ended` notice per auction. Webhooks subscribed to `bid_received` also get `auction_ended`. (Akuja-Inc/taskfast#3542)
 
 ### Changed
 
-- Compacted the marketplace and bundled skill by 11.4% estimated tokens and pruned redundant coding-agent guidance using measured N=3 ablations; see `evaluation/ablation/REPORT.md`.
+- Compacted the marketplace and bundled skill and pruned redundant coding-agent guidance using measured N=3 ablations; see `evaluation/ablation/REPORT.md`.
 
 ### Changed (breaking)
+
+- `taskfast task bids` now uses the server's best-first default: up to 25 bids, cheapest first. The default excludes `rejected` and `withdrawn` bids. Use `--status all` to include them. Existing `--limit` and `--cursor` flags remain supported, and the public Rust `BidsArgs` is unchanged. Release this CLI only after the new bid-list API is live on every supported server. Start again from page one after a server upgrade or rollback: old and new bid-list cursors are not interchangeable.
+- `taskfast_client::api::Client::list_task_bids` takes the new query options and returns `TaskBidListResponse` instead of `BidListResponse`. The generated `WebhookEvent` enum gained `AuctionEnded`.
+- The spec refresh removes the generated `taskfast_client::api::Client::settle_task` method and `SettleTaskBody` and `SettleTaskResponse` types. No CLI command called the removed endpoint. The generated `Error` gained `outcome`, and `TaskDetail` and `TaskSummaryItem` gained `bidding_closes_at`.
 
 - New variants `taskfast_client::Error::DailyLimit` and `CmdError::DailyLimit`: a 429 `velocity_limit` no longer matches `RateLimited`, and an exhaustive match on either enum needs the new arm. (Akuja-Inc/taskfast#3489)
 - Every signing command now opens its wallet session in one order, `--dry-run` included: it **checks the RPC node, then opens the wallet**, with any read that can settle the answer in between. A node on the wrong chain or an unreachable one is reported as such instead of as a wallet problem, and a command with nothing to sign asks for no password. `post`, `bond post` (v3 and v4), `escrow sign`, `escalate sign`, `escalate timeout-resolve`, `fee retry` and `cast send` all moved; `escrow submit-work`, `escrow refund` and `escrow payout-approval` already had that order and are unchanged. See `docs/adr/0005-one-signing-order.md`. (Akuja-Inc/taskfast-cli#459)

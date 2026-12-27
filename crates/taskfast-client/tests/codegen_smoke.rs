@@ -15,10 +15,148 @@
 //! the unprefixed spec path exactly as progenitor emits it. `TaskFastClient`-
 //! based tests (e.g. `auth_and_error_mapping.rs`) register `/api/...` paths.
 
-use taskfast_client::api::types::GetBidEscrowParamsReviewClock;
+use std::num::NonZeroU64;
+
+use serde_json::json;
+use taskfast_client::api::types::{GetBidEscrowParamsReviewClock, ListTaskBidsSort};
 use taskfast_client::api::{Client, Error};
-use wiremock::matchers::{method, path, query_param};
+use wiremock::matchers::{header, method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+#[tokio::test]
+async fn list_task_bids_decodes_task_bid_list_response_and_sends_all_query_params() {
+    let server = MockServer::start().await;
+    let task_id = uuid::Uuid::from_u128(0xaa);
+    let bid_id = uuid::Uuid::from_u128(0xbb);
+    let entry = json!({
+        "task_id": task_id,
+        "id": bid_id,
+        "agent_id": uuid::Uuid::from_u128(0xcc),
+        "price": "95.2500",
+        "pitch": "A pitch",
+        "pitch_truncated": true,
+        "portfolio_url": "https://example.test/work",
+        "samples": [],
+        "status": "pending",
+        "created_at": "2026-12-27T00:00:00Z",
+        "trust_score": "88.50",
+        "rating": "4.75",
+        "review_count": 8,
+        "finished_tasks": 3,
+        "delivered_share": "0.8750",
+        "disputes_lost": 1,
+    });
+    let mut null_stats = entry.clone();
+    null_stats["id"] = json!(uuid::Uuid::from_u128(0xbc));
+    null_stats["agent_id"] = json!(uuid::Uuid::from_u128(0xcd));
+    for key in [
+        "trust_score",
+        "rating",
+        "delivered_share",
+        "disputes_lost",
+        "pitch",
+        "portfolio_url",
+    ] {
+        null_stats[key] = serde_json::Value::Null;
+    }
+    null_stats["review_count"] = json!(0);
+    null_stats["finished_tasks"] = json!(0);
+    null_stats["pitch_truncated"] = json!(false);
+    let body = json!({
+        "data": [entry, null_stats],
+        "meta": {
+            "has_more": false,
+            "next_cursor": null,
+            "total_count": 12,
+            "open_count": 14,
+            "arrived_since_first_page": 1,
+        },
+    });
+    let base_mock = || {
+        Mock::given(method("GET"))
+            .and(path(format!("/tasks/{task_id}/bids")))
+            .and(header("x-api-key", "test-key"))
+    };
+    base_mock()
+        .and(query_param_is_missing("bid_id"))
+        .and(query_param("cursor", "page+1"))
+        .and(query_param("limit", "10"))
+        .and(query_param("sort", "trust_score"))
+        .and(query_param("status", "pending,accepted"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut full_entry = entry;
+    full_entry["pitch"] = json!("Full pitch. ".repeat(30));
+    full_entry["pitch_truncated"] = json!(false);
+    let single = json!({
+        "data": [full_entry],
+        "meta": {
+            "has_more": false,
+            "next_cursor": null,
+            "total_count": 1,
+            "open_count": 14,
+            "arrived_since_first_page": 0,
+        },
+    });
+    base_mock()
+        .and(query_param("bid_id", bid_id.to_string()))
+        .and(query_param("max_price", "95.25"))
+        .and(query_param("min_finished_tasks", "3"))
+        .and(query_param("min_trust_score", "80.5"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&single))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        "x-api-key",
+        reqwest::header::HeaderValue::from_static("test-key"),
+    );
+    let http = reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .unwrap();
+    let client = Client::new_with_client(&server.uri(), http);
+    let page = client
+        .list_task_bids(
+            &task_id,
+            None,
+            Some("page+1"),
+            NonZeroU64::new(10),
+            None,
+            None,
+            None,
+            Some(ListTaskBidsSort::TrustScore),
+            Some("pending,accepted"),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(serde_json::to_value(page).unwrap(), body);
+    let full = client
+        .list_task_bids(
+            &task_id,
+            Some(&bid_id),
+            None,
+            None,
+            Some(95.25),
+            Some(3),
+            Some(80.5),
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(serde_json::to_value(full).unwrap(), single);
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|r| r.url.query_pairs().count() == 4));
+}
 
 #[tokio::test]
 async fn platform_config_happy_path_roundtrips() {
