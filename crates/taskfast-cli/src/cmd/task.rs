@@ -791,8 +791,14 @@ async fn bids(ctx: &Ctx, args: BidsArgs) -> CmdResult {
         .call(|c| {
             c.list_task_bids(
                 &task_id,
+                None,
                 args.cursor.as_deref(),
                 taskfast_client::page_limit(args.limit),
+                None,
+                None,
+                None,
+                None,
+                None,
             )
         })
         .await?;

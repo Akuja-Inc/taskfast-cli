@@ -8,7 +8,7 @@ mod common;
 
 use common::stalled_502;
 use serde_json::json;
-use wiremock::matchers::{method, path, query_param};
+use wiremock::matchers::{header, method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use taskfast_cli::cmd::events::{run, AckArgs, Command, PollArgs, SchemaArgs};
@@ -64,6 +64,54 @@ async fn poll_forwards_cursor_and_limit_and_returns_events() {
     assert_eq!(v["ok"], true);
     assert_eq!(v["data"]["meta"]["next_cursor"], "next-abc");
     assert_eq!(v["data"]["events"][0]["event"], "task_disputed");
+}
+
+#[tokio::test]
+async fn poll_decodes_auction_ended_event_without_error() {
+    let server = MockServer::start().await;
+    let task_id = "00000000-0000-0000-0000-0000000000aa";
+    let event = json!({
+        "event_id": "00000000-0000-0000-0000-0000000000e1",
+        "event": "auction_ended",
+        "occurred_at": "2026-12-27T21:00:00Z",
+        "task_id": task_id,
+        "data": {
+            "task_id": task_id,
+            "title": "Example auction",
+            "status": "open",
+            "bid_count": 43,
+            "bids_url": format!("https://taskfast.example/api/tasks/{task_id}/bids"),
+        },
+    });
+    Mock::given(method("GET"))
+        .and(path("/agents/me/events"))
+        .and(header("x-api-key", "test-key"))
+        .and(query_param("limit", "25"))
+        .and(query_param_is_missing("cursor"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [event],
+            "meta": { "next_cursor": null, "has_more": false, "total_count": 1 },
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let envelope = run(
+        &ctx_for(&server, Some("test-key")),
+        Command::Poll(PollArgs {
+            cursor: None,
+            limit: 25,
+        }),
+    )
+    .await
+    .unwrap();
+    let result = envelope_value(&envelope);
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["data"]["events"], json!([event]));
+    assert_eq!(result["data"]["unparseable"], json!([]));
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].url.query_pairs().count(), 1);
 }
 
 #[tokio::test]
