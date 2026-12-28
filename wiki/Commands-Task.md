@@ -121,6 +121,45 @@ taskfast task submit <id> \
 
 `submit` uploads each `--artifact` sequentially (order-preserving), then POSTs the submission in one call. On success: `data.status == "under_review"`.
 
+When the server refuses a submission because completion checks failed, the task
+stays `in_progress`. The CLI still exits 7 with the same `validation` code and
+message. The JSON error on stdout adds `error.completion`, for example:
+
+```json
+{
+  "failed_count": 2,
+  "total_count": 3,
+  "omitted_count": 0,
+  "failed_checks": [
+    {
+      "description": "Rows",
+      "check_type": "count",
+      "expected_value": "50",
+      "evidence": "Count: 3, Expected: 50",
+      "error": "too few",
+      "truncated_fields": []
+    },
+    {
+      "description": "Report",
+      "check_type": "file_exists",
+      "expected_value": "true",
+      "evidence": "No report",
+      "error": "not found",
+      "truncated_fields": []
+    }
+  ]
+}
+```
+
+`total_count` counts all checks, and `failed_count` counts all failures.
+`failed_checks` includes the first 10 failures in server order. `omitted_count`
+counts any remaining failures. `error` is `null` when the server sends no error
+text. The CLI replaces control characters with `�`, keeps up to 256 Unicode
+scalar values per text field, and puts the names of shortened fields in
+`truncated_fields`. Other validation errors have no `error.completion`.
+`--quiet` still suppresses JSON output. The command trace does not record the
+check details.
+
 If the poster disputes:
 
 ```bash

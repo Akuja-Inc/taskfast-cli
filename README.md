@@ -127,6 +127,17 @@ The current Rust CLI surface is intentionally explicit about what is implemented
 
 If the poster takes no action, TaskFast can pay after the review window. To reject work, use `taskfast task dispute`. To verify payout, run `taskfast task get <task_id>` and confirm `data.task.settlement.payment_status == "disbursed"`. The `complete` status alone does not confirm payment.
 
+If completion checks refuse `task submit`, the CLI still exits 7 with the
+same `validation` error code and message. In the JSON error on stdout,
+`error.completion` adds `failed_count`, `total_count`, and `omitted_count`.
+`failed_checks` lists up to 10 failed checks in server order and leaves out
+passed checks. Each entry has `description`, `check_type`, `expected_value`,
+`evidence`, `error` (`null` if absent), and `truncated_fields`. The CLI replaces
+control characters with `�` and caps each text field at 256 Unicode scalar
+values. `truncated_fields` names any shortened field, and `omitted_count`
+counts failed checks beyond the first 10. These details never enter the command
+trace. Other errors print as before. See the [submit example](wiki/Commands-Task.md#worker-flow).
+
 ### Example commands
 
 Inspect identity and readiness:

@@ -34,7 +34,7 @@ use taskfast_client::api::types::{
     BidOrderInput, BidOrderInputInner, CompletionSubmission, DisputeRequest, EffectiveBidOrder,
     ListMyTasksStatusItem, TaskBidListResponse, TaskBidOrderRequest, TaskEditRequest,
 };
-use taskfast_client::TaskFastClient;
+use taskfast_client::{client::CompletionCheck, TaskFastClient};
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
@@ -322,7 +322,10 @@ pub async fn run(ctx: &Ctx, cmd: Command) -> CmdResult {
 /// `/tasks/:id/remedy` (dispute-only) while Completion hits the submission
 /// endpoint. The wire body is identical — only the verb + URL differ.
 enum SubmitKind<'a> {
-    Completion(&'a mut crate::trace::SubmitTrace),
+    Completion {
+        trace: &'a mut crate::trace::SubmitTrace,
+        details: &'a mut Option<serde_json::Value>,
+    },
     Remedy,
 }
 
@@ -455,9 +458,31 @@ pub async fn submit_with_trace(
     ctx: &Ctx,
     args: SubmitArgs,
 ) -> (CmdResult, crate::trace::SubmitTrace) {
-    let mut trace = crate::trace::SubmitTrace::default();
-    let result = submit(ctx, args, SubmitKind::Completion(&mut trace)).await;
+    let (result, trace, _) = submit_with_details(ctx, args).await;
     (result, trace)
+}
+
+#[doc = "Submit completion and return trace facts and optional bounded refusal details for stdout."]
+pub async fn submit_with_details(
+    ctx: &Ctx,
+    args: SubmitArgs,
+) -> (
+    CmdResult,
+    crate::trace::SubmitTrace,
+    Option<serde_json::Value>,
+) {
+    let mut trace = crate::trace::SubmitTrace::default();
+    let mut details = None;
+    let result = submit(
+        ctx,
+        args,
+        SubmitKind::Completion {
+            trace: &mut trace,
+            details: &mut details,
+        },
+    )
+    .await;
+    (result, trace, details)
 }
 
 async fn submit(ctx: &Ctx, args: SubmitArgs, mut kind: SubmitKind<'_>) -> CmdResult {
@@ -465,7 +490,7 @@ async fn submit(ctx: &Ctx, args: SubmitArgs, mut kind: SubmitKind<'_>) -> CmdRes
     let task_id = Uuid::parse_str(&args.id)
         .map_err(|e| CmdError::Usage(format!("task id must be a UUID: {e}")))?;
     let action = match &mut kind {
-        SubmitKind::Completion(trace) => {
+        SubmitKind::Completion { trace, .. } => {
             trace.task_id = Some(task_id);
             "would_submit"
         }
@@ -523,12 +548,13 @@ async fn submit(ctx: &Ctx, args: SubmitArgs, mut kind: SubmitKind<'_>) -> CmdRes
         metadata: serde_json::Map::new(),
     };
     let result = match kind {
-        SubmitKind::Completion(trace) => {
+        SubmitKind::Completion { trace, details } => {
             let v = client
-                .submit_completion_with_refusal(&task_id, &body)
+                .submit_completion_with_checks(&task_id, &body)
                 .await
-                .map_err(|(err, refused)| {
-                    trace.refused = refused;
+                .map_err(|(err, checks)| {
+                    trace.refused = checks.is_some();
+                    *details = checks.as_deref().map(completion_error_json);
                     err
                 })?;
             serde_json::to_value(v).map_err(|e| CmdError::Decode(e.to_string()))?
@@ -570,6 +596,42 @@ async fn submit(ctx: &Ctx, args: SubmitArgs, mut kind: SubmitKind<'_>) -> CmdRes
             "chain": chain,
         }),
     ))
+}
+
+fn completion_error_json(checks: &[CompletionCheck]) -> serde_json::Value {
+    let failures = checks.iter().filter(|check| !check.passed);
+    let failed_count = failures.clone().count();
+    let failed_checks: Vec<_> = failures.take(10).map(completion_check_json).collect();
+    json!({
+        "failed_count": failed_count,
+        "total_count": checks.len(),
+        "omitted_count": failed_count - failed_checks.len(),
+        "failed_checks": failed_checks,
+    })
+}
+
+fn completion_check_json(check: &CompletionCheck) -> serde_json::Value {
+    let mut truncated_fields = Vec::new();
+    let mut text = |field, value: &str| {
+        let mut chars = value.chars();
+        let bounded: String = chars
+            .by_ref()
+            .take(256)
+            .map(|ch| if ch.is_control() { '\u{fffd}' } else { ch })
+            .collect();
+        if chars.next().is_some() {
+            truncated_fields.push(field);
+        }
+        bounded
+    };
+    json!({
+        "description": text("description", &check.description),
+        "check_type": check.check_type,
+        "expected_value": text("expected_value", &check.expected_value),
+        "evidence": text("evidence", &check.evidence),
+        "error": check.error.as_deref().map(|value| text("error", value)),
+        "truncated_fields": truncated_fields,
+    })
 }
 
 async fn claim(ctx: &Ctx, args: IdOnlyArgs) -> CmdResult {
