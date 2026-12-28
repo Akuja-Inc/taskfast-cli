@@ -8,11 +8,11 @@ use std::io::Write;
 
 use serde_json::{json, Value};
 use wiremock::matchers::{header, method, path, query_param, query_param_is_missing};
-use wiremock::{Mock, MockBuilder, MockServer, ResponseTemplate};
+use wiremock::{Mock, MockBuilder, MockServer, Request, ResponseTemplate};
 
 use taskfast_cli::cmd::task::{
-    run, ApproveArgs, BidsArgs, CancelArgs, Command, DisputeArgs, GetArgs, IdOnlyArgs, ListArgs,
-    ListKind, SubmitArgs, TaskStatus,
+    run, ApproveArgs, BidsArgs, CancelArgs, Command, DisputeArgs, EditArgs, GetArgs, IdOnlyArgs,
+    ListArgs, ListKind, SubmitArgs, TaskStatus,
 };
 use taskfast_cli::cmd::{CmdError, Ctx};
 use taskfast_cli::{Envelope, Environment};
@@ -95,20 +95,22 @@ fn bids_request() -> MockBuilder {
 }
 
 async fn run_task_bids_binary(server: &MockServer, args: &[&str]) -> std::process::Output {
+    let args: Vec<_> = ["task", "bids"]
+        .into_iter()
+        .chain(args.iter().copied())
+        .collect();
+    run_cli(server, &args).await
+}
+
+async fn run_cli(server: &MockServer, args: &[&str]) -> std::process::Output {
     let home = tempfile::tempdir().unwrap();
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"));
     command
         .current_dir(home.path())
         .env_clear()
         .args(["--no-trace", "--env", "local", "--allow-custom-endpoints"])
-        .args([
-            "--api-base",
-            &server.uri(),
-            "--api-key",
-            "test-key",
-            "task",
-            "bids",
-        ])
+        .args(["--api-base", &server.uri(), "--api-key", "test-key"])
+        .stdin(std::process::Stdio::null())
         .args(args);
     tokio::task::spawn_blocking(move || command.output().unwrap())
         .await
@@ -167,9 +169,523 @@ async fn task_bids_binary_preserves_exact_decimal_filters() {
 }
 
 #[tokio::test]
+async fn task_bids_reports_held_empty_page_and_deadline() {
+    let server = MockServer::start().await;
+    let meta = json!({
+        "has_more": false,
+        "next_cursor": null,
+        "total_count": 0,
+        "open_count": 0,
+        "arrived_since_first_page": 0,
+        "bids_held_back": true,
+        "bidding_closes_at": "2026-12-27T23:08:15Z",
+        "bid_order": "medium",
+        "sort": "task",
+    });
+    bids_request()
+        .and(|r: &wiremock::Request| r.url.query().is_none() && r.body.is_empty())
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [], "meta": meta})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let output = run_task_bids_binary(&server, &[TASK_ID]).await;
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(
+        bid_binary_success(&output)["data"],
+        json!({"task_id": TASK_ID, "bids": [], "meta": meta}),
+        "stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+fn empty_bid_meta() -> Value {
+    json!({"has_more": false, "next_cursor": null, "total_count": 0,
+        "open_count": 0, "arrived_since_first_page": 0})
+}
+
+fn order_meta(order: &str, sort: &str, held: bool, count: u64) -> Value {
+    json!({"has_more": false, "next_cursor": null, "total_count": count,
+        "open_count": count, "arrived_since_first_page": 0,
+        "bid_order": order, "sort": sort, "bids_held_back": held, "bidding_closes_at": null})
+}
+
+fn ordered_bid(
+    id: &str,
+    price: &str,
+    order_price: &str,
+    trust: Option<&str>,
+    fallback: Option<&str>,
+) -> Value {
+    let mut bid = bid_entry(id, price);
+    bid["order_price"] = json!(order_price);
+    bid["trust_score"] = json!(trust);
+    bid["trust_score_fallback"] = json!(fallback);
+    bid
+}
+
+fn unqueried_bids() -> MockBuilder {
+    bids_request().and(|r: &Request| r.url.query().is_none() && r.body.is_empty())
+}
+
+async fn mock_bid_page(mock: MockBuilder, server: &MockServer, bids: &Value, meta: &Value) {
+    mock.respond_with(
+        ResponseTemplate::new(200).set_body_json(json!({"data": bids, "meta": meta})),
+    )
+    .expect(1)
+    .mount(server)
+    .await;
+}
+
+#[tokio::test]
+async fn task_bids_legacy_hold_is_unknown() {
+    let legacy = empty_bid_meta();
+    let mut order_only = legacy.clone();
+    order_only["bid_order"] = json!("medium");
+    order_only["sort"] = json!("task");
+    for meta in [legacy, order_only, order_meta("medium", "task", false, 0)] {
+        let server = MockServer::start().await;
+        mock_bid_page(unqueried_bids(), &server, &json!([]), &meta).await;
+        let output = run_task_bids_binary(&server, &[TASK_ID]).await;
+        assert_eq!(
+            bid_binary_success(&output)["data"],
+            json!({"task_id": TASK_ID, "bids": [], "meta": meta})
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn task_bids_rejects_malformed_hold() {
+    for flag in [
+        None,
+        Some(json!(true)),
+        Some(Value::Null),
+        Some(json!("true")),
+    ] {
+        let server = MockServer::start().await;
+        let mut meta = empty_bid_meta();
+        if let Some(flag) = &flag {
+            meta["bids_held_back"] = flag.clone();
+            meta["bidding_closes_at"] = json!("2026-12-27T23:08:15Z");
+        }
+        unqueried_bids()
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"data": [], "meta": meta})),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        let output = run_task_bids_binary(&server, &[TASK_ID]).await;
+        let public_result = run(
+            &ctx_for(&server, Some("test-key")),
+            Command::Bids(BidsArgs {
+                id: TASK_ID.to_owned(),
+                cursor: None,
+                limit: 0,
+            }),
+        )
+        .await;
+        if flag.as_ref().is_some_and(|flag| !flag.is_boolean()) {
+            assert_eq!(
+                output.status.code(),
+                Some(6),
+                "{flag:?}: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(envelope["ok"], false);
+            assert_eq!(envelope["error"]["code"], "decode");
+            assert!(envelope["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("expected a boolean"));
+            assert!(envelope.get("data").is_none());
+            assert!(
+                matches!(public_result, Err(CmdError::Decode(error)) if error.contains("expected a boolean"))
+            );
+        } else {
+            let expected = json!({"task_id": TASK_ID, "bids": [], "meta": meta});
+            assert_eq!(bid_binary_success(&output)["data"], expected);
+            assert_eq!(envelope_value(&public_result.unwrap())["data"], expected);
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn task_bids_price_override_preserves_task_order_facts() {
+    let server = MockServer::start().await;
+    let meta = order_meta("medium", "price", false, 2);
+    let bids = json!([
+        ordered_bid(BID_ID, "100.0000", "150.0000", Some("0"), None),
+        ordered_bid(SECOND_BID_ID, "100.0000", "125.0000", None, Some("50")),
+    ]);
+    mock_bid_page(
+        bids_request().and(|r: &Request| r.url.query() == Some("sort=price") && r.body.is_empty()),
+        &server,
+        &bids,
+        &meta,
+    )
+    .await;
+    let output = run_task_bids_binary(&server, &[TASK_ID, "--sort", "price"]).await;
+    assert_eq!(
+        bid_binary_success(&output)["data"],
+        json!({"task_id": TASK_ID, "bids": bids, "meta": meta})
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+fn task_request(verb: &str, suffix: &str) -> MockBuilder {
+    Mock::given(method(verb))
+        .and(path(format!("/tasks/{TASK_ID}{suffix}")))
+        .and(header("x-api-key", "test-key"))
+        .and(header("accept", "application/json"))
+        .and(header("api-version", "1.0.0"))
+        .and(|r: &Request| r.url.query().is_none())
+}
+
+fn exact_edit(patch: Value) -> MockBuilder {
+    task_request("PATCH", "")
+        .and(header("content-type", "application/json"))
+        .and(move |r: &Request| r.body_json::<Value>().ok().as_ref() == Some(&patch))
+}
+
+#[tokio::test]
+async fn poster_edits_bid_order_and_reads_released_bids() {
+    let server = MockServer::start().await;
+    let detail =
+        json!({"id": TASK_ID, "title": "Same task", "status": "open", "bid_order": "strong"});
+    let mut before = detail.clone();
+    before["bid_order"] = json!("medium");
+    let preflight = task_request("GET", "")
+        .and(|r: &Request| r.body.is_empty())
+        .respond_with(ResponseTemplate::new(200).set_body_json(&before))
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    exact_edit(json!({"bid_order": "strong"}))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&detail))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let output = run_cli(&server, &["task", "edit", TASK_ID, "--bid-order", "strong"]).await;
+    assert_eq!(
+        bid_binary_success(&output)["data"]["task"]["bid_order"],
+        "strong"
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(requests[0].method.to_string(), "GET");
+    assert_eq!(requests[1].method.to_string(), "PATCH");
+    drop(preflight);
+    task_request("GET", "")
+        .and(|r: &Request| r.body.is_empty())
+        .respond_with(ResponseTemplate::new(200).set_body_json(&detail))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let output = run_cli(&server, &["task", "get", TASK_ID]).await;
+    assert_eq!(
+        bid_binary_success(&output)["data"]["task"]["bid_order"],
+        "strong"
+    );
+
+    let held = order_meta("strong", "task", true, 0);
+    let first = unqueried_bids()
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [], "meta": held})))
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    let output = run_task_bids_binary(&server, &[TASK_ID]).await;
+    assert_eq!(
+        bid_binary_success(&output)["data"],
+        json!({"task_id": TASK_ID, "bids": [], "meta": held})
+    );
+    drop(first);
+
+    let released = order_meta("strong", "task", false, 2);
+    let bids = json!([
+        ordered_bid(BID_ID, "125.0000", "125.0000", Some("100"), None),
+        ordered_bid(SECOND_BID_ID, "100.0000", "150.0000", None, Some("50")),
+    ]);
+    mock_bid_page(unqueried_bids(), &server, &bids, &released).await;
+    let output = run_task_bids_binary(&server, &[TASK_ID]).await;
+    assert_eq!(
+        bid_binary_success(&output)["data"],
+        json!({"task_id": TASK_ID, "bids": bids, "meta": released})
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn task_edit_with_order_refuses_before_patch_on_an_old_server() {
+    for extra in [&[][..], &["--title", "New"][..]] {
+        let server = MockServer::start().await;
+        task_request("GET", "")
+            .and(|r: &Request| r.body.is_empty())
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"id": TASK_ID, "status": "open", "title": "Old"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let args: Vec<_> = ["task", "edit", TASK_ID, "--bid-order", "strong"]
+            .into_iter()
+            .chain(extra.iter().copied())
+            .collect();
+        let output = run_cli(&server, &args).await;
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(requests[0].method.to_string(), "GET", "{requests:?}");
+        assert_eq!(output.status.code(), Some(7));
+        let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(envelope["ok"], false);
+        assert_eq!(envelope["error"]["code"], "validation");
+        assert!(envelope["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("this server does not support a bid order yet; nothing was changed"));
+    }
+}
+
+#[tokio::test]
+async fn bid_order_rejects_unknown_choices_before_http() {
+    let server = MockServer::start().await;
+    for flags in [
+        &["task", "edit", TASK_ID, "--bid-order", "heavy"][..],
+        &[
+            "post",
+            "--title",
+            "Task",
+            "--description",
+            "Work",
+            "--pickup-deadline-hours",
+            "24",
+            "--wallet-address",
+            "0x00000000000000000000000000000000000000aa",
+            "--bid-order",
+            "heavy",
+        ],
+    ] {
+        let output = run_cli(&server, flags).await;
+        assert_eq!(output.status.code(), Some(2));
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("invalid value")
+                && stderr.contains("heavy")
+                && stderr.contains("--bid-order"),
+            "{stderr}"
+        );
+    }
+    for order in ["price_only", "light", "medium", "strong"] {
+        let output = run_cli(
+            &server,
+            &["--dry-run", "task", "edit", TASK_ID, "--bid-order", order],
+        )
+        .await;
+        assert_eq!(
+            bid_binary_success(&output)["data"]["patch"],
+            json!({"bid_order": order})
+        );
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn task_edit_distinguishes_omitted_order_and_dry_run() {
+    let server = MockServer::start().await;
+    task_request("GET", "")
+        .and(|r: &Request| r.body.is_empty())
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"id": TASK_ID, "bid_order": "light"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    for (extra, patch, order) in [
+        (&[][..], json!({"title": "New"}), "light"),
+        (
+            &["--bid-order", "price_only"][..],
+            json!({"title": "New", "bid_order": "price_only"}),
+            "price_only",
+        ),
+    ] {
+        exact_edit(patch)
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": TASK_ID, "title": "New", "status": "open", "bid_order": order,
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let args: Vec<_> = ["task", "edit", TASK_ID, "--title", "New"]
+            .into_iter()
+            .chain(extra.iter().copied())
+            .collect();
+        let output = run_cli(&server, &args).await;
+        assert_eq!(
+            bid_binary_success(&output)["data"]["task"]["bid_order"],
+            order
+        );
+    }
+    let output = run_cli(
+        &server,
+        &[
+            "--dry-run",
+            "task",
+            "edit",
+            TASK_ID,
+            "--bid-order",
+            "price_only",
+        ],
+    )
+    .await;
+    assert_eq!(
+        bid_binary_success(&output)["data"],
+        json!({"task_id": TASK_ID, "action": "would_edit", "patch": {"bid_order": "price_only"}})
+    );
+    let output = run_cli(&server, &["task", "edit", TASK_ID]).await;
+    assert_eq!(output.status.code(), Some(2));
+    let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error"]["code"], "usage");
+    let error = run(
+        &ctx_for(&server, Some("test-key")),
+        Command::Edit(EditArgs {
+            id: TASK_ID.to_owned(),
+            title: None,
+            description: None,
+            budget_max: None,
+            review_window_hours: None,
+            remedy_window_hours: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, CmdError::Usage(ref message) if !message.contains("--bid-order")));
+    assert!(!envelope["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("--bid-order"));
+    let requests = server.received_requests().await.unwrap();
+    let methods: Vec<_> = requests.iter().map(|r| r.method.to_string()).collect();
+    assert_eq!(methods, ["PATCH", "GET", "PATCH"]);
+}
+
+#[tokio::test]
+async fn task_edit_bid_order_surfaces_forbidden() {
+    let server = MockServer::start().await;
+    task_request("GET", "")
+        .and(|r: &Request| r.body.is_empty())
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"id": TASK_ID, "bid_order": "medium"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    exact_edit(json!({"bid_order": "light"}))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .set_body_json(json!({"error": "forbidden", "message": "not poster"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let output = run_cli(&server, &["task", "edit", TASK_ID, "--bid-order", "light"]).await;
+    assert_eq!(output.status.code(), Some(3));
+    let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["ok"], false);
+    assert_eq!(envelope["error"]["code"], "auth");
+    assert!(envelope["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("not poster"));
+    let requests = server.received_requests().await.unwrap();
+    let methods: Vec<_> = requests.iter().map(|r| r.method.to_string()).collect();
+    assert_eq!(methods, ["GET", "PATCH"]);
+}
+
+#[tokio::test]
+async fn task_cancel_during_hold_needs_no_bid_read_or_prompt() {
+    let server = MockServer::start().await;
+    let held = order_meta("medium", "task", true, 0);
+    mock_bid_page(unqueried_bids(), &server, &json!([]), &held).await;
+    task_request("POST", "/cancel")
+        .and(|r: &Request| r.body.is_empty())
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"id": TASK_ID, "status": "cancelled"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    task_request("GET", "/payment/refund")
+        .and(|r: &Request| r.body.is_empty())
+        .respond_with(ResponseTemplate::new(409).set_body_json(
+            json!({"error": "refund_not_pending", "message": "not waiting for a refund"}),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let output = run_task_bids_binary(&server, &[TASK_ID]).await;
+    assert_eq!(bid_binary_success(&output)["data"]["meta"], held);
+    let output = run_cli(&server, &["task", "cancel", TASK_ID]).await;
+    assert_eq!(bid_binary_success(&output)["data"]["status"], "cancelled");
+    let transcript = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+    .to_lowercase();
+    assert!(
+        !transcript.contains("confirm") && !transcript.contains("[y/n]"),
+        "{transcript}"
+    );
+    let requests = server.received_requests().await.unwrap();
+    let actual: Vec<_> = requests
+        .iter()
+        .map(|r| (r.method.to_string(), r.url.path().to_string()))
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            ("GET".into(), format!("/tasks/{TASK_ID}/bids")),
+            ("POST".into(), format!("/tasks/{TASK_ID}/cancel")),
+            ("GET".into(), format!("/tasks/{TASK_ID}/payment/refund"))
+        ]
+    );
+}
+
+#[tokio::test]
+async fn bid_order_help_and_poster_guide_match() {
+    let server = MockServer::start().await;
+    let guide = include_str!("../skills/taskfast-agent/reference/POSTER.md");
+    for args in [&["post", "--help"][..], &["task", "edit", "--help"][..]] {
+        let output = run_cli(&server, args).await;
+        assert!(output.status.success());
+        let help = String::from_utf8(output.stdout).unwrap();
+        for term in ["--bid-order", "price_only", "light", "medium", "strong"] {
+            assert!(
+                help.contains(term) && guide.contains(term),
+                "missing {term}: {help}"
+            );
+        }
+    }
+    let output = run_cli(&server, &["task", "bids", "--help"]).await;
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(help.contains("task order") && guide.contains("task order"));
+    assert!(help.contains("View sort only") && guide.contains("for this view only"));
+    assert!(help.contains("--sort price") && guide.contains("--sort price"));
+    assert!(!help.contains("Omit for lowest price first") && !guide.contains("lowest price first"));
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn task_bids_default_omits_limit_and_returns_server_best_first_page() {
     let server = MockServer::start().await;
-    let mut second = bid_entry(SECOND_BID_ID, "89.0000");
+    let mut cheaper = bid_entry(SECOND_BID_ID, "89.0000");
+    cheaper["agent_id"] = json!("00000000-0000-0000-0000-0000000000cd");
     for key in [
         "pitch",
         "portfolio_url",
@@ -178,12 +694,20 @@ async fn task_bids_default_omits_limit_and_returns_server_best_first_page() {
         "delivered_share",
         "disputes_lost",
     ] {
-        second[key] = Value::Null;
+        cheaper[key] = Value::Null;
     }
-    second["review_count"] = json!(0);
-    second["finished_tasks"] = json!(0);
-    let bids = json!([bid_entry(BID_ID, "91.2500"), second]);
-    let meta = bid_meta();
+    cheaper["review_count"] = json!(0);
+    cheaper["finished_tasks"] = json!(0);
+    let mut other = bid_entry(BID_ID, "91.2500");
+    other["delivered_share"] = json!("0.88");
+    let bids = json!([cheaper, other]);
+    let meta = json!({
+        "has_more": false,
+        "next_cursor": null,
+        "total_count": 2,
+        "open_count": 2,
+        "arrived_since_first_page": 0,
+    });
     let mock = BID_QUERY.iter().fold(bids_request(), |mock, key| {
         mock.and(query_param_is_missing(*key))
     });
@@ -313,11 +837,24 @@ async fn task_bids_maps_server_400_cursor_mismatch_and_403_errors() {
             "bad_request",
             "min_trust_score must be between 0 and 100",
         ),
+        (
+            ["--min-trust-score", "1e-12"],
+            400,
+            "bad_request",
+            "invalid value for min_trust_score",
+        ),
+        (
+            ["--max-price", "1e-12"],
+            400,
+            "bad_request",
+            "invalid value for max_price",
+        ),
         (["--status", "all"], 403, "forbidden", "not poster"),
     ] {
         let name = params[0].trim_start_matches("--").replace('-', "_");
         bids_request()
             .and(query_param(name, params[1]))
+            .and(|request: &wiremock::Request| request.body.is_empty())
             .respond_with(ResponseTemplate::new(status).set_body_json(json!({
                 "error": code, "message": message,
             })))
@@ -344,7 +881,7 @@ async fn task_bids_maps_server_400_cursor_mismatch_and_403_errors() {
         }
     }
     let requests = server.received_requests().await.unwrap();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 5);
     assert!(requests.iter().all(|r| r.url.query_pairs().count() == 1));
 }
 
@@ -392,31 +929,45 @@ async fn task_bids_binary_preserves_agent_kit_limit_100_and_cursor() {
 #[tokio::test]
 async fn task_bids_public_args_keep_the_original_struct_literal() {
     let server = MockServer::start().await;
-    let meta = bid_meta();
-    bids_request()
-        .and(query_param("limit", "100"))
-        .and(query_param("cursor", "page-1"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [], "meta": meta})))
-        .expect(1)
-        .mount(&server)
+    let cases = [
+        ("page-1", json!([]), bid_meta()),
+        (
+            "page-2",
+            json!([ordered_bid(
+                BID_ID,
+                "1.000001",
+                "1.1000010999999999999999999999994999995",
+                Some("80.0000000000000000000000000001"),
+                None
+            )]),
+            order_meta("medium", "task", false, 1),
+        ),
+    ];
+    for (cursor, bids, meta) in cases {
+        mock_bid_page(
+            bids_request()
+                .and(query_param("limit", "100"))
+                .and(query_param("cursor", cursor))
+                .and(|r: &Request| r.url.query_pairs().count() == 2 && r.body.is_empty()),
+            &server,
+            &bids,
+            &meta,
+        )
         .await;
-    let command = Command::Bids(BidsArgs {
-        id: TASK_ID.into(),
-        cursor: Some("page-1".into()),
-        limit: 100,
-    });
-    let result = envelope_value(
-        &run(&ctx_for(&server, Some("test-key")), command)
+        let command = Command::Bids(BidsArgs {
+            id: TASK_ID.into(),
+            cursor: Some(cursor.into()),
+            limit: 100,
+        });
+        let result = run(&ctx_for(&server, Some("test-key")), command)
             .await
-            .unwrap(),
-    );
-    assert_eq!(
-        result["data"],
-        json!({"task_id": TASK_ID, "bids": [], "meta": meta})
-    );
-    let requests = server.received_requests().await.unwrap();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].url.query_pairs().count(), 2);
+            .unwrap();
+        assert_eq!(
+            envelope_value(&result)["data"],
+            json!({"task_id": TASK_ID, "bids": bids, "meta": meta})
+        );
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
 }
 
 #[tokio::test]

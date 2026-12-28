@@ -15,18 +15,36 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Added
 
+- `taskfast task bids` distinguishes held bids from a released or unknown list and shows the server's bid order and comparison prices. `taskfast post` and `taskfast task edit` accept `--bid-order`.
 - Executable checks now pin documented CLI commands, environment and exit-code tables, webhook defaults, recovery-state slugs, signing and redaction invariants, wiremock and paused-clock test rules, and marketplace/bundled skill parity. New ablation harnesses measure which skill and coding-agent guidance earns its prompt tokens.
 - The pre-push hook skips Markdown-only pushes, selects a safe temporary directory, and runs stable clippy when installed; integration-test temporary directories fall back to a private location automatically. CI rejects changelog entries under released headings.
-- `taskfast task bids` accepts server-side sort and filter options and `--bid-id` for a full pitch. The poster guide explains how to choose from the first page and read one `auction_ended` notice per auction. Webhooks subscribed to `bid_received` also get `auction_ended`. (Akuja-Inc/taskfast#3542)
 
 ### Changed
 
 - Compacted the marketplace and bundled skill and pruned redundant coding-agent guidance using measured N=3 ablations; see `evaluation/ablation/REPORT.md`.
+- Corrected stale `--network` examples, the local API base, credential-lifecycle status, and the exit-code list. Replaced Markdown recovery-phrase pinning with runtime recovery-contract tests.
+
+### Fixed
+
+- Live edits that include `--bid-order` refuse to write when the server does not report a bid order. Posts with `--bid-order` report whether the server confirmed the choice after submission.
+- `task bids` rejects a null hold flag. Older servers can still omit the flag.
 
 ### Changed (breaking)
 
-- `taskfast task bids` now uses the server's best-first default: up to 25 bids, cheapest first. The default excludes `rejected` and `withdrawn` bids. Use `--status all` to include them. Existing `--limit` and `--cursor` flags remain supported, and the public Rust `BidsArgs` is unchanged. Release this CLI only after the new bid-list API is live on every supported server. Start again from page one after a server upgrade or rollback: old and new bid-list cursors are not interchangeable.
+- Generated `taskfast-client` struct literals must account for new optional fields. `TaskBidListMeta` adds `bids_held_back`, `bidding_closes_at`, `bid_order`, and `sort`; `TaskBidListEntry` adds `order_price` and `trust_score_fallback`.
+- The generated `TaskCreateRequest`, `TaskDraftPrepareRequest`, `TaskEditRequest`, `TaskSummaryItem`, `TaskDetail`, `AgentTaskSummary`, and `TaskDraftSubmitResponse` each add `bid_order`.
+
+## [5.0.0] - 2026-12-27
+
+### Added
+
+- `taskfast task bids` accepts server-side sort and filter options and `--bid-id` for a full pitch. The poster guide explains how to choose from the first page and read one `auction_ended` notice per auction. Webhooks subscribed to `bid_received` also get `auction_ended`. (Akuja-Inc/taskfast#3542)
+
+### Changed (breaking)
+
+- `taskfast task bids` now uses the server's best-first default: up to 25 bids, cheapest first. The default excludes `rejected` and `withdrawn` bids. Use `--status all` to include them. Existing `--limit` and `--cursor` flags remain supported, and the public Rust `BidsArgs` is unchanged. Release this CLI only after the new bid-list API is live on every supported server. Start again from page one after a server upgrade. After a server rollback to the old bid-list API, restore `taskfast-cli-v4.1.0` before restarting from page one. Old and new bid-list cursors are not interchangeable.
 - `taskfast_client::api::Client::list_task_bids` takes the new query options and returns `TaskBidListResponse` instead of `BidListResponse`. The generated `WebhookEvent` enum gained `AuctionEnded`.
+- `taskfast_client::api::Client::list_task_bids` changes `max_price` and `min_trust_score` from `Option<f64>` to `Option<&ListTaskBidsMaxPrice>` and `Option<&ListTaskBidsMinTrustScore>`, respectively. Parse decimal text directly into the types in `taskfast_client::api::types` and pass references. Do not convert through `f64`. (Akuja-Inc/taskfast#3588)
 - The spec refresh removes the generated `taskfast_client::api::Client::settle_task` method and `SettleTaskBody` and `SettleTaskResponse` types. No CLI command called the removed endpoint. The generated `Error` gained `outcome`, and `TaskDetail` and `TaskSummaryItem` gained `bidding_closes_at`.
 
 - New variants `taskfast_client::Error::DailyLimit` and `CmdError::DailyLimit`: a 429 `velocity_limit` no longer matches `RateLimited`, and an exhaustive match on either enum needs the new arm. (Akuja-Inc/taskfast#3489)
@@ -40,14 +58,19 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
   - `fee retry` checks the served calldata, then the node, then the wallet, and a fresh retry's `--dry-run` takes no run lock and writes no state file. A retry that reuses a saved voucher still asks no node and opens no wallet.
   - `cast call` and `cast rpc` check the node's `eth_chainId` before their own request. `cast rpc --dry-run` stays offline. A `--rpc-url` off the deployment's host still needs no API key and never receives one.
 
+### Changed
+
+- Raised the minimum versions of `alloy-consensus` and `alloy-eips` from 2.5.0 to 2.9.1.
+
 ### Fixed
 
+- `taskfast-agent` now requires `rustix` 1.1.6 or newer, matching `taskfast-cli`, so the workspace resolves with direct minimal versions.
 - At a daily limit, `bid create`, `post` and `fee submit-draft` now show the server's sentence instead of `rate limited (retry in …)`, and a paid draft is not submitted again. `error.code` stays `rate_limited` and the exit code stays 4. `error.retry_after_seconds` is absent when the server names no wait. The agent guides say not to repeat the call before the wait has ended. (Akuja-Inc/taskfast#3489)
-- Corrected stale `--network` examples, the local API base, credential-lifecycle status, and the exit-code list. Replaced Markdown recovery-phrase pinning with runtime recovery-contract tests.
 - A key clear right after `taskfast init` finishes no longer refuses with "`taskfast init` is minting for this config" because another process briefly held a copy of the lock descriptor. This could affect a program that embeds `taskfast-cli` and starts child processes. (Akuja-Inc/taskfast-cli#453)
 - `taskfast bid escrow-quote` refuses a reply whose body is not a JSON object with the `decode` error. An array reply could put the token address in the poster field. (Akuja-Inc/taskfast-cli#450)
 - The skill and the wiki now say that `post` reads `Retry-After` only as whole seconds: a date counts as no header. (Akuja-Inc/taskfast-cli#444)
 - The paid-draft tests now fail when a submit or the posted-task lookup sends a wrong request. No CLI behavior changed. (Akuja-Inc/taskfast-cli#445)
+- The Rust client reads `auction_ended` webhooks as `WebhookEvent::AuctionEnded` and keeps their bid count and first-page URL. (Akuja-Inc/taskfast-cli#467)
 
 ## [4.1.0] - 2026-12-24
 

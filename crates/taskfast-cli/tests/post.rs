@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use alloy_signer_local::PrivateKeySigner;
 use serde_json::{json, Value};
-use wiremock::matchers::{body_partial_json, header, method, path};
+use wiremock::matchers::{body_json, body_partial_json, header, method, path};
 use wiremock::{Mock, MockBuilder, MockServer, Request, ResponseTemplate};
 
 use taskfast_cli::tempo_session::{register_mock_rpc, MockTempoRpc};
@@ -219,6 +219,196 @@ async fn post_happy_path_end_to_end() {
     assert_eq!(v["data"]["submission_fee_status"], "pending_confirmation");
     // No fee debt → no message (the key stays present for JSON stability).
     assert_eq!(v["data"]["message"], Value::Null);
+}
+
+fn exact_prepare(expected: Value) -> MockBuilder {
+    Mock::given(method("POST"))
+        .and(path("/task_drafts"))
+        .and(header("x-api-key", "test-key"))
+        .and(header("content-type", "application/json"))
+        .and(header("accept", "application/json"))
+        .and(header("api-version", "1.0.0"))
+        .and(move |r: &Request| r.url.query().is_none() && sent_body(r) == expected)
+}
+
+#[tokio::test]
+async fn post_bid_order_goes_only_to_prepare() {
+    use taskfast_client::api::types::{BidOrderInput, BidOrderInputInner};
+
+    let signer = PrivateKeySigner::random();
+    let wallet = format!("{:#x}", signer.address());
+    let tmp = tempfile::tempdir().unwrap();
+    let keystore = tmp.path().join("wallet.json");
+    taskfast_agent::keystore::save_signer(&signer, &keystore, "pw").unwrap();
+    let password = tmp.path().join("pw");
+    std::fs::write(&password, b"pw").unwrap();
+    let strong = Some(BidOrderInputInner::Strong);
+    for (order, confirmed) in [(strong, true), (strong, false), (None, false)] {
+        let server = MockServer::start().await;
+        let (rpc_url, node) = testnet_node();
+        let draft_id = uuid::Uuid::new_v4();
+        let task_id = uuid::Uuid::new_v4();
+        let calldata = format!("0xa9059cbb{}", "00".repeat(64));
+        let mut prepare = json!({"assignment_type": "open", "budget_max": "1.00", "title": "test task",
+            "description": "a test", "pickup_deadline_hours": 24, "poster_wallet_address": wallet,
+            "required_capabilities": ["testing"]});
+        if order.is_some() {
+            prepare["bid_order"] = json!("strong");
+        }
+        exact_prepare(prepare)
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "draft_id": draft_id, "payload_to_sign": calldata,
+                "token_address": "0x20c0000000000000000000000000000000000000",
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut submitted = json!({"id": task_id, "status": "open"});
+        if confirmed {
+            submitted["bid_order"] = json!("strong");
+        }
+        submit_mock(draft_id, &node)
+            .and(header("accept", "application/json"))
+            .and(header("api-version", "1.0.0"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(submitted))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut args = base_args(Some(wallet.clone()), Some(keystore.display().to_string()));
+        args.wallet_password_file = Some(password.clone());
+        args.rpc_url = Some(rpc_url);
+        let response = taskfast_cli::cmd::post::run_with_bid_order(
+            &ctx_for(&server, Some("test-key")),
+            args,
+            order.map(|order| BidOrderInput(Some(order))),
+        )
+        .await
+        .unwrap();
+        let [hash] = node.tx_hashes()[..] else {
+            panic!("expected one fee transfer")
+        };
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert_eq!(requests[0].url.path(), "/task_drafts");
+        assert_eq!(
+            sent_body(&requests[1]),
+            json!({"signature": format!("{hash:#x}")})
+        );
+        let envelope = envelope_value(&response);
+        let data = &envelope["data"];
+        assert_eq!(envelope["ok"], true);
+        assert_eq!(data["task_id"], task_id.to_string());
+        assert_eq!(data["submission_fee_tx_hash"], format!("{hash:#x}"));
+        assert_eq!(
+            data.get("bid_order_confirmed").and_then(Value::as_bool),
+            order.is_some().then_some(confirmed)
+        );
+        assert_eq!(
+            data.get("bid_order").and_then(Value::as_str),
+            confirmed.then_some("strong")
+        );
+        if order.is_some() && !confirmed {
+            assert_eq!(
+                data["message"],
+                "The server did not confirm the requested bid order."
+            );
+        } else {
+            assert_eq!(data["message"], Value::Null);
+        }
+    }
+}
+
+#[tokio::test]
+async fn post_binary_forwards_bid_order_before_prepare_refusal() {
+    let signer = PrivateKeySigner::random();
+    let wallet = format!("{:#x}", signer.address());
+    let tmp = tempfile::tempdir().unwrap();
+    let keystore = tmp.path().join("wallet.json");
+    taskfast_agent::keystore::save_signer(&signer, &keystore, "pw").unwrap();
+    let password = tmp.path().join("pw");
+    std::fs::write(&password, b"pw").unwrap();
+    for order in ["price_only", "light", "medium", "strong"] {
+        let server = MockServer::start().await;
+        mount_network_config_mock(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/rpc/testnet"))
+            .and(header("x-api-key", "test-key"))
+            .and(header("content-type", "application/json"))
+            .and(body_json(
+                json!({"jsonrpc": "2.0", "id": 1, "method": "eth_chainId", "params": []}),
+            ))
+            .and(|r: &Request| r.url.query().is_none())
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"jsonrpc": "2.0", "id": 1, "result": "0xa5bf"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        exact_prepare(
+            json!({"assignment_type": "open", "budget_max": "1.00", "title": "test task",
+            "description": "a test", "pickup_deadline_hours": 24, "poster_wallet_address": wallet,
+            "bid_order": order}),
+        )
+        .respond_with(
+            ResponseTemplate::new(401)
+                .set_body_json(json!({"error": "unauthorized", "message": "refused"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"));
+        command
+            .env_clear()
+            .current_dir(tmp.path())
+            .stdin(std::process::Stdio::null())
+            .args([
+                "--no-trace",
+                "--env",
+                "local",
+                "--allow-custom-endpoints",
+                "--api-base",
+                &server.uri(),
+                "--api-key",
+                "test-key",
+                "post",
+                "--title",
+                "test task",
+                "--description",
+                "a test",
+                "--budget",
+                "1.00",
+                "--pickup-deadline-hours",
+                "24",
+                "--wallet-address",
+                &wallet,
+                "--bid-order",
+                order,
+            ])
+            .arg("--keystore")
+            .arg(&keystore)
+            .arg("--wallet-password-file")
+            .arg(&password);
+        let output = tokio::task::spawn_blocking(move || command.output().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(envelope["error"]["code"], "auth");
+        let requests = server.received_requests().await.unwrap();
+        let paths: Vec<_> = requests.iter().map(|r| r.url.path()).collect();
+        assert_eq!(
+            paths,
+            ["/config/network", "/rpc/testnet", "/task_drafts"],
+            "{requests:?}"
+        );
+    }
 }
 
 #[tokio::test]

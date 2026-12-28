@@ -129,7 +129,7 @@ enum Command {
     #[command(subcommand)]
     Bid(Bid),
     /// Poster: create a task (two-phase draft + sign + submit).
-    Post(cmd::post::Args),
+    Post(PostArgs),
     /// Operator: post the on-chain bond for an auction task (quote, approve, post, report).
     #[command(subcommand)]
     Bond(cmd::bond::Command),
@@ -182,6 +182,30 @@ enum Command {
     Config(cmd::config::Command),
     /// Install the bundled TaskFast agent skill into local agent folders.
     Skills(cmd::skills::Args),
+}
+
+#[derive(Debug, clap::Args)]
+struct PostArgs {
+    #[command(flatten)]
+    post: cmd::post::Args,
+    #[command(flatten)]
+    order: BidOrderArgs,
+}
+
+#[derive(Debug, clap::Args)]
+struct BidOrderArgs {
+    #[arg(
+        long,
+        help = "Reputation weight in bid order: price_only, light, medium, or strong."
+    )]
+    bid_order: Option<taskfast_client::api::types::BidOrderInputInner>,
+}
+
+impl BidOrderArgs {
+    fn into_wire(self) -> Option<taskfast_client::api::types::BidOrderInput> {
+        self.bid_order
+            .map(|order| taskfast_client::api::types::BidOrderInput(Some(order)))
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -339,9 +363,10 @@ async fn main() -> std::process::ExitCode {
         Command::Ping(a) => cmd::ping::run(&ctx, a).await,
         Command::Task(task_bids::Task::Existing(c)) => cmd::task::run(&ctx, c).await,
         Command::Task(task_bids::Task::Bids(args)) => task_bids::run(&ctx, args).await,
+        Command::Task(task_bids::Task::Edit(args)) => args.run(&ctx).await,
         Command::Bid(Bid::Existing(c)) => cmd::bid_samples::run(&ctx, c).await,
         Command::Bid(Bid::EscrowQuote { bid_id }) => escrow_quote(&ctx, &bid_id).await,
-        Command::Post(a) => cmd::post::run(&ctx, a).await,
+        Command::Post(a) => cmd::post::run_with_bid_order(&ctx, a.post, a.order.into_wire()).await,
         Command::Bond(c) => cmd::bond::run(&ctx, c).await,
         Command::Cast(c) => cmd::cast::run(&ctx, c).await,
         Command::Escrow(c) => cmd::escrow::run(&ctx, c).await,

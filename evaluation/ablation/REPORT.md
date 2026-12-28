@@ -154,11 +154,12 @@ for both conditions; `edge_rate_limited_429` passes 3/3 for compacted and 1/3
 for full. Golden results are worker 3/3 (full: 2/3), poster 2/3 (full: 3/3),
 and idempotent init 3/3 for both. Neither condition has a harness-tainted run.
 
-PR #465 (`05729ae`) subsequently changed shared skill files. The current
-marketplace, bundled and evaluated copies include those changes and the repaired
-payment example and the round-2 documentation repairs; the current compacted bundle is 26,199 estimated tokens. No
-paid ablation was run on that newer merged tree, so the measurements above are
-not presented as measurements of the current head.
+PR #465 (`05729ae`) and PR #476 (`26d1216`) subsequently changed shared skill
+files. The current marketplace, bundled and evaluated copies include those
+changes, the repaired payment example, the round-2 documentation repairs, and
+#476's bid-order guidance; the current compacted bundle is 26,464 estimated
+tokens. No paid ablation was run on that newer merged tree, so the
+measurements above are not presented as measurements of the current head.
 
 ## Reproducibility
 

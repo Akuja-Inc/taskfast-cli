@@ -14,7 +14,9 @@ use std::time::Duration;
 use alloy_primitives::{keccak256, B256};
 use clap::{Parser, Subcommand, ValueEnum as _};
 use serde_json::json;
-use taskfast_client::api::types::{TaskDraftSubmitRequest, TaskDraftSubmitRequestSignature};
+use taskfast_client::api::types::{
+    BidOrderInputInner, TaskDraftSubmitRequest, TaskDraftSubmitRequestSignature,
+};
 use taskfast_client::retry::{Retry, Step};
 use taskfast_client::{Error as ClientError, TaskFastClient};
 use tokio::time::Instant;
@@ -91,7 +93,15 @@ pub async fn run(ctx: &Ctx, cmd: FeeCommand) -> CmdResult {
                 ));
             }
             let started = Instant::now();
-            submit_draft(ctx, &ctx.client()?, args.draft_id, args.tx_hash, started).await
+            submit_draft(
+                ctx,
+                &ctx.client()?,
+                args.draft_id,
+                args.tx_hash,
+                started,
+                None,
+            )
+            .await
         }
         FeeCommand::Other(c) => fee::run(ctx, c).await,
     }
@@ -228,6 +238,7 @@ pub(super) async fn submit_draft(
     draft_id: Uuid,
     tx_hash: B256,
     started: Instant,
+    requested_bid_order: Option<BidOrderInputInner>,
 ) -> CmdResult {
     let tx_hash = format!("{tx_hash:#x}");
     // The field is named `signature` for historical reasons; it is a voucher
@@ -271,24 +282,39 @@ pub(super) async fn submit_draft(
             submitted.id, submitted.id
         );
     }
-    let message = blocked.then(|| {
+    let mut message = blocked.then(|| {
         "Task created. Submission fee transaction is pending on-chain \
          confirmation before the task becomes actionable."
             .to_string()
     });
-
-    Ok(Envelope::success(
-        ctx.environment,
-        ctx.dry_run,
-        json!({
-            "task_id": submitted.id,
-            "draft_id": draft_id,
-            "submission_fee_tx_hash": tx_hash,
-            "status": submitted.status,
-            "submission_fee_status": submitted.submission_fee_status,
-            "message": message,
-        }),
-    ))
+    let confirmed = requested_bid_order.map(|requested| {
+        submitted
+            .bid_order
+            .as_ref()
+            .is_some_and(|order| order.as_str() == requested.to_string())
+    });
+    if confirmed == Some(false) {
+        let message = message.get_or_insert_default();
+        if !message.is_empty() {
+            message.push(' ');
+        }
+        message.push_str("The server did not confirm the requested bid order.");
+    }
+    let mut data = json!({
+        "task_id": submitted.id,
+        "draft_id": draft_id,
+        "submission_fee_tx_hash": tx_hash,
+        "status": submitted.status,
+        "submission_fee_status": submitted.submission_fee_status,
+        "message": message,
+    });
+    if let Some(confirmed) = confirmed {
+        data["bid_order_confirmed"] = json!(confirmed);
+        if let Some(order) = submitted.bid_order {
+            data["bid_order"] = json!(order);
+        }
+    }
+    Ok(Envelope::success(ctx.environment, ctx.dry_run, data))
 }
 
 /// A failed submit: the error, the HTTP status if a reply arrived, and the
