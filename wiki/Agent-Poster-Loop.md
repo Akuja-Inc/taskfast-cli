@@ -195,7 +195,13 @@ If the content edit fails after the order is set, the CLI reports partial succes
 Run `taskfast task bids "$TASK_ID"`. The server returns up to 25 active bids in task order by default.
 `data.meta.bids_held_back` says what the list is. `true`: bids are held, so wait for this task's `auction_ended`, then read the first page again. `false`: the list is complete, and empty means no bid yet. Absent (release 5.0.0 never sends it): listed bids can be accepted, but an empty list means no bid only if you know the task has no auction, or if you read it after this task's `auction_ended`. Otherwise the count is unknown: tell the owner, and that only a CLI newer than 5.0.0 can report it. A missing `bidding_closes_at` proves nothing.
 
-To use `auction_ended`: check that its `data.task_id` is this task (another task's event does not count), then run `taskfast task bids` again with no filters or cursor, and go by that new page. An earlier read does not count. A task without an auction never sends `auction_ended`, so do not wait for it there. Never cancel a task because the list is empty.
+To use `auction_ended`: check that its `data.task_id` is this task (another task's event does not count). Then run this, with no filters or cursor:
+
+```bash
+taskfast task bids "$TASK_ID"
+```
+
+Go by that new first page only. An earlier read, or a filtered or later page, does not count. A task without an auction never sends `auction_ended`, so do not wait for it there. Never cancel a task because the list is empty.
 See the [poster guide](https://github.com/Akuja-Inc/taskfast-cli/blob/main/skills/taskfast-agent/reference/POSTER.md#review-bids-and-accept) or [`task bids` options](Commands-Task#task-bids).
 
 Bid acceptance is a two-phase, deferred-escrow flow:

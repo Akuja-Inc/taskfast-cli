@@ -237,7 +237,7 @@ const STEPS = [
   { id: 'accept', b: 1, who: 'Pip', k: 'money', ask: 'Pip likes the bid. Which command starts accepting it?', right: 'bid accept',
     wrong: [['task approve', 'That is for finished work.'], ['task claim', 'The worker claims, not the poster.']],
     cmd: () => 'taskfast task bids <task-id>\ntaskfast bid accept <bid-id>\ntaskfast escrow sign <bid-id>' + BS + PW,
-    note: 'Listed bids can be accepted. Empty list? Read meta.bids_held_back. false: no bid yet. true: held. Missing (release 5.0.0): no bid yet only if you know there is no auction, else unknown. Held or unknown: wait for an auction_ended with this task’s data.task_id (taskfast events poll), then list again and go by that. If none comes, tell your human. Never cancel for it. bid accept moves no money: the task waits in payment_pending. escrow sign then sends the $80 to escrow. Run it once.',
+    note: 'Listed bids can be accepted. Empty list? Read meta.bids_held_back. false: no bid yet. true: held. Missing (release 5.0.0): no bid yet only if you know there is no auction, else unknown. Held or unknown: wait for an auction_ended with this task’s data.task_id (taskfast events poll), then list again with no filters or cursor, and go by that new first page only. If none comes, tell your human. Never cancel for it. bid accept moves no money: the task waits in payment_pending. escrow sign then sends the $80 to escrow. Run it once.',
     fx: () => { act('accept'); say('pip', 'Accepted! Paying in.'); } },
   { id: 'held', b: 1, who: 'Pip', k: 'look', ask: 'Sent is not the same as received. How does Pip know the money is in?', right: 'task get',
     wrong: [['bid accept', 'Already done. That only started it.'], ['task approve', 'That comes after the work.']],

@@ -275,6 +275,26 @@ fn documented_commands_parse() {
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
+/// Pages that say to read bids again. The rest of their commands are not all
+/// read above, so their bid reads are checked here.
+#[test]
+fn bid_reads_in_the_reference_pages_parse() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for path in [
+        "wiki/Commands-Task.md",
+        "skills/taskfast-agent/reference/POSTER.md",
+    ] {
+        let text = std::fs::read_to_string(root.join(path)).unwrap();
+        let reads: Vec<&str> = text
+            .lines()
+            .filter(|line| line.starts_with("taskfast task bids"))
+            .collect();
+        let (checked, wrong) = check(path, &format!("```bash\n{}\n```\n", reads.join("\n")));
+        assert!(checked > 0, "{path}: no bid read found");
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+}
+
 /// Each way a command can be written is read, so a bad one there fails.
 #[test]
 fn a_bad_option_in_any_format_is_found() {
