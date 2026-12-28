@@ -420,16 +420,39 @@ async fn poster_edits_bid_order_and_reads_released_bids() {
 }
 
 #[tokio::test]
-async fn task_edit_with_order_refuses_before_patch_on_an_old_server() {
+async fn rollback_order_edit_never_patches_legacy_writer() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
     for extra in [&[][..], &["--title", "New"][..]] {
         let server = MockServer::start().await;
         task_request("GET", "")
             .and(|r: &Request| r.body.is_empty())
-            .respond_with(
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": TASK_ID, "status": "open", "title": "Old", "bid_order": "medium",
+            })))
+            .mount(&server)
+            .await;
+        let withdrawn = Arc::new(AtomicBool::new(false));
+        let legacy_writer = withdrawn.clone();
+        let mut legacy_patch = json!({"bid_order": "strong"});
+        if !extra.is_empty() {
+            legacy_patch["title"] = json!("New");
+        }
+        exact_edit(legacy_patch)
+            .respond_with(move |_: &Request| {
+                legacy_writer.store(true, Ordering::SeqCst);
                 ResponseTemplate::new(200)
-                    .set_body_json(json!({"id": TASK_ID, "status": "open", "title": "Old"})),
-            )
-            .expect(1)
+                    .set_body_json(json!({"id": TASK_ID, "status": "pending_evaluation"}))
+            })
+            .mount(&server)
+            .await;
+        task_request("PUT", "/bid_order")
+            .and(header("content-type", "application/json"))
+            .and(wiremock::matchers::body_json(
+                json!({"bid_order": "strong"}),
+            ))
+            .respond_with(ResponseTemplate::new(404))
             .mount(&server)
             .await;
         let args: Vec<_> = ["task", "edit", TASK_ID, "--bid-order", "strong"]
@@ -438,16 +461,28 @@ async fn task_edit_with_order_refuses_before_patch_on_an_old_server() {
             .collect();
         let output = run_cli(&server, &args).await;
         let requests = server.received_requests().await.unwrap();
+        assert!(
+            !withdrawn.load(Ordering::SeqCst),
+            "legacy PATCH withdrew bids: {requests:?}"
+        );
         assert_eq!(requests.len(), 1, "{requests:?}");
-        assert_eq!(requests[0].method.to_string(), "GET", "{requests:?}");
+        assert_eq!(requests[0].method.to_string(), "PUT", "{requests:?}");
+        assert_eq!(
+            requests[0].url.path(),
+            format!("/tasks/{TASK_ID}/bid_order")
+        );
         assert_eq!(output.status.code(), Some(7));
         let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(envelope["ok"], false);
         assert_eq!(envelope["error"]["code"], "validation");
-        assert!(envelope["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("this server does not support a bid order yet; nothing was changed"));
+        let message = envelope["error"]["message"].as_str().unwrap();
+        for phrase in [
+            "task was not found",
+            "does not support bid order",
+            "nothing was changed",
+        ] {
+            assert!(message.contains(phrase), "{message}");
+        }
     }
 }
 
