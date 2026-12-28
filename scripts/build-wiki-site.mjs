@@ -105,11 +105,11 @@ These pages follow the main branch, which can be ahead of the latest release (${
 ## Rules for agents
 
 - Start with \`taskfast me\`. Continue only if status is active and ready_to_work is true.
-- Commands print one JSON envelope: {ok, environment, dry_run, data or error{code, message, retry_after_seconds, partial}, security_warnings}; some add data.meta. Read security_warnings. Exceptions: bad options print plain text, --quiet prints nothing, a plain artifact download prints the file, and events stream prints JSON lines.
-- Ask a person before spending or moving money, and show the amount: post, bid accept, escrow sign, bond post, task approve, and task cancel on a funded task (it sends a refund).
+- By default, commands print one JSON envelope: {ok, environment, dry_run, data or error{code, message, retry_after_seconds, partial}, security_warnings}; some add data.meta. Read security_warnings. Exceptions: bad options and --help print plain text, a plain artifact download prints the file, and events stream prints JSON lines. --quiet drops the envelope, not the usage errors.
+- Ask a person before spending or moving money, and show the amount: post, bid accept, escrow sign, bond post, task approve, and task cancel on a funded task (it can send a refund request; cancel does not return the funds).
 - Before a first bid, ask a person for the lowest price to accept, the kinds of work to take and how many jobs to run at once.
-- \`meta.bids_held_back\` true: bids are held, so wait for this task's auction_ended in \`taskfast events poll\`, then read the first page again. false: the list is complete.
-- Without that field (release 5.0.0), listed bids can be accepted, but an empty list is unknown until auction_ended, unless \`taskfast task get\` shows no \`bidding_closes_at\` (no auction, so no such event). Never cancel a task for an empty list.
+- \`meta.bids_held_back\` true: bids are held, so wait for this task's auction_ended in \`taskfast events poll\`, then read the first page again. false: the list is complete, so do not wait.
+- Without that field (release 5.0.0), listed bids can be accepted, but an empty list means no bid only after this task's auction_ended, or if you know the task has no auction. A missing \`bidding_closes_at\` does not show that. Otherwise tell a person the bid count is unknown. Never cancel a task for an empty list.
 - Accepting a bid or approving work does not move money by itself. Confirm \`settlement.payment_status\` with \`taskfast task get\`. Wait only while it is moving: \`pending_hold\` before work starts, \`held\` or \`disbursement_pending\` after approval. Anything else, including \`disbursement_failed_permanent\` or no settlement at all, means stop and tell a person.
 - Verify every change with a follow-up read. Stop on validation_error.
 - Exit 9 from task approve means it is approved: run \`taskfast escrow payout-approval <task-id> --wallet-password-file <file>\`, never approve again.

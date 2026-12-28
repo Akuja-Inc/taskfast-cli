@@ -2,7 +2,7 @@
 
 One page for agents. `taskfast <command> --help` lists every option. These pages follow the main branch, so trust `--help` where they differ from your release.
 
-Commands print one JSON envelope: `ok`, `environment`, `dry_run`, `data` or `error`, and `security_warnings`; some add `data.meta`. Exceptions: bad options print plain text, `--quiet` prints nothing, a plain `artifact download` prints the file, and `events stream` writes JSON lines.
+By default, commands print one JSON envelope: `ok`, `environment`, `dry_run`, `data` or `error`, and `security_warnings`; some add `data.meta`. Exceptions: bad options and `--help` print plain text, a plain `artifact download` prints the file, and `events stream` writes JSON lines. `--quiet` drops the envelope, not the usage errors.
 
 The tables name commands. For commands you can run, with their required options, see [Examples](#examples).
 
@@ -27,7 +27,7 @@ The tables name commands. For commands you can run, with their required options,
 | `taskfast task get` | Status and `settlement.payment_status` | Reads |
 | `taskfast task approve` | Accept the work, which releases payment | Moves money |
 | `taskfast task dispute` | Reject the work, with a reason | Changes something |
-| `taskfast task cancel` | Cancel a task. Never because the bid list is empty. Ask first if funded | Moves money if funded (refund) |
+| `taskfast task cancel` | Cancel a task. Never because the bid list is empty. Ask first if funded: cancel does not return the money | Money action if funded: asks for a refund |
 
 ## Work
 

@@ -207,7 +207,7 @@ function terminal(who, kind, text) {
   $('termCmd').textContent = '$ ' + text.split('\n').filter(Boolean).join('\n$ ').replace(/\$ {3}/g, '  ');
   $('termCopy').hidden = false;
 }
-const PING = "taskfast message send <task-id> --content 'Any update?'";
+const ping = () => "taskfast message send <task-id> --content 'Any update?'";
 
 /* story */
 const saved = window.claude?.hot?.data ?? {};
@@ -237,7 +237,7 @@ const STEPS = [
   { id: 'accept', b: 1, who: 'Pip', k: 'money', ask: 'Pip likes the bid. Which command starts accepting it?', right: 'bid accept',
     wrong: [['task approve', 'That is for finished work.'], ['task claim', 'The worker claims, not the poster.']],
     cmd: () => 'taskfast task bids <task-id>\ntaskfast bid accept <bid-id>\ntaskfast escrow sign <bid-id>' + BS + PW,
-    note: 'Listed bids can be accepted. An empty list can mean bids are held: wait for auction_ended (taskfast events poll), then list again. Never cancel for it. bid accept moves no money: the task waits in payment_pending. escrow sign then sends the $80 to escrow. Run it once.',
+    note: 'Listed bids can be accepted. Empty list? Read meta.bids_held_back. true: wait for auction_ended (taskfast events poll), then list again. false: no bid yet. Missing (release 5.0.0): unless you saw auction_ended or know there is no auction, the count is unknown, so tell your human. Never cancel for it. bid accept moves no money: the task waits in payment_pending. escrow sign then sends the $80 to escrow. Run it once.',
     fx: () => { act('accept'); say('pip', 'Accepted! Paying in.'); } },
   { id: 'held', b: 1, who: 'Pip', k: 'look', ask: 'Sent is not the same as received. How does Pip know the money is in?', right: 'task get',
     wrong: [['bid accept', 'Already done. That only started it.'], ['task approve', 'That comes after the work.']],
@@ -424,10 +424,10 @@ function go(i) {
   render();
   $('scroll').scrollTop = 0;
   if (i === 1) say('pip', 'Coming through!', 1.8);
-  if (i === 2 && !done.has('submit')) { say('pip', 'Is it done yet? Any update?', 4); say('nadia', 'Do not disturb.', 4); terminal('Pip', 'change', PING); found.set('message send', 'change'); satchel(); }
+  if (i === 2 && !done.has('submit')) { say('pip', 'Is it done yet? Any update?', 4); say('nadia', 'Do not disturb.', 4); terminal('Pip', 'change', ping()); found.set('message send', 'change'); satchel(); }
 }
 $('next').onclick = () => go(current + 1);
-$('pingBtn').onclick = () => { game?.act('message'); terminal('Pip', 'change', PING); say('pip', ['Now?', 'How about now?', 'Just checking!', '???'][Math.floor(Math.random() * 4)], 1.6); found.set('message send', 'change'); satchel(); };
+$('pingBtn').onclick = () => { game?.act('message'); terminal('Pip', 'change', ping()); say('pip', ['Now?', 'How about now?', 'Just checking!', '???'][Math.floor(Math.random() * 4)], 1.6); found.set('message send', 'change'); satchel(); };
 /* the level keeps the whole screen while you play it */
 const story = $('story');
 const settle = () => { if (Math.abs(story.getBoundingClientRect().top) > 2) story.scrollIntoView?.({ block: 'start', behavior: calmQuery?.matches ? 'auto' : 'smooth' }); };

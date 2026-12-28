@@ -3,7 +3,7 @@
 //! or missing option in the docs fails CI.
 
 use clap::error::ErrorKind;
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 
 use super::Cli;
 
@@ -12,6 +12,8 @@ const DOCS: &[&str] = &[
     "wiki/Quickstart.md",
     "wiki/Commands-Post.md",
     "wiki/Commands-and-Exit-Codes.md",
+    "wiki/Commands-Webhook.md",
+    "wiki/Agent-Poster-Loop.md",
     "site/index.html",
     "scripts/build-wiki-site.mjs",
     "site/prompts/_rules.txt",
@@ -133,7 +135,7 @@ fn game_commands(html: &str) -> String {
                 rest = after;
             } else {
                 assert!(
-                    rest.starts_with([',', '}', ']', '\n']),
+                    rest.starts_with([',', ';', '}', ']', '\n']),
                     "a game command this test cannot read: {:.60}",
                     rest
                 );
@@ -163,6 +165,24 @@ fn inline_commands(path: &str, text: &str) -> Vec<String> {
         // A table cell writes a pipe as `\|`.
         .map(|span| span.replace("\\|", "|"))
         .collect()
+}
+
+/// Whether the command `words` runs takes a wallet password file.
+fn takes_wallet_password(words: &[String]) -> bool {
+    let cli = Cli::command();
+    let Ok(matches) = cli.clone().try_get_matches_from(words) else {
+        return false;
+    };
+    let (mut command, mut matches) = (&cli, &matches);
+    while let Some((name, sub)) = matches.subcommand() {
+        command = command.find_subcommand(name).expect("a parsed subcommand");
+        matches = sub;
+    }
+    // `init` opens a new wallet only when it makes one.
+    (command.get_name() != "init" || words.iter().any(|w| w == "--generate-wallet"))
+        && command
+            .get_arguments()
+            .any(|a| a.get_long() == Some("wallet-password-file"))
 }
 
 /// Returns how many commands `text` holds, and what is wrong with them.
@@ -201,16 +221,20 @@ fn check(path: &str, text: &str) -> (usize, Vec<String>) {
                         ErrorKind::MissingRequiredArgument
                             | ErrorKind::MissingSubcommand
                             | ErrorKind::DisplayHelp
+                            | ErrorKind::DisplayVersion
                             | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
                     ) => {}
             Err(e) => wrong.push(format!("{path}: {command}\n{e}")),
+            // A command that parses can be run as written, so it needs the
+            // password file. A bare name in a sentence does not parse.
             Ok(_)
-                if !in_sentence
-                    && words.iter().any(|w| w == "--generate-wallet")
-                    && !words.iter().any(|w| w == "--wallet-password-file") =>
+                if takes_wallet_password(&words)
+                    && !words
+                        .iter()
+                        .any(|w| w.starts_with("--wallet-password-file")) =>
             {
                 wrong.push(format!(
-                    "{path}: {command}\nerror: --generate-wallet needs --wallet-password-file"
+                    "{path}: {command}\nerror: add --wallet-password-file"
                 ));
             }
             Ok(_) => {}
@@ -250,6 +274,11 @@ fn a_bad_option_in_any_format_is_found() {
         ("site/prompts/a.txt", "   taskfast me --nope\n"),
         ("site/prompts/a.txt", "Run taskfast me --nope\n"),
         ("a.mjs", "- Run \\`taskfast me --nope\\` first.\n"),
+        ("a.html", "const ping = () => \"taskfast me --nope\";"),
+        (
+            "a.md",
+            "| 9 | `taskfast escrow payout-approval <task-id>` |\n",
+        ),
     ] {
         let (_, wrong) = check(path, text);
         assert_eq!(wrong.len(), 1, "{path}: {text}");

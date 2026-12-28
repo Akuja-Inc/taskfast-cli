@@ -5,10 +5,10 @@
    data.meta.bids_held_back true: bids are held. Wait until this shows auction_ended for this task, then look again:
    taskfast events poll
    false: the list is complete. Empty means no bid yet.
-   Missing (release 5.0.0): listed bids are fine. An empty list is unknown until auction_ended, unless this shows no bidding_closes_at:
-   taskfast task get <task-id>
+   Missing (release 5.0.0): listed bids are fine. An empty list means no bid only if this showed auction_ended for this task, or you know the task has no auction:
+   taskfast events poll
+   A missing bidding_closes_at does not show that. Otherwise tell me the bid count is unknown.
    A task without an auction never sends auction_ended, so do not wait for it there.
-   If bidding_closes_at has passed with no auction_ended, tell me.
    Never cancel the task for an empty list.
 3. Show me the bids. When I pick one, accept it, then pay into escrow (once):
    taskfast bid accept <bid-id>

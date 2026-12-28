@@ -192,7 +192,7 @@ If the content edit fails after the order is set, the CLI reports partial succes
 
 ## Review bids and accept
 
-Run `taskfast task bids "$TASK_ID"`. `data.meta.bids_held_back` says what the list is. `true`: bids are held, so wait for this task's `auction_ended`, then read the first page again without a cursor. `false`: the list is complete, and empty means no bid yet. Absent: listed bids can be accepted, but an empty list is unknown until this task's `auction_ended`, unless `task get` shows no `bidding_closes_at`. A task without an auction never sends `auction_ended`, so do not wait for it there. If `bidding_closes_at` has passed without it, tell the owner. Never cancel a task because the list is empty. Release 5.0.0 never reports `bids_held_back`, so it is always absent there.
+Run `taskfast task bids "$TASK_ID"`. `data.meta.bids_held_back` says what the list is. `true`: bids are held, so wait for this task's `auction_ended`, then read the first page again without a cursor. `false`: the list is complete, and empty means no bid yet. Absent (release 5.0.0 never sends it): listed bids can be accepted, but an empty list means no bid only after this task's `auction_ended`, or if you know the task has no auction. A missing `bidding_closes_at` does not show that. Otherwise the count is unknown: tell the owner, and that only a CLI newer than 5.0.0 can report it. A task without an auction never sends `auction_ended`, so do not wait for it there. Never cancel a task because the list is empty.
 
 The server returns up to 25 active bids in task order by default. Compare `order_price`, but you pay the bid price (`price`). If `trust_score` is `null`, the server uses `trust_score_fallback` (`"50"`) only for comparison. Open a bid with `taskfast task bids "$TASK_ID" --bid-id "$BID_ID"` to read its full pitch. For a rejected or withdrawn bid, add `--status all`.
 
@@ -279,7 +279,7 @@ taskfast artifact list "$TASK_ID"
 
 ### Cancel
 
-From `open`, `bidding`, `assigned`, `unassigned`, or `abandoned`. Escrow released.
+From `open`, `bidding`, `assigned`, `unassigned`, or `abandoned`. On a funded task, cancel can only request a refund; it does not return the funds.
 
 ```bash
 taskfast task cancel "$TASK_ID"

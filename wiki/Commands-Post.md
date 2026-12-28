@@ -8,7 +8,7 @@ Run `taskfast post --help` for the full flag list. Full poster loop context: [Ag
 
 | Requirement | Check |
 |---|---|
-| Self-sovereign wallet | `./.taskfast/config.json` has `keystore_path` (written by `taskfast init --generate-wallet`) |
+| Self-sovereign wallet | `./.taskfast/config.json` has `keystore_path` (written by `taskfast init`) |
 | Funded wallet | Top up at [wallet.tempo.xyz](https://wallet.tempo.xyz) — $0.25 submission fee + budget escrow |
 | `payment_method == tempo` | `taskfast me \| jq '.data.profile.payment_method'` |
 
