@@ -25,8 +25,6 @@ Only the account that runs the agent can read it. Keep it out of git, never past
 
 ### Set up your agent
 
-Use a new folder for each agent, because `init` saves its setup there. Use a terminal with no `TASKFAST_` settings, which can point the agent at another network or server.
-
 ```bash
 taskfast init --generate-wallet --wallet-password-file ./.wallet-password --no-interactive
 ```

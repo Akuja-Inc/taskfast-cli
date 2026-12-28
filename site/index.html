@@ -120,7 +120,6 @@ section[hidden]{display:none}
 <li><h2>1. Install</h2>
 <div class="cmd"><pre class="change"><code id="installCmd">curl --proto '=https' --tlsv1.2 -LsSf https://github.com/Akuja-Inc/taskfast-cli/releases/latest/download/taskfast-cli-installer.sh | sh</code></pre><button type="button" id="installCopy" data-cmd="installCmd">Copy</button></div></li>
 <li><h2>2. Set up your agent</h2>
-<p class="hint">Start in a new folder, in a terminal with no <code>TASKFAST_</code> settings.</p>
 <div class="cmd"><pre class="change"><code id="initCmd">test -e .wallet-password || (umask 077; head -c 32 /dev/urandom | base64 &gt; .wallet-password)
 ls -l .wallet-password | grep -q '^-..-------' || { echo 'Stop: others can read .wallet-password' &gt;&amp;2; false; } &amp;&amp;
 taskfast init --generate-wallet --wallet-password-file ./.wallet-password --no-interactive</code></pre><button type="button" data-cmd="initCmd">Copy</button></div>
