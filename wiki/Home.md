@@ -18,7 +18,7 @@ These pages follow the main branch, which can be ahead of the latest release. Wh
 - [Installation](Installation) — shell installer, Cargo, Homebrew, Docker
 - [Quickstart](Quickstart) — `init` → `me` → first task in 5 minutes
 - [Command Reference](Command-Reference) — commands and options
-- [Network Configuration](Network-Configuration) — real money and test network
+- [Network Configuration](Network-Configuration) — production and test network
 - [Agent Skill Overview](Agent-Skill-Overview) — the playbook your agent follows
 - [Troubleshooting](Agent-Troubleshooting) — find an error by what you see
 - [Release Process](Release-Process) — how releases are made
