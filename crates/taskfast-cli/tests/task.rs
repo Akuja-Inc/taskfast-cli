@@ -828,7 +828,7 @@ async fn mixed_edit_reports_partial_success() {
             ["PUT", "PATCH"]
         );
     }
-    let mut rate_limit_messages = Vec::new();
+    let mut rate_limit_errors = Vec::new();
     for (body, cause) in [
         (json!({"error": "rate_limited"}), "rate limited"),
         (
@@ -852,7 +852,7 @@ async fn mixed_edit_reports_partial_success() {
                 .expect(1)
                 .mount(&server)
                 .await;
-            let message = if use_library {
+            if use_library {
                 let err = taskfast_cli::cmd::task::edit_with_bid_order(
                     &ctx_for(&server, Some("test-key")),
                     task_edit_args(Some("New")),
@@ -865,16 +865,27 @@ async fn mixed_edit_reports_partial_success() {
                 assert_eq!(err.exit_code(), taskfast_cli::exit::ExitCode::RateLimited);
                 assert_eq!(err.code(), "rate_limited");
                 assert_eq!(err.retry_after(), Some(std::time::Duration::from_secs(17)));
+                let correct_variant = if body["error"] == "velocity_limit" {
+                    matches!(&err, CmdError::DailyLimit { message, retry_after: Some(wait) }
+                        if message == cause && wait.as_secs() == 17)
+                } else {
+                    matches!(&err, CmdError::RateLimited { retry_after } if retry_after.as_secs() == 17)
+                };
+                rate_limit_errors.push((correct_variant, format!("{err:?}")));
                 assert!(err.recovery().is_none());
-                err.to_string()
             } else {
                 let output = run_cli(&server, MIXED_EDIT).await;
                 let message = edit_error(&output, 4, "rate_limited");
                 let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
                 assert_eq!(envelope["error"]["retry_after_seconds"], 17);
                 assert!(envelope["error"].get("partial").is_none());
-                message
-            };
+                assert!(
+                    message.contains(cause)
+                        && message.contains("bid order was set to strong")
+                        && message.contains("server rejected the content edit"),
+                    "{message}"
+                );
+            }
             let requests = server.received_requests().await.unwrap();
             assert_eq!(
                 requests
@@ -884,16 +895,11 @@ async fn mixed_edit_reports_partial_success() {
                 ["PUT", "PATCH"],
                 "{requests:?}"
             );
-            rate_limit_messages.push((cause, use_library, message));
         }
     }
     assert!(
-        rate_limit_messages
-            .iter()
-            .all(|(cause, _, message)| message.contains(cause)
-                && message.contains("bid order was set to strong")
-                && message.contains("server rejected the content edit")),
-        "rate-limit messages lost partial success: {rate_limit_messages:?}"
+        rate_limit_errors.iter().all(|(ok, _)| *ok),
+        "existing Rust edit returned the wrong 429 variants: {rate_limit_errors:?}"
     );
 
     let message = edit_error(&mixed_edit_disconnect(Some(order_set)).await, 6, "network");
@@ -901,6 +907,75 @@ async fn mixed_edit_reports_partial_success() {
         message.contains("bid order was set to strong")
             && message.contains("content edit outcome is unknown"),
         "{message}"
+    );
+}
+
+#[tokio::test]
+async fn quiet_mixed_edit_reports_only_confirmed_orders() {
+    let mut notices = Vec::new();
+    for (status, error, exit) in [
+        (429, "rate_limited", 4),
+        (429, "velocity_limit", 4),
+        (409, "edit_locked", 7),
+    ] {
+        for order_confirmed in [true, false] {
+            let server = MockServer::start().await;
+            let refusal = ResponseTemplate::new(status)
+                .insert_header("Retry-After", "17")
+                .set_body_json(json!({"error": error, "message": "refused"}));
+            let put_reply = if order_confirmed {
+                exact_edit(json!({"title": "New"}))
+                    .respond_with(refusal)
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"id": TASK_ID, "bid_order": "strong"}))
+            } else {
+                refusal
+            };
+            exact_order_put("strong")
+                .respond_with(put_reply)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let mut args = vec!["--quiet"];
+            args.extend(MIXED_EDIT);
+            let output = run_cli(&server, &args).await;
+            assert_eq!(output.status.code(), Some(exit), "{output:?}");
+            assert_eq!(output.stdout.len(), 0, "{output:?}");
+            let requests = server.received_requests().await.unwrap();
+            let expected = if order_confirmed {
+                &["PUT", "PATCH"][..]
+            } else {
+                &["PUT"][..]
+            };
+            assert_eq!(
+                requests
+                    .iter()
+                    .map(|r| r.method.as_str())
+                    .collect::<Vec<_>>(),
+                expected,
+                "{requests:?}"
+            );
+            notices.push((
+                error,
+                order_confirmed,
+                String::from_utf8(output.stderr).unwrap(),
+            ));
+        }
+    }
+    assert!(
+        notices.iter().all(|(_, order_confirmed, stderr)| {
+            if *order_confirmed {
+                stderr.lines().count() == 1
+                    && stderr.contains("bid order was set to strong")
+                    && stderr.contains("text was not changed")
+            } else {
+                stderr.is_empty()
+            }
+        }),
+        "quiet output hid the confirmed order: {notices:?}"
     );
 }
 
