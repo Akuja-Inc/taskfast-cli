@@ -13,6 +13,8 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+## [6.0.0] - 2026-12-28
+
 ### Added
 
 - The docs site has a front page with the install command, ready-made agent prompts and `llms.txt`. Old links to sections of the docs home still work.
