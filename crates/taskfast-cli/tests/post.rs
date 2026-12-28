@@ -319,6 +319,75 @@ async fn post_bid_order_goes_only_to_prepare() {
 }
 
 #[tokio::test]
+async fn post_missing_order_echo_stops_before_fee() {
+    use taskfast_client::api::types::{BidOrderInput, BidOrderInputInner};
+
+    let signer = PrivateKeySigner::random();
+    let wallet = format!("{:#x}", signer.address());
+    let tmp = tempfile::tempdir().unwrap();
+    let keystore = tmp.path().join("wallet.json");
+    taskfast_agent::keystore::save_signer(&signer, &keystore, "pw").unwrap();
+    let password = tmp.path().join("pw");
+    std::fs::write(&password, b"pw").unwrap();
+    for (order, name) in [
+        (BidOrderInputInner::Strong, "strong"),
+        (BidOrderInputInner::Medium, "medium"),
+    ] {
+        let server = MockServer::start().await;
+        let (rpc_url, node) = testnet_node();
+        let draft_id = uuid::Uuid::new_v4();
+        exact_prepare(
+            json!({"assignment_type": "open", "budget_max": "1.00", "title": "test task",
+            "description": "a test", "pickup_deadline_hours": 24, "poster_wallet_address": wallet,
+            "required_capabilities": ["testing"], "bid_order": name}),
+        )
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "draft_id": draft_id, "payload_to_sign": format!("0xa9059cbb{}", "00".repeat(64)),
+            "token_address": "0x20c0000000000000000000000000000000000000",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+        submit_mock(draft_id, &node)
+            .and(header("accept", "application/json"))
+            .and(header("api-version", "1.0.0"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": uuid::Uuid::new_v4(), "status": "open",
+            })))
+            .mount(&server)
+            .await;
+        let mut args = base_args(Some(wallet.clone()), Some(keystore.display().to_string()));
+        args.wallet_password_file = Some(password.clone());
+        args.rpc_url = Some(rpc_url);
+        let result = taskfast_cli::cmd::post::run_with_bid_order(
+            &ctx_for(&server, Some("test-key")),
+            args,
+            Some(BidOrderInput(Some(order))),
+        )
+        .await;
+        let requests = server.received_requests().await.unwrap();
+        let hashes = node.tx_hashes();
+        assert!(
+            hashes.is_empty(),
+            "post paid for unconfirmed {name}: {hashes:?}"
+        );
+        assert!(node.sent_transactions().is_empty());
+        assert_eq!(node.request_count(), 1);
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        let message = result.unwrap_err().to_string();
+        for phrase in [
+            "unused draft",
+            "missing",
+            "no fee",
+            name,
+            &draft_id.to_string(),
+        ] {
+            assert!(message.contains(phrase), "{message}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn post_binary_forwards_bid_order_before_prepare_refusal() {
     let signer = PrivateKeySigner::random();
     let wallet = format!("{:#x}", signer.address());
