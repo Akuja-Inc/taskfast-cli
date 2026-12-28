@@ -230,15 +230,13 @@ async fn assert_post_without_order(echo: Option<&str>) {
 
     let v = envelope_value(&envelope);
     assert_eq!(v["ok"], true);
-    assert_eq!(v["data"]["task_id"], task_id.to_string());
-    assert_eq!(v["data"]["draft_id"], draft_id.to_string());
-    assert_eq!(v["data"]["submission_fee_tx_hash"], tx_hash_hex);
-    assert_eq!(v["data"]["status"], "open");
-    assert_eq!(v["data"]["submission_fee_status"], "pending_confirmation");
-    assert!(v["data"].get("bid_order").is_none());
-    assert!(v["data"].get("bid_order_confirmed").is_none());
-    // No fee debt → no message (the key stays present for JSON stability).
-    assert_eq!(v["data"]["message"], Value::Null);
+    assert_eq!(
+        v["data"],
+        json!({
+            "task_id": task_id, "draft_id": draft_id, "submission_fee_tx_hash": tx_hash_hex,
+            "status": "open", "submission_fee_status": "pending_confirmation", "message": null,
+        })
+    );
 }
 
 fn post_body(wallet: &str, order: Option<&str>) -> Value {

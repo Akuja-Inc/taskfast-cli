@@ -19,7 +19,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
-- `task edit --bid-order` uses the dedicated order-only PUT and never falls back to PATCH. Mixed edits send the content PATCH only after the order is confirmed and report partial success if the content edit fails.
+- `task edit --bid-order` uses the dedicated order-only PUT and never falls back to PATCH. Mixed edits send the content PATCH only after the server confirms both the task ID and the order. If the content edit fails, including on a rate limit, the error reports the order was already set.
 - `post --bid-order` stops before opening the wallet or paying if draft prepare does not repeat the requested order. Omitting the flag leaves older-server posting unchanged.
 - `task bids` rejects duplicate known response fields and malformed hold flags. Older servers can still omit the hold flag.
 
@@ -27,6 +27,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 - Generated `taskfast-client` struct literals must account for new optional fields. `TaskBidListMeta` adds `bids_held_back`, `bidding_closes_at`, `bid_order`, and `sort`; `TaskBidListEntry` adds `order_price` and `trust_score_fallback`.
 - The generated `TaskCreateRequest`, `TaskDraftPrepareRequest`, `TaskEditRequest`, `TaskSummaryItem`, `TaskDetail`, `AgentTaskSummary`, `TaskDraftPrepareResponse`, and `TaskDraftSubmitResponse` each add `bid_order`.
+- The Rust `edit_with_bid_order` and `run_with_bid_order` entry points reject an explicitly null `BidOrderInput(None)` with `Usage`. Pass `None` to omit the order or an input that names a concrete choice.
 - `task edit --dry-run` reports the order-only request in `data.put`. `data.patch` contains only content changes and is absent when no content changes were requested. `post` no longer puts a bid-order warning in `data.message`; that field is null unless the task is blocked on the fee.
 
 ## [5.0.0] - 2026-12-27

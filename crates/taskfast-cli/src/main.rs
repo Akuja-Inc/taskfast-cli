@@ -129,6 +129,9 @@ enum Command {
     #[command(subcommand)]
     Bid(Bid),
     /// Poster: create a task (two-phase draft + sign + submit).
+    #[command(
+        after_help = "With --bid-order, no fee is sent unless the prepared draft repeats the requested order."
+    )]
     Post(PostArgs),
     /// Operator: post the on-chain bond for an auction task (quote, approve, post, report).
     #[command(subcommand)]

@@ -595,15 +595,32 @@ async fn bid_order_rejects_unknown_choices_before_http() {
 #[tokio::test]
 async fn task_edit_distinguishes_omitted_order_and_dry_run() {
     let server = MockServer::start().await;
+    let edited =
+        json!({"task": {"id": TASK_ID, "title": "New", "status": "open", "bid_order": "light"}});
     exact_edit(json!({"title": "New"}))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "id": TASK_ID, "title": "New", "status": "open", "bid_order": "light",
-        })))
-        .expect(1)
+        .respond_with(ResponseTemplate::new(200).set_body_json(&edited["task"]))
+        .expect(2)
         .mount(&server)
         .await;
     let output = run_cli(&server, &["task", "edit", TASK_ID, "--title", "New"]).await;
-    assert_eq!(bid_binary_success(&output)["data"]["task"]["title"], "New");
+    assert_eq!(bid_binary_success(&output)["data"], edited);
+    let mut ctx = ctx_for(&server, Some("test-key"));
+    let result = run(&ctx, Command::Edit(task_edit_args(Some("New"))))
+        .await
+        .unwrap();
+    assert_eq!(envelope_value(&result)["data"], edited);
+    let preview = json!({"task_id": TASK_ID, "action": "would_edit", "patch": {"title": "New"}});
+    let output = run_cli(
+        &server,
+        &["--dry-run", "task", "edit", TASK_ID, "--title", "New"],
+    )
+    .await;
+    assert_eq!(bid_binary_success(&output)["data"], preview);
+    ctx.dry_run = true;
+    let result = run(&ctx, Command::Edit(task_edit_args(Some("New"))))
+        .await
+        .unwrap();
+    assert_eq!(envelope_value(&result)["data"], preview);
     for with_content in [false, true] {
         let mut args = vec![
             "--dry-run",
@@ -628,19 +645,10 @@ async fn task_edit_distinguishes_omitted_order_and_dry_run() {
     assert_eq!(output.status.code(), Some(2));
     let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(envelope["error"]["code"], "usage");
-    let error = run(
-        &ctx_for(&server, Some("test-key")),
-        Command::Edit(EditArgs {
-            id: TASK_ID.to_owned(),
-            title: None,
-            description: None,
-            budget_max: None,
-            review_window_hours: None,
-            remedy_window_hours: None,
-        }),
-    )
-    .await
-    .unwrap_err();
+    ctx.dry_run = false;
+    let error = run(&ctx, Command::Edit(task_edit_args(None)))
+        .await
+        .unwrap_err();
     assert!(matches!(error, CmdError::Usage(ref message) if !message.contains("--bid-order")));
     assert!(!envelope["error"]["message"]
         .as_str()
@@ -648,7 +656,7 @@ async fn task_edit_distinguishes_omitted_order_and_dry_run() {
         .contains("--bid-order"));
     let requests = server.received_requests().await.unwrap();
     let methods: Vec<_> = requests.iter().map(|r| r.method.to_string()).collect();
-    assert_eq!(methods, ["PATCH"]);
+    assert_eq!(methods, ["PATCH", "PATCH"]);
 }
 
 fn task_edit_args(title: Option<&str>) -> EditArgs {
@@ -1109,10 +1117,14 @@ async fn bid_order_help_and_poster_guide_match() {
         assert!(!text.contains("did not confirm the requested order"));
         assert!(!text.contains("did not confirm the requested bid order"));
     }
-    for args in [&["post", "--help"][..], &["task", "edit", "--help"][..]] {
+    for (args, rule) in [
+        (&["post", "--help"][..], "no fee is sent unless the prepared draft repeats the requested order"),
+        (&["task", "edit", "--help"][..], "a PUT confirms the order before the content PATCH. A content edit withdraws pending bids"),
+    ] {
         let output = run_cli(&server, args).await;
         assert!(output.status.success());
         let help = String::from_utf8(output.stdout).unwrap();
+        assert!(help.split_whitespace().collect::<Vec<_>>().join(" ").contains(rule), "missing {rule}: {help}");
         for term in ["--bid-order", "price_only", "light", "medium", "strong"] {
             assert!(
                 help.contains(term) && guide.contains(term),

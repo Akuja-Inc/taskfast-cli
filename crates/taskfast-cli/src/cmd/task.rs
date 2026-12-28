@@ -796,6 +796,14 @@ pub async fn edit_with_bid_order(
                 code: "bid_order_not_found".into(),
                 message: "the task was not found or this server does not support bid order; nothing was changed".into(),
             })?;
+        if task.id != Some(task_id) {
+            let observed = task
+                .id
+                .map_or_else(|| "missing".into(), |id| id.to_string());
+            return Err(CmdError::Server(format!(
+                "bid order write unconfirmed: expected task ID {task_id}, observed {observed}; no content edit was sent"
+            )));
+        }
         let expected = order.bid_order.as_str();
         let observed = task.bid_order.as_ref().map(|order| order.as_str());
         if observed != Some(expected) {
@@ -817,7 +825,17 @@ pub async fn edit_with_bid_order(
                         | CmdError::RateLimited { .. } => "the server rejected the content edit",
                         _ => "the content edit outcome is unknown",
                     };
-                    err.with_note(&format!("bid order was set to {expected}; {outcome}"))
+                    let note = format!("bid order was set to {expected}; {outcome}");
+                    match err {
+                        CmdError::RateLimited { .. } | CmdError::DailyLimit { .. } => {
+                            CmdError::Partial(Box::new(crate::partial::PartialError::after_write(
+                                err,
+                                "task_edit",
+                                note,
+                            )))
+                        }
+                        _ => err.with_note(&note),
+                    }
                 })?
         } else {
             task
