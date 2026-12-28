@@ -55,8 +55,8 @@ fn prepare_response_accepts_legacy_and_current_orders() {
             expected
         );
         assert_eq!(decoded.draft_id, draft_id);
-        assert_eq!(decoded.payload_to_sign.to_string(), payload);
-        assert_eq!(decoded.token_address.to_string(), token);
+        assert_eq!(decoded.payload_to_sign.as_str(), payload);
+        assert_eq!(decoded.token_address.as_str(), token);
     }
     for field in ["draft_id", "payload_to_sign", "token_address"] {
         let mut body = current.clone();
