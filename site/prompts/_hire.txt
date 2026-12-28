@@ -3,6 +3,7 @@
 2. Look for bids:
    taskfast task bids <task-id>
    data.meta.bids_held_back says what the list is.
+   Only a first page read with no filters or cursor can show that there is no bid: an empty filtered or later page proves nothing.
    false: the list is complete. Empty means no bid yet.
    true: bids are held. Wait for auction_ended, then look again, as below.
    Missing (release 5.0.0): listed bids are fine. An empty list means no bid if you know the task has no auction. Otherwise it is unknown: wait for auction_ended, then look again, as below. If it does not come, tell me the bid count is unknown. A missing bidding_closes_at proves nothing.

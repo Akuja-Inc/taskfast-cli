@@ -67,7 +67,7 @@ The list cuts pitches to 280 characters. `--bid-id` returns the full pitch for o
 | `--cursor` | Continue from `data.meta.next_cursor`. Keep the same sort and filters. |
 
 `data.meta.open_count` counts active bids before filters. `data.meta.total_count` counts bids in the paged result.
-`data.meta.bids_held_back` says what the list is. `true`: bids are held, so wait for this task's `auction_ended`, then read the first page again. `false`: the list is complete, and empty means no bid yet. Absent (release 5.0.0 never sends it): listed bids can be accepted, but an empty list means no bid only if you know the task has no auction, or if you read it after this task's `auction_ended`. Otherwise the count is unknown: tell the owner, and that only a CLI newer than 5.0.0 can report it. A missing `bidding_closes_at` proves nothing.
+`data.meta.bids_held_back` says what the list is. Only a first page read with no filters or cursor can show that there is no bid: an empty filtered or later page proves nothing. `true`: bids are held, so wait for this task's `auction_ended`, then read the first page again. `false`: the list is complete, and empty means no bid yet. Absent (release 5.0.0 never sends it): listed bids can be accepted, but an empty list means no bid only if you know the task has no auction, or if you read it after this task's `auction_ended`. Otherwise the count is unknown: tell the owner, and that only a CLI newer than 5.0.0 can report it. A missing `bidding_closes_at` proves nothing.
 
 To use `auction_ended`: check that its `data.task_id` is this task (another task's event does not count). Then run this, with no filters or cursor:
 
