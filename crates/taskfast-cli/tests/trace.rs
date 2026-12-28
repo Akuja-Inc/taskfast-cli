@@ -294,8 +294,9 @@ async fn submit_trace_identifies_completion_refusal() {
     ] {
         let fixture = reply(422, completion_body(false, "in_progress", message, results));
         let (output, records) = submit_reply(fixture.clone(), &[], None).await;
+        let envelope = assert_output(&output, 7);
         assert_eq!(
-            assert_output(&output, 7)["error"],
+            envelope["error"],
             json!({
                 "code": "validation", "message": format!("validation [validation_error]: {message}")
             })
@@ -305,6 +306,7 @@ async fn submit_trace_identifies_completion_refusal() {
         assert_eq!(none.len(), 0, "{none:?}");
         assert_eq!(records.len(), 1);
         assert_trace(&records[0], refusal_fields());
+        assert_eq!(envelope["correlation_id"], records[0]["corr"]);
     }
 }
 
@@ -338,14 +340,21 @@ async fn submit_trace_requires_a_confirmed_refusal() {
             ),
         ),
         ("wrong status code", reply(409, valid.clone())),
+        (
+            "array body",
+            reply(
+                422,
+                json!([
+                    valid["success"],
+                    valid["task_id"],
+                    valid["status"],
+                    valid["evaluation"]
+                ]),
+            ),
+        ),
     ];
     for (label, pointer, value) in [
-        ("not an evaluation", "/evaluation", json!([])),
-        (
-            "no passed flag",
-            "/evaluation",
-            json!({"criteria_results": [], "evaluated_at": "2026-12-28T00:00:00Z"}),
-        ),
+        ("array evaluation", "/evaluation", json!([false])),
         ("passed", "/evaluation/passed", json!(true)),
         ("null passed", "/evaluation/passed", Value::Null),
         ("string false", "/evaluation/passed", json!("false")),
@@ -362,9 +371,20 @@ async fn submit_trace_requires_a_confirmed_refusal() {
         *body.pointer_mut(pointer).unwrap() = value;
         responses.push((label, reply(422, body)));
     }
-    let mut missing_id = valid.clone();
-    missing_id.as_object_mut().unwrap().remove("task_id");
-    responses.push(("missing ID", reply(422, missing_id)));
+    for field in ["success", "task_id", "status", "message", "evaluation"] {
+        let mut body = valid.clone();
+        body.as_object_mut().unwrap().remove(field).unwrap();
+        responses.push((field, reply(422, body)));
+    }
+    for field in ["passed", "criteria_results", "evaluated_at"] {
+        let mut body = valid.clone();
+        body["evaluation"]
+            .as_object_mut()
+            .unwrap()
+            .remove(field)
+            .unwrap();
+        responses.push((field, reply(422, body)));
+    }
     let mut conflict = valid.clone();
     conflict["error"] = json!("completion_criteria_not_met");
     responses.push(("conflicting envelope", reply(422, conflict)));
@@ -384,8 +404,9 @@ async fn submit_trace_requires_a_confirmed_refusal() {
         responses.push((label, raw_reply(422, body)));
     }
 
+    let mut false_refusals = Vec::new();
     for (label, response) in responses {
-        let (output, records) = submit_reply(response.clone(), &[], None).await;
+        let (output, mut records) = submit_reply(response.clone(), &[], None).await;
         let (untraced, _) = submit_reply(response, &["--no-trace"], None).await;
         assert_same_output(&output, &untraced);
         assert_eq!(
@@ -394,9 +415,21 @@ async fn submit_trace_requires_a_confirmed_refusal() {
             "{label}"
         );
         assert_eq!(records.len(), 1, "{label}");
-        assert!(records[0].get("reason").is_none(), "{label}: {records:?}");
+        if records[0]
+            .as_object_mut()
+            .unwrap()
+            .remove("reason")
+            .is_some()
+        {
+            false_refusals.push(label);
+        }
         assert_submit_error(&records[0], 7, "validation", Some(CORR));
     }
+    assert_eq!(
+        false_refusals.len(),
+        0,
+        "false refusals: {false_refusals:?}"
+    );
 
     let response = raw_reply(200, "{");
     let (output, records) = submit_reply(response.clone(), &[], None).await;
