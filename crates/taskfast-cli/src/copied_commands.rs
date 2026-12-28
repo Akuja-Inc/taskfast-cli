@@ -163,7 +163,7 @@ fn inline_commands(path: &str, text: &str) -> Vec<(String, bool)> {
     pieces
         .iter()
         // Text and spans take turns.
-        .flat_map(|parts| parts.chunks_exact(2))
+        .flat_map(|parts| parts.as_chunks::<2>().0)
         .filter(|pair| pair[1].starts_with("taskfast ") && !pair[1].contains("<command>"))
         .map(|pair| {
             let told_to_run = pair[0].trim_end().to_ascii_lowercase().ends_with("run");
