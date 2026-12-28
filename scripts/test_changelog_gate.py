@@ -110,6 +110,26 @@ class ChangelogGateTests(unittest.TestCase):
         self.commit("code with link repair")
         self.assertEqual(self.gate(), 1)
 
+    def test_code_with_standalone_unreleased_paragraph_is_rejected(self):
+        path = self.repo / "CHANGELOG.md"
+        path.write_text(
+            path.read_text().replace("## Unreleased\n", "## Unreleased\n\n- a\n")
+        )
+        self.commit("pre-existing unreleased entry")
+        self.base_tip = self.head()
+        (self.repo / "crates/b.rs").write_text("fn b() {}\n")
+        path.write_text(
+            path.read_text().replace("- a\n", "- a\n\ndetached prose\n")
+        )
+        self.commit("code with detached unreleased prose")
+        self.assertEqual(self.gate(), 1)
+
+    def test_docs_with_standalone_released_paragraph_passes(self):
+        path = self.repo / "CHANGELOG.md"
+        path.write_text(path.read_text() + "detached released prose\n")
+        self.commit("detached released prose")
+        self.assertEqual(self.gate(), 0)
+
     def test_code_with_released_entry_continuation_is_rejected(self):
         (self.repo / "crates/b.rs").write_text("fn b() {}\n")
         path = self.repo / "CHANGELOG.md"

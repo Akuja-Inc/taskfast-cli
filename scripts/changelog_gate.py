@@ -41,10 +41,15 @@ def entry_classifications(base: str, head: str) -> tuple[list[tuple[int, str]], 
     violations = []
     unreleased_changed = False
     for number in added_changelog_lines(base, head):
-        text = lines[number - 1].lstrip()
+        raw = lines[number - 1]
+        text = raw.lstrip()
         marker = bool(re.match(r"^(?:[-+*]|\d+\.)\s+\S", text))
         if not marker:
             if not text or text.startswith("#") or re.match(r"^\[[^\]]+\]:", text):
+                continue
+            # Only prose indented under its bullet continues that entry; a
+            # column-0 paragraph is standalone and owns no bullet.
+            if not raw[:1].isspace():
                 continue
             previous = next(
                 (
@@ -91,7 +96,8 @@ def main(argv: list[str] | None = None) -> int:
     if code and not unreleased_changed:
         print(
             "This PR changes crates/** or spec/** without adding or updating an "
-            "entry under '## Unreleased'. Link repairs and formatting are not entries.",
+            "entry under '## Unreleased'. Link repairs, formatting, and "
+            "standalone paragraphs are not entries.",
             file=sys.stderr,
         )
         return 1

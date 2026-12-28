@@ -212,6 +212,40 @@ class RerunEvidenceTests(unittest.TestCase):
                 trace = root / "traces" / "C0" / f"{run_id}-t-C0-run0.json"
                 self.assertEqual(json.loads(trace.read_text())["output"], "completed first")
 
+    def test_failed_first_future_preserves_later_completed_traces(self):
+        from concurrent.futures import Future
+
+        def completed(output, run_index):
+            future = Future()
+            future.set_result({
+                "task": "t", "condition": "C0", "run_index": run_index,
+                "passed": True, "n_calls": 1, "failures": [],
+                "model_agent": "stub", "output": output,
+            })
+            return future
+
+        failed = Future()
+        failed.set_exception(RuntimeError("first submitted future failed"))
+        futures = [
+            (("t", "C0", 1), failed),
+            (("t", "C0", 0), completed("first", 0)),
+            (("t", "C0", 2), completed("third", 2)),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(coding, "HERE", root), patch.object(
+                coding, "TRACES", root / "traces"
+            ):
+                run_id = coding.new_run_id()
+                with self.assertRaisesRegex(RuntimeError, "first submitted future failed"):
+                    coding.collect_results(futures, run_id)
+                for run_index, output in ((0, "first"), (2, "third")):
+                    trace = root / "traces" / "C0" / f"{run_id}-t-C0-run{run_index}.json"
+                    self.assertEqual(json.loads(trace.read_text())["output"], output)
+                self.assertFalse(
+                    (root / "traces" / "C0" / f"{run_id}-t-C0-run1.json").exists()
+                )
+
     def test_classification_manifest_resolves_inside_copied_evidence(self):
         result = {
             "task": "t", "condition": "C0", "run_index": 0,
