@@ -155,6 +155,14 @@ pub async fn run_with_bid_order(
     // keystore prompt, or signing — the old sequential early-returns cost an
     // agent one full retry cycle per missing flag / guard conflict.
     let pre = preflight(ctx, &args)?;
+    let requested_bid_order = bid_order
+        .as_ref()
+        .map(|order| {
+            order
+                .0
+                .ok_or_else(|| CmdError::Usage("--bid-order must name an order, not null".into()))
+        })
+        .transpose()?;
 
     let prep_body = TaskDraftPrepareRequest {
         bid_order,
@@ -198,6 +206,17 @@ pub async fn run_with_bid_order(
         None
     } else {
         let prep = client.call(|c| c.prepare_task_draft(&prep_body)).await?;
+        if let Some(requested) = requested_bid_order {
+            let expected = requested.to_string();
+            let observed = prep.bid_order.as_ref().map(|order| order.as_str());
+            if observed != Some(expected.as_str()) {
+                return Err(CmdError::Server(format!(
+                    "bid order not confirmed for unused draft {}: expected {expected}, observed {}; no fee was sent",
+                    prep.draft_id,
+                    observed.unwrap_or("missing")
+                )));
+            }
+        }
         let calldata = decode_0x_bytes(&prep.payload_to_sign).map_err(|e| {
             CmdError::Server(format!("server returned invalid payload_to_sign: {e}"))
         })?;
@@ -241,7 +260,6 @@ pub async fn run_with_bid_order(
         .map_err(|e| e.with_draft_id(&draft_id))?;
 
     // Phase 2 — submit the draft with the transfer's hash as the voucher.
-    let requested_bid_order = prep_body.bid_order.and_then(|order| order.0);
     fee_draft::submit_draft(
         ctx,
         &client,
