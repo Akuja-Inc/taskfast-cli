@@ -651,6 +651,17 @@ async fn task_edit_distinguishes_omitted_order_and_dry_run() {
     assert_eq!(methods, ["PATCH"]);
 }
 
+fn task_edit_args(title: Option<&str>) -> EditArgs {
+    EditArgs {
+        id: TASK_ID.into(),
+        title: title.map(str::to_owned),
+        description: None,
+        budget_max: None,
+        review_window_hours: None,
+        remedy_window_hours: None,
+    }
+}
+
 const MIXED_EDIT: &[&str] = &[
     "task",
     "edit",
@@ -809,6 +820,74 @@ async fn mixed_edit_reports_partial_success() {
             ["PUT", "PATCH"]
         );
     }
+    let mut rate_limit_messages = Vec::new();
+    for (body, cause) in [
+        (json!({"error": "rate_limited"}), "rate limited"),
+        (
+            json!({"error": "velocity_limit", "message": "Daily task limit reached"}),
+            "Daily task limit reached",
+        ),
+    ] {
+        for use_library in [false, true] {
+            let server = MockServer::start().await;
+            exact_order_put("strong")
+                .respond_with(ResponseTemplate::new(200).set_body_json(&order_set))
+                .expect(1)
+                .mount(&server)
+                .await;
+            exact_edit(json!({"title": "New"}))
+                .respond_with(
+                    ResponseTemplate::new(429)
+                        .insert_header("Retry-After", "17")
+                        .set_body_json(&body),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let message = if use_library {
+                let err = taskfast_cli::cmd::task::edit_with_bid_order(
+                    &ctx_for(&server, Some("test-key")),
+                    task_edit_args(Some("New")),
+                    Some(taskfast_client::api::types::BidOrderInput(Some(
+                        taskfast_client::api::types::BidOrderInputInner::Strong,
+                    ))),
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(err.exit_code(), taskfast_cli::exit::ExitCode::RateLimited);
+                assert_eq!(err.code(), "rate_limited");
+                assert_eq!(err.retry_after(), Some(std::time::Duration::from_secs(17)));
+                assert!(err.recovery().is_none());
+                err.to_string()
+            } else {
+                let output = run_cli(&server, MIXED_EDIT).await;
+                let message = edit_error(&output, 4, "rate_limited");
+                let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(envelope["error"]["retry_after_seconds"], 17);
+                assert!(envelope["error"].get("partial").is_none());
+                message
+            };
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(
+                requests
+                    .iter()
+                    .map(|r| r.method.as_str())
+                    .collect::<Vec<_>>(),
+                ["PUT", "PATCH"],
+                "{requests:?}"
+            );
+            rate_limit_messages.push((cause, use_library, message));
+        }
+    }
+    assert!(
+        rate_limit_messages
+            .iter()
+            .all(|(cause, _, message)| message.contains(cause)
+                && message.contains("bid order was set to strong")
+                && message.contains("server rejected the content edit")),
+        "rate-limit messages lost partial success: {rate_limit_messages:?}"
+    );
+
     let message = edit_error(&mixed_edit_disconnect(Some(order_set)).await, 6, "network");
     assert!(
         message.contains("bid order was set to strong")
@@ -842,6 +921,38 @@ async fn unconfirmed_put_stops_mixed_edit() {
             assert!(message.contains("bid order write unconfirmed"), "{message}");
         }
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+    for (id, observed) in [(None, "missing"), (Some(BID_ID), BID_ID)] {
+        for args in [MIXED_EDIT, &MIXED_EDIT[..5]] {
+            let server = MockServer::start().await;
+            let mut answer = json!({"bid_order": "strong"});
+            if let Some(id) = id {
+                answer["id"] = json!(id);
+            }
+            exact_order_put("strong")
+                .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+                .expect(1)
+                .mount(&server)
+                .await;
+            exact_edit(json!({"title": "New"}))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "id": TASK_ID, "bid_order": "strong", "title": "New",
+                })))
+                .mount(&server)
+                .await;
+            let output = run_cli(&server, args).await;
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(
+                requests.len(),
+                1,
+                "PUT did not confirm task ID: {requests:?}"
+            );
+            let message = edit_error(&output, 6, "server");
+            for phrase in ["bid order write unconfirmed", "task ID", TASK_ID, observed] {
+                assert!(message.contains(phrase), "{message}");
+            }
+            assert!(!message.contains("nothing was changed"), "{message}");
+        }
     }
     let message = edit_error(&mixed_edit_disconnect(None).await, 6, "network");
     assert!(!message.contains("nothing was changed"), "{message}");
