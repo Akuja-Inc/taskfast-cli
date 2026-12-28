@@ -66,8 +66,11 @@ pub(crate) struct EditCliArgs {
 }
 
 impl EditCliArgs {
-    pub(crate) async fn run(self, ctx: &Ctx) -> CmdResult {
-        task::edit_with_bid_order(ctx, self.edit, self.order.into_wire()).await
+    pub(crate) async fn run(
+        self,
+        ctx: &Ctx,
+    ) -> Result<taskfast_cli::Envelope, task::TaskEditError> {
+        task::edit_with_bid_order_detailed(ctx, self.edit, self.order.into_wire()).await
     }
 }
 

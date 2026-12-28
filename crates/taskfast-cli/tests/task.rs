@@ -799,35 +799,46 @@ async fn mixed_edit_reports_partial_success() {
             "decode",
             "content edit outcome is unknown",
         ),
+        (
+            ResponseTemplate::new(503).set_body_json(json!({"error": "try_later"})),
+            6,
+            "server",
+            "content edit outcome is unknown",
+        ),
     ] {
-        let server = MockServer::start().await;
-        exact_order_put("strong")
-            .respond_with(ResponseTemplate::new(200).set_body_json(&order_set))
-            .expect(1)
-            .mount(&server)
-            .await;
-        exact_edit(json!({"title": "New"}))
-            .respond_with(reply)
-            .expect(1)
-            .mount(&server)
-            .await;
-        let message = edit_error(&run_cli(&server, MIXED_EDIT).await, exit, code);
-        assert!(
-            message.contains("bid order was set to strong") && message.contains(outcome),
-            "{message}"
-        );
-        if code == "validation" {
-            assert!(message.contains("edit_locked"), "{message}");
+        for quiet in [false, true] {
+            let server = MockServer::start().await;
+            exact_order_put("strong")
+                .respond_with(ResponseTemplate::new(200).set_body_json(&order_set))
+                .expect(1)
+                .mount(&server)
+                .await;
+            exact_edit(json!({"title": "New"}))
+                .respond_with(reply.clone())
+                .expect(1)
+                .mount(&server)
+                .await;
+            let output = run_cli(&server, &mixed_edit_argv(quiet)).await;
+            let message = edit_failure_message(&output, quiet, exit, code);
+            assert!(
+                message.contains("bid order was set to strong") && message.contains(outcome),
+                "{message}"
+            );
+            if code == "validation" && !quiet {
+                assert!(message.contains("edit_locked"), "{message}");
+            }
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(
+                requests
+                    .iter()
+                    .map(|r| r.method.as_str())
+                    .collect::<Vec<_>>(),
+                ["PUT", "PATCH"]
+            );
         }
-        let requests = server.received_requests().await.unwrap();
-        assert_eq!(
-            requests
-                .iter()
-                .map(|r| r.method.as_str())
-                .collect::<Vec<_>>(),
-            ["PUT", "PATCH"]
-        );
     }
+    use taskfast_cli::cmd::task::{edit_with_bid_order, edit_with_bid_order_detailed};
+    use taskfast_client::api::types::{BidOrderInput, BidOrderInputInner};
     let mut rate_limit_errors = Vec::new();
     for (body, cause) in [
         (json!({"error": "rate_limited"}), "rate limited"),
@@ -836,7 +847,7 @@ async fn mixed_edit_reports_partial_success() {
             "Daily task limit reached",
         ),
     ] {
-        for use_library in [false, true] {
+        for mode in ["cli", "legacy", "detailed"] {
             let server = MockServer::start().await;
             exact_order_put("strong")
                 .respond_with(ResponseTemplate::new(200).set_body_json(&order_set))
@@ -852,16 +863,28 @@ async fn mixed_edit_reports_partial_success() {
                 .expect(1)
                 .mount(&server)
                 .await;
-            if use_library {
-                let err = taskfast_cli::cmd::task::edit_with_bid_order(
-                    &ctx_for(&server, Some("test-key")),
-                    task_edit_args(Some("New")),
-                    Some(taskfast_client::api::types::BidOrderInput(Some(
-                        taskfast_client::api::types::BidOrderInputInner::Strong,
-                    ))),
-                )
-                .await
-                .unwrap_err();
+            if matches!(mode, "legacy" | "detailed") {
+                let ctx = ctx_for(&server, Some("test-key"));
+                let args = task_edit_args(Some("New"));
+                let order = Some(BidOrderInput(Some(BidOrderInputInner::Strong)));
+                let err = if mode == "detailed" {
+                    let detailed = edit_with_bid_order_detailed(&ctx, args, order)
+                        .await
+                        .unwrap_err();
+                    assert_eq!(
+                        detailed.confirmed_bid_order,
+                        Some(BidOrderInputInner::Strong)
+                    );
+                    let notice = detailed.partial_notice().unwrap();
+                    assert!(
+                        notice.contains("bid order was set to strong")
+                            && notice.contains("text was not changed"),
+                        "{notice}"
+                    );
+                    detailed.source
+                } else {
+                    edit_with_bid_order(&ctx, args, order).await.unwrap_err()
+                };
                 assert_eq!(err.exit_code(), taskfast_cli::exit::ExitCode::RateLimited);
                 assert_eq!(err.code(), "rate_limited");
                 assert_eq!(err.retry_after(), Some(std::time::Duration::from_secs(17)));
@@ -902,12 +925,44 @@ async fn mixed_edit_reports_partial_success() {
         "existing Rust edit returned the wrong 429 variants: {rate_limit_errors:?}"
     );
 
-    let message = edit_error(&mixed_edit_disconnect(Some(order_set)).await, 6, "network");
-    assert!(
-        message.contains("bid order was set to strong")
-            && message.contains("content edit outcome is unknown"),
-        "{message}"
-    );
+    for reply in [None, Some(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{".as_slice())] {
+        for quiet in [false, true] {
+            let output = mixed_edit_bad_reply(Some(order_set.clone()), reply, quiet).await;
+            let message = edit_failure_message(&output, quiet, 6, "network");
+            assert!(message.contains("bid order was set to strong")
+                && message.contains("content edit outcome is unknown"), "{message}");
+            assert!(!message.contains("text was not changed"), "{message}");
+        }
+    }
+}
+
+fn mixed_edit_argv(quiet: bool) -> Vec<&'static str> {
+    let mut args = Vec::new();
+    if quiet {
+        args.push("--quiet");
+    }
+    args.extend_from_slice(MIXED_EDIT);
+    args
+}
+
+fn edit_failure_message(
+    output: &std::process::Output,
+    quiet: bool,
+    exit: i32,
+    code: &str,
+) -> String {
+    if quiet {
+        assert_eq!(output.status.code(), Some(exit), "{output:?}");
+        assert_eq!(output.stdout.len(), 0, "{output:?}");
+        let message = String::from_utf8(output.stderr.clone()).unwrap();
+        assert_eq!(message.lines().count(), 1, "{message}");
+        message
+    } else {
+        let message = edit_error(output, exit, code);
+        let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(envelope["error"].get("partial").is_none());
+        message
+    }
 }
 
 #[tokio::test]
@@ -939,9 +994,7 @@ async fn quiet_mixed_edit_reports_only_confirmed_orders() {
                 .expect(1)
                 .mount(&server)
                 .await;
-            let mut args = vec!["--quiet"];
-            args.extend(MIXED_EDIT);
-            let output = run_cli(&server, &args).await;
+            let output = run_cli(&server, &mixed_edit_argv(true)).await;
             assert_eq!(output.status.code(), Some(exit), "{output:?}");
             assert_eq!(output.stdout.len(), 0, "{output:?}");
             let requests = server.received_requests().await.unwrap();
@@ -1037,11 +1090,15 @@ async fn unconfirmed_put_stops_mixed_edit() {
             assert!(!message.contains("nothing was changed"), "{message}");
         }
     }
-    let message = edit_error(&mixed_edit_disconnect(None).await, 6, "network");
+    let message = edit_error(&mixed_edit_bad_reply(None, None, false).await, 6, "network");
     assert!(!message.contains("nothing was changed"), "{message}");
 }
 
-async fn mixed_edit_disconnect(put_reply: Option<Value>) -> std::process::Output {
+async fn mixed_edit_bad_reply(
+    put_reply: Option<Value>,
+    patch_reply: Option<&'static [u8]>,
+    quiet: bool,
+) -> std::process::Output {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
@@ -1072,13 +1129,15 @@ async fn mixed_edit_disconnect(put_reply: Option<Value>) -> std::process::Output
             if let Some(reply) = put_reply.take() {
                 let reply = reply.to_string();
                 reader.get_mut().write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}", reply.len()).as_bytes()).await.unwrap();
+            } else if let Some(reply) = patch_reply {
+                reader.get_mut().write_all(reply).await.unwrap();
             }
         }
     });
     let home = tempfile::tempdir().unwrap();
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        run_cli_at(&base, MIXED_EDIT, home.path()),
+        run_cli_at(&base, &mixed_edit_argv(quiet), home.path()),
     )
     .await
     .unwrap();

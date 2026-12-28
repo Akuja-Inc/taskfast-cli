@@ -31,8 +31,8 @@ use super::{CmdError, CmdResult, Ctx};
 use crate::envelope::Envelope;
 
 use taskfast_client::api::types::{
-    BidOrderInput, CompletionSubmission, DisputeRequest, EffectiveBidOrder, ListMyTasksStatusItem,
-    TaskBidListResponse, TaskBidOrderRequest, TaskEditRequest,
+    BidOrderInput, BidOrderInputInner, CompletionSubmission, DisputeRequest, EffectiveBidOrder,
+    ListMyTasksStatusItem, TaskBidListResponse, TaskBidOrderRequest, TaskEditRequest,
 };
 use taskfast_client::TaskFastClient;
 
@@ -748,14 +748,74 @@ pub async fn edit_with_bid_order(
     args: EditArgs,
     bid_order: Option<BidOrderInput>,
 ) -> CmdResult {
+    edit_with_bid_order_detailed(ctx, args, bid_order)
+        .await
+        .map_err(|err| {
+            let note = err.partial_notice();
+            match (err.source, note) {
+                (source @ (CmdError::RateLimited { .. } | CmdError::DailyLimit { .. }), _)
+                | (source, None) => source,
+                (source, Some(note)) => source.with_note(&note),
+            }
+        })
+}
+
+#[doc = "An edit failure, with the order confirmed by PUT if the content edit then failed."]
+#[derive(Debug, thiserror::Error)]
+#[error("{source}")]
+#[non_exhaustive]
+pub struct TaskEditError {
+    #[doc = "The underlying error, including its original variant and retry delay."]
+    pub source: CmdError,
+    #[doc = "The order already confirmed by PUT, if a subsequent content edit failed."]
+    pub confirmed_bid_order: Option<BidOrderInputInner>,
+}
+
+impl From<CmdError> for TaskEditError {
+    fn from(source: CmdError) -> Self {
+        Self {
+            source,
+            confirmed_bid_order: None,
+        }
+    }
+}
+
+impl TaskEditError {
+    #[doc = "A notice for a failed content edit after a successful bid-order write."]
+    pub fn partial_notice(&self) -> Option<String> {
+        let order = self.confirmed_bid_order?;
+        let outcome = match self.source {
+            CmdError::Auth(_)
+            | CmdError::Validation { .. }
+            | CmdError::DailyLimit { .. }
+            | CmdError::RateLimited { .. } => {
+                "the server rejected the content edit, so the text was not changed"
+            }
+            _ => "the content edit outcome is unknown",
+        };
+        Some(format!("bid order was set to {order}; {outcome}"))
+    }
+}
+
+#[doc = "Edit task content, bid order, or both, with the confirmed order on partial failure."]
+pub async fn edit_with_bid_order_detailed(
+    ctx: &Ctx,
+    args: EditArgs,
+    bid_order: Option<BidOrderInput>,
+) -> Result<Envelope, TaskEditError> {
     let task_id = Uuid::parse_str(&args.id)
         .map_err(|e| CmdError::Usage(format!("task id must be a UUID: {e}")))?;
     let order = bid_order
         .map(|order| {
             order
                 .0
-                .map(|order| TaskBidOrderRequest {
-                    bid_order: EffectiveBidOrder(order.to_string()),
+                .map(|order| {
+                    (
+                        order,
+                        TaskBidOrderRequest {
+                            bid_order: EffectiveBidOrder(order.to_string()),
+                        },
+                    )
                 })
                 .ok_or_else(|| CmdError::Usage("--bid-order must name an order, not null".into()))
         })
@@ -766,7 +826,7 @@ pub async fn edit_with_bid_order(
         || args.review_window_hours.is_some()
         || args.remedy_window_hours.is_some();
     if !has_content && order.is_none() {
-        return Err(CmdError::Usage("edit requires at least one change".into()));
+        return Err(CmdError::Usage("edit requires at least one change".into()).into());
     }
     let body = TaskEditRequest {
         bid_order: None,
@@ -779,8 +839,8 @@ pub async fn edit_with_bid_order(
     };
     if ctx.dry_run {
         let mut data = json!({"action": "would_edit", "task_id": task_id});
-        if let Some(order) = order {
-            data["put"] = json!(order);
+        if let Some((_, request)) = order {
+            data["put"] = json!(request);
         }
         if has_content {
             data["patch"] = json!(body);
@@ -788,10 +848,10 @@ pub async fn edit_with_bid_order(
         return Ok(Envelope::success(ctx.environment, ctx.dry_run, data));
     }
     let client = ctx.client()?;
-    let resp = if let Some(order) = order {
+    let resp = if let Some((order, request)) = order {
         let task = client
-            .set_task_bid_order(&task_id, &order)
-            .await?
+            .set_task_bid_order(&task_id, &request)
+            .await.map_err(CmdError::from)?
             .ok_or_else(|| CmdError::Validation {
                 code: "bid_order_not_found".into(),
                 message: "the task was not found or this server does not support bid order; nothing was changed".into(),
@@ -802,46 +862,32 @@ pub async fn edit_with_bid_order(
                 .map_or_else(|| "missing".into(), |id| id.to_string());
             return Err(CmdError::Server(format!(
                 "bid order write unconfirmed: expected task ID {task_id}, observed {observed}; no content edit was sent"
-            )));
+            )).into());
         }
-        let expected = order.bid_order.as_str();
+        let expected = request.bid_order.as_str();
         let observed = task.bid_order.as_ref().map(|order| order.as_str());
         if observed != Some(expected) {
             return Err(CmdError::Server(format!(
                 "bid order write unconfirmed: expected {expected}, observed {}; no content edit was sent",
                 observed.unwrap_or("missing")
-            )));
+            )).into());
         }
         if has_content {
             client
                 .call(|c| c.edit_task(&task_id, &body))
                 .await
-                .map_err(|err| {
-                    let err = CmdError::from(err);
-                    let outcome = match err {
-                        CmdError::Auth(_)
-                        | CmdError::Validation { .. }
-                        | CmdError::DailyLimit { .. }
-                        | CmdError::RateLimited { .. } => "the server rejected the content edit",
-                        _ => "the content edit outcome is unknown",
-                    };
-                    let note = format!("bid order was set to {expected}; {outcome}");
-                    match err {
-                        CmdError::RateLimited { .. } | CmdError::DailyLimit { .. } => {
-                            CmdError::Partial(Box::new(crate::partial::PartialError::after_write(
-                                err,
-                                "task_edit",
-                                note,
-                            )))
-                        }
-                        _ => err.with_note(&note),
-                    }
+                .map_err(|err| TaskEditError {
+                    source: err.into(),
+                    confirmed_bid_order: Some(order),
                 })?
         } else {
             task
         }
     } else {
-        client.call(|c| c.edit_task(&task_id, &body)).await?
+        client
+            .call(|c| c.edit_task(&task_id, &body))
+            .await
+            .map_err(CmdError::from)?
     };
     Ok(Envelope::success(
         ctx.environment,

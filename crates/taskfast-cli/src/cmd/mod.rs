@@ -423,8 +423,9 @@ pub enum CmdError {
     #[error(transparent)]
     Config(#[from] ConfigError),
 
-    /// A partial outcome after signing a transaction or completing an API write.
-    /// Code, exit code and retry delay are the underlying error's.
+    /// The command already signed a transaction whose outcome is unconfirmed:
+    /// the underlying error plus the facts a retry needs. Code, exit code and
+    /// retry delay are the underlying error's.
     #[error("{}", .0.message())]
     Partial(Box<crate::partial::PartialError>),
 
@@ -563,7 +564,7 @@ impl CmdError {
     /// The recovery facts, if this error carries them.
     pub fn recovery(&self) -> Option<&crate::partial::Recovery> {
         match self {
-            Self::Partial(p) => p.transaction_recovery(),
+            Self::Partial(p) => Some(&p.recovery),
             _ => None,
         }
     }

@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: MIT
-//! Partial outcomes ride on the failure itself ([`crate::cmd::CmdError::Partial`]).
-//! Only signed transactions add recovery facts to `error.partial` and print
-//! recovery notice text under `--quiet`.
+//! Recovery facts for a command that already signed a transaction whose
+//! outcome is unconfirmed. They ride on the failing result itself
+//! ([`crate::cmd::CmdError::Partial`]) and one renderer shows them in the JSON
+//! error envelope (`error.partial`) and, under `--quiet`, on stderr.
 
 use serde::Serialize;
-
-const WRITE_COMPLETED: &str = "api_write_completed";
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Recovery {
@@ -13,8 +12,7 @@ pub struct Recovery {
     /// `submit_work`, or a slug of the action for other sends.
     pub operation: String,
     /// `broadcast_unconfirmed`, `receipt_unobserved`, `confirmed_report_failed`
-    /// or `voucher_submit_failed` for a signed transaction. A confirmed API
-    /// write with no transaction uses `api_write_completed`.
+    /// or `voucher_submit_failed`.
     pub state: &'static str,
     pub signed_tx_hash: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -48,24 +46,6 @@ impl Recovery {
 }
 
 impl PartialError {
-    pub(crate) fn after_write(source: crate::cmd::CmdError, operation: &str, text: String) -> Self {
-        Self {
-            source,
-            recovery: Recovery {
-                operation: operation.into(),
-                state: WRITE_COMPLETED,
-                signed_tx_hash: String::new(),
-                draft_id: None,
-                summary: "A server write succeeded before this error".into(),
-                text,
-            },
-        }
-    }
-
-    pub(crate) fn transaction_recovery(&self) -> Option<&Recovery> {
-        (self.recovery.state != WRITE_COMPLETED).then_some(&self.recovery)
-    }
-
     /// The underlying error's text followed by the recovery instruction.
     pub fn message(&self) -> String {
         if self.recovery.text.is_empty() {

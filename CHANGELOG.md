@@ -16,10 +16,11 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 ### Added
 
 - `taskfast task bids` distinguishes held bids from a released or unknown list and shows the server's bid order and comparison prices. `taskfast post` and `taskfast task edit` accept `--bid-order`.
+- Rust callers can use `task::edit_with_bid_order_detailed` and `TaskEditError` to inspect the confirmed order separately from a failed content edit. `edit_with_bid_order` retains its original rate-limit variants.
 
 ### Fixed
 
-- `task edit --bid-order` uses the dedicated order-only PUT and never falls back to PATCH. Mixed edits send the content PATCH only after the server confirms both the task ID and the order. If the content edit fails, including on a rate limit, the error reports the order was already set.
+- `task edit --bid-order` uses the dedicated order-only PUT and never falls back to PATCH. Mixed edits send the content PATCH only after the server confirms both the task ID and the order. If the content edit fails, including on a rate limit, the CLI reports the order was already set. With `--quiet`, this notice goes to stderr and stdout stays empty.
 - `post --bid-order` stops before opening the wallet or paying if draft prepare does not repeat the requested order. Omitting the flag leaves older-server posting unchanged.
 - `task bids` rejects duplicate known response fields and malformed hold flags. Older servers can still omit the hold flag.
 
