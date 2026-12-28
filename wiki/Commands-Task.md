@@ -123,7 +123,11 @@ taskfast task submit <id> \
 
 When the server refuses a submission because completion checks failed, the task
 stays `in_progress`. The CLI still exits 7 with the same `validation` code and
-message. The JSON error on stdout adds `error.completion`, for example:
+message. The CLI adds `error.completion` to the JSON error on stdout only if
+it can read the response and confirm that completion checks refused the
+submission, and otherwise prints the usual error without check details.
+
+Example:
 
 ```json
 {
