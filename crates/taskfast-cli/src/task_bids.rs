@@ -3,21 +3,23 @@
 use std::num::NonZeroU64;
 
 use clap::{ArgMatches, Args, Command, FromArgMatches, Subcommand, ValueEnum};
-use serde_json::json;
 use taskfast_cli::cmd::{task, CmdError, CmdResult, Ctx};
-use taskfast_cli::Envelope;
 use uuid::Uuid;
 
 #[derive(Debug)]
 pub(crate) enum Task {
     Existing(task::Command),
     Bids(BidsArgs),
+    Edit(EditCliArgs),
 }
 
 impl FromArgMatches for Task {
     fn from_arg_matches(matches: &ArgMatches) -> Result<Self, clap::Error> {
         if let Some(bids) = matches.subcommand_matches("bids") {
             return BidsArgs::from_arg_matches(bids).map(Self::Bids);
+        }
+        if let Some(edit) = matches.subcommand_matches("edit") {
+            return EditCliArgs::from_arg_matches(edit).map(Self::Edit);
         }
         task::Command::from_arg_matches(matches).map(Self::Existing)
     }
@@ -30,11 +32,18 @@ impl FromArgMatches for Task {
 
 impl Subcommand for Task {
     fn augment_subcommands(cmd: Command) -> Command {
-        task::Command::augment_subcommands(cmd).mut_subcommand("bids", |_| {
-            BidsArgs::augment_args(
-                Command::new("bids").about("Poster: list bids best first or read one bid in full"),
-            )
-        })
+        task::Command::augment_subcommands(cmd)
+            .mut_subcommand("bids", |_| {
+                BidsArgs::augment_args(
+                    Command::new("bids")
+                        .about("Poster: list bids best first or read one bid in full"),
+                )
+            })
+            .mut_subcommand("edit", |_| {
+                EditCliArgs::augment_args(
+                    Command::new("edit").about("Poster: edit task metadata or bid order"),
+                )
+            })
     }
 
     fn augment_subcommands_for_update(cmd: Command) -> Command {
@@ -43,6 +52,20 @@ impl Subcommand for Task {
 
     fn has_subcommand(name: &str) -> bool {
         task::Command::has_subcommand(name)
+    }
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct EditCliArgs {
+    #[command(flatten)]
+    edit: task::EditArgs,
+    #[command(flatten)]
+    order: crate::BidOrderArgs,
+}
+
+impl EditCliArgs {
+    pub(crate) async fn run(self, ctx: &Ctx) -> CmdResult {
+        task::edit_with_bid_order(ctx, self.edit, self.order.into_wire()).await
     }
 }
 
@@ -60,7 +83,10 @@ pub(crate) struct BidsArgs {
         help = "Maximum bids per page. Omit to use the server default (25)."
     )]
     limit: Option<NonZeroU64>,
-    #[arg(long, help = "Bid order. Omit for lowest price first.")]
+    #[arg(
+        long,
+        help = "View sort only. Omit to use the task order. Use --sort price for lowest bid price first."
+    )]
     sort: Option<BidSort>,
     #[arg(
         long,
@@ -136,9 +162,5 @@ pub(crate) async fn run(ctx: &Ctx, args: BidsArgs) -> CmdResult {
     .filter_map(|(key, value)| value.map(|v| (key, v)))
     .collect();
     let resp = ctx.client()?.list_task_bids_exact(&task_id, &query).await?;
-    Ok(Envelope::success(
-        ctx.environment,
-        ctx.dry_run,
-        json!({"task_id": task_id, "bids": resp.data, "meta": resp.meta}),
-    ))
+    Ok(task::bid_page_envelope(ctx, task_id, &resp))
 }

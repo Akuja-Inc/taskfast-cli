@@ -483,7 +483,18 @@ impl TaskFastClient {
             return Err(classify_response(resp).await);
         }
         let bytes = read_body_capped(resp, MAX_RESPONSE_BYTES).await?;
-        Ok(serde_json::from_slice(&bytes)?)
+        let page: serde_json::Value = serde_json::from_slice(&bytes)?;
+        if page
+            .get("meta")
+            .and_then(|meta| meta.get("bids_held_back"))
+            .is_some_and(|held| !held.is_boolean())
+        {
+            return Err(<serde_json::Error as serde::de::Error>::custom(
+                "invalid bids_held_back: expected a boolean",
+            )
+            .into());
+        }
+        Ok(serde_json::from_value(page)?)
     }
 
     /// `GET /agents/me` — raw JSON escape hatch.

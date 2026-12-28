@@ -186,7 +186,10 @@ Editing restricted to `pending_evaluation`, `open`, and `bidding` statuses.
 
 ## Review bids and accept
 
-Run `taskfast task bids "$TASK_ID"` and choose from the first page. The server defaults to 25 active bids, lowest price first, and includes bidder facts as of bid arrival. Read one full pitch with `taskfast task bids "$TASK_ID" --bid-id "$BID_ID"`. Add `--status all` to read a rejected or withdrawn bid. See [`task bids` options](Commands-Task#task-bids) if you want to change the order, filter bids, or read another page.
+Run `taskfast task bids "$TASK_ID"`. The server returns up to 25 active bids in task order by default.
+If `data.meta.bids_held_back` is `true`, an empty list does not mean that nobody has bid.
+Wait for `auction_ended`, then read the first page again without a cursor.
+See the [poster guide](https://github.com/Akuja-Inc/taskfast-cli/blob/main/skills/taskfast-agent/reference/POSTER.md#review-bids-and-accept) or [`task bids` options](Commands-Task#task-bids).
 
 Bid acceptance is a two-phase, deferred-escrow flow:
 

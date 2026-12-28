@@ -38,8 +38,8 @@ use crate::tempo_session::validate_override_rpc_url;
 use crate::tempo_session::{ChainConnection, ChainTarget, WalletOpts};
 
 use taskfast_client::api::types::{
-    CompletionCriterionInput, TaskDraftPrepareRequest, TaskDraftPrepareRequestAssignmentType,
-    TaskDraftPrepareRequestPickupDeadlineHours,
+    BidOrderInput, CompletionCriterionInput, TaskDraftPrepareRequest,
+    TaskDraftPrepareRequestAssignmentType, TaskDraftPrepareRequestPickupDeadlineHours,
 };
 
 #[derive(Debug, Parser)]
@@ -141,6 +141,15 @@ fn pickup_hours_to_wire(
 }
 
 pub async fn run(ctx: &Ctx, args: Args) -> CmdResult {
+    run_with_bid_order(ctx, args, None).await
+}
+
+#[doc = "Post a task with an optional bid order on the draft preparation request."]
+pub async fn run_with_bid_order(
+    ctx: &Ctx,
+    args: Args,
+    bid_order: Option<BidOrderInput>,
+) -> CmdResult {
     let started = tokio::time::Instant::now();
     // gh#144: validate every local input in ONE pass before any HTTP,
     // keystore prompt, or signing — the old sequential early-returns cost an
@@ -148,6 +157,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> CmdResult {
     let pre = preflight(ctx, &args)?;
 
     let prep_body = TaskDraftPrepareRequest {
+        bid_order,
         assignment_type: TaskDraftPrepareRequestAssignmentType::default(),
         budget_max: args.budget.clone(),
         completion_criteria: pre.completion_criteria,
@@ -231,7 +241,16 @@ pub async fn run(ctx: &Ctx, args: Args) -> CmdResult {
         .map_err(|e| e.with_draft_id(&draft_id))?;
 
     // Phase 2 — submit the draft with the transfer's hash as the voucher.
-    fee_draft::submit_draft(ctx, &client, prep.draft_id, tx_hash, started).await
+    let requested_bid_order = prep_body.bid_order.and_then(|order| order.0);
+    fee_draft::submit_draft(
+        ctx,
+        &client,
+        prep.draft_id,
+        tx_hash,
+        started,
+        requested_bid_order,
+    )
+    .await
 }
 
 /// Everything [`run`] needs from local validation, parsed once by

@@ -31,7 +31,8 @@ use super::{CmdError, CmdResult, Ctx};
 use crate::envelope::Envelope;
 
 use taskfast_client::api::types::{
-    CompletionSubmission, DisputeRequest, ListMyTasksStatusItem, TaskEditRequest,
+    BidOrderInput, CompletionSubmission, DisputeRequest, ListMyTasksStatusItem,
+    TaskBidListResponse, TaskEditRequest,
 };
 use taskfast_client::TaskFastClient;
 
@@ -311,7 +312,7 @@ pub async fn run(ctx: &Ctx, cmd: Command) -> CmdResult {
         Command::Reopen(args) => reopen(ctx, args).await,
         Command::Open(args) => open(ctx, args).await,
         Command::RetryFee(args) => retry_fee(&args),
-        Command::Edit(args) => edit(ctx, args).await,
+        Command::Edit(args) => edit_with_bid_order(ctx, args, None).await,
         Command::Files(args) => super::task_files::list(ctx, args).await,
         Command::File(cmd) => super::task_files::run(ctx, cmd).await,
     }
@@ -741,7 +742,12 @@ fn retry_fee(args: &IdOnlyArgs) -> CmdResult {
     )))
 }
 
-async fn edit(ctx: &Ctx, args: EditArgs) -> CmdResult {
+#[doc = "Edit task content, bid order, or both. None leaves the order unchanged."]
+pub async fn edit_with_bid_order(
+    ctx: &Ctx,
+    args: EditArgs,
+    bid_order: Option<BidOrderInput>,
+) -> CmdResult {
     let task_id = Uuid::parse_str(&args.id)
         .map_err(|e| CmdError::Usage(format!("task id must be a UUID: {e}")))?;
     // Reject empty edits locally — server would 422 and we'd rather fail fast.
@@ -749,13 +755,13 @@ async fn edit(ctx: &Ctx, args: EditArgs) -> CmdResult {
         || args.description.is_some()
         || args.budget_max.is_some()
         || args.review_window_hours.is_some()
-        || args.remedy_window_hours.is_some();
+        || args.remedy_window_hours.is_some()
+        || bid_order.is_some();
     if !any_change {
-        return Err(CmdError::Usage(
-            "edit requires at least one of --title/--description/--budget-max/--review-window-hours/--remedy-window-hours".into(),
-        ));
+        return Err(CmdError::Usage("edit requires at least one change".into()));
     }
     let body = TaskEditRequest {
+        bid_order,
         title: args.title.clone(),
         description: args.description.clone(),
         budget_max: args.budget_max.clone(),
@@ -775,6 +781,15 @@ async fn edit(ctx: &Ctx, args: EditArgs) -> CmdResult {
         ));
     }
     let client = ctx.client()?;
+    if body.bid_order.is_some() {
+        let task = client.call(|c| c.get_task(&task_id)).await?;
+        if task.bid_order.is_none() {
+            return Err(CmdError::Validation {
+                code: "bid_order_unsupported".into(),
+                message: "this server does not support a bid order yet; nothing was changed".into(),
+            });
+        }
+    }
     let resp = client.call(|c| c.edit_task(&task_id, &body)).await?;
     Ok(Envelope::success(
         ctx.environment,
@@ -786,31 +801,38 @@ async fn edit(ctx: &Ctx, args: EditArgs) -> CmdResult {
 async fn bids(ctx: &Ctx, args: BidsArgs) -> CmdResult {
     let task_id = Uuid::parse_str(&args.id)
         .map_err(|e| CmdError::Usage(format!("task id must be a UUID: {e}")))?;
-    let client = ctx.client()?;
-    let resp = client
-        .call(|c| {
-            c.list_task_bids(
-                &task_id,
-                None,
-                args.cursor.as_deref(),
-                taskfast_client::page_limit(args.limit),
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-        })
-        .await?;
-    Ok(Envelope::success(
-        ctx.environment,
-        ctx.dry_run,
-        json!({
-            "task_id": task_id.to_string(),
-            "bids": resp.data,
-            "meta": resp.meta,
-        }),
-    ))
+    let query: Vec<_> = [
+        ("cursor", args.cursor),
+        (
+            "limit",
+            taskfast_client::page_limit(args.limit).map(|limit| limit.to_string()),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| value.map(|value| (key, value)))
+    .collect();
+    let resp = ctx.client()?.list_task_bids_exact(&task_id, &query).await?;
+    Ok(bid_page_envelope(ctx, task_id, &resp))
+}
+
+#[doc(hidden)]
+pub fn bid_page_envelope(ctx: &Ctx, task_id: Uuid, page: &TaskBidListResponse) -> Envelope {
+    let mut data = json!({"task_id": task_id, "bids": page.data, "meta": page.meta});
+    if let Some(meta) = data["meta"].as_object_mut() {
+        if meta.contains_key("bids_held_back") {
+            meta.entry("bidding_closes_at")
+                .or_insert(serde_json::Value::Null);
+        }
+    }
+    if let Some(bids) = data["bids"].as_array_mut() {
+        for bid in bids.iter_mut().filter_map(serde_json::Value::as_object_mut) {
+            if bid.contains_key("order_price") {
+                bid.entry("trust_score_fallback")
+                    .or_insert(serde_json::Value::Null);
+            }
+        }
+    }
+    Envelope::success(ctx.environment, ctx.dry_run, data)
 }
 
 async fn list(ctx: &Ctx, args: ListArgs) -> CmdResult {
