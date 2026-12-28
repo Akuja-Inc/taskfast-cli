@@ -170,6 +170,7 @@ async fn submit_reply(
     let root = private_tempdir();
     let server = MockServer::start().await;
     post_request("submit", json!({"summary": SUMMARY}))
+        .and(header("api-version", "1.0.0"))
         .respond_with(template)
         .expect(1)
         .mount(&server)
@@ -180,6 +181,7 @@ async fn submit_reply(
         .collect();
     let output = run_cli(&server.uri(), root.path(), &args, trace).await;
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    server.verify().await;
     (output, trace_records(root.path()))
 }
 
@@ -258,8 +260,15 @@ async fn submit_trace_preserves_success_and_opt_out() {
         }),
     );
 
-    let fixture = reply(422, refusal());
+    let fixture = reply(
+        422,
+        completion_body(false, "in_progress", "fixture", criterion_results()),
+    );
     let (traced, _) = submit_reply(fixture.clone(), &[], None).await;
+    assert_eq!(
+        assert_output(&traced, 7)["error"]["completion"],
+        one_failed_check()
+    );
     for (flags, env) in [(&["--no-trace"][..], None), (&[][..], Some("0"))] {
         let (output, records) = submit_reply(fixture.clone(), flags, env).await;
         assert_same_output(&traced, &output);
@@ -289,11 +298,30 @@ fn criterion_results() -> Value {
     }])
 }
 
+fn one_failed_check() -> Value {
+    json!({
+        "failed_count": 1, "total_count": 1, "omitted_count": 0,
+        "failed_checks": [{
+            "description": "private criterion description", "check_type": "file_exists",
+            "expected_value": "true", "evidence": "private criterion evidence", "error": null,
+            "truncated_fields": []
+        }]
+    })
+}
+
 #[tokio::test]
 async fn submit_trace_identifies_completion_refusal() {
-    for (message, results) in [
-        ("fixture", json!([])),
-        ("different private wording", criterion_results()),
+    for (message, results, completion) in [
+        (
+            "fixture",
+            json!([]),
+            json!({"failed_count": 0, "total_count": 0, "omitted_count": 0, "failed_checks": []}),
+        ),
+        (
+            "different private wording",
+            criterion_results(),
+            one_failed_check(),
+        ),
     ] {
         let fixture = reply(422, completion_body(false, "in_progress", message, results));
         let (output, records) = submit_reply(fixture.clone(), &[], None).await;
@@ -301,7 +329,8 @@ async fn submit_trace_identifies_completion_refusal() {
         assert_eq!(
             envelope["error"],
             json!({
-                "code": "validation", "message": format!("validation [validation_error]: {message}")
+                "code": "validation", "message": format!("validation [validation_error]: {message}"),
+                "completion": completion
             })
         );
         let (untraced, none) = submit_reply(fixture, &["--no-trace"], None).await;
@@ -339,7 +368,9 @@ async fn submit_trace_requires_a_confirmed_refusal() {
     }
     for body in [valid.clone(), with_extra_fields] {
         let (output, records) = submit_reply(reply(422, body), &[], None).await;
-        assert_eq!(assert_output(&output, 7)["error"]["code"], "validation");
+        let envelope = assert_output(&output, 7);
+        assert_eq!(envelope["error"]["code"], "validation");
+        assert_eq!(envelope["error"]["completion"], one_failed_check());
         assert_eq!(records.len(), 1);
         assert_trace(&records[0], refusal_fields());
     }
@@ -525,6 +556,7 @@ async fn submit_trace_requires_a_confirmed_refusal() {
         assert_same_output(&output, &untraced);
         let envelope = assert_output(&output, 7);
         assert_eq!(envelope["error"]["code"], "validation", "{label}");
+        assert!(envelope["error"].get("completion").is_none(), "{label}");
         assert_eq!(records.len(), 1, "{label}");
         assert_eq!(envelope["correlation_id"], records[0]["corr"], "{label}");
         if records[0]
@@ -547,7 +579,9 @@ async fn submit_trace_requires_a_confirmed_refusal() {
     let (output, records) = submit_reply(response.clone(), &[], None).await;
     let (untraced, _) = submit_reply(response, &["--no-trace"], None).await;
     assert_same_output(&output, &untraced);
-    assert_eq!(assert_output(&output, 6)["error"]["code"], "decode");
+    let envelope = assert_output(&output, 6);
+    assert_eq!(envelope["error"]["code"], "decode");
+    assert!(envelope["error"].get("completion").is_none());
     assert_eq!(records.len(), 1);
     assert_submit_error(&records[0], 6, "decode", Some(CORR));
 }
@@ -749,22 +783,34 @@ async fn accepted_then_clock_failure(flags: &[&str]) -> (Output, Vec<Value>) {
 async fn remedy_trace_keeps_the_original_validation_record() {
     let root = private_tempdir();
     let server = MockServer::start().await;
+    let fixture = reply(
+        422,
+        completion_body(false, "in_progress", "fixture", criterion_results()),
+    );
     for segment in ["submit", "remedy"] {
         post_request(segment, json!({"summary": SUMMARY}))
-            .respond_with(reply(422, refusal()))
+            .and(header("api-version", "1.0.0"))
+            .respond_with(fixture.clone())
             .expect(if segment == "submit" { 1 } else { 2 })
             .mount(&server)
             .await;
     }
     let submitted = run_cli(&server.uri(), root.path(), &submit_args(), None).await;
-    assert_output(&submitted, 7);
+    assert_eq!(
+        assert_output(&submitted, 7)["error"]["completion"],
+        one_failed_check()
+    );
     let mut args = ["task", "remedy", TASK_ID, "--summary", SUMMARY].to_vec();
     let remedy = run_cli(&server.uri(), root.path(), &args, None).await;
-    assert_eq!(assert_output(&remedy, 7)["error"]["code"], "validation");
+    assert_eq!(
+        assert_output(&remedy, 7)["error"],
+        json!({"code": "validation", "message": "validation [validation_error]: fixture"})
+    );
     args.push("--no-trace");
     let untraced = run_cli(&server.uri(), root.path(), &args, None).await;
     assert_same_output(&remedy, &untraced);
     assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    server.verify().await;
     let records = trace_records(root.path());
     assert_eq!(records.len(), 2);
     assert_trace(&records[0], refusal_fields());

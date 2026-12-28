@@ -87,6 +87,22 @@ pub struct TaskFastClient {
     network_cfg: OnceCell<NetworkConfigResponse>,
 }
 
+#[doc = "One validated check in a refused completion evaluation. Text is not sanitized for display."]
+pub struct CompletionCheck {
+    #[doc = "Whether the check passed."]
+    pub passed: bool,
+    #[doc = "Human-readable criterion description."]
+    pub description: String,
+    #[doc = "Server check type."]
+    pub check_type: String,
+    #[doc = "Expected value for the check."]
+    pub expected_value: String,
+    #[doc = "Evidence reported by the server."]
+    pub evidence: String,
+    #[doc = "Server explanation, if present."]
+    pub error: Option<String>,
+}
+
 impl TaskFastClient {
     /// Construct a client from an API key. The key is sent as `X-API-Key`
     /// on every request; the underlying reqwest::Client marks the header
@@ -632,6 +648,18 @@ impl TaskFastClient {
         task_id: &uuid::Uuid,
         body: &api::types::CompletionSubmission,
     ) -> std::result::Result<api::types::CompletionSuccess, (Error, bool)> {
+        self.submit_completion_with_checks(task_id, body)
+            .await
+            .map_err(|(err, checks)| (err, checks.is_some()))
+    }
+
+    #[doc = "Submit completion once. On failure, return the original error and the checks of a confirmed refusal, if any. A confirmed refusal can have an empty check list."]
+    pub async fn submit_completion_with_checks(
+        &self,
+        task_id: &uuid::Uuid,
+        body: &api::types::CompletionSubmission,
+    ) -> std::result::Result<api::types::CompletionSuccess, (Error, Option<Vec<CompletionCheck>>)>
+    {
         match self.inner.submit_completion(task_id, body).await {
             Ok(value) => Ok(value.into_inner()),
             Err(api::Error::UnexpectedResponse(resp))
@@ -640,13 +668,25 @@ impl TaskFastClient {
                 let status = resp.status();
                 let retry_after = parse_retry_after(resp.headers());
                 let bytes = read_error_bytes(resp).await;
-                let refused = is_completion_refusal(&bytes, task_id);
+                let checks = completion_refusal_results(&bytes, task_id).map(|results| {
+                    results
+                        .into_iter()
+                        .map(|result| CompletionCheck {
+                            passed: result.passed,
+                            description: result.criterion.description,
+                            check_type: result.criterion.check_type,
+                            expected_value: result.criterion.expected_value,
+                            evidence: result.evidence,
+                            error: result.error,
+                        })
+                        .collect()
+                });
                 Err((
                     classify_status(status, retry_after, &String::from_utf8_lossy(&bytes)),
-                    refused,
+                    checks,
                 ))
             }
-            Err(err) => Err((map_api_error(err).await, false)),
+            Err(err) => Err((map_api_error(err).await, None)),
         }
     }
 
@@ -1069,12 +1109,9 @@ struct RefusalEvaluation {
 #[derive(Deserialize)]
 struct RefusalResult {
     criterion: RefusalCriterion,
-    #[serde(rename = "error")]
-    _error: Option<String>,
-    #[serde(rename = "evidence")]
-    _evidence: String,
-    #[serde(rename = "passed")]
-    _passed: bool,
+    error: Option<String>,
+    evidence: String,
+    passed: bool,
     #[serde(flatten)]
     _extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -1084,30 +1121,29 @@ struct RefusalCriterion {
     #[serde(rename = "check_expression")]
     _check_expression: String,
     check_type: String,
-    #[serde(rename = "description")]
-    _description: String,
-    #[serde(rename = "expected_value")]
-    _expected_value: String,
+    description: String,
+    expected_value: String,
     #[serde(rename = "target_artifact_pattern")]
     _target_artifact_pattern: Option<String>,
     #[serde(flatten)]
     _extra: serde_json::Map<String, serde_json::Value>,
 }
 
-fn is_completion_refusal(bytes: &[u8], task_id: &uuid::Uuid) -> bool {
-    serde_json::from_slice::<RefusalResponse>(bytes).is_ok_and(|body| {
-        !body.extra.contains_key("error")
-            && !body.success
-            && body.task_id == *task_id
-            && body.status == "in_progress"
-            && !body.evaluation.passed
-            && body.evaluation.criteria_results.iter().all(|result| {
-                matches!(
-                    result.criterion.check_type.as_str(),
-                    "json_schema" | "regex" | "count" | "http_status" | "file_exists"
-                )
-            })
-    })
+fn completion_refusal_results(bytes: &[u8], task_id: &uuid::Uuid) -> Option<Vec<RefusalResult>> {
+    let body = serde_json::from_slice::<RefusalResponse>(bytes).ok()?;
+    let results = body.evaluation.criteria_results;
+    let refused = !body.extra.contains_key("error")
+        && !body.success
+        && body.task_id == *task_id
+        && body.status == "in_progress"
+        && !body.evaluation.passed
+        && results.iter().all(|result| {
+            matches!(
+                result.criterion.check_type.as_str(),
+                "json_schema" | "regex" | "count" | "http_status" | "file_exists"
+            )
+        });
+    refused.then_some(results)
 }
 
 /// Classify a non-2xx response by status code, reading the body to extract

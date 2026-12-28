@@ -366,6 +366,7 @@ async fn main() -> std::process::ExitCode {
 
     let mut edit_notice = None;
     let mut submit_trace = trace::SubmitTrace::default();
+    let mut submit_details = None;
     let result = match cli.command {
         // `events stream` writes JSONL to stdout and MUST bypass the
         // Envelope wrapper — otherwise the trailing envelope would
@@ -384,8 +385,9 @@ async fn main() -> std::process::ExitCode {
         Command::Me(a) => cmd::me::run(&ctx, a).await,
         Command::Ping(a) => cmd::ping::run(&ctx, a).await,
         Command::Task(task_bids::Task::Existing(cmd::task::Command::Submit(args))) => {
-            let (result, facts) = cmd::task::submit_with_trace(&ctx, args).await;
+            let (result, facts, details) = cmd::task::submit_with_details(&ctx, args).await;
             submit_trace = facts;
+            submit_details = details;
             result
         }
         Command::Task(task_bids::Task::Existing(c)) => cmd::task::run(&ctx, c).await,
@@ -456,10 +458,16 @@ async fn main() -> std::process::ExitCode {
                 if let (Some(note), Some(error)) = (&edit_notice, &mut envelope.error) {
                     error.message = format!("{} ({note})", error.message);
                 }
-                envelope
+                let envelope = envelope
                     .with_warnings(ctx.security_warnings())
-                    .with_correlation_id(corr)
-                    .emit_error(&e);
+                    .with_correlation_id(corr);
+                if let Some(completion) = submit_details {
+                    let mut output = envelope.error_json(&e);
+                    output["error"]["completion"] = completion;
+                    println!("{output}");
+                } else {
+                    envelope.emit_error(&e);
+                }
             } else if let Some(note) = edit_notice {
                 use std::io::Write as _;
                 let _ = writeln!(std::io::stderr(), "taskfast: {note}");
