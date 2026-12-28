@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: MIT
-//! Rule (wiki/Installation.md, "Docker"): the documented `docker run` lines name the
-//! image of this repository and pass no program name, because the entry point is `taskfast`.
 
 #[test]
 fn docker_commands_name_this_image_and_no_program() {
