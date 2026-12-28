@@ -13,6 +13,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Fixed
+
+- Failed `task submit` traces include `task_id` when the request ID is a valid UUID. They include `reason: completion_criteria_not_met` only when the server's completion check refuses the delivery. Exit 8 still means the server accepted the delivery, but the CLI could not confirm that the review clock started.
+
 ## [6.0.0] - 2026-12-28
 
 ### Added

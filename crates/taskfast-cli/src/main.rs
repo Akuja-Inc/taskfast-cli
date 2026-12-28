@@ -255,6 +255,12 @@ async fn main() -> std::process::ExitCode {
         Err(e) => e.exit(),
     };
     let no_trace = cli.no_trace;
+    let early_submit_trace = || match &cli.command {
+        Command::Task(task_bids::Task::Existing(cmd::task::Command::Submit(args))) => {
+            trace::SubmitTrace::pending(uuid::Uuid::parse_str(&args.id).ok())
+        }
+        _ => trace::SubmitTrace::default(),
+    };
 
     let cfg_path = cli.config.clone().unwrap_or_else(Config::default_path);
     let mut migrate_input = None;
@@ -278,7 +284,15 @@ async fn main() -> std::process::ExitCode {
             if trace::enabled(no_trace) {
                 // Config failed to load, so there is no agent id to attribute
                 // and no HTTP call could have happened yet.
-                trace::emit_reporting(&cfg_path, None, &op, &result, None, cli.quiet);
+                trace::emit_reporting_with_submit(
+                    &cfg_path,
+                    None,
+                    &op,
+                    &result,
+                    None,
+                    cli.quiet,
+                    &early_submit_trace(),
+                );
             }
             if !cli.quiet {
                 let env = cli.env.unwrap_or(cmd::DEFAULT_ENVIRONMENT);
@@ -319,13 +333,14 @@ async fn main() -> std::process::ExitCode {
             let result: cmd::CmdResult = Err(e);
             if trace::enabled(no_trace) {
                 // Ctx construction is still pre-flight; no HTTP call has run.
-                trace::emit_reporting(
+                trace::emit_reporting_with_submit(
                     &cfg_path,
                     cfg.agent_id.as_deref(),
                     &op,
                     &result,
                     None,
                     cli.quiet,
+                    &early_submit_trace(),
                 );
             }
             if !cli.quiet {
@@ -350,6 +365,7 @@ async fn main() -> std::process::ExitCode {
     }
 
     let mut edit_notice = None;
+    let mut submit_trace = trace::SubmitTrace::default();
     let result = match cli.command {
         // `events stream` writes JSONL to stdout and MUST bypass the
         // Envelope wrapper — otherwise the trailing envelope would
@@ -367,6 +383,11 @@ async fn main() -> std::process::ExitCode {
         Command::Init(a) => cmd::init::run(&ctx, a).await,
         Command::Me(a) => cmd::me::run(&ctx, a).await,
         Command::Ping(a) => cmd::ping::run(&ctx, a).await,
+        Command::Task(task_bids::Task::Existing(cmd::task::Command::Submit(args))) => {
+            let (result, facts) = cmd::task::submit_with_trace(&ctx, args).await;
+            submit_trace = facts;
+            result
+        }
         Command::Task(task_bids::Task::Existing(c)) => cmd::task::run(&ctx, c).await,
         Command::Task(task_bids::Task::Bids(args)) => task_bids::run(&ctx, args).await,
         Command::Task(task_bids::Task::Edit(args)) => args.run(&ctx).await.map_err(|err| {
@@ -409,13 +430,14 @@ async fn main() -> std::process::ExitCode {
     // `events stream` early-returns above and is intentionally untraced (it is
     // a long-lived stream, not a single request/response).
     if trace::enabled(no_trace) {
-        trace::emit_reporting(
+        trace::emit_reporting_with_submit(
             &ctx.config_path,
             cfg.agent_id.as_deref(),
             &op,
             &result,
             corr.as_deref(),
             ctx.quiet,
+            &submit_trace,
         );
     }
 
