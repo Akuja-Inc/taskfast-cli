@@ -133,7 +133,8 @@ same `validation` error code and message. In the JSON error on stdout,
 `failed_checks` lists up to 10 failed checks in server order and leaves out
 passed checks. Each entry has `description`, `check_type`, `expected_value`,
 `evidence`, `error` (`null` if absent), and `truncated_fields`. The CLI replaces
-control characters with `�` and caps each text field at 256 Unicode scalar
+control characters, including bidirectional controls and Unicode line and
+paragraph separators, with `�`. It caps each text field at 256 Unicode scalar
 values. `truncated_fields` names any shortened field, and `omitted_count`
 counts failed checks beyond the first 10. These details never enter the command
 trace. Other errors print as before. See the [submit example](wiki/Commands-Task.md#worker-flow).

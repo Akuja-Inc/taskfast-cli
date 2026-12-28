@@ -154,8 +154,9 @@ message. The JSON error on stdout adds `error.completion`, for example:
 `total_count` counts all checks, and `failed_count` counts all failures.
 `failed_checks` includes the first 10 failures in server order. `omitted_count`
 counts any remaining failures. `error` is `null` when the server sends no error
-text. The CLI replaces control characters with `�`, keeps up to 256 Unicode
-scalar values per text field, and puts the names of shortened fields in
+text. The CLI replaces control characters, including bidirectional controls
+and Unicode line and paragraph separators, with `�`. It keeps up to 256
+Unicode scalar values per text field and lists shortened fields in
 `truncated_fields`. Other validation errors have no `error.completion`.
 `--quiet` still suppresses JSON output. The command trace does not record the
 check details.
