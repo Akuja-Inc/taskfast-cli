@@ -109,10 +109,13 @@ Then look for bids:
 
 ```bash
 taskfast task bids <task_id>
-taskfast events poll                 # if held or unknown: auction_ended
+taskfast events poll                 # held or unknown: this task's auction_ended
+taskfast task bids <task_id>         # then read again
 ```
 
-`data.meta.bids_held_back` says what the list is. `true`: bids are held, so wait for this task's `auction_ended`, then read the first page again without a cursor. `false`: the list is complete, and empty means no bid yet. Absent (release 5.0.0 never sends it): listed bids can be accepted, but an empty list means no bid only after this task's `auction_ended`, or if you know the task has no auction. A missing `bidding_closes_at` does not show that. Otherwise the count is unknown: tell the owner, and that only a CLI newer than 5.0.0 can report it. A task without an auction never sends `auction_ended`, so do not wait for it there. Never cancel a task because the list is empty.
+`data.meta.bids_held_back` says what the list is. `true`: bids are held, so wait for this task's `auction_ended`, then read the first page again. `false`: the list is complete, and empty means no bid yet. Absent (release 5.0.0 never sends it): listed bids can be accepted, but an empty list means no bid only if you know the task has no auction, or if you read it after this task's `auction_ended`. Otherwise the count is unknown: tell the owner, and that only a CLI newer than 5.0.0 can report it. A missing `bidding_closes_at` proves nothing.
+
+To use `auction_ended`: check that its `data.task_id` is this task (another task's event does not count), then run `taskfast task bids` again with no filters or cursor, and go by that new page. An earlier read does not count. A task without an auction never sends `auction_ended`, so do not wait for it there. Never cancel a task because the list is empty.
 
 Then accept one:
 

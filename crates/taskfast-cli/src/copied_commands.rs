@@ -185,6 +185,17 @@ fn takes_wallet_password(words: &[String]) -> bool {
             .any(|a| a.get_long() == Some("wallet-password-file"))
 }
 
+/// Whether an inline command is meant to be run, not just named: it has a
+/// placeholder, or an option after its subcommand.
+fn is_example(command: &str) -> bool {
+    command.contains('<')
+        || command
+            .split_whitespace()
+            .skip(1)
+            .skip_while(|word| word.starts_with('-'))
+            .any(|word| word.starts_with("--"))
+}
+
 /// Returns how many commands `text` holds, and what is wrong with them.
 fn check(path: &str, text: &str) -> (usize, Vec<String>) {
     let shell = match path.rsplit_once('.') {
@@ -213,17 +224,19 @@ fn check(path: &str, text: &str) -> (usize, Vec<String>) {
     {
         let words = words(&fill_placeholders(&command));
         match Cli::try_parse_from(&words) {
-            // A sentence may name a command without all it needs.
+            // A sentence may name a command without all it needs, or ask for
+            // its help. An example must have all its arguments.
             Err(e)
                 if in_sentence
-                    && matches!(
-                        e.kind(),
-                        ErrorKind::MissingRequiredArgument
-                            | ErrorKind::MissingSubcommand
-                            | ErrorKind::DisplayHelp
-                            | ErrorKind::DisplayVersion
-                            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                    ) => {}
+                    && match e.kind() {
+                        ErrorKind::DisplayHelp
+                        | ErrorKind::DisplayVersion
+                        | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => true,
+                        ErrorKind::MissingRequiredArgument | ErrorKind::MissingSubcommand => {
+                            !is_example(&command)
+                        }
+                        _ => false,
+                    } => {}
             Err(e) => wrong.push(format!("{path}: {command}\n{e}")),
             // A command that parses can be run as written, so it needs the
             // password file. A bare name in a sentence does not parse.
@@ -278,6 +291,10 @@ fn a_bad_option_in_any_format_is_found() {
         (
             "a.md",
             "| 9 | `taskfast escrow payout-approval <task-id>` |\n",
+        ),
+        (
+            "a.md",
+            "`taskfast escrow payout-approval --wallet-password-file f`\n",
         ),
     ] {
         let (_, wrong) = check(path, text);
