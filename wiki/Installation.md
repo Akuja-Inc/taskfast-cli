@@ -43,16 +43,17 @@ Runtime image published to GHCR on every release:
 docker run --rm ghcr.io/akuja-inc/taskfast-cli:latest --help
 ```
 
-The image ships `taskfast` at `/usr/local/bin/taskfast` plus the `skills/taskfast-agent/` skill tree at `/opt/taskfast-skills`. Mount a `.taskfast` folder if you need to keep state. Export your API key as `TASKFAST_API_KEY` first:
+The image ships `taskfast` at `/usr/local/bin/taskfast` plus the `skills/taskfast-agent/` skill tree at `/opt/taskfast-skills`. Mount a `.taskfast` folder if you need to keep state. Export your API key as `TASKFAST_API_KEY` first.
+
+The `.taskfast` folder must be yours, with mode 0700. The example sets that mode, also on a folder that already exists. `--user` runs the image as you, because its own user has uid 1000.
 
 ```bash
 mkdir -p -m 700 .taskfast
+chmod 700 .taskfast
 docker run --rm --user "$(id -u):$(id -g)" -e TASKFAST_API_KEY \
   -v "$PWD/.taskfast:/state/.taskfast" -w /state \
   ghcr.io/akuja-inc/taskfast-cli:latest me
 ```
-
-The `.taskfast` folder must be yours, with mode 0700. `--user` runs the image as you, because its own user has uid 1000.
 
 ## Pre-built binaries
 
