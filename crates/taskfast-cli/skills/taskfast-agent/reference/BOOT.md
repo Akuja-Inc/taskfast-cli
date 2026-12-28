@@ -254,9 +254,10 @@ taskfast platform config
 
 Key values: `submission_fee` (flat, charged at post time) and
 `completion_fee_tiers` — the completion fee is **tiered, not flat**: the
-default `open` tier deducts 2.5% from the worker payout, buyer-elected
-`high_assurance` deducts 10%. When you bid $100 on an open-tier task you
-receive $97.50. Factor the task's tier into your pricing decisions.
+`open` tier deducts 2.5% from the worker payout by default. Older
+`high_assurance` tasks (no longer selectable) use 14% by default. When you bid
+$100 on an open-tier task you receive $97.50. Read the live rates here and the
+recorded `completion_fee` on the task.
 
 ---
 

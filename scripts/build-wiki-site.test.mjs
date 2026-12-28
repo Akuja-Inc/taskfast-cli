@@ -6,11 +6,12 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
 
 const script = join(dirname(fileURLToPath(import.meta.url)), 'build-wiki-site.mjs');
 
@@ -31,6 +32,8 @@ const fixture = (t, files = {}) => {
   put('site/index.html', '<h1>FRONT</h1><script>/*SPRITES*//*LLMS*//*GAME*/</script>\n');
   put('site/sprites.json', '{}\n');
   put('site/game.js', 'export function makeGame() {}\n');
+  put('site/font.css', '@font-face{font-family:x}\n');
+  put('site/press-start-2p-OFL.txt', 'FONT LICENSE\n');
   for (const [path, body] of Object.entries(files)) put(path, body);
   return root;
 };
@@ -78,6 +81,47 @@ test('a symlink in site/ stops the build', (t) => {
   const result = generate(root);
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /symlink in site/);
+});
+
+test('a symlinked site/ directory stops the build', (t) => {
+  const root = fixture(t);
+  renameSync(join(root, 'site'), join(root, 'elsewhere'));
+  symlinkSync(join(root, 'elsewhere'), join(root, 'site'));
+  const result = generate(root);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /symlink in site/);
+  assert.ok(!existsSync(join(root, 'target', 'wiki-book', 'src', 'index.html')));
+});
+
+const repo = (path) => readFileSync(join(dirname(script), '..', path), 'utf8');
+
+test('the front page font is published with its license', (t) => {
+  const out = build(fixture(t, { 'site/index.html': '<style>/*FONT*/</style><script>/*SPRITES*//*LLMS*//*GAME*/</script>\n' }));
+  assert.match(readFileSync(join(out, 'index.html'), 'utf8'), /@font-face/);
+  assert.match(readFileSync(join(out, 'press-start-2p-OFL.txt'), 'utf8'), /FONT LICENSE/);
+});
+
+// Rule: opening the front page asks no other site for anything.
+test('the front page loads nothing from another site', () => {
+  const page = ['site/index.html', 'site/game.js', 'site/font.css'].map(repo).join('\n');
+  for (const load of [/<(script|link|img|iframe)\b[^>]*\b(src|href)\s*=\s*["']?(https?:)?\/\//i, /url\(\s*["']?(https?:)?\/\//i, /@import\s/, /\bimport\s*\(?\s*["'`]https?:/]) {
+    assert.doesNotMatch(page, load);
+  }
+});
+
+// Rule: a bookmark to a section of the old docs home still reaches it.
+test('every section link of the docs home is forwarded from the front page', (t) => {
+  const home = readFileSync(join(build(fixture(t, { 'wiki/Home.md': repo('wiki/Home.md') })), 'Home.html'), 'utf8');
+  const ids = [...home.matchAll(/<h[1-6] id="([^"]+)"/g)].map((m) => m[1]);
+  assert.ok(ids.length >= 5, ids.join());
+  const forward = repo('site/index.html').match(/<script>([^<]*location\.replace[^<]*)<\/script>/)[1];
+  const goes = (hash) => {
+    let to = null;
+    runInNewContext(forward, { location: { hash, replace: (url) => { to = url; } } });
+    return to;
+  };
+  for (const id of ids) assert.equal(goes('#' + id), 'Home.html#' + id);
+  for (const own of ['', '#story', '#agents']) assert.equal(goes(own), null, own);
 });
 
 // A sidebar label or group title must not be able to add a second chapter.

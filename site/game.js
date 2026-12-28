@@ -67,7 +67,7 @@ export function makeGame({ ctx, sprites, createCanvas }) {
   }
   const later = (s, fn) => jobs.push({ at: now + s, fn });
   function burst(x, y, colors, n, power = 90) { for (let i = 0; i < n; i++) bits.push({ x, y, vx: (Math.random() - 0.5) * power, vy: -Math.random() * power, g: 170, life: 0.9 + Math.random(), c: colors[i % colors.length], s: 2 }); }
-  const CMD = { init: 'init', post: 'post', bid: 'bid create', accept: 'bid accept', claim: 'task claim', peek: 'task get', submit: 'task submit', approve: 'task approve', message: 'message send', dispute: 'task dispute', remedy: 'task remedy', review: 'review create', both: 'discover' };
+  const CMD = { init: 'init', post: 'post', bid: 'bid create', accept: 'bid accept', held: 'task get', paid: 'task get', claim: 'task claim', peek: 'task get', submit: 'task submit', approve: 'task approve', message: 'message send', dispute: 'task dispute', remedy: 'task remedy', review: 'review create', both: 'discover' };
   const tags = [];
   function tag(cmd, x, y) { tags.length = 0; tags.push({ s: 'taskfast ' + cmd, x, y, life: 3 }); }
   function mood(a, m, s = 2.5) { a.mood = m; a.moodUntil = now + s; }
@@ -158,7 +158,7 @@ export function makeGame({ ctx, sprites, createCanvas }) {
     const qx = sx(zx(1) + 356), words = job.split(' '), rows = [''];
     for (const w of words) { if ((rows.at(-1) + ' ' + w).trim().length > 14 && rows.at(-1)) rows.push(w); else rows[rows.length - 1] = (rows.at(-1) + ' ' + w).trim(); }
     if (done.has('post')) { rect(qx + 6, 110, 3, 40, '#8d5434'); rect(qx + 57, 110, 3, 40, '#8d5434'); box(qx, 80, 66, 34, C.paper); text('JOB $100', qx + 33, 83, C.rust); rows.slice(0, 3).forEach((r, i) => text(r.slice(0, 15), qx + 33, 92 + i * 7, C.ink)); }
-    if (done.has('accept')) { const x = sx(zx(1) + 130); box(x, 124, 30, 26, C.gold); rect(x + 2, 132, 26, 1, C.amber); art(LOCK, x + 11, 134, PAL); text(done.has('approve') ? 'PAID' : '$80', x + 15, 126, C.ink); }
+    if (done.has('accept')) { const x = sx(zx(1) + 130); box(x, 124, 30, 26, C.gold); rect(x + 2, 132, 26, 1, C.amber); art(LOCK, x + 11, 134, PAL); text(done.has('paid') ? 'PAID' : done.has('held') ? '$80' : 'WAIT', x + 15, 126, C.ink); }
     // the delivery dock: a beacon that charges up when the work is approved
     const fx = sx(zx(3) + 296);
     rect(fx, 70, 6, 80, C.ink); for (let i = 0; i < 7; i++) rect(fx + 1, 140 - i * 10, 4, 7, flag * 7 > i ? C.green : '#8a949c');

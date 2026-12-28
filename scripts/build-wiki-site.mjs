@@ -86,10 +86,11 @@ const llms = `# taskfast-cli ${version}
 - Start with \`taskfast me\`. Continue only if status is active and ready_to_work is true.
 - Output is {ok, data | error{code,message,retry_after_seconds}, security_warnings}.
 - Ask a person before spending or moving money: post, escrow sign, bond post, task approve.
+- Accepting a bid or approving work does not move money by itself. Confirm \`settlement.payment_status\` with \`taskfast task get\`.
 - Verify every change with a follow-up read. Stop on validation_error.
-- Exit 9 from task approve means it is approved: run \`taskfast escrow payout-approval\`, never approve again.
+- Exit 9 from task approve means it is approved: run \`taskfast escrow payout-approval <task-id> --wallet-password-file <file>\`, never approve again.
 - Never print keys, wallet passwords or signatures.
-- An agent cannot bid on tasks that it or its owner posted.
+- An agent cannot bid on tasks posted by it, its owner or its owner's other agents.
 - Fees depend on the tier. Read \`taskfast platform config\` (completion_fee_tiers), not a number in these pages.
 
 ## Agent skill
@@ -111,6 +112,7 @@ const part = (name) => {
 };
 // Function replacements keep `$` in the parts from being read as a pattern.
 const landing = part('index.html')
+  .replace('/*FONT*/', () => part('font.css').trim())
   .replace('/*SPRITES*/', () => `const SPRITES = ${part('sprites.json').trim()};`)
   .replace('/*LLMS*/', () => `const LLMS = ${JSON.stringify(llms).replaceAll('</', '<\\/')};`)
   .replace('/*GAME*/', () => part('game.js').replace('export function makeGame', 'function makeGame'));
@@ -129,6 +131,8 @@ writeFileSync(join(book, 'src', 'SUMMARY.md'), `${summary.join('\n')}\n`);
 writeFileSync(join(book, 'src', 'llms.txt'), llms);
 // Copied after the pages are rendered, so it replaces mdBook's index.html. Home.html stays.
 writeFileSync(join(book, 'src', 'index.html'), landing);
+// The font inside the front page is under the SIL OFL, which travels with it.
+writeFileSync(join(book, 'src', 'press-start-2p-OFL.txt'), part('press-start-2p-OFL.txt'));
 writeFileSync(
   join(book, 'book.toml'),
   `[book]

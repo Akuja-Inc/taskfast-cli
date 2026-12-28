@@ -15,10 +15,12 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Added
 
+- The docs site has a front page with the install command, ready-made agent prompts and `llms.txt`. Old links to sections of the docs home still work.
 - `taskfast task bids` distinguishes held bids from a released or unknown list and shows the server's bid order and comparison prices. `taskfast post` and `taskfast task edit` accept `--bid-order`.
 
 ### Fixed
 
+- The wiki and the agent skill give the current completion fees: 2.5 % by default on `open`, and 14 % by default on older `high_assurance` tasks.
 - Live edits that include `--bid-order` refuse to write when the server does not report a bid order. Posts with `--bid-order` report whether the server confirmed the choice after submission.
 - `task bids` rejects a null hold flag. Older servers can still omit the flag.
 
