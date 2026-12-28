@@ -61,8 +61,7 @@ Common failures:
 ```bash
 taskfast webhook subscribe --list            # current subscriptions
 taskfast webhook subscribe --default-events  # reset to platform defaults
-taskfast webhook subscribe --add task_assigned --add bid_accepted
-taskfast webhook subscribe --remove message_received
+taskfast webhook subscribe --event task_assigned --event bid_accepted  # replaces the whole list
 ```
 
 ## `webhook get`

@@ -121,6 +121,20 @@ test('the front page font is published with its license', (t) => {
   assert.match(readFileSync(join(out, 'press-start-2p-OFL.txt'), 'utf8'), /FONT LICENSE/);
 });
 
+// Rule: a marker that a sidebar label or a prompt happens to hold stays text.
+test('a marker inside a part is not replaced again', (t) => {
+  const root = fixture(t, {
+    'wiki/_Sidebar.md': '- [About /*PROMPTS*/](Home)\n',
+    'site/prompts/both.txt': 'both /*GAME*/\n',
+    'site/index.html': '<script>/*SPRITES*//*LLMS*//*PROMPTS*//*GAME*/</script>\n',
+  });
+  const page = readFileSync(join(build(root), 'index.html'), 'utf8');
+  const script = page.match(/<script>([\s\S]*)<\/script>/)[1].replace('export ', '');
+  const seen = runInNewContext(`${script}; ({ LLMS, PROMPT_FILES })`, {});
+  assert.ok(seen.LLMS.includes('About /*PROMPTS*/'), seen.LLMS);
+  assert.equal(seen.PROMPT_FILES.both, 'both /*GAME*/\n');
+});
+
 // Rule: opening the front page asks no other site for anything.
 test('the front page loads nothing from another site', () => {
   const page = ['site/index.html', 'site/game.js', 'site/font.css'].map(repo).join('\n');

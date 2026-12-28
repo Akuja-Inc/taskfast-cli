@@ -2,6 +2,7 @@
 //! The `taskfast` commands that people and agents copy must parse, so a wrong
 //! or missing option in the docs fails CI.
 
+use clap::error::ErrorKind;
 use clap::Parser;
 
 use super::Cli;
@@ -12,9 +13,18 @@ const DOCS: &[&str] = &[
     "wiki/Commands-Post.md",
     "wiki/Commands-and-Exit-Codes.md",
     "site/index.html",
+    "scripts/build-wiki-site.mjs",
     "site/prompts/_rules.txt",
     "site/prompts/_hire.txt",
     "site/prompts/_work.txt",
+    "site/prompts/hire.txt",
+    "site/prompts/work.txt",
+    "site/prompts/both.txt",
+];
+
+/// Templates and shared rules, which may hold no command of their own.
+const MAY_BE_EMPTY: &[&str] = &[
+    "site/prompts/_rules.txt",
     "site/prompts/hire.txt",
     "site/prompts/work.txt",
     "site/prompts/both.txt",
@@ -94,39 +104,154 @@ fn commands(text: &str) -> Vec<String> {
         .collect()
 }
 
-#[test]
-fn documented_commands_parse() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut wrong = Vec::new();
-    let mut checked = 0;
-    for path in DOCS {
-        let text = std::fs::read_to_string(root.join(path))
-            .unwrap_or_else(|e| panic!("{path}: {e}"))
-            .replace("\r\n", "\n");
-        let shell = shell_text(path, &text);
-        if path.starts_with("site/prompts/") {
-            for line in shell.lines().map(str::trim) {
+/// The commands the front page's game shows. The page builds each from quoted
+/// strings, `BS`, `PW` and the job title, after `() => `.
+fn game_commands(html: &str) -> String {
+    let pw = html
+        .split_once("PW = '")
+        .and_then(|(_, rest)| rest.split_once('\''))
+        .map_or("", |(pw, _)| pw);
+    let mut shell = String::new();
+    for mut rest in html.split("() => ").skip(1) {
+        if !(rest.starts_with("'taskfast ") || rest.starts_with("\"taskfast ")) {
+            continue;
+        }
+        loop {
+            rest = rest.trim_start_matches([' ', '+']);
+            if let Some(quote @ ('\'' | '"')) = rest.chars().next() {
+                let (string, after) = rest[1..].split_once(quote).expect("an unclosed string");
+                shell.push_str(&string.replace("\\n", "\n"));
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix("BS") {
+                shell.push(' ');
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix("PW") {
+                shell.push_str(pw);
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix("q(job())") {
+                shell.push_str("'a job'");
+                rest = after;
+            } else {
                 assert!(
-                    line.starts_with("taskfast ")
-                        || !(line.contains("taskfast ") && line.contains(" --")),
-                    "{path}: put a command with options on its own line: {line}"
+                    rest.starts_with([',', '}', ']', '\n']),
+                    "a game command this test cannot read: {:.60}",
+                    rest
                 );
+                break;
             }
         }
-        for command in commands(&shell) {
-            checked += 1;
-            let words = words(&fill_placeholders(&command));
-            if let Err(e) = Cli::try_parse_from(&words) {
-                wrong.push(format!("{path}: {command}\n{e}"));
-            } else if words.iter().any(|w| w == "--generate-wallet")
-                && !words.iter().any(|w| w == "--wallet-password-file")
+        shell.push('\n');
+    }
+    shell
+}
+
+/// The commands named inside a sentence: `code` spans in markdown, and the
+/// escaped ones in the script that writes llms.txt.
+fn inline_commands(path: &str, text: &str) -> Vec<String> {
+    let spans: Vec<&str> = match path.rsplit_once('.') {
+        Some((_, "md")) => text
+            .split("```")
+            .step_by(2)
+            .flat_map(|prose| prose.split('`').skip(1).step_by(2))
+            .collect(),
+        Some((_, "mjs")) => text.split("\\`").skip(1).step_by(2).collect(),
+        _ => Vec::new(),
+    };
+    spans
+        .into_iter()
+        .filter(|span| span.starts_with("taskfast ") && !span.contains("<command>"))
+        // A table cell writes a pipe as `\|`.
+        .map(|span| span.replace("\\|", "|"))
+        .collect()
+}
+
+/// Returns how many commands `text` holds, and what is wrong with them.
+fn check(path: &str, text: &str) -> (usize, Vec<String>) {
+    let shell = match path.rsplit_once('.') {
+        Some((_, "mjs")) => String::new(),
+        Some((_, "html")) => shell_text(path, text) + "\n" + &game_commands(text),
+        _ => shell_text(path, text),
+    };
+    let mut wrong = Vec::new();
+    if path.starts_with("site/prompts/") {
+        for line in shell.lines().map(str::trim) {
+            if !line.starts_with("taskfast ") && line.contains("taskfast ") && line.contains(" --")
+            {
+                wrong.push(format!(
+                    "{path}: put a command with options on its own line: {line}"
+                ));
+            }
+        }
+    }
+    let whole = commands(&shell);
+    let inline = inline_commands(path, text);
+    let checked = whole.len() + inline.len();
+    for (command, in_sentence) in whole
+        .into_iter()
+        .map(|c| (c, false))
+        .chain(inline.into_iter().map(|c| (c, true)))
+    {
+        let words = words(&fill_placeholders(&command));
+        match Cli::try_parse_from(&words) {
+            // A sentence may name a command without all it needs.
+            Err(e)
+                if in_sentence
+                    && matches!(
+                        e.kind(),
+                        ErrorKind::MissingRequiredArgument
+                            | ErrorKind::MissingSubcommand
+                            | ErrorKind::DisplayHelp
+                            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+                    ) => {}
+            Err(e) => wrong.push(format!("{path}: {command}\n{e}")),
+            Ok(_)
+                if !in_sentence
+                    && words.iter().any(|w| w == "--generate-wallet")
+                    && !words.iter().any(|w| w == "--wallet-password-file") =>
             {
                 wrong.push(format!(
                     "{path}: {command}\nerror: --generate-wallet needs --wallet-password-file"
                 ));
             }
+            Ok(_) => {}
         }
     }
-    assert!(checked > 30, "only {checked} commands found");
+    (checked, wrong)
+}
+
+#[test]
+fn documented_commands_parse() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut wrong = Vec::new();
+    for path in DOCS {
+        let text = std::fs::read_to_string(root.join(path))
+            .unwrap_or_else(|e| panic!("{path}: {e}"))
+            .replace("\r\n", "\n");
+        let (checked, errors) = check(path, &text);
+        // A file whose commands are no longer found would pass unread.
+        assert!(
+            checked > 0 || MAY_BE_EMPTY.contains(path),
+            "{path}: no command found"
+        );
+        wrong.extend(errors);
+    }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Each way a command can be written is read, so a bad one there fails.
+#[test]
+fn a_bad_option_in_any_format_is_found() {
+    for (path, text) in [
+        ("a.md", "```bash\ntaskfast me --nope\n```\n"),
+        ("a.md", "Run `taskfast me --nope` first.\n"),
+        ("a.html", "<code id=\"x\">taskfast me --nope</code>"),
+        ("a.html", "cmd: () => 'taskfast me' + BS + '--nope',"),
+        ("a.html", "also: ['change', () => \"taskfast me --nope\"],"),
+        ("site/prompts/a.txt", "   taskfast me --nope\n"),
+        ("site/prompts/a.txt", "Run taskfast me --nope\n"),
+        ("a.mjs", "- Run \\`taskfast me --nope\\` first.\n"),
+    ] {
+        let (_, wrong) = check(path, text);
+        assert_eq!(wrong.len(), 1, "{path}: {text}");
+    }
 }

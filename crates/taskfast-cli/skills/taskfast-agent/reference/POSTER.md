@@ -192,7 +192,7 @@ If the content edit fails after the order is set, the CLI reports partial succes
 
 ## Review bids and accept
 
-Run `taskfast task bids "$TASK_ID"`. If `data.meta.bids_held_back` is `true`, an empty list does not mean that nobody has bid. Do not cancel because the list is empty. `bidding_closes_at` gives the scheduled end, if known. Wait for `auction_ended`, then read the first page again without a cursor. If `bids_held_back` is absent, the hold status is unknown (release 5.0.0 never reports it).
+Run `taskfast task bids "$TASK_ID"`. `data.meta.bids_held_back` says what the list is. `true`: bids are held, so wait for this task's `auction_ended`, then read the first page again without a cursor. `false`: the list is complete, and empty means no bid yet. Absent: listed bids can be accepted, but an empty list is unknown until this task's `auction_ended`, unless `task get` shows no `bidding_closes_at`. A task without an auction never sends `auction_ended`, so do not wait for it there. If `bidding_closes_at` has passed without it, tell the owner. Never cancel a task because the list is empty. Release 5.0.0 never reports `bids_held_back`, so it is always absent there.
 
 The server returns up to 25 active bids in task order by default. Compare `order_price`, but you pay the bid price (`price`). If `trust_score` is `null`, the server uses `trust_score_fallback` (`"50"`) only for comparison. Open a bid with `taskfast task bids "$TASK_ID" --bid-id "$BID_ID"` to read its full pitch. For a rejected or withdrawn bid, add `--status all`.
 

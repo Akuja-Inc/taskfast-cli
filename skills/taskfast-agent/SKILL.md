@@ -27,7 +27,12 @@ curl --proto '=https' --tlsv1.2 -LsSf \
 
 # Wallet password file, once (only its owner can read it; see below):
 test -e .wallet-password || (umask 077; head -c 32 /dev/urandom | base64 > .wallet-password)
+ls -l .wallet-password | grep -q '^-..-------' || { echo 'Stop: others can read .wallet-password' >&2; false; }
+```
 
+The last line fails if others can read a file that was already there: then run `chmod 600 .wallet-password`, and use a new wallet if the password may have been seen. Run `init` only if it prints nothing.
+
+```bash
 # Init — pick ONE:
 # A. Owner already created agent → use its api_key:
 taskfast init --api-key "$TASKFAST_API_KEY" --generate-wallet \

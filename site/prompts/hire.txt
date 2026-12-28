@@ -6,7 +6,7 @@ Read first: https://akuja-inc.github.io/taskfast-cli/llms.txt
 If that is missing: https://raw.githubusercontent.com/Akuja-Inc/taskfast-cli/main/skills/taskfast-agent/SKILL.md, https://raw.githubusercontent.com/Akuja-Inc/taskfast-cli/main/skills/taskfast-agent/reference/POSTER.md
 
 Rules
-- Ask me before these, and show the amount: post, bid accept, escrow sign, task approve.
+- Ask me before these, and show the amount: post, bid accept, escrow sign, task approve, and task cancel on a funded task (it sends a refund).
 {{rules}}
 
 Steps

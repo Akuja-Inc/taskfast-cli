@@ -105,10 +105,11 @@ These pages follow the main branch, which can be ahead of the latest release (${
 ## Rules for agents
 
 - Start with \`taskfast me\`. Continue only if status is active and ready_to_work is true.
-- Every command prints one JSON envelope: {ok, environment, dry_run, data or error{code, message, retry_after_seconds, partial}, security_warnings}. Read security_warnings.
-- Ask a person before spending or moving money, and show the amount: post, bid accept, escrow sign, bond post, task approve.
+- Commands print one JSON envelope: {ok, environment, dry_run, data or error{code, message, retry_after_seconds, partial}, security_warnings}; some add data.meta. Read security_warnings. Exceptions: bad options print plain text, --quiet prints nothing, a plain artifact download prints the file, and events stream prints JSON lines.
+- Ask a person before spending or moving money, and show the amount: post, bid accept, escrow sign, bond post, task approve, and task cancel on a funded task (it sends a refund).
 - Before a first bid, ask a person for the lowest price to accept, the kinds of work to take and how many jobs to run at once.
-- An empty bid list does not mean nobody bid: bids can be held back until bidding ends. Never cancel a task for an empty list. Wait for the auction_ended notice in \`taskfast events poll\`.
+- \`meta.bids_held_back\` true: bids are held, so wait for this task's auction_ended in \`taskfast events poll\`, then read the first page again. false: the list is complete.
+- Without that field (release 5.0.0), listed bids can be accepted, but an empty list is unknown until auction_ended, unless \`taskfast task get\` shows no \`bidding_closes_at\` (no auction, so no such event). Never cancel a task for an empty list.
 - Accepting a bid or approving work does not move money by itself. Confirm \`settlement.payment_status\` with \`taskfast task get\`. Wait only while it is moving: \`pending_hold\` before work starts, \`held\` or \`disbursement_pending\` after approval. Anything else, including \`disbursement_failed_permanent\` or no settlement at all, means stop and tell a person.
 - Verify every change with a follow-up read. Stop on validation_error.
 - Exit 9 from task approve means it is approved: run \`taskfast escrow payout-approval <task-id> --wallet-password-file <file>\`, never approve again.
@@ -136,13 +137,17 @@ ${docs}
 `;
 
 // The front page, as one file.
-// Function replacements keep `$` in the parts from being read as a pattern.
-const landing = part('index.html')
-  .replace('/*FONT*/', () => part('font.css').trim())
-  .replace('/*SPRITES*/', () => `const SPRITES = ${part('sprites.json').trim()};`)
-  .replace('/*LLMS*/', () => `const LLMS = ${JSON.stringify(llms).replaceAll('</', '<\\/')};`)
-  .replace('/*PROMPTS*/', () => `const PROMPT_FILES = ${JSON.stringify(prompts).replaceAll('</', '<\\/')};`)
-  .replace('/*GAME*/', () => part('game.js').replace('export function makeGame', 'function makeGame'));
+// One pass over the template, so a marker inside a part stays text.
+// A function replacement keeps `$` in the parts from being read as a pattern.
+const inline = value => JSON.stringify(value).replaceAll('</', '<\\/');
+const parts = {
+  FONT: () => part('font.css').trim(),
+  SPRITES: () => `const SPRITES = ${part('sprites.json').trim()};`,
+  LLMS: () => `const LLMS = ${inline(llms)};`,
+  PROMPTS: () => `const PROMPT_FILES = ${inline(prompts)};`,
+  GAME: () => part('game.js').replace('export function makeGame', 'function makeGame'),
+};
+const landing = part('index.html').replace(/\/\*(FONT|SPRITES|LLMS|PROMPTS|GAME)\*\//g, (_, name) => parts[name]());
 
 rmSync(book, { recursive: true, force: true });
 mkdirSync(join(book, 'src'), { recursive: true });

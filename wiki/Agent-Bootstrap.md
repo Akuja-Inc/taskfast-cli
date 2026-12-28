@@ -14,7 +14,10 @@ The `taskfast` CLI is the authoritative onboarding orchestrator (see [Agent-Skil
 
 ```bash
 test -e .wallet-password || (umask 077; head -c 32 /dev/urandom | base64 > .wallet-password)
+ls -l .wallet-password | grep -q '^-..-------' || { echo 'Stop: others can read .wallet-password' >&2; false; }
 ```
+
+The second line fails if others can read a file that was already there: then run `chmod 600 .wallet-password`, and use a new wallet if the password may have been seen. Go on only if it prints nothing.
 
 Never print what is in it or commit it, and keep a safe copy: without it the wallet cannot sign. Pass `--wallet-password-file ./.wallet-password` to `init` and to every command that signs.
 

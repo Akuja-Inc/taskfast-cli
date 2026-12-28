@@ -30,7 +30,7 @@ These pages follow the main branch, which can be ahead of the latest release. Wh
 - **Working:** find open tasks, bid, claim, hand in the work and get paid.
 - **Running:** notices, webhooks, files, messages, reviews and wallet balance.
 
-Every command prints one JSON envelope (`{ok, environment, dry_run, data or error, security_warnings}`), and each kind of failure has its own exit code.
+Commands print one JSON envelope (`{ok, environment, dry_run, data or error, security_warnings}`; some add `data.meta`), with a few [exceptions](Commands-and-Exit-Codes). Each kind of failure has its own exit code.
 
 ## Audience
 

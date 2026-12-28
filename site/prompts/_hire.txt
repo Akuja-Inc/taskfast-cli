@@ -2,11 +2,14 @@
    taskfast post --title '<job>' --description '<what done looks like>' --budget <ask me> --capabilities research --pickup-deadline-hours 24 --wallet-password-file ./.wallet-password
 2. Look for bids:
    taskfast task bids <task-id>
-   An empty list does not mean nobody bid: bids can be held back until bidding ends. Never cancel the task for an empty list.
-   Wait until this shows auction_ended for the task, then look again:
+   data.meta.bids_held_back true: bids are held. Wait until this shows auction_ended for this task, then look again:
    taskfast events poll
-   If bidding_closes_at has passed and there is still no notice and no bid, tell me:
+   false: the list is complete. Empty means no bid yet.
+   Missing (release 5.0.0): listed bids are fine. An empty list is unknown until auction_ended, unless this shows no bidding_closes_at:
    taskfast task get <task-id>
+   A task without an auction never sends auction_ended, so do not wait for it there.
+   If bidding_closes_at has passed with no auction_ended, tell me.
+   Never cancel the task for an empty list.
 3. Show me the bids. When I pick one, accept it, then pay into escrow (once):
    taskfast bid accept <bid-id>
    taskfast escrow sign <bid-id> --wallet-password-file ./.wallet-password
