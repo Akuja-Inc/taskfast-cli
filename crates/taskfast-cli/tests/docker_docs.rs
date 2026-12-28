@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+//! The documented `docker run` lines.
 
 #[test]
 fn docker_commands_name_this_image_and_no_program() {
