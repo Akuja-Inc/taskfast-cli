@@ -6,6 +6,8 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::net::TcpListener;
 use wiremock::matchers::{body_json, header, method, path};
 use wiremock::{Mock, MockBuilder, MockServer, Request, ResponseTemplate};
 
@@ -64,6 +66,8 @@ fn emit_appends_redaction_safe_jsonl_lines() {
     );
 
     let rec2: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+    assert!(rec.get("reason").is_none());
+    assert!(rec2.get("reason").is_none());
     assert!(
         rec2.get("corr").is_none(),
         "absent corr is omitted, not null"
@@ -238,6 +242,36 @@ async fn submit_trace_preserves_success_and_opt_out() {
             "op": "task submit", "task_id": TASK_ID, "corr": CORR, "exit": 0, "ok": true
         }),
     );
+
+    let root = private_tempdir();
+    let server = MockServer::start().await;
+    let args = ["--dry-run", "task", "submit", TASK_ID, "--summary", SUMMARY];
+    let output = run_cli(&server.uri(), root.path(), &args, None).await;
+    assert_eq!(assert_output(&output, 0)["data"]["action"], "would_submit");
+    assert!(server.received_requests().await.unwrap().is_empty());
+    let records = trace_records(root.path());
+    assert_eq!(records.len(), 1);
+    assert_trace(
+        &records[0],
+        json!({
+            "op": "task submit", "task_id": TASK_ID, "exit": 0, "ok": true
+        }),
+    );
+
+    let fixture = reply(422, refusal());
+    let (traced, _) = submit_reply(fixture.clone(), &[], None).await;
+    for (flags, env) in [(&["--no-trace"][..], None), (&[][..], Some("0"))] {
+        let (output, records) = submit_reply(fixture.clone(), flags, env).await;
+        assert_same_output(&traced, &output);
+        assert_eq!(records.len(), 0, "{records:?}");
+    }
+    let (quiet, records) = submit_reply(fixture.clone(), &["--quiet"], None).await;
+    let (untraced, _) = submit_reply(fixture, &["--quiet", "--no-trace"], None).await;
+    assert_same_output(&quiet, &untraced);
+    assert_eq!(quiet.status.code(), Some(7));
+    assert!(quiet.stdout.is_empty() && quiet.stderr.is_empty());
+    assert_eq!(records.len(), 1);
+    assert_trace(&records[0], refusal_fields());
 }
 
 #[tokio::test]
@@ -268,16 +302,349 @@ async fn submit_trace_identifies_completion_refusal() {
         );
         let (untraced, none) = submit_reply(fixture, &["--no-trace"], None).await;
         assert_same_output(&output, &untraced);
-        assert!(none.is_empty());
+        assert_eq!(none.len(), 0, "{none:?}");
         assert_eq!(records.len(), 1);
-        assert_trace(
-            &records[0],
-            json!({
-                "op": "task submit", "task_id": TASK_ID, "corr": CORR, "exit": 7, "ok": false,
-                "error": "validation", "reason": "completion_criteria_not_met"
-            }),
-        );
+        assert_trace(&records[0], refusal_fields());
     }
+}
+
+fn refusal() -> Value {
+    completion_body(false, "in_progress", "fixture", json!([]))
+}
+
+fn refusal_fields() -> Value {
+    json!({
+        "op": "task submit", "task_id": TASK_ID, "corr": CORR, "exit": 7, "ok": false,
+        "error": "validation", "reason": "completion_criteria_not_met"
+    })
+}
+
+#[tokio::test]
+async fn submit_trace_requires_a_confirmed_refusal() {
+    let valid = refusal();
+    let mut responses = vec![
+        (
+            "validation",
+            reply(
+                422,
+                json!({"error": "validation_error", "message": "fixture"}),
+            ),
+        ),
+        (
+            "spoofed code",
+            reply(
+                422,
+                json!({"error": "completion_criteria_not_met", "message": "fixture"}),
+            ),
+        ),
+        ("wrong status code", reply(409, valid.clone())),
+    ];
+    for (label, pointer, value) in [
+        ("not an evaluation", "/evaluation", json!([])),
+        (
+            "no passed flag",
+            "/evaluation",
+            json!({"criteria_results": [], "evaluated_at": "2026-12-28T00:00:00Z"}),
+        ),
+        ("passed", "/evaluation/passed", json!(true)),
+        ("null passed", "/evaluation/passed", Value::Null),
+        ("string false", "/evaluation/passed", json!("false")),
+        ("success", "/success", json!(true)),
+        ("wrong status", "/status", json!("under_review")),
+        (
+            "wrong ID",
+            "/task_id",
+            json!("00000000-0000-0000-0000-0000000000bb"),
+        ),
+        ("malformed ID", "/task_id", json!("../private-file.txt")),
+    ] {
+        let mut body = valid.clone();
+        *body.pointer_mut(pointer).unwrap() = value;
+        responses.push((label, reply(422, body)));
+    }
+    let mut missing_id = valid.clone();
+    missing_id.as_object_mut().unwrap().remove("task_id");
+    responses.push(("missing ID", reply(422, missing_id)));
+    let mut conflict = valid.clone();
+    conflict["error"] = json!("completion_criteria_not_met");
+    responses.push(("conflicting envelope", reply(422, conflict)));
+    let raw = valid.to_string();
+    for (label, body) in [
+        (
+            "duplicate passed",
+            raw.replace("\"passed\":false", "\"passed\":false,\"passed\":false"),
+        ),
+        ("empty body", String::new()),
+        ("bad JSON", format!("{raw}{{")),
+        (
+            "body exceeds cap",
+            format!("{raw}{}", " ".repeat(64 * 1024)),
+        ),
+    ] {
+        responses.push((label, raw_reply(422, body)));
+    }
+
+    for (label, response) in responses {
+        let (output, records) = submit_reply(response.clone(), &[], None).await;
+        let (untraced, _) = submit_reply(response, &["--no-trace"], None).await;
+        assert_same_output(&output, &untraced);
+        assert_eq!(
+            assert_output(&output, 7)["error"]["code"],
+            "validation",
+            "{label}"
+        );
+        assert_eq!(records.len(), 1, "{label}");
+        assert!(records[0].get("reason").is_none(), "{label}: {records:?}");
+        assert_submit_error(&records[0], 7, "validation", Some(CORR));
+    }
+
+    let response = raw_reply(200, "{");
+    let (output, records) = submit_reply(response.clone(), &[], None).await;
+    let (untraced, _) = submit_reply(response, &["--no-trace"], None).await;
+    assert_same_output(&output, &untraced);
+    assert_eq!(assert_output(&output, 6)["error"]["code"], "decode");
+    assert_eq!(records.len(), 1);
+    assert_submit_error(&records[0], 6, "decode", Some(CORR));
+}
+
+#[tokio::test]
+async fn submit_trace_excludes_upload_failures() {
+    for (status, exit, error) in [(422, 7, "validation"), (500, 11, "upload_not_completed")] {
+        let root = private_tempdir();
+        std::fs::write(root.path().join("secret.txt"), b"x").unwrap();
+        let server = MockServer::start().await;
+        post_request(
+            "artifacts/uploads",
+            json!({
+                "filename": "secret.txt", "content_type": "text/plain", "size_bytes": 1
+            }),
+        )
+        .respond_with(reply(status, refusal()))
+        .expect(2)
+        .mount(&server)
+        .await;
+        let mut args = submit_args().to_vec();
+        args.extend(["--artifact", "secret.txt"]);
+        let output = run_cli(&server.uri(), root.path(), &args, None).await;
+        assert_eq!(assert_output(&output, exit)["error"]["code"], error);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        args.push("--no-trace");
+        let untraced = run_cli(&server.uri(), root.path(), &args, None).await;
+        assert_same_output(&output, &untraced);
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        let records = trace_records(root.path());
+        assert_eq!(records.len(), 1);
+        assert_submit_error(&records[0], exit, error, Some(CORR));
+    }
+}
+
+#[tokio::test]
+async fn submit_trace_does_not_classify_a_lost_reply() {
+    let (traced, records) = submit_without_reply(&[]).await;
+    let (untraced, none) = submit_without_reply(&["--no-trace"]).await;
+    assert_same_output(&traced, &untraced);
+    assert_eq!(assert_output(&traced, 6)["error"]["code"], "network");
+    assert_eq!(none.len(), 0, "{none:?}");
+    assert_eq!(records.len(), 1);
+    assert_submit_error(&records[0], 6, "network", None);
+}
+
+async fn submit_without_reply(flags: &[&str]) -> (Output, Vec<Value>) {
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let root = private_tempdir();
+    let mut args = submit_args().to_vec();
+    args.extend_from_slice(flags);
+    let (send, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut request_line = String::new();
+            socket.read_line(&mut request_line).await.unwrap();
+            let mut headers = std::collections::BTreeMap::new();
+            loop {
+                let mut line = String::new();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                let (key, value) = line.split_once(':').unwrap();
+                headers.insert(key.to_ascii_lowercase(), value.trim().to_owned());
+            }
+            let mut body = vec![0; headers["content-length"].parse().unwrap()];
+            socket.read_exact(&mut body).await.unwrap();
+            send.send((request_line, headers, body)).unwrap();
+        }
+    });
+    let output = run_cli(&base, root.path(), &args, None).await;
+    let (line, headers, body) = received.try_recv().unwrap();
+    assert_eq!(line, format!("POST /tasks/{TASK_ID}/submit HTTP/1.1\r\n"));
+    assert_eq!(headers["x-api-key"], KEY);
+    assert_eq!(headers["content-type"], "application/json");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({"summary": SUMMARY})
+    );
+    assert!(
+        received.try_recv().is_err(),
+        "submit must not retry after a lost reply"
+    );
+    server.abort();
+    (output, trace_records(root.path()))
+}
+
+#[tokio::test]
+async fn submit_trace_uses_only_a_parsed_uuid() {
+    let long = "x".repeat(2048);
+    let uppercase = TASK_ID.to_ascii_uppercase();
+    for (id, flags, malformed_config, traced_id) in [
+        ("", &[][..], false, None),
+        ("../private-file.txt", &[][..], false, None),
+        (long.as_str(), &[][..], false, None),
+        (
+            uppercase.as_str(),
+            &["--artifact", "private-file.txt"][..],
+            false,
+            Some(TASK_ID),
+        ),
+        (uppercase.as_str(), &[][..], true, Some(TASK_ID)),
+    ] {
+        let server = MockServer::start().await;
+        let root = private_tempdir();
+        if malformed_config {
+            std::fs::write(root.path().join("config.json"), "{").unwrap();
+        }
+        let mut args = ["task", "submit", id, "--summary", SUMMARY].to_vec();
+        args.extend_from_slice(flags);
+        let output = run_cli(&server.uri(), root.path(), &args, None).await;
+        assert_eq!(assert_output(&output, 2)["error"]["code"], "usage");
+        args.push("--no-trace");
+        let untraced = run_cli(&server.uri(), root.path(), &args, None).await;
+        assert_same_output(&output, &untraced);
+        assert!(server.received_requests().await.unwrap().is_empty());
+        let records = trace_records(root.path());
+        assert_eq!(records.len(), 1);
+        let mut fields = json!({"op": "task submit", "exit": 2, "ok": false, "error": "usage"});
+        if let Some(id) = traced_id {
+            fields["task_id"] = json!(id);
+        }
+        assert_trace(&records[0], fields);
+    }
+}
+
+#[tokio::test]
+async fn submit_trace_exit_eight_means_handed_in() {
+    let (output, records) = accepted_then_clock_failure(&[]).await;
+    let (untraced, none) = accepted_then_clock_failure(&["--no-trace"]).await;
+    let envelope = assert_output(&output, 8);
+    assert_eq!(envelope["error"]["code"], "handed_in_clock_not_started");
+    let message = envelope["error"]["message"].as_str().unwrap();
+    assert!(message.contains("your work IS handed in"));
+    assert!(message.contains("Do not submit again"));
+    assert_same_output(&output, &untraced);
+    assert_eq!(none.len(), 0, "{none:?}");
+    assert_eq!(records.len(), 1);
+    assert_submit_error(
+        &records[0],
+        8,
+        "handed_in_clock_not_started",
+        Some("req-clock"),
+    );
+
+    let (quiet, records) = accepted_then_clock_failure(&["--quiet"]).await;
+    let (untraced, _) = accepted_then_clock_failure(&["--quiet", "--no-trace"]).await;
+    assert_same_output(&quiet, &untraced);
+    assert_eq!(quiet.status.code(), Some(8));
+    assert!(quiet.stdout.is_empty() && quiet.stderr.is_empty());
+    assert_eq!(records.len(), 1);
+    assert_submit_error(
+        &records[0],
+        8,
+        "handed_in_clock_not_started",
+        Some("req-clock"),
+    );
+}
+
+async fn accepted_then_clock_failure(flags: &[&str]) -> (Output, Vec<Value>) {
+    let server = MockServer::start().await;
+    post_request("submit", json!({"summary": SUMMARY}))
+        .respond_with(reply(
+            200,
+            completion_body(true, "under_review", "done", json!([])),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let task_path = format!("/tasks/{TASK_ID}");
+    Mock::given(method("GET"))
+        .and(path(&task_path))
+        .and(header("x-api-key", KEY))
+        .and(|r: &Request| r.url.query().is_none() && r.body.is_empty())
+        .respond_with(ResponseTemplate::new(503).insert_header("x-request-id", "req-clock"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut args = submit_args().to_vec();
+    args.extend_from_slice(flags);
+    let root = private_tempdir();
+    let output = run_cli(&server.uri(), root.path(), &args, None).await;
+    let requests = server.received_requests().await.unwrap();
+    let paths: Vec<_> = requests.iter().map(|r| r.url.path()).collect();
+    assert_eq!(
+        paths,
+        [format!("{task_path}/submit").as_str(), task_path.as_str()]
+    );
+    (output, trace_records(root.path()))
+}
+
+#[tokio::test]
+async fn remedy_trace_keeps_the_original_validation_record() {
+    let root = private_tempdir();
+    let server = MockServer::start().await;
+    for segment in ["submit", "remedy"] {
+        post_request(segment, json!({"summary": SUMMARY}))
+            .respond_with(reply(422, refusal()))
+            .expect(if segment == "submit" { 1 } else { 2 })
+            .mount(&server)
+            .await;
+    }
+    let submitted = run_cli(&server.uri(), root.path(), &submit_args(), None).await;
+    assert_output(&submitted, 7);
+    let mut args = ["task", "remedy", TASK_ID, "--summary", SUMMARY].to_vec();
+    let remedy = run_cli(&server.uri(), root.path(), &args, None).await;
+    assert_eq!(assert_output(&remedy, 7)["error"]["code"], "validation");
+    args.push("--no-trace");
+    let untraced = run_cli(&server.uri(), root.path(), &args, None).await;
+    assert_same_output(&remedy, &untraced);
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    let records = trace_records(root.path());
+    assert_eq!(records.len(), 2);
+    assert_trace(&records[0], refusal_fields());
+    assert_trace(
+        &records[1],
+        json!({
+            "op": "task remedy", "corr": CORR, "exit": 7, "ok": false, "error": "validation"
+        }),
+    );
+}
+
+fn raw_reply(status: u16, body: impl Into<Vec<u8>>) -> ResponseTemplate {
+    ResponseTemplate::new(status)
+        .insert_header("x-request-id", CORR)
+        .set_body_raw(body, "application/json")
+}
+
+fn assert_submit_error(record: &Value, exit: i32, error: &str, corr: Option<&str>) {
+    let mut fields = json!({
+        "op": "task submit", "task_id": TASK_ID, "exit": exit, "ok": false, "error": error
+    });
+    if let Some(corr) = corr {
+        fields["corr"] = json!(corr);
+    }
+    assert_trace(record, fields);
 }
 
 fn assert_same_output(traced: &Output, untraced: &Output) {

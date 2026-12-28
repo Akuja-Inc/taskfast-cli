@@ -299,7 +299,7 @@ pub async fn run(ctx: &Ctx, cmd: Command) -> CmdResult {
     match cmd {
         Command::List(args) => list(ctx, args).await,
         Command::Get(args) => get(ctx, args).await,
-        Command::Submit(args) => submit(ctx, args, SubmitKind::Completion).await,
+        Command::Submit(args) => submit_with_trace(ctx, args).await.0,
         Command::Approve(args) => approve(ctx, args).await,
         Command::Dispute(args) => dispute(ctx, args).await,
         Command::Cancel(args) => cancel(ctx, args).await,
@@ -321,9 +321,8 @@ pub async fn run(ctx: &Ctx, cmd: Command) -> CmdResult {
 /// Selects the server endpoint for a completion-shaped POST. Remedy hits
 /// `/tasks/:id/remedy` (dispute-only) while Completion hits the submission
 /// endpoint. The wire body is identical — only the verb + URL differ.
-#[derive(Debug, Clone, Copy)]
-enum SubmitKind {
-    Completion,
+enum SubmitKind<'a> {
+    Completion(&'a mut crate::trace::SubmitTrace),
     Remedy,
 }
 
@@ -451,10 +450,27 @@ async fn cancel(ctx: &Ctx, args: CancelArgs) -> CmdResult {
     ))
 }
 
-async fn submit(ctx: &Ctx, args: SubmitArgs, kind: SubmitKind) -> CmdResult {
+#[doc = "Submit completion and retain the task ID and confirmed refusal for the command trace."]
+pub async fn submit_with_trace(
+    ctx: &Ctx,
+    args: SubmitArgs,
+) -> (CmdResult, crate::trace::SubmitTrace) {
+    let mut trace = crate::trace::SubmitTrace::default();
+    let result = submit(ctx, args, SubmitKind::Completion(&mut trace)).await;
+    (result, trace)
+}
+
+async fn submit(ctx: &Ctx, args: SubmitArgs, mut kind: SubmitKind<'_>) -> CmdResult {
     // Parse the task ID locally so bad input never costs a round-trip.
     let task_id = Uuid::parse_str(&args.id)
         .map_err(|e| CmdError::Usage(format!("task id must be a UUID: {e}")))?;
+    let action = match &mut kind {
+        SubmitKind::Completion(trace) => {
+            trace.task_id = Some(task_id);
+            "would_submit"
+        }
+        SubmitKind::Remedy => "would_remedy",
+    };
 
     // Resolve each artifact path upfront — fail-fast on missing files so a
     // half-uploaded set isn't left dangling on the server.
@@ -463,11 +479,6 @@ async fn submit(ctx: &Ctx, args: SubmitArgs, kind: SubmitKind) -> CmdResult {
         .iter()
         .map(|p| ResolvedArtifact::from_path(p))
         .collect::<Result<_, _>>()?;
-
-    let action = match kind {
-        SubmitKind::Completion => "would_submit",
-        SubmitKind::Remedy => "would_remedy",
-    };
 
     if ctx.dry_run {
         return Ok(Envelope::success(
@@ -512,10 +523,14 @@ async fn submit(ctx: &Ctx, args: SubmitArgs, kind: SubmitKind) -> CmdResult {
         metadata: serde_json::Map::new(),
     };
     let result = match kind {
-        SubmitKind::Completion => {
+        SubmitKind::Completion(trace) => {
             let v = client
-                .call(|c| c.submit_completion(&task_id, &body))
-                .await?;
+                .submit_completion_with_refusal(&task_id, &body)
+                .await
+                .map_err(|(err, refused)| {
+                    trace.refused = refused;
+                    err
+                })?;
             serde_json::to_value(v).map_err(|e| CmdError::Decode(e.to_string()))?
         }
         SubmitKind::Remedy => {

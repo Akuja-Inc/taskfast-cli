@@ -626,6 +626,39 @@ impl TaskFastClient {
         }
     }
 
+    #[doc = "Submit completion once. On failure, return the original error and whether the completion check refused this task's delivery."]
+    pub async fn submit_completion_with_refusal(
+        &self,
+        task_id: &uuid::Uuid,
+        body: &api::types::CompletionSubmission,
+    ) -> std::result::Result<api::types::CompletionSuccess, (Error, bool)> {
+        match self.inner.submit_completion(task_id, body).await {
+            Ok(value) => Ok(value.into_inner()),
+            Err(api::Error::UnexpectedResponse(resp))
+                if resp.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY =>
+            {
+                let status = resp.status();
+                let retry_after = parse_retry_after(resp.headers());
+                let bytes = read_error_bytes(resp).await;
+                let refused = std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|body| serde_json::from_str::<CompletionRefusal>(body).ok())
+                    .is_some_and(|body| {
+                        !body.error
+                            && !body.success
+                            && body.task_id == *task_id
+                            && body.status == "in_progress"
+                            && !body.evaluation.passed
+                    });
+                Err((
+                    classify_status(status, retry_after, &String::from_utf8_lossy(&bytes)),
+                    refused,
+                ))
+            }
+            Err(err) => Err((map_api_error(err).await, false)),
+        }
+    }
+
     /// [`Self::call`] for a read whose error is ignored: `None` on failure, error body never read.
     pub async fn call_ok<'a, T, F, Fut>(&'a self, op: F) -> Option<T>
     where
@@ -1018,6 +1051,27 @@ struct ErrorBody {
     retry_after_seconds: Option<u64>,
 }
 
+#[derive(Deserialize)]
+struct CompletionRefusal {
+    success: bool,
+    task_id: uuid::Uuid,
+    status: String,
+    evaluation: RefusedEvaluation,
+    #[serde(default, deserialize_with = "field_present")]
+    error: bool,
+}
+
+#[derive(Deserialize)]
+struct RefusedEvaluation {
+    passed: bool,
+}
+
+fn field_present<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer).map(|_| true)
+}
+
 /// Classify a non-2xx response by status code, reading the body to extract
 /// TaskFast's `{error, message}` envelope when relevant.
 ///
@@ -1037,12 +1091,16 @@ async fn classify_response(resp: reqwest::Response) -> Error {
 /// abuse signal, not a legitimate payload. Smaller cap than success bodies:
 /// error paths never carry task-list pages.
 async fn read_error_body(resp: reqwest::Response) -> String {
+    String::from_utf8_lossy(&read_error_bytes(resp).await).into_owned()
+}
+
+async fn read_error_bytes(resp: reqwest::Response) -> Vec<u8> {
     let code = resp.status().as_u16();
     match read_body_capped(resp, 64 * 1024).await {
-        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Ok(bytes) => bytes,
         Err(e) => {
             tracing::warn!(error = %e.kind(), %code, "classify_response: failed to read body");
-            String::new()
+            Vec::new()
         }
     }
 }

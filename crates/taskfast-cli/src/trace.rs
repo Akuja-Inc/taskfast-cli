@@ -9,8 +9,11 @@
 //! **Redaction is the whole point.** The CLI holds keystores, wallet passwords
 //! and signed payloads, so the record is a strict *allowlist*: subcommand path
 //! (never flag values), the server correlation id, response-derived ids, the
-//! exit class, and a stable error *category* (never a free-form message). A new
-//! field is opt-in by construction — nothing reaches disk unless added here.
+//! exit class, and a stable error category. A failed `task submit` can record
+//! the parsed request UUID and the fixed `completion_criteria_not_met` reason
+//! when the completion check refuses the delivery. No message or evidence is
+//! recorded. Exit 8 means the delivery was accepted but the CLI could not
+//! confirm that the review clock started.
 //!
 //! Writing is best-effort: any failure is logged at debug and swallowed so the
 //! trace can never change a command's outcome.
@@ -55,6 +58,31 @@ pub struct TraceRecord {
     /// strings). Never a message — messages may echo user input.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<&'static str>,
+}
+
+#[derive(Default)]
+#[doc = "Allowlisted facts from one task submit invocation."]
+pub struct SubmitTrace {
+    pub(crate) task_id: Option<uuid::Uuid>,
+    pub(crate) refused: bool,
+}
+
+impl SubmitTrace {
+    #[doc = "Retain a parsed task ID before dispatch, when no refusal is possible."]
+    pub fn pending(task_id: Option<uuid::Uuid>) -> Self {
+        Self {
+            task_id,
+            refused: false,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct TraceLine {
+    #[serde(flatten)]
+    record: TraceRecord,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
 }
 
 /// Walk clap's matched subcommand names into a space-joined path. This reads
@@ -115,7 +143,28 @@ pub fn emit_reporting(
     corr: Option<&str>,
     quiet: bool,
 ) {
-    let Err(e) = try_emit(config_path, agent_id, op, result, corr) else {
+    emit_reporting_with_submit(
+        config_path,
+        agent_id,
+        op,
+        result,
+        corr,
+        quiet,
+        &SubmitTrace::default(),
+    );
+}
+
+#[doc = "Emit a trace line, including allowlisted submit facts on a failed task submit."]
+pub fn emit_reporting_with_submit(
+    config_path: &Path,
+    agent_id: Option<&str>,
+    op: &str,
+    result: &CmdResult,
+    corr: Option<&str>,
+    quiet: bool,
+    submit: &SubmitTrace,
+) {
+    let Err(e) = try_emit(config_path, agent_id, op, result, corr, submit) else {
         return;
     };
     tracing::debug!(error = %e, "cli trace write failed (ignored)");
@@ -134,10 +183,11 @@ fn try_emit(
     op: &str,
     result: &CmdResult,
     corr: Option<&str>,
+    submit: &SubmitTrace,
 ) -> std::io::Result<()> {
     let now = jiff::Timestamp::now();
     let agent = resolve_agent(std::env::var(AGENT_ENV).ok().as_deref(), agent_id);
-    let record = build_record(
+    let mut record = build_record(
         now.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
         agent.clone(),
         op,
@@ -145,7 +195,12 @@ fn try_emit(
         result,
     );
 
-    let line = serde_json::to_string(&record)
+    let mut reason = None;
+    if op == "task submit" && !record.ok {
+        record.task_id = submit.task_id.map(|id| id.to_string());
+        reason = submit.refused.then_some("completion_criteria_not_met");
+    }
+    let line = serde_json::to_string(&TraceLine { record, reason })
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
     let file_name = format!(
