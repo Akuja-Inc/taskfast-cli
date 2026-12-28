@@ -7,7 +7,7 @@
 use std::io::Write;
 
 use serde_json::{json, Value};
-use wiremock::matchers::{header, method, path, query_param, query_param_is_missing};
+use wiremock::matchers::{body_json, header, method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, MockBuilder, MockServer, Request, ResponseTemplate};
 
 use taskfast_cli::cmd::task::{
@@ -2005,6 +2005,114 @@ async fn missing_api_key_errors_before_any_http_call() {
         .await
         .expect_err("no key → MissingApiKey");
     assert!(matches!(err, CmdError::MissingApiKey), "got {err:?}");
+}
+
+fn refused_submit_body(results: Vec<Value>) -> Value {
+    json!({
+        "success": false, "task_id": TASK_ID, "status": "in_progress",
+        "message": "Completion criteria not met",
+        "evaluation": {
+            "passed": false, "criteria_results": results,
+            "evaluated_at": "2026-12-28T00:00:00Z", "summary": "private summary"
+        }
+    })
+}
+
+fn submit_check(
+    description: &str,
+    check_type: &str,
+    expected_value: &str,
+    passed: bool,
+    evidence: &str,
+    error: Option<&str>,
+) -> Value {
+    json!({
+        "criterion": {
+            "description": description, "check_type": check_type, "expected_value": expected_value,
+            "check_expression": "private expression", "target_artifact_pattern": "private pattern"
+        },
+        "passed": passed, "evidence": evidence, "error": error
+    })
+}
+
+async fn run_refused_submit(response: ResponseTemplate) -> std::process::Output {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(format!("/tasks/{TASK_ID}/submit")))
+        .and(|request: &Request| request.url.query().is_none())
+        .and(header("x-api-key", "test-key"))
+        .and(header("api-version", "1.0.0"))
+        .and(header("content-type", "application/json"))
+        .and(body_json(json!({"summary": "work"})))
+        .respond_with(response.insert_header("x-request-id", "case492"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let output = run_cli(&server, &["task", "submit", TASK_ID, "--summary", "work"]).await;
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    server.verify().await;
+    output
+}
+
+fn submit_validation(output: &std::process::Output) -> Value {
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["ok"], false);
+    assert_eq!(envelope["correlation_id"], "case492");
+    assert_eq!(
+        envelope["security_warnings"],
+        json!([{
+            "code": "custom_endpoints_allowed",
+            "message": "--allow-custom-endpoints is in effect: custom API endpoints are permitted."
+        }])
+    );
+    envelope
+}
+
+#[tokio::test]
+async fn submit_refusal_shows_failed_checks_in_server_order() {
+    let body = refused_submit_body(vec![
+        submit_check(
+            "Rows",
+            "count",
+            "50",
+            false,
+            "Count: 3, Expected: 50",
+            Some("too few"),
+        ),
+        submit_check("Title", "regex", "true", true, "Title matched", None),
+        submit_check(
+            "Report",
+            "file_exists",
+            "true",
+            false,
+            "No report",
+            Some("not found"),
+        ),
+    ]);
+    let output = run_refused_submit(ResponseTemplate::new(422).set_body_json(body)).await;
+    let envelope = submit_validation(&output);
+    assert_eq!(
+        envelope["error"],
+        json!({
+            "code": "validation",
+            "message": "validation [validation_error]: Completion criteria not met",
+            "completion": {
+                "failed_count": 2, "total_count": 3, "omitted_count": 0,
+                "failed_checks": [
+                    {
+                        "description": "Rows", "check_type": "count", "expected_value": "50",
+                        "evidence": "Count: 3, Expected: 50", "error": "too few", "truncated_fields": []
+                    },
+                    {
+                        "description": "Report", "check_type": "file_exists", "expected_value": "true",
+                        "evidence": "No report", "error": "not found", "truncated_fields": []
+                    }
+                ]
+            }
+        })
+    );
 }
 
 #[tokio::test]
