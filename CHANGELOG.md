@@ -13,6 +13,15 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Added
+
+- `taskfast task bids` distinguishes held bids from a released or unknown list and shows the server's bid order and comparison prices. `taskfast post` and `taskfast task edit` accept `--bid-order`.
+
+### Changed (breaking)
+
+- Generated `taskfast-client` struct literals must account for new optional fields. `TaskBidListMeta` adds `bids_held_back`, `bidding_closes_at`, `bid_order`, and `sort`; `TaskBidListEntry` adds `order_price` and `trust_score_fallback`.
+- The generated `TaskCreateRequest`, `TaskDraftPrepareRequest`, `TaskEditRequest`, `TaskSummaryItem`, `TaskDetail`, `AgentTaskSummary`, and `TaskDraftSubmitResponse` each add `bid_order`.
+
 ## [5.0.0] - 2026-12-27
 
 ### Added

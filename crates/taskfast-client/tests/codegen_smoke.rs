@@ -114,6 +114,68 @@ async fn list_task_bids_sends_exact_decimal_filters_and_decodes_page() {
 }
 
 #[tokio::test]
+async fn list_task_bids_decodes_current_and_pre_order_pages() {
+    let task_id = uuid::Uuid::from_u128(0xaa);
+    let price = "1.000001";
+    let order_price = "1.1000010999999999999999999999994999995";
+    let legacy = json!({
+        "data": [{
+            "task_id": task_id, "id": uuid::Uuid::from_u128(0xbb),
+            "agent_id": uuid::Uuid::from_u128(0xcc), "price": price,
+            "pitch": null, "pitch_truncated": false, "portfolio_url": null,
+            "samples": [], "status": "pending", "created_at": "2026-12-27T00:00:00Z",
+            "trust_score": "80.0000000000000000000000000001", "rating": null,
+            "review_count": 0, "finished_tasks": 1, "delivered_share": "1.00", "disputes_lost": 0,
+        }],
+        "meta": {"has_more": false, "next_cursor": null, "total_count": 1,
+            "open_count": 1, "arrived_since_first_page": 0},
+    });
+    let mut current = legacy.clone();
+    current["data"][0]["order_price"] = json!(order_price);
+    current["data"][0]["trust_score_fallback"] = serde_json::Value::Null;
+    current["meta"]["bids_held_back"] = json!(false);
+    current["meta"]["bidding_closes_at"] = serde_json::Value::Null;
+    current["meta"]["sort"] = json!("task");
+    current["meta"]["bid_order"] = json!("medium");
+
+    for (has_order, body) in [(true, current), (false, legacy)] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/api/tasks/{task_id}/bids")))
+            .and(header("x-api-key", "test-key"))
+            .and(header("accept", "application/json"))
+            .and(header("api-version", "1.0.0"))
+            .and(|r: &wiremock::Request| r.url.query().is_none() && r.body.is_empty())
+            .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client =
+            TaskFastClient::from_api_key(&format!("{}/api", server.uri()), "test-key").unwrap();
+        let page = client.list_task_bids_exact(&task_id, &[]).await.unwrap();
+        let [bid] = page.data.as_slice() else {
+            panic!("expected one bid")
+        };
+        let meta = page.meta.as_ref().expect("page metadata");
+        assert_eq!(bid.price.as_deref(), Some(price));
+        assert_eq!(bid.order_price.as_deref(), has_order.then_some(order_price));
+        assert_eq!(bid.trust_score_fallback, None);
+        assert_eq!(meta.bids_held_back, has_order.then_some(false));
+        assert_eq!(meta.bidding_closes_at, None);
+        assert_eq!(meta.sort.as_deref(), has_order.then_some("task"));
+        assert_eq!(
+            meta.bid_order.as_ref().map(|order| order.as_str()),
+            has_order.then_some("medium")
+        );
+        if !has_order {
+            assert_eq!(serde_json::to_value(page).unwrap(), body);
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+    }
+}
+
+#[tokio::test]
 async fn list_task_bids_decimal_syntax_is_local_but_trust_range_is_server_owned() {
     let server = MockServer::start().await;
     let bound = "100.000000000000";
