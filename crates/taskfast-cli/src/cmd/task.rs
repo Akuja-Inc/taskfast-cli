@@ -758,9 +758,7 @@ pub async fn edit_with_bid_order(
         || args.remedy_window_hours.is_some()
         || bid_order.is_some();
     if !any_change {
-        return Err(CmdError::Usage(
-            "edit requires at least one of --title/--description/--budget-max/--review-window-hours/--remedy-window-hours/--bid-order".into(),
-        ));
+        return Err(CmdError::Usage("edit requires at least one change".into()));
     }
     let body = TaskEditRequest {
         bid_order,
@@ -783,6 +781,15 @@ pub async fn edit_with_bid_order(
         ));
     }
     let client = ctx.client()?;
+    if body.bid_order.is_some() {
+        let task = client.call(|c| c.get_task(&task_id)).await?;
+        if task.bid_order.is_none() {
+            return Err(CmdError::Validation {
+                code: "bid_order_unsupported".into(),
+                message: "this server does not support a bid order yet; nothing was changed".into(),
+            });
+        }
+    }
     let resp = client.call(|c| c.edit_task(&task_id, &body)).await?;
     Ok(Envelope::success(
         ctx.environment,
@@ -794,22 +801,17 @@ pub async fn edit_with_bid_order(
 async fn bids(ctx: &Ctx, args: BidsArgs) -> CmdResult {
     let task_id = Uuid::parse_str(&args.id)
         .map_err(|e| CmdError::Usage(format!("task id must be a UUID: {e}")))?;
-    let client = ctx.client()?;
-    let resp = client
-        .call(|c| {
-            c.list_task_bids(
-                &task_id,
-                None,
-                args.cursor.as_deref(),
-                taskfast_client::page_limit(args.limit),
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-        })
-        .await?;
+    let query: Vec<_> = [
+        ("cursor", args.cursor),
+        (
+            "limit",
+            taskfast_client::page_limit(args.limit).map(|limit| limit.to_string()),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| value.map(|value| (key, value)))
+    .collect();
+    let resp = ctx.client()?.list_task_bids_exact(&task_id, &query).await?;
     Ok(bid_page_envelope(ctx, task_id, &resp))
 }
 

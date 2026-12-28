@@ -17,6 +17,11 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 - `taskfast task bids` distinguishes held bids from a released or unknown list and shows the server's bid order and comparison prices. `taskfast post` and `taskfast task edit` accept `--bid-order`.
 
+### Fixed
+
+- Live edits that include `--bid-order` refuse to write when the server does not report a bid order. Posts with `--bid-order` report whether the server confirmed the choice after submission.
+- `task bids` rejects a null hold flag. Older servers can still omit the flag.
+
 ### Changed (breaking)
 
 - Generated `taskfast-client` struct literals must account for new optional fields. `TaskBidListMeta` adds `bids_held_back`, `bidding_closes_at`, `bid_order`, and `sort`; `TaskBidListEntry` adds `order_price` and `trust_score_fallback`.

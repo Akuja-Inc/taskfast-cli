@@ -241,7 +241,16 @@ pub async fn run_with_bid_order(
         .map_err(|e| e.with_draft_id(&draft_id))?;
 
     // Phase 2 — submit the draft with the transfer's hash as the voucher.
-    fee_draft::submit_draft(ctx, &client, prep.draft_id, tx_hash, started).await
+    let requested_bid_order = prep_body.bid_order.and_then(|order| order.0);
+    fee_draft::submit_draft(
+        ctx,
+        &client,
+        prep.draft_id,
+        tx_hash,
+        started,
+        requested_bid_order,
+    )
+    .await
 }
 
 /// Everything [`run`] needs from local validation, parsed once by
