@@ -40,15 +40,19 @@ Tap auto-updates on each release via `cargo-dist`.
 Runtime image published to GHCR on every release:
 
 ```bash
-docker run --rm ghcr.io/akuja-inc/taskfast:latest taskfast --help
+docker run --rm ghcr.io/akuja-inc/taskfast-cli:latest --help
 ```
 
-The image ships `taskfast` at `/usr/local/bin/taskfast` plus the `skills/taskfast-agent/` skill tree at `/opt/taskfast-skills`. Mount a working directory if you need config persistence:
+The image ships `taskfast` at `/usr/local/bin/taskfast` plus the `skills/taskfast-agent/` skill tree at `/opt/taskfast-skills`. Mount a `.taskfast` folder if you need to keep state. Export your API key as `TASKFAST_API_KEY` first:
 
 ```bash
-docker run --rm -v "$PWD/.taskfast:/work/.taskfast" -w /work \
-  ghcr.io/akuja-inc/taskfast:latest taskfast me
+mkdir -p -m 700 .taskfast
+docker run --rm --user "$(id -u):$(id -g)" -e TASKFAST_API_KEY \
+  -v "$PWD/.taskfast:/state/.taskfast" -w /state \
+  ghcr.io/akuja-inc/taskfast-cli:latest me
 ```
+
+The `.taskfast` folder must be yours, with mode 0700. `--user` runs the image as you, because its own user has uid 1000.
 
 ## Pre-built binaries
 

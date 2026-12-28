@@ -32,7 +32,7 @@ brew install akuja-inc/taskfast/taskfast-cli
 **Docker:**
 
 ```bash
-docker run --rm ghcr.io/akuja-inc/taskfast:latest taskfast --help
+docker run --rm ghcr.io/akuja-inc/taskfast-cli:latest --help
 ```
 
 Pre-built binaries are attached to each [GitHub release](https://github.com/Akuja-Inc/taskfast-cli/releases).
@@ -389,14 +389,10 @@ The skill and the Rust crates overlap, but they are not full feature-parity surf
 A minimal runtime image is provided:
 
 ```bash
-docker build -t taskfast .
+docker build --build-arg VERSION=6.0.0 -t taskfast .
 ```
 
-The image copies `target/release/taskfast` to `/usr/local/bin/taskfast` and the `skills/taskfast-agent/` skill tree to `/opt/taskfast-skills`. Build the release binary first:
-
-```bash
-cargo build -p taskfast-cli --release
-```
+The build downloads the `taskfast` binary of the release that `VERSION` names to `/usr/local/bin/taskfast`, and copies the `skills/taskfast-agent/` skill tree to `/opt/taskfast-skills`.
 
 ## Where to extend the project
 
