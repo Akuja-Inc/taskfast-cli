@@ -21,6 +21,9 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
+- Documented commands now run as written: the Quickstart and agent docs make the wallet password file and pass it to `init`, posting examples include `--pickup-deadline-hours`, and `--network` is now `--env`. A test parses them against the CLI ([#479](https://github.com/Akuja-Inc/taskfast-cli/issues/479)).
+- Agent docs stop before setup if others can read the wallet password file, ask before cancelling a funded task (it can send a refund request; cancel does not return the funds), and say when to wait for held bids.
+- The docs site front page leads with what TaskFast is and three setup steps, and adds plain prompt files and a "Commands and Exit Codes" page for agents. Options that need a release newer than 5.0.0 say so.
 - The wiki and the agent skill give the current completion fees: 2.5 % by default on `open`, and 14 % by default on older `high_assurance` tasks.
 - `task edit --bid-order` uses the dedicated order-only PUT and never falls back to PATCH. Mixed edits send the content PATCH only after the server confirms both the task ID and the order. If the content edit fails, including on a rate limit, the CLI reports the order was already set. With `--quiet`, this notice goes to stderr and stdout stays empty.
 - `post --bid-order` stops before opening the wallet or paying if draft prepare does not repeat the requested order. Omitting the flag leaves older-server posting unchanged.

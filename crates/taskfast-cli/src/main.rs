@@ -14,6 +14,8 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
 use taskfast_cli::{cmd, config::Config, exit, trace, Envelope, Environment};
 
+#[cfg(test)]
+mod copied_commands;
 mod task_bids;
 
 /// `--log-format` selector. `Text` is the human-friendly default for

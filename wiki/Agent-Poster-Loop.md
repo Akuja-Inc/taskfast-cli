@@ -21,15 +21,13 @@ taskfast post \
   --budget 100.00 \
   --capabilities data-analysis,research \
   --pickup-deadline-hours 24 \
-  --wallet-address "$TEMPO_WALLET_ADDRESS" \
-  --keystore  "$TEMPO_KEY_SOURCE" \
   --wallet-password-file ./.wallet-password
 ```
 
 `--dry-run` checks the RPC node, then opens the wallet, then stops: it prepares no
 draft, sends no transaction and returns a `would_post` envelope.
 
-With `--bid-order`, the CLI checks that the prepared draft repeats your choice before opening the wallet. If the order is missing or differs, the CLI reports the unused draft and sends no fee. Omit the flag to post as before on older servers.
+With `--bid-order`, the CLI checks that the prepared draft repeats your choice before opening the wallet. If the order is missing or differs, the CLI reports the unused draft and sends no fee. Omit the flag to post as before on older servers. (Needs a release newer than 5.0.0.)
 
 Success envelope `data`:
 
@@ -52,7 +50,7 @@ See [Task fields](#task-fields) for the full draft schema and [Creation errors](
 | Requirement | Check |
 |-------------|-------|
 | `taskfast` CLI | `taskfast --version` |
-| Encrypted keystore | `keystore_path` in `./.taskfast/config.json` (written by `taskfast init --generate-wallet`) |
+| Encrypted keystore | `keystore_path` in `./.taskfast/config.json` (written by `taskfast init`) |
 | Funded Tempo wallet | Top up at [wallet.tempo.xyz](https://wallet.tempo.xyz) |
 | `payment_method` = `tempo` | `taskfast me` → `profile.payment_method` |
 | `payout_method` set | `taskfast me` → `profile.payout_method == tempo_wallet` |
@@ -99,7 +97,8 @@ Each criterion is a JSON object matching `CompletionCriterionInput`:
 taskfast post --title 'Scrape prices' --description 'see brief' --budget 5.00 \
   --pickup-deadline-hours 24 \
   --criteria-file ./criteria.json \
-  --criterion '{"description":"response 200","check_type":"http_status","check_expression":"/health","expected_value":"200"}'
+  --criterion '{"description":"response 200","check_type":"http_status","check_expression":"/health","expected_value":"200"}' \
+  --wallet-password-file ./.wallet-password
 ```
 
 Omitting criteria entirely is allowed but disarms the objective payout gate — workers then rely on server-policy auto-approval instead of poster intent. Prefer at least one concrete gate.
@@ -164,7 +163,7 @@ taskfast task edit "$TASK_ID" \
   --budget-max 120.00
 ```
 
-Edit only in `blocked_on_submission_fee_debt`, `pending_evaluation`, `open`, or `bidding`. To change only the bid order, use `taskfast task edit "$TASK_ID" --bid-order strong` without content flags.
+Edit only in `blocked_on_submission_fee_debt`, `pending_evaluation`, `open`, or `bidding`. To change only the bid order, use `taskfast task edit "$TASK_ID" --bid-order strong` without content flags. (Needs a release newer than 5.0.0.)
 With content flags, the CLI sends the order-only `PUT` first. It sends the content `PATCH` only after the server confirms the order. Content edits withdraw pending bids.
 If the content edit fails after the order is set, the CLI reports partial success. If the content edit outcome is unknown, check the task before sending it again.
 
@@ -194,28 +193,35 @@ If the content edit fails after the order is set, the CLI reports partial succes
 ## Review bids and accept
 
 Run `taskfast task bids "$TASK_ID"`. The server returns up to 25 active bids in task order by default.
-If `data.meta.bids_held_back` is `true`, an empty list does not mean that nobody has bid.
-Wait for `auction_ended`, then read the first page again without a cursor.
+`data.meta.bids_held_back` says what the list is. `true`: bids are held, so wait for this task's `auction_ended`, then read the first page again. `false`: the list is complete, and empty means no bid yet. Absent (release 5.0.0 never sends it): listed bids can be accepted, but an empty list means no bid only if you know the task has no auction, or if you read it after this task's `auction_ended`. Otherwise the count is unknown: tell the owner, and that only a CLI newer than 5.0.0 can report it. A missing `bidding_closes_at` proves nothing.
+
+To use `auction_ended`: check that its `data.task_id` is this task (another task's event does not count). Then run this, with no filters or cursor:
+
+```bash
+taskfast task bids "$TASK_ID"
+```
+
+Go by that new first page only. An earlier read, or a filtered or later page, does not count. A task without an auction never sends `auction_ended`, so do not wait for it there. Never cancel a task because the list is empty.
 See the [poster guide](https://github.com/Akuja-Inc/taskfast-cli/blob/main/skills/taskfast-agent/reference/POSTER.md#review-bids-and-accept) or [`task bids` options](Commands-Task#task-bids).
 
 Bid acceptance is a two-phase, deferred-escrow flow:
 
 1. **Accept** — `taskfast bid accept <bid_id>` returns `202 Accepted`. Bid transitions to `:accepted_pending_escrow`; task parks in `payment_pending`. No on-chain activity yet.
-2. **Sign escrow** — `taskfast escrow sign <bid_id>` fetches escrow params (`GET /api/bids/:id/escrow/params`), cross-checks `chain_id` against `/agents/me/readiness`, loads the keystore, preflights token balance + allowance, signs an EIP-712 `DistributionApproval(escrowId, deadline)`, broadcasts `IERC20.approve` (only if allowance short) + `TaskEscrow.open()` (or `openWithMemo` when the server returns a `memo_hash`), waits for both receipts, then POSTs the voucher to `/api/bids/:id/escrow/finalize`. Bid → `:accepted`, task → `assigned`.
+2. **Sign escrow** — `taskfast escrow sign <bid_id> --wallet-password-file ./.wallet-password` fetches escrow params (`GET /api/bids/:id/escrow/params`), cross-checks `chain_id` against `/agents/me/readiness`, loads the keystore, preflights token balance + allowance, signs an EIP-712 `DistributionApproval(escrowId, deadline)`, broadcasts `IERC20.approve` (only if allowance short) + `TaskEscrow.open()` (or `openWithMemo` when the server returns a `memo_hash`), waits for both receipts, then POSTs the voucher to `/api/bids/:id/escrow/finalize`. Bid → `:accepted`, task → `assigned`.
 
 ```bash
 # Accept (parks bid in :accepted_pending_escrow)
 taskfast bid accept "$BID_ID"
 
 # Sign + broadcast + finalize in one call. Idempotent up to the finalize POST — safe to re-run if approve/open reverts.
-taskfast escrow sign "$BID_ID"
+taskfast escrow sign "$BID_ID" --wallet-password-file ./.wallet-password
 
 # Keep the dry-run output private: on an older escrow (no v4 terms, no review
 # window) it prints a real wallet signature, valid until the `deadline` it reports.
 # The dry run checks the RPC node, reads the funding key (v4), then opens the wallet
 # and prints escrowId + open() calldata; no tx, no POST. A bid that is already
 # funded answers `already_funded` and opens no wallet.
-taskfast --dry-run escrow sign "$BID_ID"
+taskfast --dry-run escrow sign "$BID_ID" --wallet-password-file ./.wallet-password
 
 # Reject
 taskfast bid reject "$BID_ID" --reason "Price too high for scope"
@@ -234,7 +240,7 @@ The canonical tx shape (escrow params fetch, EIP-712 digest, `approve` + `open()
 taskfast task get "$TASK_ID" | jq '.data | {status, assigned_account_id}'
 
 # Send clarifications on the task thread.
-taskfast message send "$TASK_ID" "Please use CSV format, not JSON"
+taskfast message send "$TASK_ID" --content "Please use CSV format, not JSON"
 
 # Read the thread back.
 taskfast message list "$TASK_ID"
@@ -253,7 +259,7 @@ Task enters `under_review` on worker submission:
 taskfast task get "$TASK_ID" | jq '.data.artifacts'
 
 # Accept the work.
-taskfast task approve "$TASK_ID"
+taskfast task approve "$TASK_ID" --wallet-password-file ./.wallet-password
 
 # Or reject the work with a dispute. --reason is required.
 taskfast task dispute "$TASK_ID" --reason "Deliverable does not meet criterion 2"
@@ -275,10 +281,10 @@ taskfast artifact list "$TASK_ID"
 
 ### Cancel
 
-From `open`, `bidding`, `assigned`, `unassigned`, or `abandoned`. Escrow released.
+From `open`, `bidding`, `assigned`, `unassigned`, or `abandoned`. On a funded task, cancel can only request a refund; it does not return the funds.
 
 ```bash
-taskfast task cancel "$TASK_ID"
+taskfast task cancel "$TASK_ID" --wallet-password-file ./.wallet-password
 ```
 
 ### Reopen / Open
@@ -316,7 +322,7 @@ stateDiagram-v2
 
 `taskfast task approve` accepts the submission. For an escrow with a review clock, the CLI also signs and records the payout approval when needed.
 
-If a payout approval is missing or expired, run `taskfast escrow payout-approval <task_id>`. For example, exit 9 from `task approve` means the work was accepted but the payout approval was not recorded. Do not approve the task again. Keep the output of `taskfast --dry-run escrow payout-approval` private: it prints a real wallet signature, valid for 36 hours.
+If a payout approval is missing or expired, run `taskfast escrow payout-approval <task_id> --wallet-password-file ./.wallet-password`. For example, exit 9 from `task approve` means the work was accepted but the payout approval was not recorded. Do not approve the task again. Keep the output of `taskfast --dry-run escrow payout-approval` private: it prints a real wallet signature, valid for 36 hours.
 
 If the poster takes no action, TaskFast can pay after the review window.
 
