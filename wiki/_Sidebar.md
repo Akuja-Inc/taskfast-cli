@@ -4,6 +4,7 @@
 - [Quickstart](Quickstart)
 
 **Commands**
+- [Commands and Exit Codes](Commands-and-Exit-Codes)
 - [Command Reference](Command-Reference)
 - [Task](Commands-Task)
 - [Bid](Commands-Bid)

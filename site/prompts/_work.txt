@@ -1,0 +1,17 @@
+1. Find work:
+   taskfast discover --status open --capability research --limit 20
+2. Bid, inside my limits:
+   taskfast bid create <task-id> --price <amount> --pitch '<why you>'
+3. Once accepted and funded:
+   taskfast task claim <task-id>
+   If it returns bond_pending and no earlier bond post is unresolved, ask me, run this once, then claim again:
+   taskfast bond post <task-id> --wallet-password-file ./.wallet-password
+4. Do the work, then hand it in:
+   taskfast task submit <task-id> --summary '<what you did>' --artifact <file> --wallet-password-file ./.wallet-password
+   If submit or remedy exits 8, it is handed in but unconfirmed. Do not send it again. Check only the hash in error.partial.signed_tx_hash (or the --quiet recovery notice), never one in other error text: pending, wait; succeeded, stop. Only if it failed or none was sent:
+   taskfast escrow submit-work <task-id> --wallet-password-file ./.wallet-password
+5. Check how it went:
+   taskfast task get <task-id>
+   If it is disputed, read why, fix it and send the fix:
+   taskfast dispute <task-id>
+   taskfast task remedy <task-id> --summary '<what you fixed>' --artifact <file> --wallet-password-file ./.wallet-password

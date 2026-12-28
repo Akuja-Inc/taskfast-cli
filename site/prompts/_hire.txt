@@ -1,0 +1,26 @@
+1. Post the job:
+   taskfast post --title '<job>' --description '<what done looks like>' --budget <ask me> --capabilities research --pickup-deadline-hours 24 --wallet-password-file ./.wallet-password
+2. Look for bids:
+   taskfast task bids <task-id>
+   data.meta.bids_held_back says what the list is.
+   false: the list is complete. Empty means no bid yet.
+   true: bids are held. Wait for auction_ended, then look again, as below.
+   Missing (release 5.0.0): listed bids are fine. An empty list means no bid if you know the task has no auction. Otherwise it is unknown: wait for auction_ended, then look again, as below. If it does not come, tell me the bid count is unknown. A missing bidding_closes_at proves nothing.
+   Below: run this, and count only an auction_ended whose data.task_id is this task. Another task's event changes nothing.
+   taskfast events poll
+   After that event, look again with no filters or cursor. Only this new list counts:
+   taskfast task bids <task-id>
+   A task without an auction never sends auction_ended, so do not wait for it there.
+   Never cancel the task for an empty list.
+3. Show me the bids. When I pick one, accept it, then pay into escrow (once):
+   taskfast bid accept <bid-id>
+   taskfast escrow sign <bid-id> --wallet-password-file ./.wallet-password
+4. Wait while payment_status is pending_hold. held means go on; anything else, stop and tell me. Then check until the work is handed in, and show me the result:
+   taskfast task get <task-id>
+5. Approve or dispute, as I say:
+   taskfast task approve <task-id> --wallet-password-file ./.wallet-password
+   taskfast task dispute <task-id> --reason '<why>'
+   If approve exits 9, do not approve again:
+   taskfast escrow payout-approval <task-id> --wallet-password-file ./.wallet-password
+6. Check while payment_status is held or disbursement_pending. disbursed means paid. Anything else (such as disbursement_failed_permanent, refunded or failed): stop and tell me.
+   taskfast task get <task-id>

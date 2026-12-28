@@ -464,6 +464,23 @@ impl TaskFastClient {
             .await
     }
 
+    #[doc = "Set a task's bid order once. Returns `None` on HTTP 404 without retrying."]
+    pub async fn set_task_bid_order(
+        &self,
+        task_id: &uuid::Uuid,
+        body: &api::types::TaskBidOrderRequest,
+    ) -> Result<Option<api::types::TaskDetail>> {
+        match self.inner.set_task_bid_order(task_id, body).await {
+            Ok(resp) => Ok(Some(resp.into_inner())),
+            Err(api::Error::UnexpectedResponse(resp))
+                if resp.status() == reqwest::StatusCode::NOT_FOUND =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(map_api_error(err).await),
+        }
+    }
+
     #[doc = "List a task's bids with preformatted query values, without rounding decimal filters."]
     #[doc = "Sends one request and decodes the generated `TaskBidListResponse` type."]
     pub async fn list_task_bids_exact(
@@ -483,18 +500,25 @@ impl TaskFastClient {
             return Err(classify_response(resp).await);
         }
         let bytes = read_body_capped(resp, MAX_RESPONSE_BYTES).await?;
-        let page: serde_json::Value = serde_json::from_slice(&bytes)?;
-        if page
-            .get("meta")
-            .and_then(|meta| meta.get("bids_held_back"))
-            .is_some_and(|held| !held.is_boolean())
-        {
-            return Err(<serde_json::Error as serde::de::Error>::custom(
-                "invalid bids_held_back: expected a boolean",
-            )
-            .into());
+        let page: api::types::TaskBidListResponse = serde_json::from_slice(&bytes)?;
+        #[derive(Deserialize)]
+        struct HoldMeta {
+            #[serde(default, rename = "bids_held_back")]
+            _held: bool,
         }
-        Ok(serde_json::from_value(page)?)
+        #[derive(Deserialize)]
+        struct HoldPage {
+            #[serde(rename = "meta")]
+            _meta: Option<HoldMeta>,
+        }
+        if page
+            .meta
+            .as_ref()
+            .is_some_and(|meta| meta.bids_held_back.is_none())
+        {
+            serde_json::from_slice::<HoldPage>(&bytes)?;
+        }
+        Ok(page)
     }
 
     /// `GET /agents/me` — raw JSON escape hatch.

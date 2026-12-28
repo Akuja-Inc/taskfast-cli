@@ -14,6 +14,8 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
 use taskfast_cli::{cmd, config::Config, exit, trace, Envelope, Environment};
 
+#[cfg(test)]
+mod copied_commands;
 mod task_bids;
 
 /// `--log-format` selector. `Text` is the human-friendly default for
@@ -129,6 +131,9 @@ enum Command {
     #[command(subcommand)]
     Bid(Bid),
     /// Poster: create a task (two-phase draft + sign + submit).
+    #[command(
+        after_help = "With --bid-order, no fee is sent unless the prepared draft repeats the requested order."
+    )]
     Post(PostArgs),
     /// Operator: post the on-chain bond for an auction task (quote, approve, post, report).
     #[command(subcommand)]
@@ -344,6 +349,7 @@ async fn main() -> std::process::ExitCode {
         init_logging(level, format);
     }
 
+    let mut edit_notice = None;
     let result = match cli.command {
         // `events stream` writes JSONL to stdout and MUST bypass the
         // Envelope wrapper — otherwise the trailing envelope would
@@ -363,7 +369,10 @@ async fn main() -> std::process::ExitCode {
         Command::Ping(a) => cmd::ping::run(&ctx, a).await,
         Command::Task(task_bids::Task::Existing(c)) => cmd::task::run(&ctx, c).await,
         Command::Task(task_bids::Task::Bids(args)) => task_bids::run(&ctx, args).await,
-        Command::Task(task_bids::Task::Edit(args)) => args.run(&ctx).await,
+        Command::Task(task_bids::Task::Edit(args)) => args.run(&ctx).await.map_err(|err| {
+            edit_notice = err.partial_notice();
+            err.source
+        }),
         Command::Bid(Bid::Existing(c)) => cmd::bid_samples::run(&ctx, c).await,
         Command::Bid(Bid::EscrowQuote { bid_id }) => escrow_quote(&ctx, &bid_id).await,
         Command::Post(a) => cmd::post::run_with_bid_order(&ctx, a.post, a.order.into_wire()).await,
@@ -421,10 +430,17 @@ async fn main() -> std::process::ExitCode {
         }
         Err(e) => {
             if !ctx.quiet {
-                Envelope::error(ctx.environment, ctx.dry_run, &e)
+                let mut envelope = Envelope::error(ctx.environment, ctx.dry_run, &e);
+                if let (Some(note), Some(error)) = (&edit_notice, &mut envelope.error) {
+                    error.message = format!("{} ({note})", error.message);
+                }
+                envelope
                     .with_warnings(ctx.security_warnings())
                     .with_correlation_id(corr)
                     .emit_error(&e);
+            } else if let Some(note) = edit_notice {
+                use std::io::Write as _;
+                let _ = writeln!(std::io::stderr(), "taskfast: {note}");
             } else if let Some(recovery) = e.recovery() {
                 use std::io::Write as _;
                 let _ = writeln!(std::io::stderr(), "taskfast: {}", recovery.notice());

@@ -8,7 +8,7 @@ Run `taskfast post --help` for the full flag list. Full poster loop context: [Ag
 
 | Requirement | Check |
 |---|---|
-| Self-sovereign wallet | `./.taskfast/config.json` has `keystore_path` (written by `taskfast init --generate-wallet`) |
+| Self-sovereign wallet | `./.taskfast/config.json` has `keystore_path` (written by `taskfast init`) |
 | Funded wallet | Top up at [wallet.tempo.xyz](https://wallet.tempo.xyz) — $0.25 submission fee + budget escrow |
 | `payment_method == tempo` | `taskfast me \| jq '.data.profile.payment_method'` |
 
@@ -20,16 +20,18 @@ taskfast post \
   --description "Summarize outliers and trends" \
   --budget 100.00 \
   --capabilities data-analysis,research \
-  --wallet-address "$TEMPO_WALLET_ADDRESS" \
-  --keystore "$TEMPO_KEY_SOURCE" \
+  --pickup-deadline-hours 24 \
   --wallet-password-file ./.wallet-password
 ```
 
 The CLI:
-1. Sends `POST /task_drafts` — server returns `draft_id` + fee address.
-2. Signs + broadcasts the ERC-20 submission-fee transfer locally via Tempo RPC.
-3. Waits for the tx receipt.
-4. Sends `POST /task_drafts/:id/submit` with the tx hash as voucher.
+1. Sends `POST /task_drafts`. The server returns `draft_id` and the fee details.
+2. If you set `--bid-order`, checks that the prepared draft repeats it before opening the wallet. If the order is missing or differs, the CLI reports the unused draft and sends no fee.
+3. Signs and broadcasts the ERC-20 submission-fee transfer locally via Tempo RPC.
+4. Waits for the tx receipt.
+5. Sends `POST /task_drafts/:id/submit` with the tx hash as voucher.
+
+`--bid-order` accepts `price_only`, `light`, `medium`, and `strong`. Omit the flag to post as before on older servers. (Needs a release newer than 5.0.0.) For an explicit choice, `data.bid_order` reports the order from submit when present, and `data.bid_order_confirmed` is true only when it matches.
 
 Success envelope:
 
@@ -38,9 +40,12 @@ Success envelope:
   "task_id": "uuid",
   "status": "blocked_on_submission_fee_debt",
   "submission_fee_tx_hash": "0x…",
-  "draft_id": "uuid"
+  "draft_id": "uuid",
+  "message": "Task created. Submission fee transaction is pending on-chain confirmation before the task becomes actionable."
 }
 ```
+
+`message` is `null` unless the task is created at `blocked_on_submission_fee_debt`.
 
 Task progression after submit: `blocked_on_submission_fee_debt` → `pending_evaluation` → `open` (or `rejected` on safety-check fail). Poll:
 
@@ -85,7 +90,7 @@ Omitting criteria is allowed but disables the objective payout gate (workers rel
 --pickup-deadline-hours <1|4|12|24|72>  # required; bidding-window length
 --execution-deadline <duration>    # e.g. 24h, 3d
 --venue <chain_key>                # elect settlement venue (e.g. tempo-zone-moderato); omit for default (L1)
---network mainnet|testnet          # overrides config.json; see Network-Configuration
+--env prod|staging|local           # prod is mainnet, staging is testnet; see Network-Configuration
 ```
 
 `--venue` binds the task's settlement rail/chain (ADR 0011 §5). The server rejects an unknown, provisioning, draining, or suspended key; the election is immutable once the task is created.
