@@ -2,7 +2,7 @@
 //
 // node --test scripts/build-wiki-site.test.mjs   (needs mdbook on PATH)
 //
-// Rule under test: the published site holds only what is inside wiki/.
+// Rule under test: the published site holds only what is inside wiki/ and site/.
 
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -28,6 +28,9 @@ const fixture = (t, files = {}) => {
   put('outside.txt', 'SENTINEL-OUTSIDE\n');
   put('wiki/_Sidebar.md', '- [Home](Home)\n');
   put('wiki/Home.md', '# Home\n');
+  put('site/index.html', '<h1>FRONT</h1><script>/*SPRITES*//*LLMS*//*GAME*/</script>\n');
+  put('site/sprites.json', '{}\n');
+  put('site/game.js', 'export function makeGame() {}\n');
   for (const [path, body] of Object.entries(files)) put(path, body);
   return root;
 };
@@ -44,7 +47,7 @@ const build = (root) => {
 
 test('an include marker stays text and reads no file', (t) => {
   const root = fixture(t, { 'wiki/Home.md': '# Home\n\n{{#include ../../../outside.txt}}\n' });
-  const html = readFileSync(join(build(root), 'index.html'), 'utf8');
+  const html = readFileSync(join(build(root), 'Home.html'), 'utf8');
   assert.ok(!html.includes('SENTINEL-OUTSIDE'), 'outside file was published');
   assert.ok(html.includes('{{#include'), 'marker should remain as text');
 });
@@ -54,6 +57,28 @@ const published = (dir) =>
     .filter((entry) => entry.isFile())
     .map((entry) => readFileSync(join(entry.parentPath, entry.name), 'utf8'))
     .join('\n');
+
+test('llms.txt at the site root links every page', (t) => {
+  const root = fixture(t, { 'wiki/Extra.md': '# Extra\n' });
+  const llms = readFileSync(join(build(root), 'llms.txt'), 'utf8');
+  assert.match(llms, /^# taskfast-cli 9\.9\.9\n/);
+  for (const page of ['Home', 'Extra']) assert.ok(llms.includes(`/main/wiki/${page}.md)`), page);
+});
+
+test('site/ is the front page and the docs start at Home.html', (t) => {
+  const out = build(fixture(t));
+  assert.match(readFileSync(join(out, 'index.html'), 'utf8'), /<h1>FRONT<\/h1>.*const LLMS = "# taskfast-cli/s);
+  assert.match(readFileSync(join(out, 'Home.html'), 'utf8'), /Home/);
+});
+
+test('a symlink in site/ stops the build', (t) => {
+  const root = fixture(t);
+  rmSync(join(root, 'site', 'game.js'));
+  symlinkSync(join(root, 'outside.txt'), join(root, 'site', 'game.js'));
+  const result = generate(root);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /symlink in site/);
+});
 
 // A sidebar label or group title must not be able to add a second chapter.
 for (const line of [
