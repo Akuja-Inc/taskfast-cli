@@ -378,7 +378,7 @@ async fn post_missing_order_echo_stops_before_fee() {
             hashes.is_empty(),
             "post paid for unconfirmed {name}: {hashes:?}"
         );
-        assert!(node.sent_transactions().is_empty());
+        assert_eq!(node.sent_transactions(), []);
         assert_eq!(node.request_count(), 1);
         assert_eq!(requests.len(), 1, "{requests:?}");
         let message = result.unwrap_err().to_string();
