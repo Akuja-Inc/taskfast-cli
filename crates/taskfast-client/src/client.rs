@@ -640,16 +640,7 @@ impl TaskFastClient {
                 let status = resp.status();
                 let retry_after = parse_retry_after(resp.headers());
                 let bytes = read_error_bytes(resp).await;
-                let refused = std::str::from_utf8(&bytes)
-                    .ok()
-                    .and_then(|body| serde_json::from_str::<CompletionRefusal>(body).ok())
-                    .is_some_and(|body| {
-                        !body.error
-                            && !body.success
-                            && body.task_id == *task_id
-                            && body.status == "in_progress"
-                            && !body.evaluation.passed
-                    });
+                let refused = is_completion_refusal(&bytes, task_id);
                 Err((
                     classify_status(status, retry_after, &String::from_utf8_lossy(&bytes)),
                     refused,
@@ -1051,25 +1042,26 @@ struct ErrorBody {
     retry_after_seconds: Option<u64>,
 }
 
-#[derive(Deserialize)]
-struct CompletionRefusal {
-    success: bool,
-    task_id: uuid::Uuid,
-    status: String,
-    evaluation: RefusedEvaluation,
-    #[serde(default, deserialize_with = "field_present")]
-    error: bool,
-}
-
-#[derive(Deserialize)]
-struct RefusedEvaluation {
-    passed: bool,
-}
-
-fn field_present<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<bool, D::Error> {
-    serde::de::IgnoredAny::deserialize(deserializer).map(|_| true)
+fn is_completion_refusal(bytes: &[u8], task_id: &uuid::Uuid) -> bool {
+    let Ok(body) = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(bytes)
+    else {
+        return false;
+    };
+    let Some(evaluation) = body
+        .get("evaluation")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return false;
+    };
+    !body.contains_key("error")
+        && evaluation.contains_key("criteria_results")
+        && serde_json::from_slice::<api::types::CompletionFailure>(bytes).is_ok_and(|body| {
+            !body.success
+                && body.task_id == *task_id
+                && body.status == "in_progress"
+                && body.evaluation.passed == Some(false)
+                && body.evaluation.evaluated_at.is_some()
+        })
 }
 
 /// Classify a non-2xx response by status code, reading the body to extract
