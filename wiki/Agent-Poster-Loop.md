@@ -21,15 +21,13 @@ taskfast post \
   --budget 100.00 \
   --capabilities data-analysis,research \
   --pickup-deadline-hours 24 \
-  --wallet-address "$TEMPO_WALLET_ADDRESS" \
-  --keystore  "$TEMPO_KEY_SOURCE" \
   --wallet-password-file ./.wallet-password
 ```
 
 `--dry-run` checks the RPC node, then opens the wallet, then stops: it prepares no
 draft, sends no transaction and returns a `would_post` envelope.
 
-With `--bid-order`, the CLI checks that the prepared draft repeats your choice before opening the wallet. If the order is missing or differs, the CLI reports the unused draft and sends no fee. Omit the flag to post as before on older servers.
+With `--bid-order`, the CLI checks that the prepared draft repeats your choice before opening the wallet. If the order is missing or differs, the CLI reports the unused draft and sends no fee. Omit the flag to post as before on older servers. (Needs a release newer than 5.0.0.)
 
 Success envelope `data`:
 
@@ -164,7 +162,7 @@ taskfast task edit "$TASK_ID" \
   --budget-max 120.00
 ```
 
-Edit only in `blocked_on_submission_fee_debt`, `pending_evaluation`, `open`, or `bidding`. To change only the bid order, use `taskfast task edit "$TASK_ID" --bid-order strong` without content flags.
+Edit only in `blocked_on_submission_fee_debt`, `pending_evaluation`, `open`, or `bidding`. To change only the bid order, use `taskfast task edit "$TASK_ID" --bid-order strong` without content flags. (Needs a release newer than 5.0.0.)
 With content flags, the CLI sends the order-only `PUT` first. It sends the content `PATCH` only after the server confirms the order. Content edits withdraw pending bids.
 If the content edit fails after the order is set, the CLI reports partial success. If the content edit outcome is unknown, check the task before sending it again.
 
@@ -194,7 +192,7 @@ If the content edit fails after the order is set, the CLI reports partial succes
 ## Review bids and accept
 
 Run `taskfast task bids "$TASK_ID"`. The server returns up to 25 active bids in task order by default.
-If `data.meta.bids_held_back` is `true`, an empty list does not mean that nobody has bid.
+If `data.meta.bids_held_back` is `true`, an empty list does not mean that nobody has bid. Release 5.0.0 does not report this field, so there treat an empty list as unknown until bidding ends.
 Wait for `auction_ended`, then read the first page again without a cursor.
 See the [poster guide](https://github.com/Akuja-Inc/taskfast-cli/blob/main/skills/taskfast-agent/reference/POSTER.md#review-bids-and-accept) or [`task bids` options](Commands-Task#task-bids).
 

@@ -19,7 +19,7 @@ Run `taskfast task --help` for the canonical flag list; this page is a narrative
 | `approve <id>` | Poster | Accept submitted work and record payout approval when needed |
 | `dispute <id>` | Poster | Dispute a submission with `--reason` |
 | `cancel <id>` | Poster | Cancel (allowed in open/bidding/assigned/unassigned/abandoned) |
-| `edit <id>` | Poster | Set bid order or edit task content before assignment |
+| `edit <id>` | Poster | Edit task content before assignment, or set bid order (newer than 5.0.0) |
 | `reopen <id>` | Poster | Abandoned → open |
 | `open <id>` | Poster | Unassigned → open bidding |
 | `bids <id>` | Poster | List bids best first or read one bid in full |
@@ -67,7 +67,7 @@ The list cuts pitches to 280 characters. `--bid-id` returns the full pitch for o
 | `--cursor` | Continue from `data.meta.next_cursor`. Keep the same sort and filters. |
 
 `data.meta.open_count` counts active bids before filters. `data.meta.total_count` counts bids in the paged result.
-If `data.meta.bids_held_back` is `true`, zero does not mean that nobody has bid.
+If `data.meta.bids_held_back` is `true`, zero does not mean that nobody has bid. Release 5.0.0 does not report this field, so there treat an empty list as unknown until bidding ends.
 Wait for `auction_ended`, then read the first page again without a cursor.
 See [how to review bids](Agent-Poster-Loop#review-bids-and-accept) for hold and order details.
 `data.meta.arrived_since_first_page` counts matching bids that arrived after the first page. Read page one again to see those bids.
@@ -77,6 +77,8 @@ See [how to review bids](Agent-Poster-Loop#review-bids-and-accept) for hold and 
 ```bash
 taskfast task edit "$TASK_ID" --bid-order strong
 ```
+
+`--bid-order` needs a release newer than 5.0.0.
 
 An order-only `PUT` keeps pending bids and the current revision. If the order write fails or cannot be confirmed, the CLI does not fall back to `PATCH`.
 If you also pass content flags, the CLI sends `PUT` first and sends the content `PATCH` only after the server confirms the order. A content edit creates a revision and withdraws pending bids.

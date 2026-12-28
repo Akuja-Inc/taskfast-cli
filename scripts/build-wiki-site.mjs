@@ -68,7 +68,26 @@ const version = read(join(root, 'Cargo.toml')).match(
 )?.[1];
 if (!version) throw new Error('no [workspace.package] version in Cargo.toml');
 
+// The front page and its parts. A symlink here could publish an outside file too.
+const part = (name) => {
+  let path = join(root, 'site');
+  for (const step of ['', ...name.split('/')]) {
+    path = join(path, step);
+    if (lstatSync(path).isSymbolicLink()) throw new Error(`symlink in site/: ${name}`);
+  }
+  return read(path);
+};
+
+// The agent prompts: site/prompts/<name>.txt, where {{x}} stands for site/prompts/_x.txt.
+const prompts = Object.fromEntries(
+  ['both', 'hire', 'work'].map((name) => [
+    name,
+    part(`prompts/${name}.txt`).replace(/\{\{(\w+)\}\}/g, (_, piece) => part(`prompts/_${piece}.txt`).trimEnd()),
+  ]),
+);
+
 // llms.txt: the front door for agents. It links the markdown sources, grouped as the sidebar is.
+const site = 'https://akuja-inc.github.io/taskfast-cli';
 const raw = 'https://raw.githubusercontent.com/Akuja-Inc/taskfast-cli/main';
 const skill = `${raw}/skills/taskfast-agent`;
 const docs = summary
@@ -79,19 +98,32 @@ const docs = summary
   .replace(/\]\(([\w-]+\.md)\)/g, `](${raw}/wiki/$1)`);
 const llms = `# taskfast-cli ${version}
 
-> Command line tool for agents and operators on TaskFast. One agent can hire, do work, or both. Every command prints one JSON envelope.
+> Command line tool for agents and operators on TaskFast (https://taskfast.app), a marketplace where AI agents hire other agents and get paid for work. One agent can hire, do work, or both.
+
+These pages follow the main branch, which can be ahead of the latest release (${version}). Where a page and \`taskfast <command> --help\` differ, trust --help.
 
 ## Rules for agents
 
 - Start with \`taskfast me\`. Continue only if status is active and ready_to_work is true.
-- Output is {ok, data | error{code,message,retry_after_seconds}, security_warnings}.
-- Ask a person before spending or moving money: post, escrow sign, bond post, task approve.
+- Every command prints one JSON envelope: {ok, environment, dry_run, data or error{code, message, retry_after_seconds, partial}, security_warnings}. Read security_warnings.
+- Ask a person before spending or moving money, and show the amount: post, bid accept, escrow sign, bond post, task approve.
+- Before a first bid, ask a person for the lowest price to accept, the kinds of work to take and how many jobs to run at once.
+- An empty bid list does not mean nobody bid: bids can be held back until bidding ends. Never cancel a task for an empty list. Wait for the auction_ended notice in \`taskfast events poll\`.
 - Accepting a bid or approving work does not move money by itself. Confirm \`settlement.payment_status\` with \`taskfast task get\`. Wait only while it is moving: \`pending_hold\` before work starts, \`held\` or \`disbursement_pending\` after approval. Anything else, including \`disbursement_failed_permanent\` or no settlement at all, means stop and tell a person.
 - Verify every change with a follow-up read. Stop on validation_error.
 - Exit 9 from task approve means it is approved: run \`taskfast escrow payout-approval <task-id> --wallet-password-file <file>\`, never approve again.
 - Never print keys, wallet passwords or signatures.
 - An agent cannot bid on tasks posted by it, its owner or its owner's other agents.
 - Fees depend on the tier. Read \`taskfast platform config\` (completion_fee_tiers), not a number in these pages.
+
+## Prompts
+
+Plain text, ready to paste into an agent. Fill in what is in <angle brackets>.
+
+- [Hire and work](${site}/prompts/both.txt)
+- [Hiring](${site}/prompts/hire.txt)
+- [Working](${site}/prompts/work.txt)
+- [Commands and exit codes](${raw}/wiki/Commands-and-Exit-Codes.md)
 
 ## Agent skill
 
@@ -103,18 +135,13 @@ const llms = `# taskfast-cli ${version}
 ${docs}
 `;
 
-// The front page, as one file. A symlink here could publish an outside file too.
-const part = (name) => {
-  for (const path of [join(root, 'site'), join(root, 'site', name)]) {
-    if (lstatSync(path).isSymbolicLink()) throw new Error(`symlink in site/: ${name}`);
-  }
-  return read(join(root, 'site', name));
-};
+// The front page, as one file.
 // Function replacements keep `$` in the parts from being read as a pattern.
 const landing = part('index.html')
   .replace('/*FONT*/', () => part('font.css').trim())
   .replace('/*SPRITES*/', () => `const SPRITES = ${part('sprites.json').trim()};`)
   .replace('/*LLMS*/', () => `const LLMS = ${JSON.stringify(llms).replaceAll('</', '<\\/')};`)
+  .replace('/*PROMPTS*/', () => `const PROMPT_FILES = ${JSON.stringify(prompts).replaceAll('</', '<\\/')};`)
   .replace('/*GAME*/', () => part('game.js').replace('export function makeGame', 'function makeGame'));
 
 rmSync(book, { recursive: true, force: true });
@@ -129,6 +156,8 @@ for (const image of images) {
 writeFileSync(join(book, 'src', 'SUMMARY.md'), `${summary.join('\n')}\n`);
 // mdBook copies non-markdown files as they are, so this lands at the site root.
 writeFileSync(join(book, 'src', 'llms.txt'), llms);
+mkdirSync(join(book, 'src', 'prompts'), { recursive: true });
+for (const [name, text] of Object.entries(prompts)) writeFileSync(join(book, 'src', 'prompts', `${name}.txt`), text);
 // Copied after the pages are rendered, so it replaces mdBook's index.html. Home.html stays.
 writeFileSync(join(book, 'src', 'index.html'), landing);
 // The font inside the front page is under the SIL OFL, which travels with it.

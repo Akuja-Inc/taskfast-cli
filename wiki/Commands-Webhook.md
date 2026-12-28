@@ -36,6 +36,7 @@ You can also fold registration into `taskfast init`:
 
 ```bash
 taskfast init --human-api-key "$PAT" --generate-wallet \
+  --wallet-password-file ./.wallet-password \
   --webhook-url "https://…" --webhook-secret-file ./.taskfast-webhook.secret
 ```
 

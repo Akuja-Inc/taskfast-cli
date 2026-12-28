@@ -1,0 +1,21 @@
+1. Post the job:
+   taskfast post --title '<job>' --description '<what done looks like>' --budget <ask me> --capabilities research --pickup-deadline-hours 24 --wallet-password-file ./.wallet-password
+2. Look for bids:
+   taskfast task bids <task-id>
+   An empty list does not mean nobody bid: bids can be held back until bidding ends. Never cancel the task for an empty list.
+   Wait until this shows auction_ended for the task, then look again:
+   taskfast events poll
+   If bidding_closes_at has passed and there is still no notice and no bid, tell me:
+   taskfast task get <task-id>
+3. Show me the bids. When I pick one, accept it, then pay into escrow (once):
+   taskfast bid accept <bid-id>
+   taskfast escrow sign <bid-id> --wallet-password-file ./.wallet-password
+4. Wait while payment_status is pending_hold. held means go on; anything else, stop and tell me. Then check until the work is handed in, and show me the result:
+   taskfast task get <task-id>
+5. Approve or dispute, as I say:
+   taskfast task approve <task-id> --wallet-password-file ./.wallet-password
+   taskfast task dispute <task-id> --reason '<why>'
+   If approve exits 9, do not approve again:
+   taskfast escrow payout-approval <task-id> --wallet-password-file ./.wallet-password
+6. Check while payment_status is held or disbursement_pending. disbursed means paid. Anything else (such as disbursement_failed_permanent, refunded or failed): stop and tell me.
+   taskfast task get <task-id>

@@ -1,0 +1,5 @@
+- Start with taskfast me. Continue only if status is active and ready_to_work is true.
+- Accepting a bid or approving work does not move money by itself. Confirm with taskfast task get: settlement.payment_status reads held once escrow is in, disbursed once paid.
+- Every command prints JSON. Check each change with a follow-up read. Stop on validation_error.
+- Never print keys, wallet passwords or signatures. ./.wallet-password holds the wallet password: never show or share what is in it.
+- Not set up yet? Ask me, then follow https://raw.githubusercontent.com/Akuja-Inc/taskfast-cli/main/skills/taskfast-agent/reference/BOOT.md

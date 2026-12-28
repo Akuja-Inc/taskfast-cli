@@ -33,6 +33,8 @@ const fixture = (t, files = {}) => {
   put('site/sprites.json', '{}\n');
   put('site/game.js', 'export function makeGame() {}\n');
   put('site/font.css', '@font-face{font-family:x}\n');
+  for (const name of ['both', 'hire', 'work']) put(`site/prompts/${name}.txt`, `${name}\n{{steps}}\n`);
+  put('site/prompts/_steps.txt', 'taskfast me\n');
   put('site/press-start-2p-OFL.txt', 'FONT LICENSE\n');
   for (const [path, body] of Object.entries(files)) put(path, body);
   return root;
@@ -66,6 +68,24 @@ test('llms.txt at the site root links every page', (t) => {
   const llms = readFileSync(join(build(root), 'llms.txt'), 'utf8');
   assert.match(llms, /^# taskfast-cli 9\.9\.9\n/);
   for (const page of ['Home', 'Extra']) assert.ok(llms.includes(`/main/wiki/${page}.md)`), page);
+});
+
+test('the agent prompts are published as plain files and linked from llms.txt', (t) => {
+  const out = build(fixture(t));
+  const llms = readFileSync(join(out, 'llms.txt'), 'utf8');
+  for (const name of ['both', 'hire', 'work']) {
+    assert.equal(readFileSync(join(out, 'prompts', `${name}.txt`), 'utf8'), `${name}\ntaskfast me\n`);
+    assert.ok(llms.includes(`/taskfast-cli/prompts/${name}.txt)`), name);
+  }
+});
+
+test('a symlinked site/prompts/ directory stops the build', (t) => {
+  const root = fixture(t);
+  renameSync(join(root, 'site', 'prompts'), join(root, 'elsewhere'));
+  symlinkSync(join(root, 'elsewhere'), join(root, 'site', 'prompts'));
+  const result = generate(root);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /symlink in site/);
 });
 
 test('site/ is the front page and the docs start at Home.html', (t) => {
