@@ -166,7 +166,17 @@ fn inline_commands(path: &str, text: &str) -> Vec<(String, bool)> {
         .flat_map(|parts| parts.as_chunks::<2>().0)
         .filter(|pair| pair[1].starts_with("taskfast ") && !pair[1].contains("<command>"))
         .map(|pair| {
-            let told_to_run = pair[0].trim_end().to_ascii_lowercase().ends_with("run");
+            let before = pair[0].trim_end();
+            let before = before
+                .strip_suffix(':')
+                .unwrap_or(before)
+                .to_ascii_lowercase();
+            let mut said = before
+                .split_whitespace()
+                .rev()
+                .map(|word| word.trim_start_matches(|c: char| !c.is_ascii_alphabetic()));
+            let told_to_run = said.next() == Some("run")
+                && !matches!(said.next(), Some("not" | "never" | "don't" | "don’t"));
             // A table cell writes a pipe as `\|`.
             (pair[1].replace("\\|", "|"), told_to_run)
         })
