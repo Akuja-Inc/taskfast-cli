@@ -167,6 +167,38 @@ async fn task_bids_binary_preserves_exact_decimal_filters() {
 }
 
 #[tokio::test]
+async fn task_bids_reports_held_empty_page_and_deadline() {
+    let server = MockServer::start().await;
+    let meta = json!({
+        "has_more": false,
+        "next_cursor": null,
+        "total_count": 0,
+        "open_count": 0,
+        "arrived_since_first_page": 0,
+        "bids_held_back": true,
+        "bidding_closes_at": "2026-12-27T23:08:15Z",
+        "bid_order": "medium",
+        "sort": "task",
+    });
+    bids_request()
+        .and(|r: &wiremock::Request| r.url.query().is_none() && r.body.is_empty())
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [], "meta": meta})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let output = run_task_bids_binary(&server, &[TASK_ID]).await;
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(
+        bid_binary_success(&output)["data"],
+        json!({"task_id": TASK_ID, "bids": [], "meta": meta}),
+        "stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[tokio::test]
 async fn task_bids_default_omits_limit_and_returns_server_best_first_page() {
     let server = MockServer::start().await;
     let mut cheaper = bid_entry(SECOND_BID_ID, "89.0000");
