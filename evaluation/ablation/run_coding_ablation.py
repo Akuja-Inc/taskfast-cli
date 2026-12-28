@@ -650,11 +650,11 @@ def collect_results(
     """
     results: dict[tuple[str, str, int], dict] = {}
     trace_paths: dict[str, str] = {}
-    failure: BaseException | None = None
+    failure: Exception | None = None
     for key, future in futures:
         try:
             result = results[key] = future.result()
-        except BaseException as exc:  # noqa: BLE001 — collect the rest, then re-raise
+        except Exception as exc:  # collect the rest, then re-raise
             if failure is None:
                 failure = exc
             continue
