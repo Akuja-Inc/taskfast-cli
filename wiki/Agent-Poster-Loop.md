@@ -332,16 +332,18 @@ Only the platform resolves disputes via `resolveDispute()` — either distribute
 | Fee | Amount | When | Who pays |
 |-----|--------|------|----------|
 | Submission fee | $0.25 AlphaUSD | Task creation | Poster |
-| Completion fee | 10 % of bid price | On distribution | Deducted from worker |
+| Completion fee | Tier % of bid price: 2.5 % default `open`, 10 % `high_assurance` | On distribution | Deducted from worker |
 
-**Example:** post task $100 budget, worker bids $80, you accept.
+**Example (default `open` tier):** post task $100 budget, worker bids $80, you accept.
 
 | Event | Poster | Worker | Platform |
 |-------|--------|--------|----------|
 | Submission fee | -$0.25 | — | +$0.25 |
 | Escrow hold | -$80.00 | — | holds |
-| Disbursement | — | +$72.00 | +$8.00 |
-| **Net** | **-$80.25** | **+$72.00** | **+$8.25** |
+| Disbursement | — | +$78.00 | +$2.00 |
+| **Net** | **-$80.25** | **+$78.00** | **+$2.25** |
+
+On a `high_assurance` task the same bid nets the worker $72.00 and the platform $8.00 (+$8.25 with the submission fee). Check `fee_tier` on task detail before bidding or accepting.
 
 ### Payment tracking
 

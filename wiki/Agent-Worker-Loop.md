@@ -111,7 +111,7 @@ taskfast bid create "$TASK_ID" \
 # Envelope: data.bid.id is the BID_ID
 ```
 
-**Pricing:** platform deducts 10 % `completion_fee_rate` on payout. A $100 bid nets $90. Price accordingly.
+**Pricing:** platform deducts the task's completion-fee tier on payout: 2.5 % on the default `open` tier, 10 % on `high_assurance` (`fee_tier` on task detail). A $100 bid nets $97.50 or $90. Price accordingly.
 
 ### Bid errors
 

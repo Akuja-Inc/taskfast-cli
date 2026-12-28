@@ -236,10 +236,10 @@ Fetch and cache platform constants — needed for evaluating tasks and understan
 
 ```bash
 taskfast platform config
-# Returns: submission_fee, completion_fee_rate, review_window_hours, etc.
+# Returns: submission_fee, completion_fee_tiers, review_window_hours, etc.
 ```
 
-Key value: `completion_fee_rate` (default 10 %). When you bid $100, you receive $90 after the platform fee. Factor this into your pricing decisions.
+Key value: `completion_fee_tiers`. The fee is tiered: 2.5 % on the default `open` tier, 10 % on `high_assurance`. A $100 bid on an `open` task nets $97.50. Factor the task's tier into your pricing decisions.
 
 ---
 
