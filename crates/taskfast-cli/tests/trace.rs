@@ -2,7 +2,12 @@
 //! Integration test for the CLI JSONL trace writer (gh#85): `emit` appends one
 //! redaction-safe line per call to a per-agent file beside the config.
 
-use serde_json::json;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+use serde_json::{json, Value};
+use wiremock::matchers::{body_json, header, method, path};
+use wiremock::{Mock, MockBuilder, MockServer, Request, ResponseTemplate};
 
 use taskfast_cli::cmd::CmdResult;
 use taskfast_cli::{trace, Envelope, Environment};
@@ -101,6 +106,184 @@ fn trace_dir_override_still_writes_under_a_dev_null_config() {
     );
     std::env::remove_var("TASKFAST_TRACE_DIR");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+}
+
+const TASK_ID: &str = "00000000-0000-0000-0000-0000000000aa";
+const SUMMARY: &str = "private submission summary";
+const KEY: &str = "test-key";
+const CORR: &str = "req1";
+
+async fn run_cli(base: &str, root: &Path, args: &[&str], trace: Option<&str>) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_taskfast"));
+    command
+        .current_dir(root)
+        .env_clear()
+        .env("HOME", root)
+        .env("TASKFAST_AGENT", "worker")
+        .args(["--env", "local", "--allow-custom-endpoints"])
+        .args([
+            "--config",
+            "config.json",
+            "--api-base",
+            base,
+            "--api-key",
+            KEY,
+        ])
+        .stdin(Stdio::null())
+        .args(args);
+    if let Some(value) = trace {
+        command.env("TASKFAST_TRACE", value);
+    }
+    tokio::task::spawn_blocking(move || command.output().unwrap())
+        .await
+        .unwrap()
+}
+
+fn submit_args() -> [&'static str; 5] {
+    ["task", "submit", TASK_ID, "--summary", SUMMARY]
+}
+
+fn post_request(segment: &str, body: Value) -> MockBuilder {
+    Mock::given(method("POST"))
+        .and(path(format!("/tasks/{TASK_ID}/{segment}")))
+        .and(|r: &Request| r.url.query().is_none())
+        .and(header("x-api-key", KEY))
+        .and(header("content-type", "application/json"))
+        .and(body_json(body))
+}
+
+fn reply(status: u16, body: Value) -> ResponseTemplate {
+    ResponseTemplate::new(status)
+        .insert_header("x-request-id", CORR)
+        .set_body_json(body)
+}
+
+async fn submit_reply(
+    template: ResponseTemplate,
+    flags: &[&str],
+    trace: Option<&str>,
+) -> (Output, Vec<Value>) {
+    let root = private_tempdir();
+    let server = MockServer::start().await;
+    post_request("submit", json!({"summary": SUMMARY}))
+        .respond_with(template)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let args: Vec<_> = submit_args()
+        .into_iter()
+        .chain(flags.iter().copied())
+        .collect();
+    let output = run_cli(&server.uri(), root.path(), &args, trace).await;
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    (output, trace_records(root.path()))
+}
+
+fn trace_records(root: &Path) -> Vec<Value> {
+    let entries = match std::fs::read_dir(root.join("traces")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => panic!("read trace directory: {error}"),
+    };
+    let mut entries: Vec<_> = entries.map(|entry| entry.unwrap().path()).collect();
+    entries.sort_unstable();
+    entries
+        .into_iter()
+        .flat_map(|file| {
+            let body = std::fs::read_to_string(file).unwrap();
+            assert!(body.ends_with('\n'), "trace must end with a newline");
+            body.lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn assert_trace(record: &Value, fields: Value) {
+    let mut actual = record.as_object().unwrap().clone();
+    let at = actual.remove("at").unwrap();
+    assert!(at.as_str().unwrap().parse::<jiff::Timestamp>().is_ok());
+    let mut expected = fields.as_object().unwrap().clone();
+    expected.insert("agent".into(), json!("worker"));
+    expected.insert("kind".into(), json!("cli"));
+    assert_eq!(actual, expected);
+}
+
+fn assert_output(output: &Output, exit: i32) -> Value {
+    assert_eq!(output.status.code(), Some(exit), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn completion_body(success: bool, status: &str, message: &str, results: Value) -> Value {
+    json!({
+        "success": success, "status": status, "task_id": TASK_ID, "message": message,
+        "evaluation": { "passed": success, "criteria_results": results, "evaluated_at": "2026-12-28T00:00:00Z" }
+    })
+}
+
+#[tokio::test]
+async fn submit_trace_preserves_success_and_opt_out() {
+    let (output, records) = submit_reply(
+        reply(200, completion_body(true, "complete", "done", json!([]))),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(assert_output(&output, 0)["data"]["task_id"], TASK_ID);
+    assert_eq!(records.len(), 1);
+    assert_trace(
+        &records[0],
+        json!({
+            "op": "task submit", "task_id": TASK_ID, "corr": CORR, "exit": 0, "ok": true
+        }),
+    );
+}
+
+#[tokio::test]
+async fn submit_trace_identifies_completion_refusal() {
+    let criterion_results = json!([{
+        "criterion": {
+            "description": "private criterion description",
+            "check_type": "file_exists",
+            "check_expression": "private-file.txt",
+            "expected_value": "true",
+            "target_artifact_pattern": null
+        },
+        "passed": false,
+        "evidence": "private criterion evidence",
+        "error": null
+    }]);
+    for (message, results) in [
+        ("fixture", json!([])),
+        ("different private wording", criterion_results),
+    ] {
+        let fixture = reply(422, completion_body(false, "in_progress", message, results));
+        let (output, records) = submit_reply(fixture.clone(), &[], None).await;
+        assert_eq!(
+            assert_output(&output, 7)["error"],
+            json!({
+                "code": "validation", "message": format!("validation [validation_error]: {message}")
+            })
+        );
+        let (untraced, none) = submit_reply(fixture, &["--no-trace"], None).await;
+        assert_same_output(&output, &untraced);
+        assert!(none.is_empty());
+        assert_eq!(records.len(), 1);
+        assert_trace(
+            &records[0],
+            json!({
+                "op": "task submit", "task_id": TASK_ID, "corr": CORR, "exit": 7, "ok": false,
+                "error": "validation", "reason": "completion_criteria_not_met"
+            }),
+        );
+    }
+}
+
+fn assert_same_output(traced: &Output, untraced: &Output) {
+    assert_eq!(traced.status, untraced.status);
+    assert_eq!(traced.stdout, untraced.stdout);
+    assert_eq!(traced.stderr, untraced.stderr);
 }
 
 fn private_tempdir() -> tempfile::TempDir {
