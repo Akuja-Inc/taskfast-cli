@@ -8,6 +8,8 @@ import re
 import subprocess
 import sys
 
+BULLET_RE = re.compile(r"^(\s*)(?:[-+*]|\d+\.)([ \t]+)")
+
 
 def git(*args: str) -> str:
     return subprocess.run(
@@ -36,32 +38,44 @@ def added_changelog_lines(base: str, head: str) -> list[int]:
     return added
 
 
+def list_item_owner(lines: list[str], index: int) -> int | None:
+    """Index of the bullet whose Markdown list item owns lines[index], or
+    None when the line is standalone prose. A paragraph line continues the
+    item lazily across no blank line, or after a blank line only when it is
+    indented to the item's content column; anything else starts a new
+    paragraph outside the item."""
+    nearest = index - 1
+    while nearest >= 0 and not lines[nearest].strip():
+        nearest -= 1
+    if nearest < 0 or lines[nearest].lstrip().startswith("#"):
+        return None
+    top = nearest
+    while (
+        top > 0
+        and lines[top - 1].strip()
+        and not lines[top - 1].lstrip().startswith("#")
+    ):
+        top -= 1
+    match = BULLET_RE.match(lines[top])
+    if not match:
+        return None
+    if nearest == index - 1:
+        return top
+    indent = len(lines[index]) - len(lines[index].lstrip())
+    return top if indent >= match.end() else None
+
+
 def entry_classifications(base: str, head: str) -> tuple[list[tuple[int, str]], bool]:
     lines = git("show", f"{head}:CHANGELOG.md").splitlines()
     violations = []
     unreleased_changed = False
     for number in added_changelog_lines(base, head):
-        raw = lines[number - 1]
-        text = raw.lstrip()
+        text = lines[number - 1].lstrip()
         marker = bool(re.match(r"^(?:[-+*]|\d+\.)\s+\S", text))
         if not marker:
             if not text or text.startswith("#") or re.match(r"^\[[^\]]+\]:", text):
                 continue
-            # Only prose indented under its bullet continues that entry; a
-            # column-0 paragraph is standalone and owns no bullet.
-            if not raw[:1].isspace():
-                continue
-            previous = next(
-                (
-                    index
-                    for index in reversed(range(number - 1))
-                    if re.match(r"^\s*(?:[-+*]|\d+\.)\s+\S", lines[index])
-                ),
-                None,
-            )
-            if previous is None or any(
-                line.startswith("## ") for line in lines[previous + 1:number - 1]
-            ):
+            if list_item_owner(lines, number - 1) is None:
                 continue
         heading = next(
             (line for line in reversed(lines[:number]) if line.startswith("## ")),

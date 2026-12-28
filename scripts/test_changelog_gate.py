@@ -126,9 +126,69 @@ class ChangelogGateTests(unittest.TestCase):
 
     def test_docs_with_standalone_released_paragraph_passes(self):
         path = self.repo / "CHANGELOG.md"
-        path.write_text(path.read_text() + "detached released prose\n")
+        path.write_text(path.read_text() + "\ndetached released prose\n")
         self.commit("detached released prose")
         self.assertEqual(self.gate(), 0)
+
+    def test_code_with_unindented_continuation_under_unreleased_passes(self):
+        path = self.repo / "CHANGELOG.md"
+        path.write_text(
+            path.read_text().replace("## Unreleased\n", "## Unreleased\n\n- a\n")
+        )
+        self.commit("pre-existing unreleased entry")
+        self.base_tip = self.head()
+        (self.repo / "crates/b.rs").write_text("fn b() {}\n")
+        path.write_text(
+            path.read_text().replace("- a\n", "- a\ncontinuation\n")
+        )
+        self.commit("code with unindented continuation")
+        self.assertEqual(self.gate(), 0)
+
+    def test_docs_with_unindented_continuation_under_released_is_rejected(self):
+        path = self.repo / "CHANGELOG.md"
+        path.write_text(path.read_text() + "released continuation\n")
+        self.commit("docs continuation under release")
+        self.assertEqual(self.gate(), 1)
+
+    def test_code_with_one_space_detached_prose_under_unreleased_is_rejected(self):
+        path = self.repo / "CHANGELOG.md"
+        path.write_text(
+            path.read_text().replace("## Unreleased\n", "## Unreleased\n\n- a\n")
+        )
+        self.commit("pre-existing unreleased entry")
+        self.base_tip = self.head()
+        (self.repo / "crates/b.rs").write_text("fn b() {}\n")
+        path.write_text(
+            path.read_text().replace("- a\n", "- a\n\n detached prose\n")
+        )
+        self.commit("code with one-space detached prose")
+        self.assertEqual(self.gate(), 1)
+
+    def test_docs_with_one_space_detached_prose_under_released_passes(self):
+        path = self.repo / "CHANGELOG.md"
+        path.write_text(path.read_text() + "\n detached prose\n")
+        self.commit("docs one-space detached prose under release")
+        self.assertEqual(self.gate(), 0)
+
+    def test_code_with_indented_continuation_after_blank_line_passes(self):
+        path = self.repo / "CHANGELOG.md"
+        path.write_text(
+            path.read_text().replace("## Unreleased\n", "## Unreleased\n\n- a\n")
+        )
+        self.commit("pre-existing unreleased entry")
+        self.base_tip = self.head()
+        (self.repo / "crates/b.rs").write_text("fn b() {}\n")
+        path.write_text(
+            path.read_text().replace("- a\n", "- a\n\n  second paragraph\n")
+        )
+        self.commit("code with blank-line indented continuation")
+        self.assertEqual(self.gate(), 0)
+
+    def test_docs_with_indented_continuation_after_blank_line_is_rejected(self):
+        path = self.repo / "CHANGELOG.md"
+        path.write_text(path.read_text() + "\n  more entry prose\n")
+        self.commit("docs blank-line indented continuation")
+        self.assertEqual(self.gate(), 1)
 
     def test_code_with_released_entry_continuation_is_rejected(self):
         (self.repo / "crates/b.rs").write_text("fn b() {}\n")
