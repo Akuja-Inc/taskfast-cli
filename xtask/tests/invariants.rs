@@ -362,29 +362,83 @@ fn bundled_skill_matches_the_marketplace_bundle_byte_for_byte() {
     );
 }
 
-fn bash_blocks(section: &str) -> Vec<String> {
+/// CommonMark fenced blocks in `text` as (info string, body, byte offset just
+/// after the closing fence). A block closes only on a fence line made of
+/// backticks alone: a "``` trailing" line does not close it, which is how a
+/// malformed closer keeps the following headings inside the code block.
+fn fenced_blocks(text: &str) -> Vec<(String, String, usize)> {
     let mut blocks = Vec::new();
-    let mut current: Option<String> = None;
-    for line in section.lines() {
-        let trimmed = line.trim_start();
-        if trimmed == "```bash" {
-            current = Some(String::new());
-        } else if trimmed.starts_with("```") {
-            if let Some(block) = current.take() {
-                blocks.push(block);
+    let mut open: Option<(usize, String)> = None;
+    let mut body = String::new();
+    let mut pos = 0usize;
+    for line in text.lines() {
+        let line_len = line.len();
+        let stripped = line.trim_start();
+        let indent = line.len() - stripped.len();
+        if let Some((run, info)) = open.take() {
+            let closer = stripped.trim_end();
+            let closing_run = closer.chars().take_while(|&c| c == '`').count();
+            if closing_run >= run && closing_run == closer.len() {
+                blocks.push((info, std::mem::take(&mut body), pos + line_len + 1));
+            } else {
+                body.push_str(line);
+                body.push('\n');
+                open = Some((run, info));
             }
-        } else if let Some(block) = &mut current {
-            block.push_str(line);
-            block.push('\n');
+        } else if indent <= 3 {
+            let run = stripped.chars().take_while(|&c| c == '`').count();
+            if run >= 3 && !stripped[run..].contains('`') {
+                open = Some((run, stripped[run..].trim().to_string()));
+                body = String::new();
+            }
         }
+        pos += line_len + 1;
     }
     blocks
 }
 
+fn payment_query() -> &'static str {
+    "taskfast task get \"$TASK_ID\" | jq '.data.task.settlement"
+}
+
 fn payment_query_is_fenced(section: &str) -> bool {
-    bash_blocks(section)
+    fenced_blocks(section)
         .iter()
-        .any(|block| block.contains("taskfast task get \"$TASK_ID\" | jq '.data.task.settlement"))
+        .any(|(info, body, _)| info == "bash" && body.contains(payment_query()))
+}
+
+/// After the payment block's real closing fence, the review heading must be
+/// parsed as a heading outside every fence; a malformed closer swallows it.
+fn review_heading_is_parsed_after_payment_block(text: &str) -> bool {
+    let Some(end) = fenced_blocks(text)
+        .iter()
+        .find(|(info, body, _)| info == "bash" && body.contains(payment_query()))
+        .map(|(_, _, end)| *end)
+    else {
+        return false;
+    };
+    let Some(rest) = text.get(end..) else {
+        return false;
+    };
+    let mut inside = false;
+    for line in rest.lines() {
+        let stripped = line.trim_start();
+        if inside {
+            let run = stripped.chars().take_while(|&c| c == '`').count();
+            if run >= 3 && run == stripped.trim_end().len() {
+                inside = false;
+            }
+        } else {
+            if stripped == "## Review after payment" {
+                return true;
+            }
+            let run = stripped.chars().take_while(|&c| c == '`').count();
+            if run >= 3 && !stripped[run..].contains('`') {
+                inside = true;
+            }
+        }
+    }
+    false
 }
 
 #[test]
@@ -405,6 +459,10 @@ fn poster_payment_tracking_remains_a_visible_bash_example() {
             payment_query_is_fenced(section),
             "{root}: settlement query must be inside the payment Bash block"
         );
+        assert!(
+            review_heading_is_parsed_after_payment_block(&text),
+            "{root}: the review heading must render after the payment block's real closing fence"
+        );
     }
 }
 
@@ -415,6 +473,17 @@ fn payment_query_outside_bash_fails_the_rendering_guard() {
         "```bash\ntrue\n```\n{query}\n"
     )));
     assert!(payment_query_is_fenced(&format!("```bash\n{query}\n```\n")));
+    // A closer with trailing text does not close the fence in CommonMark, so
+    // the block has no real closer and the following heading never renders.
+    assert!(!payment_query_is_fenced(&format!(
+        "```bash\n{query}\n``` trailing\n"
+    )));
+    assert!(!review_heading_is_parsed_after_payment_block(&format!(
+        "```bash\n{query}\n``` trailing\n## Review after payment\n"
+    )));
+    assert!(review_heading_is_parsed_after_payment_block(&format!(
+        "```bash\n{query}\n```\n## Review after payment\n"
+    )));
 }
 
 /// GitHub-style anchor slugs for the link-integrity check.
@@ -507,8 +576,10 @@ fn skill_markdown_links_and_anchors_resolve() {
 
 /// Collect states only from production `Recovery` literals and direct
 /// `bond_recovery` construction calls; fixture text and unrelated slugs do
-/// not participate in the contract.
-fn production_recovery_states(src: &str) -> Vec<String> {
+/// not participate in the contract. Any construction whose state is not a
+/// string literal (a named constant, a variable) is an error, because the
+/// scan would silently miss it.
+fn production_recovery_states(src: &str) -> Result<Vec<String>, String> {
     let production = src
         .lines()
         .take_while(|line| !line.trim_start().starts_with("#[cfg(test)]"))
@@ -516,29 +587,50 @@ fn production_recovery_states(src: &str) -> Vec<String> {
         .join("\n");
     let mut states = Vec::new();
     for (start, _) in production.match_indices("Recovery {") {
+        let before = production[..start].trim_end();
+        if before.ends_with("struct") || before.ends_with("impl") {
+            continue;
+        }
         let open = start + "Recovery ".len();
         for line in block(&production, open).lines() {
             let Some((_, value)) = line.split_once("state:") else {
                 continue;
             };
-            let value = value.trim();
-            if let Some(literal) = value.strip_prefix('"') {
-                if let Some((state, _)) = literal.split_once('"') {
-                    states.push(state.to_string());
+            let value = value.trim().trim_end_matches(',');
+            match value
+                .strip_prefix('"')
+                .and_then(|literal| literal.split_once('"').map(|(state, _)| state))
+            {
+                Some(state) => states.push(state.to_string()),
+                None => {
+                    return Err(format!(
+                        "Recovery literal with a non-literal state: {value:?}"
+                    ))
                 }
             }
         }
     }
     for (start, _) in production.match_indices("bond_recovery(") {
+        let before = production[..start].trim_end();
+        if before.ends_with("fn") {
+            continue;
+        }
         let args = &production[start + "bond_recovery(".len()..];
         let first_arg = args.split(')').next().unwrap_or("");
-        if let Some((_, rest)) = first_arg.split_once('"') {
-            if let Some((state, _)) = rest.split_once('"') {
-                states.push(state.to_string());
+        match first_arg
+            .split_once('"')
+            .and_then(|(_, rest)| rest.split_once('"').map(|(state, _)| state))
+        {
+            Some(state) => states.push(state.to_string()),
+            None => {
+                return Err(format!(
+                    "bond_recovery call with a non-literal state: {:?}",
+                    first_arg.trim()
+                ))
             }
         }
     }
-    states
+    Ok(states)
 }
 
 /// `Recovery::state` is machine-readable contract (`error.partial.state`).
@@ -578,7 +670,9 @@ fn recovery_state_documentation_matches_the_constructed_set() {
     let mut constructed: Vec<String> = Vec::new();
     for file in files {
         let src = fs::read_to_string(&file).unwrap();
-        constructed.extend(production_recovery_states(&src));
+        let states =
+            production_recovery_states(&src).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+        constructed.extend(states);
     }
     constructed.sort();
     constructed.dedup();
@@ -601,9 +695,45 @@ fn recovery_state_scan_uses_production_construction_sites_only() {
         #[cfg(test)]
         Recovery { operation: "op".into(), state: "test_only", signed_tx_hash: String::new() }
     "#;
-    let mut states = production_recovery_states(production);
+    let mut states = production_recovery_states(production).unwrap();
     states.sort();
     assert_eq!(states, ["brand_new", "confirmed_report_failed"]);
+}
+
+#[test]
+fn recovery_state_scan_rejects_named_constants() {
+    let struct_constant = r#"
+        Recovery { operation: "op".into(), state: NEW_STATE, signed_tx_hash: String::new() }
+    "#;
+    assert!(production_recovery_states(struct_constant).is_err());
+
+    let call_constant = r#"
+        bond_recovery(NEW_STATE, &hash, summary, text);
+    "#;
+    assert!(production_recovery_states(call_constant).is_err());
+
+    let struct_definition_and_impl = r#"
+        pub struct Recovery {
+            pub state: &'static str,
+        }
+        impl Recovery {
+            pub fn new() -> Self { Recovery { state: "brand_new", .. } }
+        }
+    "#;
+    assert_eq!(
+        production_recovery_states(struct_definition_and_impl).unwrap(),
+        ["brand_new"]
+    );
+
+    let fn_definition = r#"
+        fn bond_recovery(
+            state: &'static str,
+        ) -> Recovery { unimplemented!() }
+    "#;
+    assert_eq!(
+        production_recovery_states(fn_definition).unwrap(),
+        Vec::<String>::new()
+    );
 }
 
 #[cfg(unix)]
@@ -664,6 +794,18 @@ mod pre_push_fixture {
         home: &Path,
         full_gate: bool,
     ) -> (std::process::Output, String) {
+        run_hook_with(repo, records, tmpdir, home, full_gate, None, &[])
+    }
+
+    fn run_hook_with(
+        repo: &Path,
+        records: &str,
+        tmpdir: &Path,
+        home: &Path,
+        full_gate: bool,
+        stat_stub: Option<&str>,
+        envs: &[(&str, &str)],
+    ) -> (std::process::Output, String) {
         let stub = tempfile::tempdir().unwrap();
         for name in ["cargo", "cargo-audit", "cargo-deny", "cargo-machete"] {
             let program = stub.path().join(name);
@@ -676,9 +818,16 @@ mod pre_push_fixture {
             permissions.set_mode(0o700);
             fs::set_permissions(&program, permissions).unwrap();
         }
+        if let Some(script) = stat_stub {
+            let program = stub.path().join("stat");
+            fs::write(&program, script).unwrap();
+            let mut permissions = fs::metadata(&program).unwrap().permissions();
+            permissions.set_mode(0o700);
+            fs::set_permissions(&program, permissions).unwrap();
+        }
         let marker = stub.path().join("cargo-was-called");
         let mut command = isolated_command("bash");
-        let mut child = command
+        command
             .arg(super::repo().join(".githooks/pre-push"))
             .current_dir(repo)
             .env(
@@ -692,8 +841,14 @@ mod pre_push_fixture {
             .env("HOME", home)
             .env("TMPDIR", tmpdir)
             .env("CARGO_MARKER", &marker)
-            .env("TASKFAST_FULL_GATE", if full_gate { "1" } else { "0" })
+            .env("TASKFAST_FULL_GATE", if full_gate { "1" } else { "0" });
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        let mut child = command
             .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("spawn pre-push");
         child
@@ -961,6 +1116,132 @@ mod pre_push_fixture {
             selected.trim(),
             "/tmp",
             "an unsafe HOME must not be trusted"
+        );
+    }
+
+    #[test]
+    fn stat_failure_or_non_octal_mode_never_selects_an_unchecked_tmpdir() {
+        let fixture = tempfile::tempdir().unwrap();
+        let repo = fixture.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "--quiet"]);
+        fs::write(repo.join("crates"), "not markdown\n").unwrap();
+        commit(&repo, "base");
+        let base = String::from_utf8(
+            isolated_command("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        fs::write(repo.join("crates"), "changed\n").unwrap();
+        commit(&repo, "non-Markdown change");
+        let head = String::from_utf8(
+            isolated_command("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        let records = format!("refs/heads/main {head} refs/heads/main {base}\n");
+
+        // A TMPDIR candidate that passes -d/-r/-x but whose mode stat cannot
+        // answer for (exit 1, or a non-octal value).
+        let candidate = fixture.path().join("candidate-tmp");
+        fs::create_dir(&candidate).unwrap();
+        let real_stat = String::from_utf8(
+            isolated_command("bash")
+                .arg("-c")
+                .arg("command -v stat")
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        let stat_stub = r#"#!/usr/bin/env bash
+if [[ "${STAT_FAIL_ALL:-}" == "1" || "$*" == *"$STAT_FAIL_TARGET"* ]]; then
+    if [[ "${STAT_FAIL_BANANA:-}" == "1" ]]; then
+        printf 'banana\n'
+        exit 0
+    fi
+    exit 1
+fi
+exec "$REAL_STAT" "$@"
+"#;
+
+        // Both a failed stat and a non-octal answer must send Cargo to the
+        // safe HOME fallback, never to the unchecked candidate.
+        for banana in ["0", "1"] {
+            let (output, selected) = run_hook_with(
+                &repo,
+                &records,
+                &candidate,
+                fixture.path(),
+                false,
+                Some(stat_stub),
+                &[
+                    ("REAL_STAT", real_stat.as_str()),
+                    ("STAT_FAIL_TARGET", candidate.to_str().unwrap()),
+                    ("STAT_FAIL_ALL", "0"),
+                    ("STAT_FAIL_BANANA", banana),
+                ],
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(42), "{stderr}");
+            assert!(!stderr.contains("invalid integer constant"), "{stderr}");
+            assert_ne!(
+                selected.trim(),
+                candidate.display().to_string(),
+                "Cargo must not run on the unchecked TMPDIR"
+            );
+            // The hook picks the HOME fallback when its real ancestors are
+            // vetted-safe, and /tmp otherwise; either is acceptable.
+            let selected = selected.trim();
+            assert!(
+                selected == "/tmp"
+                    || selected
+                        == fixture
+                            .path()
+                            .join(".cache/taskfast-pre-push-tmp")
+                            .display()
+                            .to_string(),
+                "unexpected TMPDIR selection: {selected}"
+            );
+        }
+
+        // When every stat answer fails there is no vetted fallback left: a
+        // clear stop instead of Cargo on an unchecked directory.
+        let (output, selected) = run_hook_with(
+            &repo,
+            &records,
+            &candidate,
+            fixture.path(),
+            false,
+            Some(stat_stub),
+            &[
+                ("REAL_STAT", real_stat.as_str()),
+                ("STAT_FAIL_TARGET", candidate.to_str().unwrap()),
+                ("STAT_FAIL_ALL", "1"),
+                ("STAT_FAIL_BANANA", "0"),
+            ],
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert_eq!(selected, "", "Cargo must not run at all");
+        assert!(
+            stderr.contains("no safe TMPDIR fallback worked"),
+            "stderr: {stderr} | stdout: {}",
+            String::from_utf8_lossy(&output.stdout)
         );
     }
 }

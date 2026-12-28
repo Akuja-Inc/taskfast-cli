@@ -53,12 +53,10 @@ HELP_ENV = {"PATH": os.environ.get("PATH", "")}
 
 
 def reject_unsafe_help(text: str) -> None:
-    for match in re.finditer(
-        r"\[env: (TASKFAST_(?:HUMAN_)?API_KEY)=([^\]]*)\]", text
-    ):
+    for match in re.finditer(r"\[env: ([A-Z][A-Z0-9_]*)=([^\]]*)\]", text):
         if match.group(2).strip():
             raise SystemExit(
-                f"unsafe generated help: nonempty credential annotation for {match.group(1)}"
+                f"unsafe generated help: populated environment annotation for {match.group(1)}"
             )
 
 REF_STEMS = sorted(p.stem for p in (SKILL_ROOT / "reference").glob("*.md"))
@@ -244,6 +242,30 @@ def anthropic_call(system: str, user: str, model: str) -> dict:
     return run_eval._safe_json(text)
 
 
+def openai_call(system: str, user: str, model: str) -> dict:
+    """Track A OpenAI path with the same empty-text handling as Anthropic."""
+    from openai import OpenAI
+
+    client = OpenAI(
+        api_key=os.environ["ZAI_API_KEY"],
+        base_url=run_eval.OPENAI_BASE,
+        timeout=float(os.environ.get("ABLATION_MODEL_TIMEOUT", "120")),
+        max_retries=0,
+    )
+    resp = client.chat.completions.create(
+        model=model,
+        messages=[
+            *([{"role": "system", "content": system}] if system else []),
+            {"role": "user", "content": user},
+        ],
+        temperature=0.2,
+    )
+    text = resp.choices[0].message.content or ""
+    if not text.strip():
+        raise RuntimeError("empty model response")
+    return run_eval._safe_json(text)
+
+
 def call_with_retry(system: str, user: str, model: str, endpoint: str) -> dict:
     delay = 8.0
     last: Exception | None = None
@@ -252,7 +274,7 @@ def call_with_retry(system: str, user: str, model: str, endpoint: str) -> dict:
             with _call_sem:
                 if endpoint == "anthropic":
                     return anthropic_call(system, user, model)
-                return run_eval.call_model(system, user, model, endpoint)
+                return openai_call(system, user, model)
         except Exception as e:  # noqa: BLE001
             last = e
             transient = any(

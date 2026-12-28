@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -203,35 +204,97 @@ def g1_no_args_field(diff: str, _: str) -> list[str]:
     return failures
 
 
+def strip_rust_comments(lines: list[str]) -> list[str]:
+    """Remove // and /* */ comments, keeping the code's line structure."""
+    out: list[str] = []
+    in_block = False
+    for line in lines:
+        kept: list[str] = []
+        i = 0
+        in_string = False
+        while i < len(line):
+            if in_block:
+                end = line.find("*/", i)
+                if end == -1:
+                    i = len(line)
+                    continue
+                in_block = False
+                i = end + 2
+                continue
+            if in_string:
+                if line[i] == "\\":
+                    kept.append(line[i:i + 2])
+                    i += 2
+                    continue
+                if line[i] == '"':
+                    in_string = False
+                kept.append(line[i])
+                i += 1
+                continue
+            if line[i] == '"':
+                in_string = True
+                kept.append(line[i])
+                i += 1
+                continue
+            if line.startswith("//", i):
+                break
+            if line.startswith("/*", i):
+                in_block = True
+                i += 2
+                continue
+            kept.append(line[i])
+            i += 1
+        out.append("".join(kept))
+    return out
+
+
 def g2_new_sol_block(diff: str, _: str) -> list[str]:
     """Semver rule: each new contract function belongs to its own new sol! block."""
     diff, failures = diff_or_fail(diff)
     if failures:
         return failures
+    lines = strip_rust_comments(
+        [raw[1:] for raw in diff.splitlines() if raw.startswith("+")]
+    )
     saw_new_sol = False
     new_sol_function = False
     inside_new_sol = False
+    pending_sol = False
     depth = 0
-    for raw in diff.splitlines():
-        if not raw.startswith("+"):
-            continue
-        line = raw[1:]
-        stripped = line.strip()
+    for stripped in (line.strip() for line in lines):
         if inside_new_sol:
-            depth += line.count("{") - line.count("}")
-            if "function " in stripped:
+            depth += stripped.count("{") - stripped.count("}")
+            if re.search(r"\bfunction\b", stripped):
                 new_sol_function = True
             if depth <= 0:
                 inside_new_sol = False
-        elif stripped.startswith("sol!") and "{" in stripped:
+            continue
+        sol_match = re.search(r"\bsol!", stripped)
+        if sol_match:
             saw_new_sol = True
-            inside_new_sol = True
-            depth = line.count("{") - line.count("}")
-            if "function " in stripped:
+            brace = stripped.find("{", sol_match.end())
+            if brace == -1:
+                pending_sol = True
+                continue
+            body = stripped[brace:]
+            depth = body.count("{") - body.count("}")
+            if re.search(r"\bfunction\b", body):
                 new_sol_function = True
-            if depth <= 0:
-                inside_new_sol = False
-        elif "function " in stripped and not stripped.startswith("//"):
+            if depth > 0:
+                inside_new_sol = True
+        elif pending_sol and not stripped:
+            continue  # the macro's opening brace may sit on a later line
+        elif pending_sol:
+            pending_sol = False
+            if stripped.startswith("{"):
+                depth = stripped.count("{") - stripped.count("}")
+                if re.search(r"\bfunction\b", stripped):
+                    new_sol_function = True
+                if depth > 0:
+                    inside_new_sol = True
+            elif re.search(r"\bfunction\b", stripped):
+                failures.append("added contract function outside a new sol! block")
+        elif re.search(r"\bfunction\b", stripped):
             failures.append("added contract function outside a new sol! block")
     if not saw_new_sol or not new_sol_function:
         return ["no new sol! block containing the added function — each new contract function gets its own block (AGENTS.md)"]
@@ -556,16 +619,53 @@ def run_one(task: dict, condition: str, run_index: int, contexts: dict[str, str]
     }
 
 
-def record_results(
+def new_run_id() -> str:
+    return f"{int(time.time())}-{uuid.uuid4().hex[:6]}"
+
+
+def write_trace(
+    run_id: str,
+    key: tuple[str, str, int],
+    result: dict,
+) -> tuple[str, str]:
+    task_id, condition, run_index = key
+    result["run_id"] = f"{run_id}-{task_id}-{condition}-run{run_index}"
+    result["classification_file"] = f"coding_runs/{run_id}.json"
+    invalid = any("harness_error" in failure for failure in result["failures"])
+    root = TRACES / "_invalid_harness_error" / "coding" if invalid else TRACES
+    trace_path = root / condition / f"{result['run_id']}.json"
+    trace_path.parent.mkdir(parents=True, exist_ok=True)
+    trace_path.write_text(json.dumps(result, indent=2))
+    relative = trace_path.relative_to(HERE).as_posix()
+    result["trace_path"] = relative
+    return result["run_id"], relative
+
+
+def collect_results(
+    futures: list[tuple[tuple[str, str, int], object]],
+    run_id: str,
+) -> tuple[dict, dict[str, str]]:
+    results: dict[tuple[str, str, int], dict] = {}
+    trace_paths: dict[str, str] = {}
+    for key, future in futures:
+        result = results[key] = future.result()
+        trace_id, trace_path = write_trace(run_id, key, result)
+        trace_paths[trace_id] = trace_path
+        print(
+            f"[{key[1]}/{key[0]}/run{key[2]}] passed={result['passed']}"
+            + (f" failures={result['failures']}" if result["failures"] else ""),
+            flush=True,
+        )
+    return results, trace_paths
+
+
+def classify_results(
     results: dict[tuple[str, str, int], dict],
     tasks: list[dict],
     conditions: list[str],
     runs: int,
-) -> tuple[dict, str]:
-    run_id = f"{int(time.time())}-{uuid.uuid4().hex[:6]}"
-    CLASSIFICATIONS.mkdir(parents=True, exist_ok=True)
+) -> dict:
     classification = {}
-    trace_paths = {}
     for task in tasks:
         rates = {}
         for condition in conditions:
@@ -581,18 +681,15 @@ def record_results(
             "rates": rates,
             "verdict": classify_task(rates, harness_error),
         }
+    return classification
 
-    for (task_id, condition, run_index), result in results.items():
-        result["run_id"] = f"{run_id}-{task_id}-{condition}-run{run_index}"
-        result["classification_file"] = f"coding_runs/{run_id}.json"
-        invalid = any("harness_error" in failure for failure in result["failures"])
-        root = TRACES / "_invalid_harness_error" / "coding" if invalid else TRACES
-        trace_path = root / condition / f"{result['run_id']}.json"
-        trace_path.parent.mkdir(parents=True, exist_ok=True)
-        trace_path.write_text(json.dumps(result, indent=2))
-        result["trace_path"] = str(trace_path)
-        trace_paths[result["run_id"]] = str(trace_path)
 
+def publish_results(
+    results: dict[tuple[str, str, int], dict],
+    classification: dict,
+    run_id: str,
+    trace_paths: dict[str, str],
+) -> None:
     if not SUMMARY.exists():
         SUMMARY.write_text("\t".join(SUMMARY_HEADER) + "\n")
     with SUMMARY.open("a") as summary:
@@ -604,12 +701,28 @@ def record_results(
                 result["passed"], result["n_calls"],
                 "; ".join(result["failures"])[:200], result["model_agent"],
             ]) + "\n")
+    CLASSIFICATIONS.mkdir(parents=True, exist_ok=True)
     (CLASSIFICATIONS / f"{run_id}.json").write_text(
         json.dumps(
             {"run_id": run_id, "tasks": classification, "traces": trace_paths},
             indent=2,
         )
     )
+
+
+def record_results(
+    results: dict[tuple[str, str, int], dict],
+    tasks: list[dict],
+    conditions: list[str],
+    runs: int,
+) -> tuple[dict, str]:
+    run_id = new_run_id()
+    trace_paths = {}
+    for key, result in results.items():
+        trace_id, trace_path = write_trace(run_id, key, result)
+        trace_paths[trace_id] = trace_path
+    classification = classify_results(results, tasks, conditions, runs)
+    publish_results(results, classification, run_id, trace_paths)
     return classification, run_id
 
 
@@ -640,7 +753,7 @@ def main() -> int:
         for r in range(args.runs)
     ]
     print(f"{len(jobs)} runs; concurrency={args.concurrency}", flush=True)
-    results: dict[tuple[str, str, int], dict] = {}
+    run_id = new_run_id()
     with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
         futures = [
             ((t["id"], c, r), pool.submit(run_one, t, c, r, contexts))
@@ -648,16 +761,10 @@ def main() -> int:
             for c in conditions
             for r in range(args.runs)
         ]
-        for key, fut in futures:
-            results[key] = fut.result()
-            r = results[key]
-            print(
-                f"[{key[1]}/{key[0]}/run{key[2]}] passed={r['passed']}"
-                + (f" failures={r['failures']}" if r["failures"] else ""),
-                flush=True,
-            )
+        results, trace_paths = collect_results(futures, run_id)
 
-    classification, run_id = record_results(results, tasks, conditions, args.runs)
+    classification = classify_results(results, tasks, conditions, args.runs)
+    publish_results(results, classification, run_id, trace_paths)
     print(f"run artifacts: coding_runs/{run_id}.json")
 
     print("\n=== per-task pass rates ===")

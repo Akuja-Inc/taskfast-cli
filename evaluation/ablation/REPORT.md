@@ -167,11 +167,14 @@ driver. Use driver revision `cb771be` in scratch copies so saved outputs remain
 untouched:
 
 1. In a fresh scratch directory, export the driver, locked primitives and
-   compacted candidate without checking out or modifying any worktree:
-   `git archive cb771be evaluation/ablation evaluation/skill-taskfast-agent | tar -x -C "$SCRATCH"`.
-2. Export `skills/taskfast-agent` from `0f85e8b` into `$SCRATCH/skills/`. In
-   that directory, apply only the later daily-limit guidance:
-   `git diff 0f85e8b 2b257bc -- skills/taskfast-agent | git apply`.
+   compacted candidate from the source checkout without checking out or
+   modifying any worktree:
+   `git -C "$SOURCE_REPO" archive cb771be evaluation/ablation evaluation/skill-taskfast-agent | tar -x -C "$SCRATCH"`.
+2. Export `skills/taskfast-agent` from `0f85e8b` into `$SCRATCH/skills/`, then
+   apply only the later daily-limit guidance with both working directories
+   named: `git -C "$SOURCE_REPO" diff 0f85e8b 2b257bc -- skills/taskfast-agent | git -C "$SCRATCH" apply`.
+   `$SOURCE_REPO` is the taskfast-cli checkout that holds the Git objects; an
+   archive-only `$SCRATCH` has none, so generating the diff there fails.
 3. The driver now writes only inside this fresh scratch tree. Confirm the
    inputs differ without a model call: `diff -qr <full-skill> <compacted-skill>`
    must report differences, and

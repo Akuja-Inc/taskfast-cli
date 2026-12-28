@@ -85,6 +85,47 @@ fn a_wrong_network_chain_id_is_rejected() {
     assert!(check_chain_id(Environment::Prod, "not-a-number").is_err());
 }
 
+/// Resolve a cited path or link destination against README.md (repo root),
+/// so `./`-prefixed spellings are checked like bare ones.
+fn readme_relative(path: &str) -> &str {
+    let mut path = path;
+    while let Some(rest) = path.strip_prefix("./") {
+        path = rest;
+    }
+    path
+}
+
+/// Check every cited `skills/taskfast-agent/**` path in a README section —
+/// backticked paths and Markdown link destinations, bare and `./`-prefixed.
+/// Returns the number of paths checked.
+fn check_readme_skill_paths(section: &str) -> Result<usize, String> {
+    let mut checked = 0;
+    for path in section.split('`').skip(1).step_by(2) {
+        let path = readme_relative(path);
+        if path.starts_with("skills/taskfast-agent/") {
+            checked += 1;
+            if !repo().join(path).is_file() {
+                return Err(format!(
+                    "README skill reference points at missing file {path}"
+                ));
+            }
+        }
+    }
+    for line in section.lines() {
+        for target in line.split("](").skip(1) {
+            let target = target.split(')').next().unwrap_or_default();
+            let path = readme_relative(target.split('#').next().unwrap_or_default());
+            if path.starts_with("skills/taskfast-agent/") {
+                checked += 1;
+                if !repo().join(path).is_file() {
+                    return Err(format!("README link target points at missing file {path}"));
+                }
+            }
+        }
+    }
+    Ok(checked)
+}
+
 #[test]
 fn readme_skill_reference_paths_exist() {
     let text = md("README.md");
@@ -93,30 +134,24 @@ fn readme_skill_reference_paths_exist() {
         .nth(1)
         .and_then(|rest| rest.split("\n## ").next())
         .expect("README skill reference map");
-    let mut checked = 0;
-    for path in section.split('`').skip(1).step_by(2) {
-        if path.starts_with("skills/taskfast-agent/") {
-            checked += 1;
-            assert!(
-                repo().join(path).is_file(),
-                "README skill reference points at missing file {path}"
-            );
-        }
-    }
-    for line in section.lines() {
-        for target in line.split("](").skip(1) {
-            let target = target.split(')').next().unwrap_or_default();
-            let path = target.split('#').next().unwrap_or_default();
-            if path.starts_with("skills/taskfast-agent/") {
-                checked += 1;
-                assert!(
-                    repo().join(path).is_file(),
-                    "README link target points at missing file {path}"
-                );
-            }
-        }
-    }
+    let checked =
+        check_readme_skill_paths(section).expect("README skill reference map paths exist");
     assert!(checked >= 5, "only {checked} README skill paths checked");
+}
+
+#[test]
+fn broken_dot_slash_skill_links_are_checked_like_bare_ones() {
+    let missing = "skills/taskfast-agent/reference/NOPE.md";
+    for cited in [missing.to_string(), format!("./{missing}")] {
+        let section = format!("Read [`{cited}`]({cited}).");
+        let error = check_readme_skill_paths(&section)
+            .expect_err("a broken destination must fail the path check");
+        assert!(error.contains(missing), "{error}");
+    }
+    let existing = "skills/taskfast-agent/reference/BOOT.md";
+    let section = format!("Read [`./{existing}`](./{existing}) and `{existing}`.");
+    let checked = check_readme_skill_paths(&section).expect("existing paths");
+    assert!(checked >= 3);
 }
 
 #[test]
@@ -158,6 +193,44 @@ fn context_exit_code_list_names_every_variant() {
     );
 }
 
+/// `--event` slugs on the continued `webhook register` command of a fenced
+/// block. Flags on other commands in the same fence, and commented-out text,
+/// do not belong to the registration and are never counted.
+fn registered_events(block: &str) -> Vec<String> {
+    let joined = block
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace("\\\n", " ");
+    let mut events = Vec::new();
+    let mut saw_taskfast = false;
+    let mut saw_webhook = false;
+    let mut in_register = false;
+    let mut words = joined.split_whitespace();
+    while let Some(word) = words.next() {
+        match word {
+            "taskfast" => {
+                saw_taskfast = true;
+                saw_webhook = false;
+                in_register = false;
+            }
+            "webhook" if saw_taskfast && !in_register => saw_webhook = true,
+            "register" if saw_webhook => {
+                in_register = true;
+                saw_webhook = false;
+            }
+            "--event" if in_register => {
+                if let Some(slug) = words.next() {
+                    events.push(slug.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    events
+}
+
 #[test]
 fn boot_webhook_event_list_matches_default_worker_events() {
     let text = md("skills/taskfast-agent/reference/BOOT.md");
@@ -168,21 +241,7 @@ fn boot_webhook_event_list_matches_default_worker_events() {
     // The `webhook register` fenced example is the first fence in the section.
     let fence_start = section.find("```").expect("fenced register example") + 3;
     let fence_end = section[fence_start..].find("```").expect("closing fence") + fence_start;
-    let block = section[fence_start..fence_end]
-        .lines()
-        .map(|line| line.split('#').next().unwrap_or_default())
-        .collect::<Vec<_>>()
-        .join("\n")
-        .replace("\\\n", " ");
-
-    let mut doc_events: Vec<&str> = Vec::new();
-    let mut words = block.split_whitespace();
-    while let Some(word) = words.next() {
-        if word == "--event" {
-            let slug = words.next().expect("--event carries a slug");
-            doc_events.push(slug);
-        }
-    }
+    let mut doc_events = registered_events(&section[fence_start..fence_end]);
     doc_events.sort_unstable();
 
     let mut expected = DEFAULT_WORKER_EVENTS.to_vec();
@@ -196,6 +255,25 @@ fn boot_webhook_event_list_matches_default_worker_events() {
         doc_events, expected,
         "BOOT.md --event list drifted from cmd::webhook::DEFAULT_WORKER_EVENTS"
     );
+}
+
+#[test]
+fn boot_webhook_registration_parses_only_the_register_command() {
+    // The remaining default slug sits on a different command in the same
+    // fence: it must not count as registered.
+    let mut block = String::from(
+        "taskfast webhook register \\\n  --url https://example.invalid/hook \\\n  --event task_created\n",
+    );
+    block.push_str("taskfast webhook list --event task_completed\n");
+    assert_eq!(
+        registered_events(&block),
+        ["task_created"],
+        "a detached --event flag leaked into the registration parse"
+    );
+
+    // Commented-out registration lines are not part of the live command.
+    let commented = "# taskfast webhook register --event task_started\n";
+    assert_eq!(registered_events(commented), Vec::<String>::new());
 }
 
 #[test]

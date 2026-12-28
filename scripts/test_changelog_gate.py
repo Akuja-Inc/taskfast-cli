@@ -103,6 +103,26 @@ class ChangelogGateTests(unittest.TestCase):
         self.commit("blank line repair")
         self.assertEqual(self.gate(), 0)
 
+    def test_code_with_only_link_repair_is_rejected(self):
+        (self.repo / "crates/b.rs").write_text("fn b() {}\n")
+        path = self.repo / "CHANGELOG.md"
+        path.write_text(path.read_text() + "[fixture]: https://example.invalid\n")
+        self.commit("code with link repair")
+        self.assertEqual(self.gate(), 1)
+
+    def test_code_with_released_entry_continuation_is_rejected(self):
+        (self.repo / "crates/b.rs").write_text("fn b() {}\n")
+        path = self.repo / "CHANGELOG.md"
+        path.write_text(path.read_text() + "  released continuation\n")
+        self.commit("code with released continuation")
+        self.assertEqual(self.gate(), 1)
+
+    def test_docs_with_released_entry_continuation_is_rejected(self):
+        path = self.repo / "CHANGELOG.md"
+        path.write_text(path.read_text() + "  released continuation\n")
+        self.commit("released continuation")
+        self.assertEqual(self.gate(), 1)
+
     def test_entry_under_released_heading_is_rejected(self):
         (self.repo / "crates/b.rs").write_text("fn b() {}\n")
         path = self.repo / "CHANGELOG.md"

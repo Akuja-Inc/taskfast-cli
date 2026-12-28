@@ -99,13 +99,13 @@ fn shell_words(text: &str) -> Vec<String> {
 }
 
 /// The command words in a supported Markdown invocation.
-fn invocation(snippet: &str) -> Option<String> {
+fn invocation(snippet: &str) -> Option<Vec<String>> {
     let snippet = snippet.trim_start().trim_start_matches("$ ");
     if let Some(rest) = snippet.strip_prefix("taskfast ") {
-        return Some(rest.to_string());
+        return Some(shell_words(rest));
     }
     if let Some((_, rest)) = snippet.split_once("$(taskfast ") {
-        return Some(rest.to_string());
+        return Some(shell_words(rest));
     }
     let words = shell_words(snippet);
     if words.first().is_some_and(|word| word == "cargo")
@@ -116,7 +116,7 @@ fn invocation(snippet: &str) -> Option<String> {
             matches!(pair[0].as_str(), "-p" | "--package") && pair[1] == "taskfast-cli"
         });
         if has_package && separator + 1 < words.len() {
-            return Some(words[separator + 1..].join(" "));
+            return Some(words[separator + 1..].to_vec());
         }
     }
     None
@@ -124,8 +124,12 @@ fn invocation(snippet: &str) -> Option<String> {
 
 /// The first unknown subcommand or flag in one invocation (words after `taskfast`).
 fn unknown(root: &clap::Command, words: &str) -> Option<String> {
+    unknown_tokens(root, shell_words(words).into_iter())
+}
+
+fn unknown_tokens(root: &clap::Command, tokens: impl Iterator<Item = String>) -> Option<String> {
     let mut command = root;
-    let mut tokens = shell_words(words).into_iter().peekable();
+    let mut tokens = tokens.peekable();
     while let Some(token) = tokens.next() {
         // A shell operator, comment or prose dash ends the invocation.
         if matches!(
@@ -199,10 +203,10 @@ fn documented_commands_exist() {
         let rel = file.strip_prefix(&repo).unwrap().display().to_string();
         for (line, snippet) in code(&text) {
             let invocation = invocation(&snippet);
-            if let Some(words) = invocation {
+            if let Some(tokens) = invocation {
                 checked += 1;
-                if let Some(name) = unknown(&command, &words) {
-                    wrong.push(format!("{rel}:{line}: `{name}` in `taskfast {words}`"));
+                if let Some(name) = unknown_tokens(&command, tokens.into_iter()) {
+                    wrong.push(format!("{rel}:{line}: `{name}` in `{snippet}`"));
                 }
             }
         }
@@ -226,16 +230,27 @@ fn a_wrong_name_is_reported() {
     assert_eq!(unknown(&command, "task get <task_id> --env prod"), None);
     let cargo = invocation("cargo run -p taskfast-cli -- config frobnicate").unwrap();
     assert_eq!(
-        unknown(&command, &cargo),
+        unknown_tokens(&command, cargo.into_iter()),
         Some("frobnicate".into()),
         "cargo run examples must reach the command gate"
     );
     let markdown = "```bash\n$ cargo run --locked -p taskfast-cli -- config frobnicate\n$ cargo run -p taskfast-cli -- config --verbose --frobnicate\n```";
     let mut snippets = code(markdown).into_iter();
     let first = invocation(&snippets.next().unwrap().1).unwrap();
-    assert_eq!(unknown(&command, &first), Some("frobnicate".into()));
+    assert_eq!(
+        unknown_tokens(&command, first.into_iter()),
+        Some("frobnicate".into())
+    );
     let second = invocation(&snippets.next().unwrap().1).unwrap();
-    assert_eq!(unknown(&command, &second), Some("--frobnicate".into()));
+    assert_eq!(
+        unknown_tokens(&command, second.into_iter()),
+        Some("--frobnicate".into())
+    );
+    let quoted = invocation(
+        "cargo run -p taskfast-cli -- --config \"scratch config.json\" task get <task_id>",
+    )
+    .unwrap();
+    assert_eq!(unknown_tokens(&command, quoted.into_iter()), None);
     assert_eq!(
         unknown(&command, "task get <task_id> --config \"a b\""),
         None,

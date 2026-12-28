@@ -3,6 +3,7 @@
 from pathlib import Path
 from types import SimpleNamespace
 import json
+import shutil
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -101,31 +102,49 @@ class HelpSafetyTests(unittest.TestCase):
                 "import os\n"
                 "print('[env: TASKFAST_API_KEY=' + os.environ.get('TASKFAST_API_KEY', '') + ']')\n"
                 "print('[env: TASKFAST_HUMAN_API_KEY=' + os.environ.get('TASKFAST_HUMAN_API_KEY', '') + ']')\n"
+                "print('[env: TEMPO_RPC_URL=' + os.environ.get('TEMPO_RPC_URL', '') + ']')\n"
             )
             binary.chmod(0o700)
             cache = root / "generated_help.txt"
             with patch.object(skill, "HELP_CACHE", cache), patch.dict(
                 skill.os.environ,
-                {"TASKFAST_API_KEY": "agent-synthetic", "TASKFAST_HUMAN_API_KEY": "pat-synthetic"},
+                {"TASKFAST_API_KEY": "agent-synthetic", "TASKFAST_HUMAN_API_KEY": "pat-synthetic", "TEMPO_RPC_URL": "rpc-synthetic"},
             ):
                 text = skill.build_help(binary)
                 self.assertNotIn("agent-synthetic", text)
                 self.assertNotIn("pat-synthetic", cache.read_text())
-                self.assertNotIn("agent-synthetic", skill.load_help_text())
+                self.assertNotIn("rpc-synthetic", text)
+                self.assertNotIn("rpc-synthetic", skill.load_help_text())
                 cache.write_text("[env: TASKFAST_HUMAN_API_KEY=pat-synthetic]")
                 with self.assertRaises(SystemExit):
                     skill.load_help_text()
 
     def test_unsafe_generated_help_is_not_written(self):
-        unsafe = "[env: TASKFAST_API_KEY=agent-synthetic]"
+        unsafe = "[env: TEMPO_RPC_URL=https://user:rpc-synthetic@example.invalid]"
         with tempfile.TemporaryDirectory() as tmp:
             cache = Path(tmp) / "generated_help.txt"
+            binary = Path(tmp) / "taskfast"
+            binary.write_text("stub")
             with patch.object(skill, "HELP_CACHE", cache), patch.object(
                 skill.subprocess, "run", return_value=SimpleNamespace(stdout=unsafe)
             ):
-                with self.assertRaises(SystemExit):
-                    skill.build_help(Path(tmp) / "unused")
+                with self.assertRaisesRegex(SystemExit, "populated environment annotation"):
+                    skill.build_help(binary)
             self.assertFalse(cache.exists())
+
+
+    @patch("run_skill_ablation.time.sleep", return_value=None)
+    def test_openai_empty_text_is_retried(self, _sleep):
+        client = Mock()
+        client.chat.completions.create.side_effect = [
+            SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=""))]),
+            SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="{}"))]),
+        ]
+        with patch.dict(skill.os.environ, {"ZAI_API_KEY": "test"}), patch(
+            "openai.OpenAI", return_value=client
+        ):
+            self.assertEqual(skill.call_with_retry("", "prompt", "model", "openai"), {})
+        self.assertEqual(client.chat.completions.create.call_count, 2)
 
 
 class RerunEvidenceTests(unittest.TestCase):
@@ -141,7 +160,9 @@ class RerunEvidenceTests(unittest.TestCase):
             summary = root / "coding_summary.tsv"
             with patch.object(coding, "TRACES", root / "traces"), patch.object(
                 coding, "SUMMARY", summary
-            ), patch.object(coding, "CLASSIFICATIONS", root / "coding_runs"):
+            ), patch.object(coding, "CLASSIFICATIONS", root / "coding_runs"), patch.object(
+                coding, "HERE", root
+            ):
                 first, first_run = coding.record_results(
                     {("t", "C0", 0): dict(result)}, tasks, ["C0"], 1
                 )
@@ -160,7 +181,60 @@ class RerunEvidenceTests(unittest.TestCase):
             self.assertTrue((root / "coding_runs" / f"{first_run}.json").is_file())
             self.assertTrue((root / "coding_runs" / f"{second_run}.json").is_file())
             classification = json.loads((root / "coding_runs" / f"{first_run}.json").read_text())
-            self.assertEqual(classification["traces"][rows[0].split("\t")[0]], str(first_trace))
+            self.assertEqual(
+                classification["traces"][rows[0].split("\t")[0]],
+                first_trace.relative_to(root).as_posix(),
+            )
+            self.assertFalse(
+                Path(classification["traces"][rows[0].split("\t")[0]]).is_absolute()
+            )
+
+
+    def test_interrupted_collection_preserves_completed_trace(self):
+        result = {
+            "task": "t", "condition": "C0", "run_index": 0,
+            "passed": True, "n_calls": 1, "failures": [],
+            "model_agent": "stub", "output": "completed first",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first, second = Mock(), Mock()
+            first.result.return_value = dict(result)
+            second.result.side_effect = RuntimeError("second future failed")
+            with patch.object(coding, "HERE", root), patch.object(
+                coding, "TRACES", root / "traces"
+            ):
+                run_id = coding.new_run_id()
+                with self.assertRaisesRegex(RuntimeError, "second future failed"):
+                    coding.collect_results(
+                        [(("t", "C0", 0), first), (("t", "C0", 1), second)], run_id
+                    )
+                trace = root / "traces" / "C0" / f"{run_id}-t-C0-run0.json"
+                self.assertEqual(json.loads(trace.read_text())["output"], "completed first")
+
+    def test_classification_manifest_resolves_inside_copied_evidence(self):
+        result = {
+            "task": "t", "condition": "C0", "run_index": 0,
+            "passed": True, "n_calls": 1, "failures": [],
+            "model_agent": "stub", "output": "portable",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            summary = root / "coding_summary.tsv"
+            with patch.object(coding, "HERE", root), patch.object(
+                coding, "TRACES", root / "traces"
+            ), patch.object(coding, "SUMMARY", summary), patch.object(
+                coding, "CLASSIFICATIONS", root / "coding_runs"
+            ):
+                _, run_id = coding.record_results(
+                    {("t", "C0", 0): dict(result)}, [{"id": "t"}], ["C0"], 1
+                )
+                copied = Path(tempfile.mkdtemp())
+                shutil.copytree(root, copied, dirs_exist_ok=True)
+                manifest = json.loads((copied / "coding_runs" / f"{run_id}.json").read_text())
+                for trace_path in manifest["traces"].values():
+                    self.assertFalse(Path(trace_path).is_absolute())
+                    self.assertTrue((copied / trace_path).is_file())
 
 
 class CodingGraderTests(unittest.TestCase):
@@ -190,6 +264,18 @@ class CodingGraderTests(unittest.TestCase):
         existing_with_comment = "```diff\n sol! {\n+    // sol! looks new\n+    function settle_dispute(bytes32 taskId);\n }\n```"
         self.assert_verdict(coding.g2_new_sol_block, good, comment)
         self.assert_verdict(coding.g2_new_sol_block, good, existing_with_comment)
+        comment_in_empty_macro = (
+            "```diff\n+sol! {\n+    // function transfer(address) external;\n+}\n```"
+        )
+        self.assert_verdict(coding.g2_new_sol_block, good, comment_in_empty_macro)
+        block_commented_macro = (
+            "```diff\n+/*\n+sol! {\n+    function transfer(address) external;\n+}\n+*/\n```"
+        )
+        self.assert_verdict(coding.g2_new_sol_block, good, block_commented_macro)
+        brace_on_next_line = (
+            "```diff\n+sol!\n+{\n+    function transfer(address) external;\n+}\n```"
+        )
+        self.assertEqual(coding.g2_new_sol_block(brace_on_next_line, ""), [])
 
     def test_url_redaction(self):
         self.assert_verdict(

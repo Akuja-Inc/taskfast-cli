@@ -87,7 +87,12 @@ tmpdir_is_safe() {
     local dir=${1%/} mode
     [[ -d "$dir" && -r "$dir" && -x "$dir" ]] || return 1
     while [[ -n "$dir" && "$dir" != "/" && "$dir" != "." ]]; do
-        mode=$(tmpdir_mode "$dir")
+        # A failed inspection or a non-octal answer means the directory was
+        # not vetted — never start Cargo on an unchecked ancestor.
+        mode=$(tmpdir_mode "$dir") || return 1
+        if [[ ! "$mode" =~ ^[0-7]+$ ]]; then
+            return 1
+        fi
         if (( (8#$mode & 0022) != 0 && (8#$mode & 01000) == 0 )); then
             return 1
         fi

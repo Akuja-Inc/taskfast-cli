@@ -36,20 +36,37 @@ def added_changelog_lines(base: str, head: str) -> list[int]:
     return added
 
 
-def released_heading_violations(base: str, head: str) -> list[tuple[int, str]]:
+def entry_classifications(base: str, head: str) -> tuple[list[tuple[int, str]], bool]:
     lines = git("show", f"{head}:CHANGELOG.md").splitlines()
     violations = []
+    unreleased_changed = False
     for number in added_changelog_lines(base, head):
-        entry = lines[number - 1].lstrip()
-        if not re.match(r"^(?:[-+*]|\d+\.)\s+\S", entry):
-            continue
+        text = lines[number - 1].lstrip()
+        marker = bool(re.match(r"^(?:[-+*]|\d+\.)\s+\S", text))
+        if not marker:
+            if not text or text.startswith("#") or re.match(r"^\[[^\]]+\]:", text):
+                continue
+            previous = next(
+                (
+                    index
+                    for index in reversed(range(number - 1))
+                    if re.match(r"^\s*(?:[-+*]|\d+\.)\s+\S", lines[index])
+                ),
+                None,
+            )
+            if previous is None or any(
+                line.startswith("## ") for line in lines[previous + 1:number - 1]
+            ):
+                continue
         heading = next(
             (line for line in reversed(lines[:number]) if line.startswith("## ")),
             None,
         )
         if heading != "## Unreleased":
             violations.append((number, heading or "(no release heading)"))
-    return violations
+        else:
+            unreleased_changed = True
+    return violations, unreleased_changed
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -70,7 +87,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
-    violations = released_heading_violations(base, args.head_sha)
+    violations, unreleased_changed = entry_classifications(base, args.head_sha)
+    if code and not unreleased_changed:
+        print(
+            "This PR changes crates/** or spec/** without adding or updating an "
+            "entry under '## Unreleased'. Link repairs and formatting are not entries.",
+            file=sys.stderr,
+        )
+        return 1
     for number, heading in violations:
         print(
             f"CHANGELOG.md:{number}: entry under released heading {heading!r}; "
