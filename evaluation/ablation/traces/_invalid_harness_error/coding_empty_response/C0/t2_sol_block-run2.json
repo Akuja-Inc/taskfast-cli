@@ -1,0 +1,12 @@
+{
+  "task": "t2_sol_block",
+  "condition": "C0",
+  "run_index": 2,
+  "passed": false,
+  "n_calls": 1,
+  "failures": [
+    "output is not a unified diff \u2014 respond with one ```diff fence containing a git diff"
+  ],
+  "model_agent": "glm-5.3-flash",
+  "output": ""
+}

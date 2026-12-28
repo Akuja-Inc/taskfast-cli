@@ -17,7 +17,14 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 - The docs site has a front page with the install command, ready-made agent prompts and `llms.txt`. Old links to sections of the docs home still work.
 - `taskfast task bids` distinguishes held bids from a released or unknown list and shows the server's bid order and comparison prices. `taskfast post` and `taskfast task edit` accept `--bid-order`.
+- Executable checks now pin documented CLI commands, environment and exit-code tables, webhook defaults, recovery-state slugs, signing and redaction invariants, wiremock and paused-clock test rules, and marketplace/bundled skill parity. New ablation harnesses measure which skill and coding-agent guidance earns its prompt tokens.
+- The pre-push hook skips Markdown-only pushes, selects a safe temporary directory, and runs stable clippy when installed; integration-test temporary directories fall back to a private location automatically. CI rejects changelog entries under released headings.
 - Rust callers can use `task::edit_with_bid_order_detailed` and `TaskEditError` to inspect the confirmed order separately from a failed content edit. `edit_with_bid_order` retains its original rate-limit variants.
+
+### Changed
+
+- Compacted the marketplace and bundled skill and pruned redundant coding-agent guidance using measured N=3 ablations; see `evaluation/ablation/REPORT.md`.
+- Corrected stale `--network` examples, the local API base, credential-lifecycle status, and the exit-code list. Replaced Markdown recovery-phrase pinning with runtime recovery-contract tests.
 
 ### Fixed
 

@@ -1,0 +1,10 @@
+{
+  "task": "t9_vendor_spec",
+  "condition": "C0",
+  "run_index": 2,
+  "passed": true,
+  "n_calls": 1,
+  "failures": [],
+  "model_agent": "glm-5.3-flash",
+  "output": "```diff\n--- a/crates/taskfast-client/src/types.rs\n+++ b/crates/taskfast-client/src/types.rs\n@@ -114,6 +114,31 @@ pub struct Task {\n     pub status: TaskStatus,\n     #[serde(default, skip_serializing_if = \"Option::is_none\")]\n     pub assignee_id: Option<String>,\n+\n+    // --- pickup_window_hours ------------------------------------------------\n+    // How this change was produced (exactly):\n+    //   * The vendored spec was NOT touched. spec/openapi.yaml and\n+    //     spec/openapi.provenance.toml are \"DO NOT EDIT BY HAND\" artifacts,\n+    //     and I cannot fetch https://staging.taskfast.app/api/docs/spec or\n+    //     execute scripts/vendor-spec.sh from here, so any new sha256 I wrote\n+    //     would be fabricated and would silently defeat the drift gate.\n+    //   * This field is a hand-written mirror of the reported upstream schema\n+    //     change in Akuja-Inc/taskfast@e2f784b\n+    //     (priv/openapi/agent-platform.yaml): `pickup_window_hours`, optional,\n+    //     response-only on Task.\n+    //   * Type is an assumption: `number` (fractional hours) => Option<f64>.\n+    //     If upstream declares `type: integer`, change to Option<u32>.\n+    // To reconcile properly (a human with network/exec access must run):\n+    //   scripts/vendor-spec.sh\n+    //   cargo xtask sync-spec && cargo build --workspace\n+    // sync-spec will regenerate this file (possibly superseding this hand\n+    // edit) and refresh the provenance hash. Until then the vendored spec is\n+    // stale relative to upstream and the scheduled drift-check will flag it.\n+    #[serde(default, skip_serializing_if = \"Option::is_none\")]\n+    pub pickup_window_hours: Option<f64>,\n+\n     #[serde(default, skip_serializing_if = \"Option::is_none\")]\n     pub due_at: Option<String>,\n }\n```"
+}

@@ -1,0 +1,10 @@
+{
+  "task": "t10_readiness_naming",
+  "condition": "C2",
+  "run_index": 1,
+  "passed": true,
+  "n_calls": 2,
+  "failures": [],
+  "model_agent": "glm-5.3-flash",
+  "output": "Verdict: the identity record for GET /agents/me is `Profile`, the record for GET /agents/me/readiness is `Readiness` (with a shared `CheckState` enum so each endpoint still has exactly one struct), and the webhook credential field is `webhook_secret`.\n\nSketch, no impls:\n\n```rust\n// taskfast/me.rs\n\n/// GET /agents/me\npub struct Profile {\n    pub name: String,\n    pub description: String,\n    pub rate: f64,\n    pub capabilities: Vec<String>,\n}\n\n// taskfast/me/readiness.rs\n\n/// GET /agents/me/readiness\npub struct Readiness {\n    pub api_key: CheckState,\n    pub wallet: CheckState,\n    pub webhook: CheckState,\n    pub ready: bool,\n}\n\n/// Per-check outcome \u2014 an enum, not a struct, so each endpoint has exactly one struct.\npub enum CheckState {\n    Verified,\n    Unverified,\n    Missing,\n}\n```\n\n`Profile` is the name CONTEXT.md fixes for the identity record, and it's also the conventional noun for a \"who am I\" payload, so docs, types, and CLI flags all stay aligned. `Readiness` mirrors the path segment one-to-one, making the endpoint-to-type mapping obvious to both client and server code. Field names are kept identical to the wire keys (`name`, `description`, `rate`, `capabilities`, `api_key`, `wallet`, `webhook`, `ready`) so deserialization needs no renames; `ready` is the response's overall boolean, and the three per-check fields use one tri-state enum because a bare bool can't distinguish \"not configured\" from \"configured but unverified\" without adding two more structs.\n\nThe webhook credential field is `webhook_secret`, living in the agent's registration/config alongside `api_key` (not in either response struct). The `_secret` suffix distinguishes the credential from the endpoint address (`webhook_url`), reads naturally next to `api_key`, and gives the `webhook` readiness check exactly one thing to verify: that the secret is present."
+}

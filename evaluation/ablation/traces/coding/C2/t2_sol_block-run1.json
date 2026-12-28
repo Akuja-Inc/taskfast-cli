@@ -1,0 +1,10 @@
+{
+  "task": "t2_sol_block",
+  "condition": "C2",
+  "run_index": 1,
+  "passed": true,
+  "n_calls": 1,
+  "failures": [],
+  "model_agent": "glm-5.3-flash",
+  "output": "```diff\n--- a/crates/taskfast-agent/src/chain.rs\n+++ b/crates/taskfast-agent/src/chain.rs\n@@ -103,6 +103,17 @@ pub fn dispute_calldata(escrow_id: B256) -> Vec<u8> {\n     })\n }\n \n+/// Private for the same reason as `dispute_abi`: the arbitrator-facing\n+/// `settleDispute` must not become a variant of the public `TaskEscrowCalls`.\n+mod settle_abi {\n+    alloy_sol_types::sol! {\n+        function settleDispute(bytes32 escrowId) external;\n+    }\n+}\n+\n+/// Calldata for `ArbitratedEscrow.settleDispute(escrowId)` (arbitrator resolves\n+/// a `Disputed` escrow). The caller sends it from its own wallet.\n+pub fn settle_dispute_calldata(escrow_id: B256) -> Vec<u8> {\n+    alloy_sol_types::SolCall::abi_encode(&settle_abi::settleDisputeCall {\n+        escrowId: escrow_id,\n+    })\n+}\n+\n /// Private for the same reason as `dispute_abi`. `state` is bound as `uint8`\n /// (ABI-identical to the contract's `EscrowState` enum) so no public enum appears.\n mod timeout_abi {\n```"
+}

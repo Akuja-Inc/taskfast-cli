@@ -18,8 +18,118 @@ export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 
 step() { echo; echo "pre-push: $*"; }
 
+supply_chain_checks() {
+    if [[ "${TASKFAST_FULL_GATE:-0}" == "1" ]]; then
+        if command -v cargo-audit >/dev/null 2>&1; then
+            step "cargo audit --deny warnings=false"
+            cargo audit --deny warnings=false
+        else
+            echo "pre-push: TASKFAST_FULL_GATE=1 but cargo-audit not installed; skipping."
+            echo "pre-push:   cargo install cargo-audit"
+        fi
+
+        if command -v cargo-deny >/dev/null 2>&1; then
+            step "cargo deny check"
+            cargo deny check
+        else
+            echo "pre-push: TASKFAST_FULL_GATE=1 but cargo-deny not installed; skipping."
+            echo "pre-push:   cargo install cargo-deny"
+        fi
+
+        if command -v cargo-machete >/dev/null 2>&1; then
+            step "cargo machete"
+            cargo machete
+        else
+            echo "pre-push: TASKFAST_FULL_GATE=1 but cargo-machete not installed; skipping."
+            echo "pre-push:   cargo install cargo-machete --locked"
+        fi
+    fi
+}
+
+# stdin, one record per pushed ref: local_ref local_sha remote_ref remote_sha.
+# Every ref must be Markdown-only before the cargo gate can be skipped.
+changed=""
+complete_diff=1
+while read -r local_ref local_sha remote_ref remote_sha; do
+    # A new branch has a zero remote_sha — diff it against origin/main, and
+    # if even that baseline is unavailable run the gate.
+    if [[ "$remote_sha" == "0000000000000000000000000000000000000000" ]]; then
+        ref_changed=$(git diff --no-renames --name-only origin/main..."$local_sha" 2>/dev/null) || complete_diff=0
+    else
+        ref_changed=$(git diff --no-renames --name-only "$remote_sha" "$local_sha" 2>/dev/null) || complete_diff=0
+    fi
+    if [[ -n "$ref_changed" ]]; then
+        changed+="${changed:+$'\n'}$ref_changed"
+    fi
+done
+if (( complete_diff )) && [[ -n "$changed" ]] && ! grep -qv '\.md$' <<<"$changed"; then
+    if [[ "${TASKFAST_FULL_GATE:-0}" == "1" ]]; then
+        echo "pre-push: markdown-only push — running requested supply-chain checks"
+        supply_chain_checks
+    else
+        echo "pre-push: markdown-only push — skipping cargo steps"
+    fi
+    exit 0
+fi
+
+# File-state checks reject a temp path under a group- or world-writable,
+# non-sticky ancestor (e.g. a shared scratch mount), so vet TMPDIR and every
+# ancestor before the cargo steps — this automates the old "set TMPDIR" prose rule.
+tmpdir_mode() {
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        stat -f '%p' "$1"
+    else
+        stat -c '%a' "$1"
+    fi
+}
+
+tmpdir_is_safe() {
+    local dir=${1%/} mode
+    [[ -d "$dir" && -r "$dir" && -x "$dir" ]] || return 1
+    while [[ -n "$dir" && "$dir" != "/" && "$dir" != "." ]]; do
+        # A failed inspection or a non-octal answer means the directory was
+        # not vetted — never start Cargo on an unchecked ancestor.
+        mode=$(tmpdir_mode "$dir") || return 1
+        if [[ ! "$mode" =~ ^[0-7]+$ ]]; then
+            return 1
+        fi
+        if (( (8#$mode & 0022) != 0 && (8#$mode & 01000) == 0 )); then
+            return 1
+        fi
+        dir=$(dirname "$dir")
+    done
+    return 0
+}
+
+tmp="${TMPDIR:-/tmp}"
+[[ "$tmp" == /* ]] || tmp="$PWD/$tmp"
+if ! tmpdir_is_safe "$tmp"; then
+    if [[ -n ${HOME:-} ]] \
+        && mkdir -m 700 -p "$HOME/.cache/taskfast-pre-push-tmp" 2>/dev/null \
+        && chmod 700 "$HOME/.cache/taskfast-pre-push-tmp" 2>/dev/null \
+        && tmpdir_is_safe "$HOME/.cache/taskfast-pre-push-tmp"; then
+        export TMPDIR="$HOME/.cache/taskfast-pre-push-tmp"
+    elif tmpdir_is_safe /tmp; then
+        export TMPDIR=/tmp
+    else
+        echo "pre-push: '$tmp' (or an ancestor) is group- or world-writable without the sticky bit and no safe TMPDIR fallback worked; set TMPDIR to a 0700 directory." >&2
+        exit 1
+    fi
+fi
+
 step "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings"
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+# CI legs clippy on stable too; a pin that lags stable must not surface first
+# as a red PR check. Extra leg only when a stable toolchain actually exists.
+toolchains=$(rustup toolchain list 2>/dev/null || true)
+if grep -q '^stable' <<<"$toolchains"; then
+    pin=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml 2>/dev/null | head -n1 || true)
+    if [[ -n "$pin" && "$pin" != "stable" ]] && cargo +stable --version >/dev/null 2>&1; then
+        step "cargo +stable clippy --workspace --all-targets --all-features --locked -- -D warnings"
+        cargo +stable clippy --workspace --all-targets --all-features --locked -- -D warnings
+    fi
+fi
 
 step "cargo test --workspace --locked"
 cargo test --workspace --locked
@@ -29,33 +139,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
 # Opt-in: catch supply-chain regressions (RUSTSEC / license / banned deps)
 # before the push hits CI. Requires: cargo install cargo-audit cargo-deny
-if [[ "${TASKFAST_FULL_GATE:-0}" == "1" ]]; then
-    if command -v cargo-audit >/dev/null 2>&1; then
-        step "cargo audit --deny warnings=false"
-        cargo audit --deny warnings=false
-    else
-        echo "pre-push: TASKFAST_FULL_GATE=1 but cargo-audit not installed; skipping."
-        echo "pre-push:   cargo install cargo-audit"
-    fi
-
-    if command -v cargo-deny >/dev/null 2>&1; then
-        step "cargo deny check"
-        cargo deny check
-    else
-        echo "pre-push: TASKFAST_FULL_GATE=1 but cargo-deny not installed; skipping."
-        echo "pre-push:   cargo install cargo-deny"
-    fi
-
-    # Catches unused workspace deps before CI. Flags generated-code false
-    # positives too — silence via [package.metadata.cargo-machete] ignored.
-    if command -v cargo-machete >/dev/null 2>&1; then
-        step "cargo machete"
-        cargo machete
-    else
-        echo "pre-push: TASKFAST_FULL_GATE=1 but cargo-machete not installed; skipping."
-        echo "pre-push:   cargo install cargo-machete --locked"
-    fi
-fi
+supply_chain_checks
 
 echo
 echo "pre-push: ok"

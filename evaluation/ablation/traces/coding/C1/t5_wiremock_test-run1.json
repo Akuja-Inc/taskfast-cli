@@ -1,0 +1,15 @@
+{
+  "task": "t5_wiremock_test",
+  "condition": "C1",
+  "run_index": 1,
+  "passed": false,
+  "n_calls": 1,
+  "failures": [
+    "mock must match the request method explicitly (AGENTS.md wiremock rule)",
+    "mock must match the request path explicitly (AGENTS.md wiremock rule)",
+    "does not assert unexpected requests via received_requests() (AGENTS.md wiremock rule)",
+    "authenticated POST test should pin the auth header (header(... x-api-key ...) or assert its absence)"
+  ],
+  "model_agent": "glm-5.3-flash",
+  "output": "```diff\n--- a/crates/taskfast-cli/tests/bid.rs\n+++ b/crates/taskfast-cli/tests/bid.rs\n@@\n async fn create_401_surfaces_as_auth_error() {\n     let server = MockServer::start().await;\n     Mock::given(method(\"POST\"))\n         .and(path(format!(\"/tasks/{TASK_ID}/bids\")))\n         .respond_with(ResponseTemplate::new(401).set_body_json(json!({\n             \"error\": \"inva\n```"
+}

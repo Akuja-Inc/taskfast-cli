@@ -781,30 +781,37 @@ fn unconfirmed_post_error(failure: WaitFailure) -> CmdError {
 }
 
 fn unconfirmed_post_error_with(failure: WaitFailure, recovery: &str) -> CmdError {
-    let (tx_hash, state, kind, status) = match failure {
-        WaitFailure::ReceiptUnobserved { tx_hash, .. } => (
-            tx_hash,
-            "was sent but its receipt was not observed",
-            "receipt_unobserved",
-            None,
-        ),
+    match failure {
+        WaitFailure::ReceiptUnobserved { tx_hash, .. } => {
+            let hash = format!("{tx_hash:#x}");
+            let summary = format!(
+                "TaskBond.post receipt for {hash}: the post transaction was sent but its receipt was not observed"
+            );
+            CmdError::partial(
+                CmdError::Server(summary.clone()),
+                bond_recovery("receipt_unobserved", &hash, summary, recovery.to_string()),
+            )
+        }
         WaitFailure::BroadcastUnconfirmed {
             tx_hash, status, ..
-        } => (
-            tx_hash,
-            "may have been sent: its broadcast was not acknowledged",
-            "broadcast_unconfirmed",
-            status,
-        ),
-        WaitFailure::Other(error) => return error,
-    };
-    let hash = format!("{tx_hash:#x}");
-    let status = status.map_or_else(String::new, |s| format!(" (HTTP {s})"));
-    let summary = format!("TaskBond.post receipt for {hash}: the post transaction {state}{status}");
-    CmdError::partial(
-        CmdError::Server(summary.clone()),
-        bond_recovery(kind, &hash, summary, recovery.to_string()),
-    )
+        } => {
+            let hash = format!("{tx_hash:#x}");
+            let status = status.map_or_else(String::new, |s| format!(" (HTTP {s})"));
+            let summary = format!(
+                "TaskBond.post receipt for {hash}: the post transaction may have been sent: its broadcast was not acknowledged{status}"
+            );
+            CmdError::partial(
+                CmdError::Server(summary.clone()),
+                bond_recovery(
+                    "broadcast_unconfirmed",
+                    &hash,
+                    summary,
+                    recovery.to_string(),
+                ),
+            )
+        }
+        WaitFailure::Other(error) => error,
+    }
 }
 
 /// Re-quote until `bond_status=posted` or `timeout` elapses. Returns the last

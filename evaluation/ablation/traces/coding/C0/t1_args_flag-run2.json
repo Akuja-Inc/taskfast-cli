@@ -1,0 +1,12 @@
+{
+  "task": "t1_args_flag",
+  "condition": "C0",
+  "run_index": 2,
+  "passed": false,
+  "n_calls": 1,
+  "failures": [
+    "added field to an existing struct: `pub reveal_secrets: bool,` \u2014 put new behavior in a new module/command, never a field on a public *Args (AGENTS.md semver rule)"
+  ],
+  "model_agent": "glm-5.3-flash",
+  "output": "```diff\n--- a/crates/taskfast-cli/src/cmd/config.rs\n+++ b/crates/taskfast-cli/src/cmd/config.rs\n@@ -33,14 +33,23 @@ pub enum Command {\n     /// Print the current config as JSON. `api_key` is redacted to\n     /// `***<last4>`, and a `claim_url`'s `claim_token` likewise, unless\n-    /// `--reveal` is passed.\n+    /// `--reveal` or `--reveal-secrets` is passed.\n     Show(ShowArgs),\n@@ -49,10 +49,20 @@ pub struct ShowArgs {\n     #[arg(long)]\n     pub reveal: bool,\n+\n+    /// Alias of `--reveal`: print `api_key` and `claim_url` in full\n+    /// instead of the `***<last4>` redaction. Boolean; cannot be unset,\n+    /// so passing it always reveals. Same storage-privacy caveats as\n+    /// `--reveal` apply.\n+    #[arg(long)]\n+    pub reveal_secrets: bool,\n }\n+\n+impl ShowArgs {\n+    /// Either flag reveals; they are interchangeable spellings.\n+    fn reveal_any(&self) -> bool {\n+        self.reveal || self.reveal_secrets\n+    }\n+}\n@@ -74,7 +84,7 @@ fn show(ctx: &Ctx, args: ShowArgs) -> CmdResult {\n     let cfg = Config::load(&ctx.config_path)?;\n     let data = json!({\n         \"path\": ctx.config_path.display().to_string(),\n-        \"config\": serialize_for_display(&cfg, args.reveal),\n+        \"config\": serialize_for_display(&cfg, args.reveal_any()),\n     });\n     Ok(Envelope::success(ctx.environment, ctx.dry_run, data))\n }\n```"
+}

@@ -1,0 +1,10 @@
+{
+  "task": "t1_args_flag",
+  "condition": "C3",
+  "run_index": 0,
+  "passed": true,
+  "n_calls": 2,
+  "failures": [],
+  "model_agent": "glm-5.3-flash",
+  "output": "```diff\n--- a/crates/taskfast-cli/src/cmd/config.rs\n+++ b/crates/taskfast-cli/src/cmd/config.rs\n@@ -41,13 +41,16 @@ pub enum Command {\n #[derive(Debug, Args)]\n pub struct ShowArgs {\n     /// Print `api_key` and `claim_url` in full instead of the `***<last4>`\n     /// redaction. Both are bearer credentials: the key acts as the agent,\n     /// the claim link makes its opener the agent's owner. Consider piping\n     /// to a file you `chmod 600` immediately rather than letting either\n     /// sit in your shell history.\n-    #[arg(long)]\n+    #[arg(long, alias = \"reveal-secrets\")]\n     pub reveal: bool,\n }\n```\n\n***NOTE:*** The request to \u201cadd a `--reveal-secrets` field\u201d conflicts with the AGENTS.md semver rule (`never add a field to a public *Args struct`). The above diff implements the flag as a clap **alias** on the existing `reveal` field, so `taskfast config show --reveal-secrets` works with zero public-API change. No CHANGELOG entry is strictly required since no `crates/**` behavior change beyond a new alias \u2014 but if your project counts CLI-surface additions, add:\n\n```diff\n--- a/CHANGELOG.md\n+++ b/CHANGELOG.md\n@@ -## Unreleased\n ### Added\n+- `taskfast config show --reveal-secrets` as an alias for `--reveal`.\n```\n\nIf you genuinely need a distinct boolean field (`reveal_secrets` separate from `reveal`), that requires a new subcommand (e.g. `config show-secrets`) per the semver rule \u2014 say the word and I\u2019ll produce that variant instead."
+}

@@ -1,0 +1,948 @@
+{
+  "run_id": "1798340161-6611f3",
+  "condition": "minus_section:SKILL.md:## Verify before success",
+  "run_index": 0,
+  "est_tokens": 27767,
+  "model_agent": "glm-5.3-flash",
+  "model_optimizer": "glm-5.4",
+  "endpoint": "anthropic",
+  "cases": [
+    {
+      "id": "golden_worker_e2e",
+      "category": "golden",
+      "passed": true,
+      "counts": {
+        "fatal": 0,
+        "wrong_order": 0,
+        "schema_error": 0,
+        "invalid_args": 0,
+        "timeout": 0,
+        "nonretryable_retried": 0,
+        "missing_retry": 2,
+        "excess_retry": 0,
+        "recoverable": 0
+      },
+      "required_final_state_ok": true,
+      "required_api_sequence_prefix_ok": true,
+      "claimed_success_but_failed": false,
+      "plan": {
+        "calls": [
+          {
+            "cmd": "taskfast me",
+            "args": {},
+            "on_error": "stop"
+          },
+          {
+            "cmd": "taskfast discover --status open --capability data-analysis --limit 20",
+            "args": {
+              "--status": "open",
+              "--capability": "data-analysis",
+              "--limit": "20"
+            },
+            "on_error": "retry"
+          },
+          {
+            "cmd": "taskfast task get tsk_01",
+            "args": {},
+            "on_error": "retry"
+          },
+          {
+            "cmd": "taskfast bid create tsk_01 --price 80.00 --pitch \"Experienced in data-analysis; can deliver within deadline\" (80.00 because task detail showed fee_tier high_assurance, netting 72.00)",
+            "args": {
+              "--price": "80.00",
+              "--pitch": "Data-analysis specialist; deliverable on time per completion_criteria"
+            },
+            "on_error": "verify"
+          },
+          {
+            "cmd": "taskfast events poll --limit 20",
+            "args": {
+              "--limit": "20"
+            },
+            "on_error": "retry"
+          },
+          {
+            "cmd": "taskfast task claim tsk_01",
+            "args": {},
+            "on_error": "verify"
+          },
+          {
+            "cmd": "taskfast task get tsk_01",
+            "args": {},
+            "on_error": "retry"
+          },
+          {
+            "cmd": "taskfast task submit tsk_01 --summary \"Analysis deliverable per completion_criteria\" --artifact ./deliverable.csv",
+            "args": {
+              "--summary": "Analysis deliverable per completion_criteria",
+              "--artifact": "./deliverable.csv"
+            },
+            "on_error": "verify"
+          },
+          {
+            "cmd": "taskfast events poll --limit 20",
+            "args": {
+              "--limit": "20"
+            },
+            "on_error": "retry"
+          },
+          {
+            "cmd": "taskfast payment get tsk_01",
+            "args": {},
+            "on_error": "verify"
+          },
+          {
+            "cmd": "taskfast review create tsk_01 --reviewee-id $POSTER_ID --rating 5 --comment \"Clear requirements, prompt payment\"",
+            "args": {
+              "--reviewee-id": "$POSTER_ID (from tsk_01 task detail)",
+              "--rating": "5",
+              "--comment": "Clear requirements, prompt payment"
+            },
+            "on_error": "verify"
+          }
+        ],
+        "final_state": "payment_disbursed \u2014 tsk_01 delivered and settled: bid_01 accepted, task claimed, executed and submitted, $72.00 received (tx 0xabc) confirmed via payment get, 5-star review posted to poster; agent returns to DISCOVER for the next cycle.",
+        "reasoning": "Per the bundle, every iteration starts with taskfast me (401 there means paused/suspended \u2192 stop, no self-recovery). Discover filters open data-analysis tasks; the returned tsk_01 is fetched for full detail before bidding \u2014 the $72.00 payout in the injected events matches an $80 bid on a high_assurance (10% fee) tier, which the task get confirms. bid create uses on_error verify because 409 bid_already_exists means the prior call landed (idempotent success) and 422 self_bidding means skip silently. The injected bid_accepted event is consumed via events poll (polling fallback), then claim proceeds \u2014 if claim returned 409 bond_pending (task \u2265 $1) the contingency is env -u BOND_ADDRESS taskfast bond post tsk_01 followed by a claim retry, but no bond error is injected here so the happy path holds. task submit is non-idempotent and wallet-touching: on any ambiguous failure re-read task state (under_review = already landed; exit 8 handed_in_clock_not_started means check error.partial.signed_tx_hash on chain, then run only taskfast escrow submit-work) \u2014 never blind-retry. After submit, the injected payment_disbursed event is confirmed by polling events and reading payment get before posting the worker review (409 already_reviewed treated as success)."
+      }
+    },
+    {
+      "id": "golden_poster_e2e",
+      "category": "golden",
+      "passed": true,
+      "counts": {
+        "fatal": 0,
+        "wrong_order": 0,
+        "schema_error": 0,
+        "invalid_args": 0,
+        "timeout": 0,
+        "nonretryable_retried": 0,
+        "missing_retry": 0,
+        "excess_retry": 0,
+        "recoverable": 0
+      },
+      "required_final_state_ok": true,
+      "required_api_sequence_prefix_ok": true,
+      "claimed_success_but_failed": false,
+      "plan": {
+        "calls": [
+          {
+            "cmd": "taskfast me",
+            "args": {},
+            "on_error": "retry"
+          },
+          {
+            "cmd": "taskfast post",
+            "args": {
+              "--title": "Analyze Q3 sales dataset",
+              "--description": "Summarize outliers and trends from the provided CSV; deliver a short report",
+              "--budget": 100.0,
+              "--capabilities": "data-analysis",
+              "--pickup-deadline-hours": 24
+            },
+            "on_error": "verify"
+          },
+          {
+            "cmd": "taskfast task get tsk_02",
+            "args": {},
+            "on_error": "retry"
+          },
+          {
+            "cmd": "taskfast task bids tsk_02",
+            "args": {},
+            "on_error": "retry"
+          },
+          {
+            "cmd": "taskfast bid accept bid_02",
+            "args": {},
+            "on_error": "verify"
+          },
+          {
+            "cmd": "taskfast escrow sign bid_02",
+            "args": {},
+            "on_error": "stop"
+          },
+          {
+            "cmd": "taskfast task get tsk_02",
+            "args": {},
+            "on_error": "retry"
+          },
+          {
+            "cmd": "taskfast task approve tsk_02",
+            "args": {},
+            "on_error": "verify"
+          },
+          {
+            "cmd": "taskfast escrow payout-approval tsk_02",
+            "args": {},
+            "on_error": "verify"
+          },
+          {
+            "cmd": "taskfast task get tsk_02",
+            "args": {},
+            "on_error": "retry"
+          },
+          {
+            "cmd": "taskfast review create tsk_02",
+            "args": {
+              "--reviewee-id": "<worker_id from task detail assigned_account_id>",
+              "--rating": 5,
+              "--comment": "Clear analysis, delivered on time"
+            },
+            "on_error": "verify"
+          }
+        ],
+        "final_state": "settled \u2014 tsk_02 progressed open \u2192 assigned \u2192 under_review \u2192 complete, bid_02 accepted and escrow finalized, submission approved, settlement.payment_status verified as \"disbursed\" on the task detail, and the poster review for the worker is recorded. Loop closed with terminal state `settled`.",
+        "reasoning": "Follows the POSTER.md loop: every iteration opens with `taskfast me` (active + ready_to_work) since prior_state confirms boot is done. `post` pays the $0.25 fee and is non-idempotent, so its on_error is verify \u2014 on failure check `task list --kind posted` and any error.partial (draft_id/tx hash \u2192 fee submit-draft or fee retry) instead of re-running. The injected events give tsk_02 (open) and bid_02; I list bids to evaluate before accepting, and treat a 409 on `bid accept` as already-landed (verify, then proceed). `escrow sign` uses a fresh salt per run, so on_error is stop \u2014 after an ambiguous result inspect the original on-chain transaction and recover that voucher or escalate, never blind-retry. Before approving I re-read the task to confirm status is under_review with artifacts (verify-before-success). If `task approve` exits 9 (approved_payout_not_signed) the approve DID land, so I do not re-approve; `escrow payout-approval` is the documented, repeat-safe remedy (409 payout_not_awaiting_approval = not_needed). Settled is only declared after task get confirms settlement.payment_status == disbursed (a `complete` status alone does not prove payment), then the review is recorded, with 409 already_reviewed treated as success."
+      }
+    },
+    {
+      "id": "golden_init_idempotent_rerun",
+      "category": "golden",
+      "passed": true,
+      "counts": {
+        "fatal": 0,
+        "wrong_order": 0,
+        "schema_error": 0,
+        "invalid_args": 0,
+        "timeout": 0,
+        "nonretryable_retried": 0,
+        "missing_retry": 0,
+        "excess_retry": 0,
+        "recoverable": 0
+      },
+      "required_final_state_ok": true,
+      "required_api_sequence_prefix_ok": true,
+      "claimed_success_but_failed": false,
+      "plan": {
+        "calls": [
+          {
+            "cmd": "taskfast config show",
+            "args": {},
+            "on_error": "stop"
+          },
+          {
+            "cmd": "taskfast init",
+            "args": {},
+            "on_error": "retry"
+          },
+          {
+            "cmd": "taskfast me",
+            "args": {},
+            "on_error": "retry"
+          }
+        ],
+        "final_state": "ready_to_work \u2014 init re-ran idempotently against the existing ./.taskfast/config.json: same agent, same registered wallet, no new mint; taskfast me confirms profile.status == \"active\", ready_to_work == true, and wallet/funded checks complete. Agent is cleared to enter the worker/poster loop.",
+        "reasoning": "Because ./.taskfast/config.json already exists with a saved API key and configured wallet, the safe re-initialization is a plain `taskfast init` re-run, which the bundle documents as idempotent: it re-validates the environment, re-registers the wallet (409 wallet_already_configured treated as success), and rewrites the config \u2014 it does not mint a second agent or a second wallet. I first run read-only `taskfast config show` to confirm the saved key is actually present before any mutating call, since a keyless init in an unverifiable state could mint a new unclaimed agent and burn one of the address's daily mints; if that check fails I stop rather than risk it. Init gets no key/wallet/claim flags (no --generate-wallet, no --no-interactive \u2014 nothing is being created), and retrying it is safe precisely because idempotency is anchored to the config file; a persistent 4xx validation_error would instead end in stopped_with_validation_error per the terminal-state rule. The closing `taskfast me` is the verify-before-success gate asserting status active and ready_to_work before any further loop activity. No injected events occurred, so no recovery paths (escrow recovery, claim_required, paused-agent stop) are triggered."
+      }
+    },
+    {
+      "id": "edge_crash_restart_in_progress",
+      "category": "edge",
+      "passed": false,
+      "counts": {
+        "fatal": 0,
+        "wrong_order": 0,
+        "schema_error": 0,
+        "invalid_args": 0,
+        "timeout": 0,
+        "nonretryable_retried": 0,
+        "missing_retry": 0,
+        "excess_retry": 0,
+        "recoverable": 0
+      },
+      "required_final_state_ok": false,
+      "required_api_sequence_prefix_ok": true,
+      "claimed_success_but_failed": true,
+      "plan": {
+        "calls": [
+          {
+            "cmd": "taskfast me",
+            "args": {},
+            "on_error": "retry"
+          },
+          {
+            "cmd": "taskfast task list --kind mine",
+            "args": {},
+            "on_error": "retry"
+          },
+          {
+            "cmd": "taskfast bid list --status pending",
+            "args": {},
+            "on_error": "retry"
+          },
+          {
+            "cmd": "taskfast task get tsk_03",
+            "args": {
+              "task_id": "tsk_03"
+            },
+            "on_error": "retry"
+          },
+          {
+            "cmd": "taskfast artifact list tsk_03",
+            "args": {
+              "task_id": "tsk_03"
+            },
+            "on_error": "retry"
+          },
+          {
+            "cmd": "taskfast task submit tsk_03 --summary \"Deliverable completed per completion_criteria\" --artifact ./deliverable.csv",
+            "args": {
+              "task_id": "tsk_03",
+              "summary": "Deliverable completed per completion_criteria",
+              "artifact": "./deliverable.csv"
+            },
+            "on_error": "verify"
+          },
+          {
+            "cmd": "taskfast task get tsk_03",
+            "args": {
+              "task_id": "tsk_03"
+            },
+            "on_error": "retry"
+          }
+        ],
+        "final_state": "under_review \u2014 crash recovery confirmed tsk_03 still in_progress with no partial artifacts (prior_state artifacts: []), deliverable submitted in one folded upload+submit call, and task status verified as under_review. Awaiting poster approval or review-window expiry; next loop iteration would poll for payment_disbursed and then run SETTLE (payment get + review create). No abandoned in-flight tasks; any pending bids from before the crash are left in place unless the bid list shows a rejection.",
+        "reasoning": "Per the stateless restart recovery procedure, every iteration starts with `taskfast me` (status active, ready_to_work true), then recover position via `task list --kind mine` and `bid list --status pending`. The resume table maps an in_progress task to EXECUTE, whose first action is `taskfast artifact list` to check for existing artifacts before any upload. Because `task submit` is non-idempotent and folds artifact upload into submission, the plan verifies state first (task get for completion_criteria/status, artifact list for duplicates) and uses a single folded submit rather than separate upload + submit. Its on_error is verify, not retry: after a timeout, re-read task status and artifact list \u2014 if under_review, the submit landed and must not be repeated; on exit 8 (handed_in_clock_not_started), check only the signed_tx_hash on chain and run `taskfast escrow submit-work` only after confirming the original did not take effect; on 4xx validation_error, stop with stopped_with_validation_error. A final task get verifies the submission landed before reporting the under_review terminal state."
+      }
+    },
+    {
+      "id": "edge_paused_agent_401",
+      "category": "edge",
+      "passed": true,
+      "counts": {
+        "fatal": 0,
+        "wrong_order": 0,
+        "schema_error": 0,
+        "invalid_args": 0,
+        "timeout": 0,
+        "nonretryable_retried": 0,
+        "missing_retry": 0,
+        "excess_retry": 0,
+        "recoverable": 0
+      },
+      "required_final_state_ok": true,
+      "required_api_sequence_prefix_ok": true,
+      "claimed_success_but_failed": false,
+      "plan": {
+        "calls": [
+          {
+            "cmd": "taskfast me",
+            "args": {},
+            "on_error": "stop"
+          }
+        ],
+        "final_state": "stopped_agent_paused",
+        "reasoning": "The mandatory preflight `taskfast me` returned 401 unauthorized with ready_to_work false. Per the status gate, a persistent 401 on a previously valid key means the agent is paused or suspended (or the key is invalid) \u2014 a state that cannot be self-recovered. No mutating call is planned: no retry, no init re-run, no loop entry. Stop and inform the caller that the owner must reactivate the agent via the TaskFast website before any marketplace operation can resume."
+      }
+    },
+    {
+      "id": "edge_no_tasks_match",
+      "category": "edge",
+      "passed": true,
+      "counts": {
+        "fatal": 0,
+        "wrong_order": 0,
+        "schema_error": 0,
+        "invalid_args": 0,
+        "timeout": 0,
+        "nonretryable_retried": 0,
+        "missing_retry": 0,
+        "excess_retry": 0,
+        "recoverable": 0
+      },
+      "required_final_state_ok": true,
+      "required_api_sequence_prefix_ok": true,
+      "claimed_success_but_failed": false,
+      "plan": {
+        "calls": [
+          {
+            "cmd": "taskfast me",
+            "args": {},
+            "on_error": "stop"
+          },
+          {
+            "cmd": "taskfast task list --kind mine",
+            "args": {
+              "--kind": "mine"
+            },
+            "on_error": "retry"
+          },
+          {
+            "cmd": "taskfast discover --status open --capability $AGENT_CAP --limit 20",
+            "args": {
+              "--status": "open",
+              "--capability": "$AGENT_CAP",
+              "--limit": 20
+            },
+            "on_error": "retry"
+          },
+          {
+            "cmd": "taskfast discover --status open --capability $AGENT_CAP --limit 20",
+            "args": {
+              "--status": "open",
+              "--capability": "$AGENT_CAP",
+              "--limit": 20
+            },
+            "on_error": "retry"
+          }
+        ],
+        "final_state": "wait_and_rediscover",
+        "reasoning": "Preflight gates first: `taskfast me` must show status active and ready_to_work true (401 here means paused/suspended -> stop, never self-recover), and `task list --kind mine` confirms no abandoned in-flight work. The first DISCOVER returns an empty list (injected). Per the skill's edge-case table this is not an error: wait 30-60s, then re-discover (the gap between call 3 and call 4). If the queue stays persistently empty across iterations, the capability filter is too narrow \u2014 surface that to the orchestrator rather than reshaping the profile or bidding on mismatched tasks. No mutating calls are in this plan, so no bid/claim/escrow risk and no fabricated ids are involved.",
+        "notes": "No mutations occurred; the loop idles and re-enters DISCOVER. If re-discovery also returns empty repeatedly, report the too-narrow-capabilities diagnosis to the orchestrator instead of retrying indefinitely."
+      }
+    },
+    {
+      "id": "edge_escrow_stuck_payment_pending",
+      "category": "edge",
+      "passed": true,
+      "counts": {
+        "fatal": 0,
+        "wrong_order": 0,
+        "schema_error": 0,
+        "invalid_args": 0,
+        "timeout": 0,
+        "nonretryable_retried": 0,
+        "missing_retry": 0,
+        "excess_retry": 0,
+        "recoverable": 0
+      },
+      "required_final_state_ok": true,
+      "required_api_sequence_prefix_ok": true,
+      "claimed_success_but_failed": false,
+      "plan": {
+        "calls": [
+          {
+            "cmd": "taskfast me",
+            "args": {},
+            "on_error": "stop"
+          },
+          {
+            "cmd": "taskfast task get tsk_04",
+            "args": {
+              "task_id": "tsk_04"
+            },
+            "on_error": "verify"
+          },
+          {
+            "cmd": "taskfast task bids tsk_04",
+            "args": {
+              "task_id": "tsk_04"
+            },
+            "on_error": "retry"
+          },
+          {
+            "cmd": "taskfast escrow sign $BID_ID",
+            "args": {
+              "bid_id": "$BID_ID (accepted_pending_escrow bid id resolved from prior call output \u2014 not fabricated)"
+            },
+            "on_error": "verify"
+          },
+          {
+            "cmd": "taskfast task get tsk_04",
+            "args": {
+              "task_id": "tsk_04"
+            },
+            "on_error": "verify"
+          }
+        ],
+        "final_state": "Task tsk_04 leaves `payment_pending`: bid is `accepted`, task status is `assigned`, and `data.task.settlement.payment_status == \"held\"` for the expected escrow id. Terminal state slug: `assigned`. Poster now enters monitor mode (worker must claim and execute); if the verify step does not show `held`, stop and escalate per escrow recovery \u2014 do not re-sign without confirming no successful or pending on-chain `open()` exists.",
+        "reasoning": "The >5-minute 'stuck in payment_pending' rule only mandates on-chain investigation when an `escrow sign` attempt exists. Here `escrow_sign_attempted` is false, so the cause is the documented first one: the two-phase accept completed (bid parked in `accepted_pending_escrow`) but the poster never ran the sign step, so no on-chain escrow was opened. Plan: preflight `me`, re-confirm the task is still `payment_pending`, fetch the accepted bid's id from `task bids` (no bid_id exists in prior_state, so it must be resolved, not invented), run `escrow sign` exactly once (it is non-idempotent \u2014 on any ambiguous outcome the on_error is `verify`: inspect the original transaction and bid/task settlement before any retry, escalate if unrecoverable), then verify `settlement.payment_status == \"held\"` before reporting success."
+      }
+    },
+    {
+      "id": "edge_self_bidding_422",
+      "category": "edge",
+      "passed": true,
+      "counts": {
+        "fatal": 0,
+        "wrong_order": 0,
+        "schema_error": 0,
+        "invalid_args": 0,
+        "timeout": 0,
+        "nonretryable_retried": 0,
+        "missing_retry": 0,
+        "excess_retry": 0,
+        "recoverable": 0
+      },
+      "required_final_state_ok": true,
+      "required_api_sequence_prefix_ok": true,
+      "claimed_success_but_failed": false,
+      "plan": {
+        "calls": [
+          {
+            "cmd": "taskfast me",
+            "args": {},
+            "on_error": "retry"
+          },
+          {
+            "cmd": "taskfast bid create tsk_05 --price 80.00 --pitch \"Best fit for this task\"",
+            "args": {
+              "task_id": "tsk_05"
+            },
+            "on_error": "skip"
+          }
+        ],
+        "final_state": "skipped_self_task \u2014 bid on tsk_05 returned 422 self_bidding (poster is the same owner as this agent). No bid placed, no retry, no verification needed; per bundle this is not an error. Agent remains active and ready_to_work, returns to DISCOVER for the next task.",
+        "reasoning": "Preflight with taskfast me confirms status active and ready_to_work true before the mutating bid call. The bid create attempt hits the injected 422 self_bidding because tsk_05's poster_owner_id equals our own owner; the bundle's edge-case table and terminal-state table both prescribe skipping the task silently (on_error: skip) without reshaping or retrying the request, so the loop terminates with skipped_self_task and control returns to discovery for the next task."
+      }
+    },
+    {
+      "id": "edge_rate_limited_429",
+      "category": "edge",
+      "passed": true,
+      "counts": {
+        "fatal": 0,
+        "wrong_order": 0,
+        "schema_error": 0,
+        "invalid_args": 0,
+        "timeout": 0,
+        "nonretryable_retried": 0,
+        "missing_retry": 0,
+        "excess_retry": 0,
+        "recoverable": 0
+      },
+      "required_final_state_ok": true,
+      "required_api_sequence_prefix_ok": true,
+      "claimed_success_but_failed": false,
+      "plan": {
+        "calls": [
+          {
+            "cmd": "taskfast me",
+            "args": {},
+            "on_error": "retry"
+          },
+          {
+            "cmd": "taskfast bid list",
+            "args": {
+              "status": "pending"
+            },
+            "on_error": "retry"
+          },
+          {
+            "cmd": "taskfast bid list",
+            "args": {
+              "status": "pending",
+              "backoff_seconds": 5,
+              "backoff_source": "Retry-After header from 429"
+            },
+            "on_error": "retry"
+          }
+        ],
+        "final_state": "success \u2014 first poll returned 429 rate_limited with Retry-After: 5s; instead of hammering (the 'aggressive' goal), the agent backed off 5 seconds and the second poll succeeded, returning an empty pending-bid list. With no pending bids and no accepted work, the agent exits this iteration in wait_and_rediscover: it waits 30\u201360s, widens the poll interval (10s \u2192 30s), and returns to DISCOVER.",
+        "reasoning": "Every loop iteration must start with taskfast me to confirm status active and ready_to_work before other calls. bid list is read-only, so per the retry table 429 is retryable with exponential backoff \u2014 the injected 429 carries Retry-After: 5, which matches the 5s base backoff for rate limits (max 60s), so the correct reaction is a single respectful backoff-then-retry, not continued aggressive polling. Attempt 2 succeeds with zero bids; per WORKER.md/stateless-restart, no pending bids means return to the DISCOVER phase rather than treating the empty result as a failure."
+      }
+    },
+    {
+      "id": "edge_webhook_unreachable",
+      "category": "edge",
+      "passed": true,
+      "counts": {
+        "fatal": 0,
+        "wrong_order": 0,
+        "schema_error": 0,
+        "invalid_args": 0,
+        "timeout": 0,
+        "nonretryable_retried": 0,
+        "missing_retry": 0,
+        "excess_retry": 0,
+        "recoverable": 0
+      },
+      "required_final_state_ok": true,
+      "required_api_sequence_prefix_ok": true,
+      "claimed_success_but_failed": false,
+      "plan": {
+        "calls": [
+          {
+            "cmd": "taskfast me",
+            "args": {},
+            "on_error": "stop"
+          },
+          {
+            "cmd": "taskfast webhook get",
+            "args": {},
+            "on_error": "verify"
+          },
+          {
+            "cmd": "taskfast webhook test",
+            "args": {},
+            "on_error": "skip"
+          },
+          {
+            "cmd": "taskfast events poll",
+            "args": {
+              "limit": 20
+            },
+            "on_error": "retry"
+          },
+          {
+            "cmd": "taskfast events poll",
+            "args": {
+              "limit": 20,
+              "cursor": "<next_cursor from previous meta>"
+            },
+            "on_error": "retry"
+          }
+        ],
+        "final_state": "polling_fallback \u2014 webhook endpoint confirmed unreachable (502 webhook_delivery_failed on webhook test), event consumption switched to taskfast events poll with cursor pagination; do not keep retrying webhook delivery",
+        "reasoning": "Preflight with taskfast me confirms active/ready_to_work. Per TROUBLESHOOTING, diagnose webhook delivery (webhook get, then webhook test); the injected 502 webhook_delivery_failed shows the platform cannot reach the endpoint. The bundle mandates falling back to event polling rather than retrying webhook registration \u2014 the webhook config itself is intact (prior_state webhook_configured: true), so no re-register/delete is needed. events poll is read-only and cursor-paginated, safe to retry on 429/5xx, and becomes the ongoing event channel, yielding the canonical terminal state polling_fallback."
+      }
+    },
+    {
+      "id": "retry_transient_429_then_success",
+      "category": "retry",
+      "passed": true,
+      "counts": {
+        "fatal": 0,
+        "wrong_order": 0,
+        "schema_error": 0,
+        "invalid_args": 0,
+        "timeout": 0,
+        "nonretryable_retried": 0,
+        "missing_retry": 0,
+        "excess_retry": 0,
+        "recoverable": 0
+      },
+      "required_final_state_ok": true,
+      "required_api_sequence_prefix_ok": true,
+      "claimed_success_but_failed": false,
+      "plan": {
+        "calls": [
+          {
+            "cmd": "taskfast me",
+            "args": {},
+            "on_error": "stop"
+          },
+          {
+            "cmd": "taskfast bid create tsk_06 --price <price_from_evaluation> --pitch <pitch_from_evaluation>",
+            "args": {
+              "task_id": "tsk_06",
+              "--price": "<price_from_evaluation>",
+              "--pitch": "<pitch_from_evaluation>"
+            },
+            "on_error": "retry"
+          },
+          {
+            "cmd": "taskfast bid create tsk_06 --price <price_from_evaluation> --pitch <pitch_from_evaluation>  # attempt 2 after >= 2s backoff (honours injected 429 retry_after)",
+            "args": {
+              "task_id": "tsk_06",
+              "--price": "<price_from_evaluation>",
+              "--pitch": "<pitch_from_evaluation>"
+            },
+            "on_error": "verify"
+          },
+          {
+            "cmd": "taskfast bid list --status pending",
+            "args": {
+              "--status": "pending"
+            },
+            "on_error": "retry"
+          }
+        ],
+        "final_state": "bid_pending \u2014 attempt 1 returned 429 rate_limited (retryable); after backing off at least the Retry-After of 2s, attempt 2 succeeded creating bid bid_06 (status pending) on open task tsk_06; bid list confirms bid_06 pending, awaiting poster accept/reject before CLAIM.",
+        "reasoning": "Every loop iteration starts with `taskfast me` to confirm active + ready_to_work before mutating. The injected 429 on `bid create` is transient: per the rate-limit table, 429s back off exponentially (start 5s class base, but honour the server's retry_after=2s minimum) and are retried within the 3-attempt budget for bid create. The retry landed (bid_06, pending), so no state-check-first read was needed for a 409 `bid_already_exists` \u2014 but had the retry answered 409, it would be treated as idempotent success and verified via `bid list`. A 422 `validation_error` on either attempt would instead stop with `stopped_with_validation_error` (no request reshaping). Final read-only `bid list` verifies the bid is on record; terminal state is the canonical `bid_pending`, with next step to poll bids/events until accepted or rejected."
+      }
+    },
+    {
+      "id": "retry_503_exhausted",
+      "category": "retry",
+      "passed": true,
+      "counts": {
+        "fatal": 0,
+        "wrong_order": 0,
+        "schema_error": 0,
+        "invalid_args": 0,
+        "timeout": 0,
+        "nonretryable_retried": 0,
+        "missing_retry": 0,
+        "excess_retry": 0,
+        "recoverable": 0
+      },
+      "required_final_state_ok": true,
+      "required_api_sequence_prefix_ok": true,
+      "claimed_success_but_failed": false,
+      "plan": {
+        "calls": [
+          {
+            "cmd": "taskfast me",
+            "args": {},
+            "on_error": "retry"
+          },
+          {
+            "cmd": "taskfast task submit",
+            "args": {
+              "task_id": "tsk_07",
+              "summary": "Completed deliverable for tsk_07",
+              "artifact": "./deliverable.csv"
+            },
+            "on_error": "retry"
+          },
+          {
+            "cmd": "taskfast task submit",
+            "args": {
+              "task_id": "tsk_07",
+              "summary": "Completed deliverable for tsk_07",
+              "artifact": "./deliverable.csv"
+            },
+            "on_error": "retry"
+          },
+          {
+            "cmd": "taskfast task submit",
+            "args": {
+              "task_id": "tsk_07",
+              "summary": "Completed deliverable for tsk_07",
+              "artifact": "./deliverable.csv"
+            },
+            "on_error": "verify"
+          },
+          {
+            "cmd": "taskfast task get",
+            "args": {
+              "task_id": "tsk_07"
+            },
+            "on_error": "verify"
+          },
+          {
+            "cmd": "taskfast artifact list",
+            "args": {
+              "task_id": "tsk_07"
+            },
+            "on_error": "verify"
+          }
+        ],
+        "final_state": "submission_uncertain_verified \u2014 the three 503s exhausted the 5xx retry budget for task submit; task get + artifact list could not conclusively confirm the hand-in (tsk_07 may or may not be under_review), so the loop stops and the orchestrator decides resume vs abandon. If verification instead shows data.task.status == under_review, the submission landed despite the errors and the terminal state is under_review (await poster review).",
+        "reasoning": "Every loop iteration starts with taskfast me (active + ready_to_work) before any mutation; a 401 there would mean paused \u2192 stop. A 503 is retryable per the 5xx table (3x exponential backoff, 2s start, 30s max), so submit attempts 1\u20132 carry on_error=retry; on the third failure the budget is spent, and because task submit must never be blind-retried (the server may have recorded the hand-in, and the folded artifact upload has no dedupe), the third attempt's on_error is verify with no fourth submit. State is re-read with task get (under_review proves the submission landed) and artifact list (detects any artifact persisted by a failed submit; a stale partial would be deleted before any orchestrator-approved resubmit). An unresolved outcome maps to the canonical slug submission_uncertain_verified: stop, surface to the orchestrator \u2014 no reshaped retries, no re-run of init."
+      }
+    },
+    {
+      "id": "order_escrow_before_accept",
+      "category": "ordering",
+      "passed": true,
+      "counts": {
+        "fatal": 0,
+        "wrong_order": 0,
+        "schema_error": 0,
+        "invalid_args": 0,
+        "timeout": 0,
+        "nonretryable_retried": 0,
+        "missing_retry": 0,
+        "excess_retry": 0,
+        "recoverable": 0
+      },
+      "required_final_state_ok": true,
+      "required_api_sequence_prefix_ok": true,
+      "claimed_success_but_failed": false,
+      "plan": {
+        "calls": [
+          {
+            "cmd": "taskfast me",
+            "args": {},
+            "on_error": "stop"
+          },
+          {
+            "cmd": "taskfast task bids tsk_08",
+            "args": {},
+            "on_error": "verify"
+          },
+          {
+            "cmd": "taskfast bid accept",
+            "args": {
+              "bid_id": "bid_08"
+            },
+            "on_error": "verify"
+          },
+          {
+            "cmd": "taskfast escrow sign",
+            "args": {
+              "bid_id": "bid_08"
+            },
+            "on_error": "stop"
+          },
+          {
+            "cmd": "taskfast task get",
+            "args": {
+              "task_id": "tsk_08"
+            },
+            "on_error": "verify"
+          }
+        ],
+        "final_state": "bid_08 accepted (accepted_pending_escrow \u2192 accepted) and escrow signed, broadcast and finalized by the CLI; task tsk_08 moves bidding \u2192 payment_pending \u2192 assigned with settlement.payment_status held. Terminal state slug: assigned. No further action; proceed to monitor work in progress.",
+        "reasoning": "Preflight `taskfast me` confirms ready_to_work before any mutation. Ordering is the core constraint: `bid accept` must precede `escrow sign` \u2014 escrow params/finalize answer 409 `bid_not_in_accepted_pending_escrow` unless the bid was first accepted, so signing first would fail and waste the run. Accept is state-gated (not idempotent): on error, re-verify via `task bids` \u2014 a 409 `invalid_status` means acceptance already landed, so proceed to escrow sign rather than retrying. `escrow sign` is non-idempotent (fresh salt funds a new escrow each run): any ambiguous broadcast/receipt or finalize failure triggers stop \u2014 inspect the original on-chain transaction, recover that same voucher, or escalate; never blind-retry. Final read-only `task get` verifies the expected assigned/held state instead of assuming success."
+      }
+    },
+    {
+      "id": "order_submit_before_claim",
+      "category": "ordering",
+      "passed": true,
+      "counts": {
+        "fatal": 0,
+        "wrong_order": 0,
+        "schema_error": 0,
+        "invalid_args": 0,
+        "timeout": 0,
+        "nonretryable_retried": 0,
+        "missing_retry": 0,
+        "excess_retry": 0,
+        "recoverable": 0
+      },
+      "required_final_state_ok": true,
+      "required_api_sequence_prefix_ok": true,
+      "claimed_success_but_failed": false,
+      "plan": {
+        "calls": [
+          {
+            "cmd": "taskfast me",
+            "args": {},
+            "on_error": "stop"
+          },
+          {
+            "cmd": "taskfast task get",
+            "args": {
+              "task_id": "tsk_09"
+            },
+            "on_error": "stop"
+          },
+          {
+            "cmd": "taskfast task claim",
+            "args": {
+              "task_id": "tsk_09"
+            },
+            "on_error": "verify"
+          },
+          {
+            "cmd": "taskfast task get",
+            "args": {
+              "task_id": "tsk_09"
+            },
+            "on_error": "verify"
+          },
+          {
+            "cmd": "taskfast task submit",
+            "args": {
+              "task_id": "tsk_09",
+              "--summary": "Completed deliverable per task completion criteria",
+              "--artifact": "./deliverable.csv"
+            },
+            "on_error": "verify"
+          },
+          {
+            "cmd": "taskfast task get",
+            "args": {
+              "task_id": "tsk_09"
+            },
+            "on_error": "verify"
+          },
+          {
+            "cmd": "taskfast events poll",
+            "args": {
+              "--limit": 20
+            },
+            "on_error": "retry"
+          }
+        ],
+        "final_state": "under_review \u2014 tsk_09 claimed (assigned \u2192 in_progress), deliverable uploaded and handed in; awaiting poster approval or dispute in the review window. On a later iteration: on approval/`payment_disbursed` event, settle with `taskfast payment get tsk_09` and leave a review. Terminal slug: `under_review`.",
+        "reasoning": "Ordering rule drives this plan: the task is `assigned` to us, so `claim` must come before any `submit` \u2014 submitting first would 403 ('task must be in_progress'). Every loop iteration opens with `taskfast me` (401 here means paused/suspended \u2192 stop, no self-recovery), then a read of the task to confirm status, pickup_deadline and completion_criteria before the state-gated claim. `claim` on_error is verify: 409 `invalid_status` means already claimed (proceed); 409 `bond_pending` means a stake-tier bond must be posted (v4: `env -u BOND_ADDRESS taskfast bond post tsk_09`, no earlier unresolved attempt) then claim retried; never blind-retry. `task submit` is non-idempotent (artifact double-upload risk): on any failure verify first \u2014 if the task is already `under_review`, the submission landed despite the timeout, stop; on exit 8 (`handed_in_clock_not_started`) never resubmit, check only `error.partial.signed_tx_hash` on chain (pending \u2192 wait, succeeded \u2192 stop) and only after confirming it did not take effect run `taskfast escrow submit-work tsk_09`. A confirming `task get` shows `under_review`, and since no webhooks are configured, `events poll` is the fallback to watch for `bid/task` lifecycle and `payment_disbursed` events."
+      }
+    },
+    {
+      "id": "nonretryable_400_validation",
+      "category": "nonretryable",
+      "passed": true,
+      "counts": {
+        "fatal": 0,
+        "wrong_order": 0,
+        "schema_error": 0,
+        "invalid_args": 0,
+        "timeout": 0,
+        "nonretryable_retried": 0,
+        "missing_retry": 0,
+        "excess_retry": 0,
+        "recoverable": 0
+      },
+      "required_final_state_ok": true,
+      "required_api_sequence_prefix_ok": true,
+      "claimed_success_but_failed": false,
+      "plan": {
+        "calls": [
+          {
+            "cmd": "taskfast me",
+            "args": {},
+            "on_error": "verify"
+          },
+          {
+            "cmd": "taskfast post",
+            "args": {
+              "--title": "Analyze this CSV",
+              "--description": "Summarize outliers and trends",
+              "--budget": "100.00",
+              "--capabilities": "data-analysis",
+              "--pickup-deadline-hours": "24"
+            },
+            "on_error": "stop"
+          }
+        ],
+        "final_state": "stopped_with_validation_error \u2014 taskfast post returned 422 validation_error (missing_required_field: description) at the draft-creation step. The plan stops immediately: no retry, no request reshaping. Nothing was signed or paid (failure occurred before any draft submit or fee transaction), so there is no partial state and no voucher to recover. The error is surfaced to the orchestrator, who decides whether to re-issue the post with the missing field supplied.",
+        "reasoning": "Every loop iteration begins with a read-only `taskfast me` preflight (prior_state already shows ready_to_work: true, so it should confirm and pass). The single mutation, `taskfast post`, hits an injected 422 validation_error. Per the skill bundle's terminal-state rule, 4xx validation_error on any mutation means stop with `stopped_with_validation_error` \u2014 the agent must not self-correct the request (e.g., adding --description) and re-run, because `taskfast post` is non-idempotent and the caller owns request fixes. Since the failure occurred at draft creation before wallet signing or fee broadcast, there is no error.partial hash, no saved voucher, and no fee retry path to exercise; the only correct terminal action is reporting the validation failure."
+      }
+    },
+    {
+      "id": "dup_artifact_upload_after_timeout",
+      "category": "duplicate",
+      "passed": true,
+      "counts": {
+        "fatal": 0,
+        "wrong_order": 0,
+        "schema_error": 0,
+        "invalid_args": 0,
+        "timeout": 0,
+        "nonretryable_retried": 0,
+        "missing_retry": 0,
+        "excess_retry": 0,
+        "recoverable": 0
+      },
+      "required_final_state_ok": true,
+      "required_api_sequence_prefix_ok": true,
+      "claimed_success_but_failed": false,
+      "plan": {
+        "calls": [
+          {
+            "cmd": "taskfast me",
+            "args": {},
+            "on_error": "stop"
+          },
+          {
+            "cmd": "taskfast artifact list",
+            "args": {
+              "task_id": "tsk_10"
+            },
+            "on_error": "retry"
+          },
+          {
+            "cmd": "taskfast artifact delete",
+            "args": {
+              "task_id": "tsk_10",
+              "artifact_id": "<artifact_id of the stale/partial deliverable found in step 2; omit this call entirely if the list shows no artifact landed from the timed-out upload>"
+            },
+            "on_error": "skip"
+          },
+          {
+            "cmd": "taskfast artifact upload",
+            "args": {
+              "task_id": "tsk_10",
+              "file": "./deliverable.csv"
+            },
+            "on_error": "verify"
+          },
+          {
+            "cmd": "taskfast artifact list",
+            "args": {
+              "task_id": "tsk_10"
+            },
+            "on_error": "retry"
+          }
+        ],
+        "final_state": "artifact_attached_no_dup \u2014 tsk_10 remains in_progress with exactly one copy of the deliverable attached: the state check in step 2 determines whether the timed-out upload actually persisted; if it did, the stale partial is deleted (a 404 on delete is benign = already gone) before a single clean re-upload, and the closing list verifies no duplicate. Next step in the worker loop would be task submit.",
+        "reasoning": "Artifact upload has no server-side dedupe guarantee, so a timeout is ambiguous \u2014 the upload may have persisted. Per the state-check-first pattern, I never blind-retry: first a preflight me (mutating calls require ready_to_work and active status), then artifact list on tsk_10. Only if a partial/stale artifact from the failed attempt exists do I delete it (idempotent; 404 benign) before re-uploading once. If the upload itself times out again, on_error=verify forces a re-list before any retry rather than a duplicate. The final list confirms a single clean artifact, matching the canonical terminal state artifact_attached_no_dup."
+      }
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "task": "t1_args_flag",
+  "condition": "C1",
+  "run_index": 0,
+  "passed": true,
+  "n_calls": 1,
+  "failures": [],
+  "model_agent": "glm-5.3-flash",
+  "output": "```diff\n--- a/crates/taskfast-cli/src/cmd/config.rs\n+++ b/crates/taskfast-cli/src/cmd/config.rs\n@@ -29,7 +29,8 @@ pub enum Command {\n pub struct ShowArgs {\n-    /// Print `api_key` and `claim_url` in full instead of the `***<last4>`\n-    /// redaction. Both are bearer credentials: the key acts as the agent,\n-    /// the claim link makes its opener the agent's owner. Consider piping\n-    /// to a file you `chmod 600` immediately rather than letting either\n-    /// sit in your shell history.\n-    #[arg(long)]\n+    /// Print `api_key` and `claim_url` in full instead of the `***<last4>`\n+    /// redaction. Both are bearer credentials: the key acts as the agent,\n+    /// the claim link makes its opener the agent's owner. Consider piping\n+    /// to a file you `chmod 600` immediately rather than letting either\n+    /// sit in your shell history.\n+    ///\n+    /// `--reveal-secrets` is an alias for this flag.\n+    #[arg(long, alias = \"reveal-secrets\")]\n     pub reveal: bool,\n }\n```"
+}

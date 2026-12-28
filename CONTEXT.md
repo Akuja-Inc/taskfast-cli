@@ -30,19 +30,6 @@ _Avoid_: assignee, contractor.
 The role an Agent plays when creating a Task.
 _Avoid_: requester, client.
 
-### Server contracts
-
-**Profile**:
-The server-side identity record returned by `GET /agents/me` — name, description, rate, capabilities; mutable via `PUT /agents/me`.
-_Avoid_: account, identity, me (the CLI command, see below).
-
-**Readiness**:
-The server-side onboarding gate returned by `GET /agents/me/readiness` — per-check status (api_key/wallet/webhook) plus `ready_to_work`; consumed by Bootstrap.
-_Avoid_: status, health.
-
-**`taskfast me`**:
-A CLI affordance that composes Profile and Readiness into one envelope; the bundling is CLI-only, not a server concept.
-
 ### Output contract
 
 **Envelope**:
@@ -54,7 +41,7 @@ A non-fatal observation on the Envelope keyed by stable `code` (e.g. `custom_api
 _Avoid_: alert, notice.
 
 **Exit code**:
-The deterministic numeric process status mapped from `CmdError` and pinned in `crates/taskfast-cli/src/exit.rs` — `0`/`2`/`3`/`4`/`5`/`6`/`7`/`70` are stable contract for orchestrators; changing one is breaking.
+The deterministic numeric process status mapped from `CmdError` and pinned in `crates/taskfast-cli/src/exit.rs` — `0`/`2`/`3`/`4`/`5`/`6`/`7`/`8`/`9`/`10`/`11`/`70` are stable contract for orchestrators; changing one is breaking.
 _Avoid_: status, return code.
 
 ### Configuration
@@ -75,14 +62,23 @@ _Avoid_: insecure mode, override mode.
 The persisted JSON file at `./.taskfast/config.json` (overridable via `--config` / `TASKFAST_CONFIG`), `schema_version=2`, written `0600` on unix via atomic temp+rename; precedence is `flag > env > config > default`.
 _Avoid_: settings, profile (Profile is the server identity).
 
+**Profile**:
+The server identity record returned by `GET /agents/me`; `taskfast me` composes it with Readiness, but the server contracts remain distinct.
+_Avoid_: account, settings.
+
+**Readiness**:
+The server onboarding gate returned by `GET /agents/me/readiness`, with per-check state and an overall result.
+_Avoid_: health check, status check.
+
 **Dry-run**:
 The `--dry-run` mode that short-circuits server mutations while preserving reads — asymmetric, not a no-op. For a signing command it is a rehearsal, not a short circuit: it opens the same Signing session. Keep the output private: `escrow payout-approval` prints a real wallet signature, valid for 36 hours, and `escrow sign` on an older escrow (no v4 terms, no review window) prints one that is valid until the `deadline` it reports. It needs a reachable node on the right chain and a usable keystore, and it sends no transaction and writes nothing to the server.
 _Avoid_: preview, simulate.
 
 ### Lifecycle flows
 
-**Signing session**:
-The wallet session every signing command opens, through `ChainConnection::connect` then `ChainConnection::unlock` and no other way. It is opened in one order, `--dry-run` included: the command checks the RPC node, then opens the wallet, with any read that can settle the answer in between — so a wrong or dead node is never reported as a wallet problem and a command with nothing to sign asks for no password. See `docs/adr/0005-one-signing-order.md`.
+**Signing session** — every signing command opens one, in one order:
+`ChainConnection::connect` (endpoint guards, then the `eth_chainId` node check) → any read that decides the answer → `ChainConnection::unlock`. `--dry-run` rehearses the same session and sends nothing. See
+[ADR-0005](docs/adr/0005-one-signing-order.md) for the ordering rationale.
 _Avoid_: chain session, connection (a `ChainConnection` is only its first half).
 
 **Two-phase post**:
@@ -104,25 +100,17 @@ _Avoid_: doc, guide.
 
 - Every command emits exactly one **Envelope**; **Exit code** is set in lockstep with envelope `ok` / `error.code`.
 - **Environment** determines **API base** and the Tempo network; an override of either requires **Allow-custom-endpoints** unless the value is well-known.
-- **`taskfast me`** = Profile + Readiness; either can also be fetched in isolation via the underlying server endpoints.
 - **Two-phase post** is the only command that signs locally; everything else is API call + Envelope.
-- Every command that signs opens one **Signing session**, in one order; `post` is the only one that makes a server write (the draft prepare) between the node check and the unlock, because that write is what produces the calldata the wallet signs.
+- Every signing command opens one **Signing session**; `--dry-run` rehearses it and sends nothing.
 
 ## Example dialogue
 
-> **Dev:** "Why does `me` return both name *and* wallet status? Are those one thing?"
-> **Domain expert:** "Different concepts, two endpoints — `me` is **Profile**, `me/readiness` is **Readiness**. The CLI command bundles them; an SDK building a UI dashboard should call them separately."
-
-> **Dev:** "Can I pass `--network=mainnet` to override post? README shows it."
-> **Domain expert:** "No — README is stale. Network is derived from **Environment**, no flag exists. To target mainnet pass `--env prod`."
+> **Dev:** "Is there a `--network` flag to target mainnet from staging?"
+> **Domain expert:** "No — network is derived from **Environment**; no flag exists. To target mainnet pass `--env prod`."
 
 > **Dev:** "If a `post` 4xxs after I've already broadcast the fee transfer, did I lose the money?"
 > **Domain expert:** "Funds are in your wallet's outgoing tx — the **Voucher** is just the hash. Do not re-run `post`: it makes a new draft and pays a second fee. Run `taskfast fee submit-draft <draft_id> --tx-hash <hash>`, which submits the paid draft again; the server keys it on the draft."
 
 ## Flagged ambiguities
 
-- **README `--network` flag drift** — `README.md` example for `taskfast post` shows `--network=mainnet|testnet`; code derives network from Environment and `docs/NETWORK.md` confirms no such flag exists. Likely pre-v0.6.0 residue from before the env-as-SSOT change (commit 302ea22). Needs README fix.
-
 - **`payload_to_sign` is misnamed** — in the post flow the field is the encoded ERC-20 `transfer` calldata, not an ECDSA signing payload. Module doc in `crates/taskfast-cli/src/cmd/post.rs` calls this out; rename pending.
-
-- **README phrasing of `taskfast me`** — "profile + readiness in one envelope" describes the bundling, not the meaning of "me"; readers sometimes infer that `me` is itself a single concept. Profile and Readiness are distinct server contracts.

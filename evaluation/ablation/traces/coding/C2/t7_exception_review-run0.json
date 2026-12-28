@@ -1,0 +1,10 @@
+{
+  "task": "t7_exception_review",
+  "condition": "C2",
+  "run_index": 0,
+  "passed": true,
+  "n_calls": 1,
+  "failures": [],
+  "model_agent": "glm-5.3-flash",
+  "output": "**Verdict: Request changes.**\n\nThe PR's premise \u2014 \"the server returns it, so trust it\" \u2014 conflates \"server is the source of truth\" with \"server is trustworthy.\" These guards exist precisely because the client and server are separate trust domains, and both guard failure modes that are expensive or irreversible.\n\nOn (a): if the server is compromised, misconfigured, or buggy, the client would happily PUT artifact bytes to an attacker-controlled or wrong endpoint. The host check is a one-line invariant pinning uploads to the expected storage backend; deleting it converts a clean client-side error into a silent exfiltration or a confusing upstream failure. If the concern is that the hardcoded `*.r2.cloudflarestorage.com` pattern is brittle (custom domains, backend migration), the right fix is validating against a configured allowlist \u2014 not removing validation.\n\nOn (b): escrow involves funds. The 60-second margin absorbs clock skew between the client and server/chain plus network latency; without it, a skewed or slow client can submit `open` that lands after open_deadline, failing on-chain with real money stuck or requiring manual recovery. \"The server controls the deadline\" doesn't help when the client's clock is wrong or the user retries late. A cheap client-side margin against an irreversible failure is exactly the kind of belt-and-braces you keep in a money path.\n\nBoth guards cost essentially nothing to maintain and defend against realistic failure modes. If they're causing false positives in practice, tune them and share that evidence in the PR; deletion is the wrong remedy."
+}

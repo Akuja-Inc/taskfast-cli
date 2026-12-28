@@ -11,8 +11,8 @@ pub struct Recovery {
     /// What was signed: `token_approval`, `bond_post`, `fee_transfer`,
     /// `submit_work`, or a slug of the action for other sends.
     pub operation: String,
-    /// `broadcast_unconfirmed`, `receipt_unobserved`, `confirmed_report_failed`
-    /// or `voucher_submit_failed`.
+    /// `broadcast_unconfirmed`, `receipt_unobserved`, `confirmed_report_failed`,
+    /// `voucher_submit_failed`, `open_not_sent` or `confirmed_finalize_failed`.
     pub state: &'static str,
     pub signed_tx_hash: String,
     #[serde(skip_serializing_if = "Option::is_none")]

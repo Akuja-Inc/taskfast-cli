@@ -7,7 +7,6 @@ This is the TaskFast CLI for autonomous agents. It is a thin orchestrator over t
 These look like violations of the above but are intentional — don't "fix" them:
 
 - **Fee-token allowlist** (`crates/taskfast-chains/src/tempo/mod.rs`): a refuse-to-sign guard against a compromised server steering the fee `transfer` to an arbitrary ERC-20 — signing safety is the CLI's one unique job, so it deliberately does not trust the field it guards. Switch to server-sourced values once the API exposes a per-network fee-token address list.
-- **R2 host pin on presigned upload URLs** (`check_upload_url` in `crates/taskfast-cli/src/cmd/artifact.rs`): refuses a presigned PUT that isn't `https://*.r2.cloudflarestorage.com`, so a server bug or tampered response can't aim artifact bytes elsewhere (gh#193). Only `--allow-custom-endpoints` lifts it.
 - **Client-operational tuning**: HTTP/receipt timeouts, poll cadence, retry backoff — the CLI's own runtime behavior, not protocol policy.
   - **Upload complete budget** (`COMPLETE_BUDGET` in `crates/taskfast-client/src/client.rs`): a fixed 240 s from the first send, well under the 600 s a worker hand-in is allowed, and also bounded by the ticket expiry. A 503 or transport failure past it returns the last error. Exit code 11 (`upload_not_completed`) guarantees `task submit`/`remedy` never sent POST submit, so nothing was handed in and the same submit can run again. It is returned only when an artifact upload fails with a server or network error, which always happens before POST submit.
 - **Env→network mapping** (`crates/taskfast-cli/src/lib.rs`): transitional until the server's one-network invariant lets the CLI select the sole advertised `/config/network` entry.
@@ -33,7 +32,7 @@ These look like violations of the above but are intentional — don't "fix" them
   - Make a change to a shared build-time crate (`taskfast-codegen`) opt-in or a new public function, and build the last published `taskfast-client` against the patched crate.
 - Check results and request counts in a test with a real socket, and check exact waits in a paused-clock test with no socket. A test that pauses the clock and uses real sockets must hold the clock during the I/O (`hold_clock` in `crates/taskfast-client/tests/artifact_direct_upload.rs`).
 - For a step that moves money, write down what the error says when the send may have landed, test that the hash survives, keep send-time checks inside the wallet lock, and never confirm success from chain state alone.
-- Name the response schema by path, line and commit in the plan, and compare each field with it before the first push. Before you vendor a spec, read every description it changes against the server code.
+- Name the response schema by path, line and commit in the plan, and compare each field with it before the first push. Vendor with `scripts/vendor-spec.sh`, then normalize with `cargo xtask sync-spec`; never hand-edit `spec/openapi.yaml`. Before vendoring, read every description that changes against the server code.
 - Before you write tests, code that writes user files, printed advice or a spec walker, read the rules in [CONTRIBUTING.md](CONTRIBUTING.md#development-loop).
 
 ## Reference knowledge

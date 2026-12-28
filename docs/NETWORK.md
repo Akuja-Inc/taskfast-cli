@@ -8,7 +8,7 @@ Network selection is derived from the target environment — pick `--env` (or `T
 |---|---|---:|---|
 | `prod` | `mainnet` | `4217` | `https://api.taskfast.app` |
 | `staging` | `testnet` | `42431` | `https://staging.api.taskfast.app` |
-| `local` | `testnet` | `42431` | `http://localhost:4000` |
+| `local` | `testnet` | `42431` | `http://127.0.0.1:4000` |
 
 The mapping is a total function on `Environment` (see `Environment::network` in `crates/taskfast-cli/src/lib.rs`); changing it means a code change, not a config flip.
 
@@ -41,11 +41,11 @@ Override the resolved RPC endpoint:
 - `--rpc-url <url>` (per-invocation)
 - `TEMPO_RPC_URL` (env)
 
-A custom RPC requires `--allow-custom-endpoints` (the default path goes through the env's well-known proxy).
+A custom RPC requires `--allow-custom-endpoints` (the default path goes through the env's well-known proxy). Even with that opt-in, mainnet refuses plain-HTTP RPC unless the host is loopback.
 
 ## API base override
 
-`--api-base` / `TASKFAST_API` is an ad-hoc override for the env-derived base URL — never persisted. Non-well-known values require `--allow-custom-endpoints`.
+`--api-base` / `TASKFAST_API` is an ad-hoc override for the env-derived base URL — never persisted. Non-well-known values require `--allow-custom-endpoints` unless `--env local` is selected. This guard does not enforce HTTPS.
 
 ## Migration from pre-v2 configs
 

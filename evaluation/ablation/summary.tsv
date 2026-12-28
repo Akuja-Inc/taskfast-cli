@@ -1,0 +1,64 @@
+run_id	timestamp	condition	est_tokens	score	success_rate	cases	golden_failures	model_agent	model_optimizer	endpoint
+
+1798331813-dc33bc	2026-12-27T00:36:53+0000	full	28630	3700	0.8125	16	2	glm-5.3-flash	glm-5.4	anthropic
+1798331813-1c708e	2026-12-27T00:36:53+0000	full	28630	3200	0.8125	16	1	glm-5.3-flash	glm-5.4	anthropic
+1798331813-2a1f26	2026-12-27T00:36:53+0000	full	28630	1700	0.9375	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798332512-689c6d	2026-12-27T00:48:32+0000	skill_only	3782	6100	0.75	16	1	glm-5.3-flash	glm-5.4	anthropic
+1798332512-781f99	2026-12-27T00:48:32+0000	skill_only	3782	2700	0.875	16	1	glm-5.3-flash	glm-5.4	anthropic
+1798332512-111414	2026-12-27T00:48:32+0000	skill_only	3782	1700	0.9375	16	1	glm-5.3-flash	glm-5.4	anthropic
+1798332933-5630fd	2026-12-27T00:55:33+0000	minus_SETUP	27915	1700	0.9375	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798332933-648144	2026-12-27T00:55:33+0000	minus_SETUP	27915	2860	0.8125	16	1	glm-5.3-flash	glm-5.4	anthropic
+1798332933-3d08e4	2026-12-27T00:55:33+0000	minus_SETUP	27915	3400	0.875	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798333386-85d195	2026-12-27T01:03:06+0000	minus_STATES	28077	1700	0.9375	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798333386-c59812	2026-12-27T01:03:06+0000	minus_STATES	28077	3200	0.8125	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798333925-0cbc38	2026-12-27T01:12:05+0000	minus_BOOT	23806	4200	0.75	16	2	glm-5.3-flash	glm-5.4	anthropic
+1798333925-576522	2026-12-27T01:12:05+0000	minus_BOOT	23806	4780	0.6875	16	2	glm-5.3-flash	glm-5.4	anthropic
+1798334497-2e7632	2026-12-27T01:21:37+0000	minus_WORKER	24303	4700	0.75	16	1	glm-5.3-flash	glm-5.4	anthropic
+1798334847-1b5832	2026-12-27T01:27:27+0000	minus_POSTER	22715	3200	0.8125	16	1	glm-5.3-flash	glm-5.4	anthropic
+1798334847-464f32	2026-12-27T01:27:27+0000	minus_POSTER	22715	1700	0.9375	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798334847-9ed656	2026-12-27T01:27:27+0000	minus_POSTER	22715	1700	0.9375	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798335269-d32550	2026-12-27T01:34:29+0000	minus_TROUBLESHOOTING	20113	0	1.0	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798335269-722e43	2026-12-27T01:34:29+0000	minus_TROUBLESHOOTING	20113	2200	0.875	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798335269-248bd3	2026-12-27T01:34:29+0000	minus_TROUBLESHOOTING	20113	2700	0.875	16	1	glm-5.3-flash	glm-5.4	anthropic
+1798335719-5a34a7	2026-12-27T01:41:59+0000	help_only	18473	16840	0.25	16	2	glm-5.3-flash	glm-5.4	anthropic
+1798335719-87252f	2026-12-27T01:41:59+0000	help_only	18473	16160	0.25	16	2	glm-5.3-flash	glm-5.4	anthropic
+1798335719-21e093	2026-12-27T01:41:59+0000	help_only	18473	18480	0.25	16	3	glm-5.3-flash	glm-5.4	anthropic
+1798340161-8538fc	2026-12-27T02:56:01+0000	minus_section:reference/WORKER.md:## CLI coverage	28241	2700	0.875	16	1	glm-5.3-flash	glm-5.4	anthropic
+1798340161-7eb077	2026-12-27T02:56:01+0000	minus_section:reference/WORKER.md:## CLI coverage	28241	3400	0.875	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798340161-5b3967	2026-12-27T02:56:01+0000	minus_section:reference/WORKER.md:## CLI coverage	28241	2280	0.8125	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798340161-c8af9f	2026-12-27T02:56:01+0000	minus_section:reference/POSTER.md:## Monetary flow	28417	3200	0.8125	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798340161-7d575b	2026-12-27T02:56:01+0000	minus_section:reference/POSTER.md:## Monetary flow	28417	1700	0.9375	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798340161-584180	2026-12-27T02:56:01+0000	minus_section:reference/BOOT.md:## Manual fallback	28543	3200	0.8125	16	1	glm-5.3-flash	glm-5.4	anthropic
+1798340161-42926e	2026-12-27T02:56:01+0000	minus_section:reference/BOOT.md:## Manual fallback	28543	2200	0.875	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798340161-e5b433	2026-12-27T02:56:01+0000	minus_section:reference/BOOT.md:## Manual fallback	28543	1500	0.875	16	1	glm-5.3-flash	glm-5.4	anthropic
+1798340161-a1155a	2026-12-27T02:56:01+0000	minus_section:reference/BOOT.md:## Webhook signature verification	28570	4700	0.75	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798340161-c2e229	2026-12-27T02:56:01+0000	minus_section:reference/BOOT.md:## Webhook signature verification	28570	3500	0.75	16	1	glm-5.3-flash	glm-5.4	anthropic
+1798340161-adc493	2026-12-27T02:56:01+0000	minus_section:reference/BOOT.md:## Webhook signature verification	28570	2700	0.875	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798340161-22b945	2026-12-27T02:56:01+0000	minus_section:SKILL.md:## Examples	28380	3700	0.8125	16	1	glm-5.3-flash	glm-5.4	anthropic
+1798340161-6611f3	2026-12-27T02:56:01+0000	minus_section:SKILL.md:## Verify before success	27767	1820	0.9375	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798340161-8f1485	2026-12-27T02:56:01+0000	minus_section:SKILL.md:## Verify before success	27767	3760	0.8125	16	1	glm-5.3-flash	glm-5.4	anthropic
+1798340161-cff459	2026-12-27T02:56:01+0000	minus_section:SKILL.md:## Verify before success	27767	4820	0.75	16	1	glm-5.3-flash	glm-5.4	anthropic
+1798340161-010f5e	2026-12-27T02:56:01+0000	minus_section:SKILL.md:## Terminal states	28003	8880	0.625	16	1	glm-5.3-flash	glm-5.4	anthropic
+1798340161-83b177	2026-12-27T02:56:01+0000	minus_section:SKILL.md:## Terminal states	28003	13060	0.5	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798340161-3fd981	2026-12-27T02:56:01+0000	minus_section:SKILL.md:## Terminal states	28003	10700	0.5625	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798340161-daf80f	2026-12-27T02:56:01+0000	minus_section:reference/TROUBLESHOOTING.md:## Duplicate-call prevention	28534	2200	0.875	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798340161-b47c3d	2026-12-27T02:56:01+0000	minus_section:reference/TROUBLESHOOTING.md:## Duplicate-call prevention	28534	4400	0.8125	16	1	glm-5.3-flash	glm-5.4	anthropic
+1798340161-0043f6	2026-12-27T02:56:01+0000	minus_section:reference/TROUBLESHOOTING.md:## Duplicate-call prevention	28534	4560	0.75	16	1	glm-5.3-flash	glm-5.4	anthropic
+1798340506-46cc65	2026-12-27T03:01:46+0000	minus_STATES	28077	2700	0.875	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798341645-dac0b6	2026-12-27T03:20:45+0000	compacted	25347	0	1.0	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798342014-243f0f	2026-12-27T03:26:54+0000	minus_section:SKILL.md:## Examples	28380	1860	0.875	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798342253-987b24	2026-12-27T03:30:53+0000	minus_BOOT	23806	4400	0.8125	16	1	glm-5.3-flash	glm-5.4	anthropic
+1798342651-40e9f4	2026-12-27T03:37:31+0000	minus_WORKER	24303	5400	0.75	16	2	glm-5.3-flash	glm-5.4	anthropic
+1798342651-d35d0e	2026-12-27T03:37:31+0000	minus_WORKER	24303	4700	0.75	16	2	glm-5.3-flash	glm-5.4	anthropic
+1798342964-483bcf	2026-12-27T03:42:44+0000	compacted	25347	2000	0.875	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798342964-6907ca	2026-12-27T03:42:44+0000	compacted	25347	1000	0.9375	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798343154-026fa7	2026-12-27T03:45:54+0000	minus_section:SKILL.md:## Examples	28380	2780	0.8125	16	1	glm-5.3-flash	glm-5.4	anthropic
+1798348452-4bdb93	2026-12-27T05:14:12+0000	compacted	25327	2000	0.875	16	1	glm-5.3-flash	glm-5.4	anthropic
+1798348452-09a102	2026-12-27T05:14:12+0000	compacted	25327	1000	0.9375	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798348452-9799a8	2026-12-27T05:14:12+0000	compacted	25327	1000	0.9375	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798358326-fac55d	2026-12-27T07:58:46+0000	full	28887	2440	0.8125	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798358326-458e60	2026-12-27T07:58:46+0000	full	28887	3200	0.8125	16	1	glm-5.3-flash	glm-5.4	anthropic
+1798358326-7a365b	2026-12-27T07:58:46+0000	full	28887	1700	0.9375	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798358326-f51a70	2026-12-27T07:58:46+0000	compacted	25584	1000	0.9375	16	1	glm-5.3-flash	glm-5.4	anthropic
+1798358326-377751	2026-12-27T07:58:46+0000	compacted	25584	0	1.0	16	0	glm-5.3-flash	glm-5.4	anthropic
+1798358326-f8e8c9	2026-12-27T07:58:46+0000	compacted	25584	0	1.0	16	0	glm-5.3-flash	glm-5.4	anthropic

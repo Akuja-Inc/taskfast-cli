@@ -4,12 +4,16 @@ on:
   pull_request:
     paths:
       - 'skills/taskfast-agent/**'
+      - 'crates/taskfast-cli/skills/taskfast-agent/**'
+      - 'crates/taskfast-cli/src/cmd/skills.rs'
       - 'scripts/validate-skill.sh'
       - '.github/workflows/skill-validate.yml'
   push:
     branches: [main]
     paths:
       - 'skills/taskfast-agent/**'
+      - 'crates/taskfast-cli/skills/taskfast-agent/**'
+      - 'crates/taskfast-cli/src/cmd/skills.rs'
       - 'scripts/validate-skill.sh'
       - '.github/workflows/skill-validate.yml'
 

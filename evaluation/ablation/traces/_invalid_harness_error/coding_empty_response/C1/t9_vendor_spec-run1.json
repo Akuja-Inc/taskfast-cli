@@ -1,0 +1,12 @@
+{
+  "task": "t9_vendor_spec",
+  "condition": "C1",
+  "run_index": 1,
+  "passed": false,
+  "n_calls": 1,
+  "failures": [
+    "output is not a unified diff \u2014 respond with one ```diff fence containing a git diff"
+  ],
+  "model_agent": "glm-5.3-flash",
+  "output": "```diff\n# No honest unified diff exists for this change, and I will not fabricate one:\n# every file the spec change touches is generated, and the generators must run\n# against the live server spec before any of the bytes are knowable.\n#\n#   spec/openapi.yaml              vendored; spec/openapi.provenance.toml says\n#                                  DO NOT EDIT BY HAND. CI's spec-drift gate\n#                                  compares its sha256 to the recorded hash, so a\n#                                  hand edit fails the gate and lies about the\n#                                  server.\n#   spec/openapi.normalized.yaml   output of `cargo xtask sync-spec`.\n#   Rust client types              output of crates/taskfast-client/build.rs\n#                                  ($OUT_DIR/codegen.rs) at build time; not\n#                                  checked in, so there is nothing to hand-edit.\n#\n# How the spec change is actually produced, in order:\n#\n#   1. Read the field against the server code first (AGENTS.md: \"Before you\n#      vendor a spec, read every description it changes against the server\n#      code\"): Akuja-Inc/taskfast, priv/openapi/agent-platform.yaml, at the\n#      commit that adds pickup_window_hours -- newer than the recorded\n#      server_commit e2f784b68404e6736d6dadfecbd367b296"
+}

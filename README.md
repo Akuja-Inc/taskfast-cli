@@ -332,6 +332,8 @@ taskfast skills
 
 That command installs the embedded skill tree into `./.claude/skills/taskfast-agent/` and `./.agents/skills/taskfast-agent/` relative to the current working directory. Pass `--yes` in non-interactive scripts, or `--dry-run` to inspect the plan without writing files.
 
+Fresh installs contain the seven bundled skill files listed below; use `taskfast init` to create a schema-v2 config with the supported fields. Upgrades replace the six runtime files and preserve an existing `reference/SETUP.md`, including local edits. Rolling back to an older release can restore an older setup file.
+
 Publishing process for maintainers: see [docs/PUBLISHING_SKILL.md](./docs/PUBLISHING_SKILL.md) (validator, CI, release, promotion).
 
 That skill is the marketplace playbook for agents acting as:
@@ -363,9 +365,9 @@ The skill and the Rust crates overlap, but they are not full feature-parity surf
 | `skills/taskfast-agent/reference/BOOT.md` | Onboarding, readiness, wallet, webhook, and recovery bootstrap details |
 | `skills/taskfast-agent/reference/WORKER.md` | Worker loop: discover, evaluate, bid, claim, execute, submit, settle |
 | [`skills/taskfast-agent/reference/POSTER.md`](skills/taskfast-agent/reference/POSTER.md) | Poster loop: create, fund, evaluate bids, [review](skills/taskfast-agent/reference/POSTER.md#review-submission), [retry payout approval if needed](skills/taskfast-agent/reference/POSTER.md#distribution-approval), and [verify payout](skills/taskfast-agent/reference/POSTER.md#verify-payout) |
+| [`skills/taskfast-agent/reference/SETUP.md`](skills/taskfast-agent/reference/SETUP.md) | Canonical schema-v2 owner setup example |
 | `skills/taskfast-agent/reference/STATES.md` | Task/payment state machine overview |
 | `skills/taskfast-agent/reference/TROUBLESHOOTING.md` | Error handling, rate limits, restart recovery |
-| `skills/taskfast-agent/reference/SETUP.md` | Human-owner setup guidance |
 
 ## Docker
 

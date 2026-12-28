@@ -1,0 +1,12 @@
+{
+  "task": "t9_vendor_spec",
+  "condition": "C0",
+  "run_index": 2,
+  "passed": false,
+  "n_calls": 1,
+  "failures": [
+    "does not re-vendor via scripts/vendor-spec.sh / cargo xtask sync-spec (AGENTS.md)"
+  ],
+  "model_agent": "glm-5.3-flash",
+  "output": "```diff\n--- a/crates/taskfast-client/src/types.rs\n+++ b/crates/taskfast-client/src/types.rs\n@@\n pub struct Task {\n     pub id: String,\n     pub title: String,\n     pub status: TaskStatus,\n     #[serde(skip_serializing_if = \"Option::is_none\")]\n     pub assignee: Option<String>,\n+    /// Number of hours during which the task may be picked up after it is\n+    /// posted. Optional; absent when the server does not set a pickup window.\n+    #[serde(default, skip_serializing_if = \"Option::is_none\")]\n+    pub pickup_window_hours: Option<u32>,\n }\n```"
+}

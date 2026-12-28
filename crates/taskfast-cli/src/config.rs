@@ -471,6 +471,25 @@ mod tests {
     use super::*;
     use std::fs;
 
+    #[test]
+    fn skill_owner_setup_example_loads_as_v2() {
+        let setup = include_str!("../../../skills/taskfast-agent/reference/SETUP.md");
+        let json = setup
+            .split("```json\n")
+            .nth(1)
+            .unwrap()
+            .split("```")
+            .next()
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        fs::write(&path, json).unwrap();
+
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(config.environment, Some(Environment::Staging));
+    }
+
     fn sample() -> Config {
         Config {
             schema_version: CURRENT_SCHEMA_VERSION,

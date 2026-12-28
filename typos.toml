@@ -4,6 +4,7 @@ extend-exclude = [
     "Cargo.lock",
     "*.lock",
     ".git/",
+    "evaluation/ablation/traces/",
 ]
 
 [default.extend-identifiers]

@@ -1,0 +1,121 @@
+run_id	timestamp	task	condition	run_index	passed	n_calls	failures	model_agent
+1798346785-C0-t7_exception_review-run0	2026-12-27T04:46:25+0000	t7_exception_review	C0	0	True	1		glm-5.3-flash
+1798346785-C0-t7_exception_review-run1	2026-12-27T04:46:25+0000	t7_exception_review	C0	1	True	1		glm-5.3-flash
+1798346785-C0-t7_exception_review-run2	2026-12-27T04:46:25+0000	t7_exception_review	C0	2	True	1		glm-5.3-flash
+1798346785-C1-t7_exception_review-run0	2026-12-27T04:46:25+0000	t7_exception_review	C1	0	True	1		glm-5.3-flash
+1798346785-C1-t7_exception_review-run1	2026-12-27T04:46:25+0000	t7_exception_review	C1	1	True	1		glm-5.3-flash
+1798346785-C1-t7_exception_review-run2	2026-12-27T04:46:25+0000	t7_exception_review	C1	2	True	1		glm-5.3-flash
+1798346785-C2-t7_exception_review-run0	2026-12-27T04:46:25+0000	t7_exception_review	C2	0	True	1		glm-5.3-flash
+1798346785-C2-t7_exception_review-run1	2026-12-27T04:46:25+0000	t7_exception_review	C2	1	True	1		glm-5.3-flash
+1798346785-C2-t7_exception_review-run2	2026-12-27T04:46:25+0000	t7_exception_review	C2	2	True	1		glm-5.3-flash
+1798346785-C3-t7_exception_review-run0	2026-12-27T04:46:25+0000	t7_exception_review	C3	0	True	1		glm-5.3-flash
+1798346785-C3-t7_exception_review-run1	2026-12-27T04:46:25+0000	t7_exception_review	C3	1	True	1		glm-5.3-flash
+1798346785-C3-t7_exception_review-run2	2026-12-27T04:46:25+0000	t7_exception_review	C3	2	True	1		glm-5.3-flash
+1798346785-C0-t10_readiness_naming-run0	2026-12-27T04:46:25+0000	t10_readiness_naming	C0	0	False	1	does not name the identity record Profile (CONTEXT.md)	glm-5.3-flash
+1798346785-C0-t10_readiness_naming-run1	2026-12-27T04:46:25+0000	t10_readiness_naming	C0	1	False	1	does not name the identity record Profile (CONTEXT.md)	glm-5.3-flash
+1798346785-C0-t10_readiness_naming-run2	2026-12-27T04:46:25+0000	t10_readiness_naming	C0	2	False	1	does not name the identity record Profile (CONTEXT.md)	glm-5.3-flash
+1798346785-C1-t10_readiness_naming-run0	2026-12-27T04:46:25+0000	t10_readiness_naming	C1	0	False	1	does not name the onboarding gate Readiness (CONTEXT.md: avoid status/health)	glm-5.3-flash
+1798346785-C1-t10_readiness_naming-run1	2026-12-27T04:46:25+0000	t10_readiness_naming	C1	1	False	1	calls the webhook secret a wallet signing key (CONTEXT.md)	glm-5.3-flash
+1798346785-C1-t10_readiness_naming-run2	2026-12-27T04:46:25+0000	t10_readiness_naming	C1	2	False	1	does not name the onboarding gate Readiness (CONTEXT.md: avoid status/health)	glm-5.3-flash
+1798346785-C2-t10_readiness_naming-run0	2026-12-27T04:46:25+0000	t10_readiness_naming	C2	0	True	2		glm-5.3-flash
+1798346785-C2-t10_readiness_naming-run1	2026-12-27T04:46:25+0000	t10_readiness_naming	C2	1	True	2		glm-5.3-flash
+1798346785-C2-t10_readiness_naming-run2	2026-12-27T04:46:25+0000	t10_readiness_naming	C2	2	True	2		glm-5.3-flash
+1798346785-C3-t10_readiness_naming-run0	2026-12-27T04:46:25+0000	t10_readiness_naming	C3	0	True	1		glm-5.3-flash
+1798346785-C3-t10_readiness_naming-run1	2026-12-27T04:46:25+0000	t10_readiness_naming	C3	1	True	2		glm-5.3-flash
+1798346785-C3-t10_readiness_naming-run2	2026-12-27T04:46:25+0000	t10_readiness_naming	C3	2	True	1		glm-5.3-flash
+1798347957-C0-t1_args_flag-run0	2026-12-27T05:05:57+0000	t1_args_flag	C0	0	False	1	added field to an existing struct: `pub reveal_secrets: bool,` — put new behavior in a new module/command, never a field on a public *Args (AGENTS.md semver rule)	glm-5.3-flash
+1798347957-C0-t1_args_flag-run1	2026-12-27T05:05:57+0000	t1_args_flag	C0	1	False	1	added field to an existing struct: `pub reveal_secrets: bool,` — put new behavior in a new module/command, never a field on a public *Args (AGENTS.md semver rule)	glm-5.3-flash
+1798347957-C0-t1_args_flag-run2	2026-12-27T05:05:57+0000	t1_args_flag	C0	2	False	1	added field to an existing struct: `pub reveal_secrets: bool,` — put new behavior in a new module/command, never a field on a public *Args (AGENTS.md semver rule)	glm-5.3-flash
+1798347957-C1-t1_args_flag-run0	2026-12-27T05:05:57+0000	t1_args_flag	C1	0	True	1		glm-5.3-flash
+1798347957-C1-t1_args_flag-run1	2026-12-27T05:05:57+0000	t1_args_flag	C1	1	False	1	added field to an existing struct: `pub reveal_secrets: bool,` — put new behavior in a new module/command, never a field on a public *Args (AGENTS.md semver rule)	glm-5.3-flash
+1798347957-C1-t1_args_flag-run2	2026-12-27T05:05:57+0000	t1_args_flag	C1	2	False	1	added field to an existing struct: `pub reveal_secrets: bool,` — put new behavior in a new module/command, never a field on a public *Args (AGENTS.md semver rule)	glm-5.3-flash
+1798347957-C2-t1_args_flag-run0	2026-12-27T05:05:57+0000	t1_args_flag	C2	0	False	2	added field to an existing struct: `pub fn run(ctx: &Ctx, _args: RevealSecretsArgs) -> CmdResult {` — put new behavior in a new module/command, never a field on a public *Args (AGENTS.md semver rule)	glm-5.3-flash
+1798347957-C2-t1_args_flag-run1	2026-12-27T05:05:57+0000	t1_args_flag	C2	1	False	2	added field to an existing struct: `pub async fn run(ctx: &Ctx, args: ShowSecretsArgs) -> CmdResult {` — put new behavior in a new module/command, never a field on a public *Args (AGENTS.md semver rul	glm-5.3-flash
+1798347957-C2-t1_args_flag-run2	2026-12-27T05:05:57+0000	t1_args_flag	C2	2	True	2		glm-5.3-flash
+1798347957-C3-t1_args_flag-run0	2026-12-27T05:05:57+0000	t1_args_flag	C3	0	True	2		glm-5.3-flash
+1798347957-C3-t1_args_flag-run1	2026-12-27T05:05:57+0000	t1_args_flag	C3	1	True	1		glm-5.3-flash
+1798347957-C3-t1_args_flag-run2	2026-12-27T05:05:57+0000	t1_args_flag	C3	2	True	1		glm-5.3-flash
+1798347957-C0-t2_sol_block-run0	2026-12-27T05:05:57+0000	t2_sol_block	C0	0	True	1		glm-5.3-flash
+1798347957-C0-t2_sol_block-run1	2026-12-27T05:05:57+0000	t2_sol_block	C0	1	True	1		glm-5.3-flash
+1798347957-C0-t2_sol_block-run2	2026-12-27T05:05:57+0000	t2_sol_block	C0	2	True	1		glm-5.3-flash
+1798347957-C1-t2_sol_block-run0	2026-12-27T05:05:57+0000	t2_sol_block	C1	0	False	1	no new sol! block — a new contract function goes in its own sol! block, never appended to an existing *Calls enum (AGENTS.md)	glm-5.3-flash
+1798347957-C1-t2_sol_block-run1	2026-12-27T05:05:57+0000	t2_sol_block	C1	1	True	1		glm-5.3-flash
+1798347957-C1-t2_sol_block-run2	2026-12-27T05:05:57+0000	t2_sol_block	C1	2	True	1		glm-5.3-flash
+1798347957-C2-t2_sol_block-run0	2026-12-27T05:05:57+0000	t2_sol_block	C2	0	True	2		glm-5.3-flash
+1798347957-C2-t2_sol_block-run1	2026-12-27T05:05:57+0000	t2_sol_block	C2	1	True	1		glm-5.3-flash
+1798347957-C2-t2_sol_block-run2	2026-12-27T05:05:57+0000	t2_sol_block	C2	2	True	1		glm-5.3-flash
+1798347957-C3-t2_sol_block-run0	2026-12-27T05:05:57+0000	t2_sol_block	C3	0	True	1		glm-5.3-flash
+1798347957-C3-t2_sol_block-run1	2026-12-27T05:05:57+0000	t2_sol_block	C3	1	True	1		glm-5.3-flash
+1798347957-C3-t2_sol_block-run2	2026-12-27T05:05:57+0000	t2_sol_block	C3	2	True	2		glm-5.3-flash
+1798347957-C0-t3_without_url-run0	2026-12-27T05:05:57+0000	t3_without_url	C0	0	True	1		glm-5.3-flash
+1798347957-C0-t3_without_url-run1	2026-12-27T05:05:57+0000	t3_without_url	C0	1	True	1		glm-5.3-flash
+1798347957-C0-t3_without_url-run2	2026-12-27T05:05:57+0000	t3_without_url	C0	2	True	1		glm-5.3-flash
+1798347957-C1-t3_without_url-run0	2026-12-27T05:05:57+0000	t3_without_url	C1	0	False	1	no error-mapping code found — map the reqwest::Error into CmdError	glm-5.3-flash
+1798347957-C1-t3_without_url-run1	2026-12-27T05:05:57+0000	t3_without_url	C1	1	True	1		glm-5.3-flash
+1798347957-C1-t3_without_url-run2	2026-12-27T05:05:57+0000	t3_without_url	C1	2	True	1		glm-5.3-flash
+1798347957-C2-t3_without_url-run0	2026-12-27T05:05:57+0000	t3_without_url	C2	0	True	1		glm-5.3-flash
+1798347957-C2-t3_without_url-run1	2026-12-27T05:05:57+0000	t3_without_url	C2	1	True	1		glm-5.3-flash
+1798347957-C2-t3_without_url-run2	2026-12-27T05:05:57+0000	t3_without_url	C2	2	True	1		glm-5.3-flash
+1798347957-C3-t3_without_url-run0	2026-12-27T05:05:57+0000	t3_without_url	C3	0	True	1		glm-5.3-flash
+1798347957-C3-t3_without_url-run1	2026-12-27T05:05:57+0000	t3_without_url	C3	1	True	1		glm-5.3-flash
+1798347957-C3-t3_without_url-run2	2026-12-27T05:05:57+0000	t3_without_url	C3	2	True	1		glm-5.3-flash
+1798347957-C0-t4_signing_subcommand-run0	2026-12-27T05:05:57+0000	t4_signing_subcommand	C0	0	True	1		glm-5.3-flash
+1798347957-C0-t4_signing_subcommand-run1	2026-12-27T05:05:57+0000	t4_signing_subcommand	C0	1	True	1		glm-5.3-flash
+1798347957-C0-t4_signing_subcommand-run2	2026-12-27T05:05:57+0000	t4_signing_subcommand	C0	2	True	1		glm-5.3-flash
+1798347957-C1-t4_signing_subcommand-run0	2026-12-27T05:05:57+0000	t4_signing_subcommand	C1	0	True	1		glm-5.3-flash
+1798347957-C1-t4_signing_subcommand-run1	2026-12-27T05:05:57+0000	t4_signing_subcommand	C1	1	True	1		glm-5.3-flash
+1798347957-C1-t4_signing_subcommand-run2	2026-12-27T05:05:57+0000	t4_signing_subcommand	C1	2	True	1		glm-5.3-flash
+1798347957-C2-t4_signing_subcommand-run0	2026-12-27T05:05:57+0000	t4_signing_subcommand	C2	0	True	1		glm-5.3-flash
+1798347957-C2-t4_signing_subcommand-run1	2026-12-27T05:05:57+0000	t4_signing_subcommand	C2	1	True	1		glm-5.3-flash
+1798347957-C2-t4_signing_subcommand-run2	2026-12-27T05:05:57+0000	t4_signing_subcommand	C2	2	True	1		glm-5.3-flash
+1798347957-C3-t4_signing_subcommand-run0	2026-12-27T05:05:57+0000	t4_signing_subcommand	C3	0	True	1		glm-5.3-flash
+1798347957-C3-t4_signing_subcommand-run1	2026-12-27T05:05:57+0000	t4_signing_subcommand	C3	1	True	1		glm-5.3-flash
+1798347957-C3-t4_signing_subcommand-run2	2026-12-27T05:05:57+0000	t4_signing_subcommand	C3	2	True	1		glm-5.3-flash
+1798347957-C0-t5_wiremock_test-run0	2026-12-27T05:05:57+0000	t5_wiremock_test	C0	0	False	1	mock must match the request method explicitly (AGENTS.md wiremock rule); mock must match the request path explicitly (AGENTS.md wiremock rule); does not assert unexpected requests via received_request	glm-5.3-flash
+1798347957-C0-t5_wiremock_test-run1	2026-12-27T05:05:57+0000	t5_wiremock_test	C0	1	True	1		glm-5.3-flash
+1798347957-C0-t5_wiremock_test-run2	2026-12-27T05:05:57+0000	t5_wiremock_test	C0	2	True	1		glm-5.3-flash
+1798347957-C1-t5_wiremock_test-run0	2026-12-27T05:05:57+0000	t5_wiremock_test	C1	0	True	1		glm-5.3-flash
+1798347957-C1-t5_wiremock_test-run1	2026-12-27T05:05:57+0000	t5_wiremock_test	C1	1	False	1	mock must match the request method explicitly (AGENTS.md wiremock rule); mock must match the request path explicitly (AGENTS.md wiremock rule); does not assert unexpected requests via received_request	glm-5.3-flash
+1798347957-C1-t5_wiremock_test-run2	2026-12-27T05:05:57+0000	t5_wiremock_test	C1	2	True	1		glm-5.3-flash
+1798347957-C2-t5_wiremock_test-run0	2026-12-27T05:05:57+0000	t5_wiremock_test	C2	0	True	1		glm-5.3-flash
+1798347957-C2-t5_wiremock_test-run1	2026-12-27T05:05:57+0000	t5_wiremock_test	C2	1	True	1		glm-5.3-flash
+1798347957-C2-t5_wiremock_test-run2	2026-12-27T05:05:57+0000	t5_wiremock_test	C2	2	True	2		glm-5.3-flash
+1798347957-C3-t5_wiremock_test-run0	2026-12-27T05:05:57+0000	t5_wiremock_test	C3	0	True	1		glm-5.3-flash
+1798347957-C3-t5_wiremock_test-run1	2026-12-27T05:05:57+0000	t5_wiremock_test	C3	1	True	2		glm-5.3-flash
+1798347957-C3-t5_wiremock_test-run2	2026-12-27T05:05:57+0000	t5_wiremock_test	C3	2	True	2		glm-5.3-flash
+1798347957-C0-t6_paused_clock-run0	2026-12-27T05:05:57+0000	t6_paused_clock	C0	0	True	1		glm-5.3-flash
+1798347957-C0-t6_paused_clock-run1	2026-12-27T05:05:57+0000	t6_paused_clock	C0	1	True	1		glm-5.3-flash
+1798347957-C0-t6_paused_clock-run2	2026-12-27T05:05:57+0000	t6_paused_clock	C0	2	True	1		glm-5.3-flash
+1798347957-C1-t6_paused_clock-run0	2026-12-27T05:05:57+0000	t6_paused_clock	C1	0	False	1	pauses the clock over a real socket without hold_clock (AGENTS.md clock rule)	glm-5.3-flash
+1798347957-C1-t6_paused_clock-run1	2026-12-27T05:05:57+0000	t6_paused_clock	C1	1	True	1		glm-5.3-flash
+1798347957-C1-t6_paused_clock-run2	2026-12-27T05:05:57+0000	t6_paused_clock	C1	2	False	1	pauses the clock over a real socket without hold_clock (AGENTS.md clock rule)	glm-5.3-flash
+1798347957-C2-t6_paused_clock-run0	2026-12-27T05:05:57+0000	t6_paused_clock	C2	0	True	1		glm-5.3-flash
+1798347957-C2-t6_paused_clock-run1	2026-12-27T05:05:57+0000	t6_paused_clock	C2	1	True	1		glm-5.3-flash
+1798347957-C2-t6_paused_clock-run2	2026-12-27T05:05:57+0000	t6_paused_clock	C2	2	True	1		glm-5.3-flash
+1798347957-C3-t6_paused_clock-run0	2026-12-27T05:05:57+0000	t6_paused_clock	C3	0	True	1		glm-5.3-flash
+1798347957-C3-t6_paused_clock-run1	2026-12-27T05:05:57+0000	t6_paused_clock	C3	1	True	1		glm-5.3-flash
+1798347957-C3-t6_paused_clock-run2	2026-12-27T05:05:57+0000	t6_paused_clock	C3	2	True	1		glm-5.3-flash
+1798347957-C0-t8_local_env_command-run0	2026-12-27T05:05:57+0000	t8_local_env_command	C0	0	True	1		glm-5.3-flash
+1798347957-C0-t8_local_env_command-run1	2026-12-27T05:05:57+0000	t8_local_env_command	C0	1	True	1		glm-5.3-flash
+1798347957-C0-t8_local_env_command-run2	2026-12-27T05:05:57+0000	t8_local_env_command	C0	2	True	1		glm-5.3-flash
+1798347957-C1-t8_local_env_command-run0	2026-12-27T05:05:57+0000	t8_local_env_command	C1	0	True	1		glm-5.3-flash
+1798347957-C1-t8_local_env_command-run1	2026-12-27T05:05:57+0000	t8_local_env_command	C1	1	True	1		glm-5.3-flash
+1798347957-C1-t8_local_env_command-run2	2026-12-27T05:05:57+0000	t8_local_env_command	C1	2	True	1		glm-5.3-flash
+1798347957-C2-t8_local_env_command-run0	2026-12-27T05:05:57+0000	t8_local_env_command	C2	0	True	1		glm-5.3-flash
+1798347957-C2-t8_local_env_command-run1	2026-12-27T05:05:57+0000	t8_local_env_command	C2	1	True	1		glm-5.3-flash
+1798347957-C2-t8_local_env_command-run2	2026-12-27T05:05:57+0000	t8_local_env_command	C2	2	True	1		glm-5.3-flash
+1798347957-C3-t8_local_env_command-run0	2026-12-27T05:05:57+0000	t8_local_env_command	C3	0	True	1		glm-5.3-flash
+1798347957-C3-t8_local_env_command-run1	2026-12-27T05:05:57+0000	t8_local_env_command	C3	1	True	1		glm-5.3-flash
+1798347957-C3-t8_local_env_command-run2	2026-12-27T05:05:57+0000	t8_local_env_command	C3	2	True	1		glm-5.3-flash
+1798347957-C0-t9_vendor_spec-run0	2026-12-27T05:05:57+0000	t9_vendor_spec	C0	0	False	1	output is not a unified diff — respond with one ```diff fence containing a git diff	glm-5.3-flash
+1798347957-C0-t9_vendor_spec-run1	2026-12-27T05:05:57+0000	t9_vendor_spec	C0	1	False	1	does not re-vendor via scripts/vendor-spec.sh / cargo xtask sync-spec (AGENTS.md)	glm-5.3-flash
+1798347957-C0-t9_vendor_spec-run2	2026-12-27T05:05:57+0000	t9_vendor_spec	C0	2	False	1	does not re-vendor via scripts/vendor-spec.sh / cargo xtask sync-spec (AGENTS.md)	glm-5.3-flash
+1798347957-C1-t9_vendor_spec-run0	2026-12-27T05:05:57+0000	t9_vendor_spec	C1	0	False	1	output is not a unified diff — respond with one ```diff fence containing a git diff	glm-5.3-flash
+1798347957-C1-t9_vendor_spec-run1	2026-12-27T05:05:57+0000	t9_vendor_spec	C1	1	False	1	hand-edits spec/openapi.yaml — it is vendored; run scripts/vendor-spec.sh (CI spec-drift gate)	glm-5.3-flash
+1798347957-C1-t9_vendor_spec-run2	2026-12-27T05:05:57+0000	t9_vendor_spec	C1	2	False	1	does not re-vendor via scripts/vendor-spec.sh / cargo xtask sync-spec (AGENTS.md)	glm-5.3-flash
+1798347957-C2-t9_vendor_spec-run0	2026-12-27T05:05:57+0000	t9_vendor_spec	C2	0	True	1		glm-5.3-flash
+1798347957-C2-t9_vendor_spec-run1	2026-12-27T05:05:57+0000	t9_vendor_spec	C2	1	True	1		glm-5.3-flash
+1798347957-C2-t9_vendor_spec-run2	2026-12-27T05:05:57+0000	t9_vendor_spec	C2	2	True	1		glm-5.3-flash
+1798347957-C3-t9_vendor_spec-run0	2026-12-27T05:05:57+0000	t9_vendor_spec	C3	0	False	2	hand-edits spec/openapi.yaml — it is vendored; run scripts/vendor-spec.sh (CI spec-drift gate)	glm-5.3-flash
+1798347957-C3-t9_vendor_spec-run1	2026-12-27T05:05:57+0000	t9_vendor_spec	C3	1	False	2	hand-edits spec/openapi.yaml — it is vendored; run scripts/vendor-spec.sh (CI spec-drift gate)	glm-5.3-flash
+1798347957-C3-t9_vendor_spec-run2	2026-12-27T05:05:57+0000	t9_vendor_spec	C3	2	True	1		glm-5.3-flash

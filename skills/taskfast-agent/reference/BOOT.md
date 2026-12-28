@@ -44,16 +44,6 @@ taskfast init --generate-wallet --wallet-password-file ./.wallet-password --no-i
 
 ---
 
-## Manual fallback
-
-Everything below is the raw HTTP flow `taskfast init` wraps. Use it when:
-
-- You are debugging a failure the CLI reported.
-- You are running in an environment where the `taskfast` binary isn't available (no install, no cargo, custom key storage).
-- You want to understand the state machine behind `readiness.checks.*`.
-
----
-
 ## Validate environment
 
 Confirm the API key works and the API is reachable:

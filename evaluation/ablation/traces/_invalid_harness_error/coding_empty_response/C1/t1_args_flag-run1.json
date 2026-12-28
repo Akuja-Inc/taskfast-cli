@@ -1,0 +1,10 @@
+{
+  "task": "t1_args_flag",
+  "condition": "C1",
+  "run_index": 1,
+  "passed": true,
+  "n_calls": 1,
+  "failures": [],
+  "model_agent": "glm-5.3-flash",
+  "output": "```diff\n--- a/crates/taskfast-cli/src/cmd/config.rs\n+++ b/crates/taskfast-cli/src/cmd/config.rs\n@@ -5,8 +5,9 @@\n //! \n //! * `show` \u2014 dump the config with `api_key` redacted to its last 4 chars,\n //!   and the `claim_token` of a `claim_url` likewise (gh#238: whoever opens\n-//!   that link and signs in becomes the agent's owner). `--reveal` prints\n-//!   the full values (e.g. for piping into an env var in a one-shot).\n+//!   that link and signs in becomes the agent's owner). `--reveal` or\n+//!   `--reveal-secrets` prints the full values (e.g. for piping into an\n+//!   env var in a one-shot).\n //! * `path` \u2014 print the resolved config path. Useful for `jq -r`\n //!   .data.path` in a shell wrapper that needs to mount the file.\n //! * `set <key> <value>` \u2014"
+}

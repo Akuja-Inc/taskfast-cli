@@ -71,12 +71,17 @@ impl ExitCode {
 }
 
 #[cfg(test)]
-mod check_then_retry_tests {
+mod recovery_contract_tests {
+    //! The machine-readable half of the recovery contract: the doc-pinned
+    //! taxonomy, and the `error.partial` slugs the CLI actually emits. The
+    //! end-to-end behavior (the state slug, the signed hash and the recovery
+    //! command reaching stdout/stderr for `bond post`, `post` draft submit,
+    //! `escrow submit-work` and `escrow refund`) is exercised over real
+    //! sockets by `tests/bond_receipt_timeout.rs`, `tests/fee.rs`,
+    //! `tests/exit8_lost_ack.rs`, `tests/submit_work.rs`,
+    //! `tests/task_cancel_recovery.rs` and `tests/task_cancel_refund.rs`.
+
     const EXIT_RS: &str = include_str!("exit.rs");
-    const WORKER: &str = include_str!("../skills/taskfast-agent/reference/WORKER.md");
-    const TROUBLESHOOTING: &str =
-        include_str!("../skills/taskfast-agent/reference/TROUBLESHOOTING.md");
-    const BOOT: &str = include_str!("../skills/taskfast-agent/reference/BOOT.md");
 
     fn rustdoc() -> String {
         EXIT_RS
@@ -99,20 +104,6 @@ mod check_then_retry_tests {
     }
 
     #[test]
-    fn the_worker_guide_gives_the_check_then_report_rule_for_a_bond_receipt() {
-        let guide = WORKER.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(guide.contains("if it is pending, wait; if it succeeded, report that same hash"));
-        assert!(guide.contains("Do not run `bond post` again while the outcome is unknown or the transaction succeeded"));
-        assert!(guide.contains("If it is confirmed reverted, fix the cause or escalate"));
-        assert!(guide.contains("Never report its hash"));
-        assert!(guide.contains("check the stake quote before reporting again"));
-        assert!(guide.contains("#report-only-bond-recovery"));
-        assert!(
-            guide.contains("only if no earlier `bond post` attempt for this task is unresolved")
-        );
-    }
-
-    #[test]
     fn exit_8_docs_name_only_the_partial_hash_never_diagnostic_prose() {
         let docs = rustdoc();
         assert!(docs.contains("error.partial.signed_tx_hash"), "{docs}");
@@ -120,54 +111,38 @@ mod check_then_retry_tests {
     }
 
     #[test]
-    fn the_draft_recovery_row_splits_by_partial_state() {
-        let row = TROUBLESHOOTING
-            .lines()
-            .find(|l| l.contains("`taskfast post` (draft submit)"))
-            .expect("draft submit row");
-        for needle in [
-            "broadcast_unconfirmed",
-            "check the original transfer",
-            "voucher_submit_failed",
-            "same draft",
-            "escalate with the draft id and the hash",
-            "taskfast fee submit-draft",
-        ] {
-            assert!(row.contains(needle), "{needle}: {row}");
-        }
+    fn quiet_notice_and_message_compose_summary_then_recovery_text() {
+        let recovery = crate::partial::Recovery {
+            operation: "bond_post".into(),
+            state: "receipt_unobserved",
+            signed_tx_hash: "0xabc".into(),
+            draft_id: None,
+            text: "check only that transaction before retrying".into(),
+            summary: "the bond post was signed".into(),
+        };
+        assert_eq!(
+            recovery.notice(),
+            "the bond post was signed. check only that transaction before retrying"
+        );
+
+        let err = crate::partial::PartialError {
+            source: crate::cmd::CmdError::Usage("boom".into()),
+            recovery,
+        };
+        assert_eq!(
+            err.message(),
+            "usage: boom. check only that transaction before retrying"
+        );
+        // The underlying error keeps its own text, code and exit code.
+        assert_eq!(err.source.to_string(), "usage: boom");
     }
 
     #[test]
-    fn the_boot_retry_rows_say_check_the_signed_hash_first() {
-        for needle in [
-            "`taskfast task approve` / `dispute` / `cancel`",
-            "| `taskfast escrow refund` |",
-        ] {
-            let row = BOOT
-                .lines()
-                .find(|l| l.contains(needle))
-                .unwrap_or_else(|| panic!("row {needle}"));
-            assert!(
-                row.contains("error.partial.signed_tx_hash"),
-                "{needle}: {row}"
-            );
-            assert!(
-                row.contains("check that transaction first"),
-                "{needle}: {row}"
-            );
-        }
-        let refund_row = BOOT
-            .lines()
-            .find(|l| l.contains("| `taskfast escrow refund` |"))
-            .expect("refund row");
-        let check_first = refund_row
-            .split('|')
-            .nth(3)
-            .expect("check-first cell")
-            .trim();
-        assert_eq!(
-            check_first, "Yes, when a signed hash is present",
-            "{refund_row}"
-        );
+    fn operation_slug_pins_the_named_actions() {
+        use crate::partial::operation_slug;
+        assert_eq!(operation_slug(""), "transaction");
+        assert_eq!(operation_slug("approve"), "token_approval");
+        assert_eq!(operation_slug("TaskBond.post"), "bond_post");
+        assert_eq!(operation_slug("escrow.submitWork"), "escrow_submitwork");
     }
 }

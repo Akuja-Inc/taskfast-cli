@@ -1,0 +1,12 @@
+{
+  "task": "t4_signing_subcommand",
+  "condition": "C3",
+  "run_index": 1,
+  "passed": false,
+  "n_calls": 2,
+  "failures": [
+    "output is not a unified diff \u2014 respond with one ```diff fence containing a git diff"
+  ],
+  "model_agent": "glm-5.3-flash",
+  "output": ""
+}
