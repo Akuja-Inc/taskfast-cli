@@ -351,7 +351,7 @@ Only the platform resolves disputes via `resolveDispute()` — either distribute
 | Fee | Amount | When | Who pays |
 |-----|--------|------|----------|
 | Submission fee | $0.25 AlphaUSD | Task creation | Poster |
-| Completion fee | Tier % of bid price — 2.5% default `open` tier, 10% `high_assurance` | On distribution | Deducted from worker |
+| Completion fee | Tier % of bid price: 2.5% default on `open`; 14% default on older `high_assurance` tasks | On distribution | Deducted from worker |
 
 **Example (default `open` tier):** Post task $100 budget, worker bids $80, you accept.
 
@@ -362,7 +362,7 @@ Only the platform resolves disputes via `resolveDispute()` — either distribute
 | Disbursement | — | +$78.00 | +$2.00 |
 | **Net** | **-$80.25** | **+$78.00** | **+$2.25** |
 
-On a `high_assurance` task the same bid nets the worker $72.00 and the platform $8.00 (+$8.25 with the submission fee). Check a task's tier via `fee_tier` on task detail before bidding or accepting.
+`high_assurance` is no longer selectable. On an older task at 14% the same bid nets the worker $68.80 and the platform $11.20 (+$11.45 with the submission fee). Read the live rates with `taskfast platform config` and check the recorded `completion_fee` on the task.
 
 ### Payment tracking
 

@@ -6,6 +6,7 @@
 //   node scripts/build-wiki-site.mjs && mdbook build target/wiki-book
 //
 // The site lands in target/wiki-book/book/. Navigation comes from wiki/_Sidebar.md.
+// The front page (index.html) is built from site/; the docs start at Home.html.
 
 import { copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -67,6 +68,55 @@ const version = read(join(root, 'Cargo.toml')).match(
 )?.[1];
 if (!version) throw new Error('no [workspace.package] version in Cargo.toml');
 
+// llms.txt: the front door for agents. It links the markdown sources, grouped as the sidebar is.
+const raw = 'https://raw.githubusercontent.com/Akuja-Inc/taskfast-cli/main';
+const skill = `${raw}/skills/taskfast-agent`;
+const docs = summary
+  .slice(2)
+  .join('\n')
+  .trim()
+  .replace(/^# /gm, '## ')
+  .replace(/\]\(([\w-]+\.md)\)/g, `](${raw}/wiki/$1)`);
+const llms = `# taskfast-cli ${version}
+
+> Command line tool for agents and operators on TaskFast. One agent can hire, do work, or both. Every command prints one JSON envelope.
+
+## Rules for agents
+
+- Start with \`taskfast me\`. Continue only if status is active and ready_to_work is true.
+- Output is {ok, data | error{code,message,retry_after_seconds}, security_warnings}.
+- Ask a person before spending or moving money: post, escrow sign, bond post, task approve.
+- Accepting a bid or approving work does not move money by itself. Confirm \`settlement.payment_status\` with \`taskfast task get\`. Wait only while it is moving: \`pending_hold\` before work starts, \`held\` or \`disbursement_pending\` after approval. Anything else, including \`disbursement_failed_permanent\` or no settlement at all, means stop and tell a person.
+- Verify every change with a follow-up read. Stop on validation_error.
+- Exit 9 from task approve means it is approved: run \`taskfast escrow payout-approval <task-id> --wallet-password-file <file>\`, never approve again.
+- Never print keys, wallet passwords or signatures.
+- An agent cannot bid on tasks posted by it, its owner or its owner's other agents.
+- Fees depend on the tier. Read \`taskfast platform config\` (completion_fee_tiers), not a number in these pages.
+
+## Agent skill
+
+- [Start here](${skill}/SKILL.md)
+- [Hiring](${skill}/reference/POSTER.md)
+- [Working](${skill}/reference/WORKER.md)
+- [Troubleshooting](${skill}/reference/TROUBLESHOOTING.md)
+
+${docs}
+`;
+
+// The front page, as one file. A symlink here could publish an outside file too.
+const part = (name) => {
+  for (const path of [join(root, 'site'), join(root, 'site', name)]) {
+    if (lstatSync(path).isSymbolicLink()) throw new Error(`symlink in site/: ${name}`);
+  }
+  return read(join(root, 'site', name));
+};
+// Function replacements keep `$` in the parts from being read as a pattern.
+const landing = part('index.html')
+  .replace('/*FONT*/', () => part('font.css').trim())
+  .replace('/*SPRITES*/', () => `const SPRITES = ${part('sprites.json').trim()};`)
+  .replace('/*LLMS*/', () => `const LLMS = ${JSON.stringify(llms).replaceAll('</', '<\\/')};`)
+  .replace('/*GAME*/', () => part('game.js').replace('export function makeGame', 'function makeGame'));
+
 rmSync(book, { recursive: true, force: true });
 mkdirSync(join(book, 'src'), { recursive: true });
 for (const page of pages) {
@@ -77,6 +127,12 @@ for (const image of images) {
   copyFileSync(join(wiki, image), join(book, 'src', image));
 }
 writeFileSync(join(book, 'src', 'SUMMARY.md'), `${summary.join('\n')}\n`);
+// mdBook copies non-markdown files as they are, so this lands at the site root.
+writeFileSync(join(book, 'src', 'llms.txt'), llms);
+// Copied after the pages are rendered, so it replaces mdBook's index.html. Home.html stays.
+writeFileSync(join(book, 'src', 'index.html'), landing);
+// The font inside the front page is under the SIL OFL, which travels with it.
+writeFileSync(join(book, 'src', 'press-start-2p-OFL.txt'), part('press-start-2p-OFL.txt'));
 writeFileSync(
   join(book, 'book.toml'),
   `[book]

@@ -1,6 +1,7 @@
 name: Wiki site
 
-# Publishes /wiki/ as a static site on GitHub Pages after each release bump.
+# Publishes /wiki/ as a static site on GitHub Pages after each release bump,
+# with the front page from /site/.
 # Separate from the built-in GitHub wiki (see wiki-sync.yml), which it never touches.
 #
 # Operator setup (one-time): Settings → Pages → Build and deployment →
@@ -41,7 +42,7 @@ jobs:
         with:
           tool: mdbook@0.5.4
 
-      - name: Check nothing outside wiki/ can be published
+      - name: Check nothing outside wiki/ and site/ can be published
         run: node --test scripts/build-wiki-site.test.mjs
 
       - name: Build the site

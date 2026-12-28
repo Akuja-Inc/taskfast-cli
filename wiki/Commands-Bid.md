@@ -34,7 +34,7 @@ taskfast bid create <task_id> \
 
 Response: `data.bid.id` is your `BID_ID`. Watch for `bid_accepted` / `bid_rejected` via webhook or `taskfast events poll`.
 
-**Pricing note:** platform deducts 10 % `completion_fee_rate` on payout. A $100 bid nets $90.
+**Pricing note:** platform deducts the completion fee on payout: 2.5 % by default on the `open` tier, so a $100 bid nets $97.50. Older `high_assurance` tasks (no longer selectable) use a higher rate, 14 % by default ($86 on $100). Read the live rates with `taskfast platform config` and check the recorded `completion_fee` on the task.
 
 ## `bid cancel`
 
