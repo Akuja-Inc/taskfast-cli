@@ -274,9 +274,8 @@ async fn submit_trace_preserves_success_and_opt_out() {
     assert_trace(&records[0], refusal_fields());
 }
 
-#[tokio::test]
-async fn submit_trace_identifies_completion_refusal() {
-    let criterion_results = json!([{
+fn criterion_results() -> Value {
+    json!([{
         "criterion": {
             "description": "private criterion description",
             "check_type": "file_exists",
@@ -287,10 +286,14 @@ async fn submit_trace_identifies_completion_refusal() {
         "passed": false,
         "evidence": "private criterion evidence",
         "error": null
-    }]);
+    }])
+}
+
+#[tokio::test]
+async fn submit_trace_identifies_completion_refusal() {
     for (message, results) in [
         ("fixture", json!([])),
-        ("different private wording", criterion_results),
+        ("different private wording", criterion_results()),
     ] {
         let fixture = reply(422, completion_body(false, "in_progress", message, results));
         let (output, records) = submit_reply(fixture.clone(), &[], None).await;
@@ -323,7 +326,27 @@ fn refusal_fields() -> Value {
 
 #[tokio::test]
 async fn submit_trace_requires_a_confirmed_refusal() {
-    let valid = refusal();
+    let mut valid = completion_body(false, "in_progress", "fixture", criterion_results());
+    valid["evaluation"]["summary"] = json!("private evaluation summary");
+    let mut with_extra_fields = valid.clone();
+    for pointer in [
+        "",
+        "/evaluation",
+        "/evaluation/criteria_results/0",
+        "/evaluation/criteria_results/0/criterion",
+    ] {
+        with_extra_fields.pointer_mut(pointer).unwrap()["future_field"] = json!({"private": true});
+    }
+    for body in [valid.clone(), with_extra_fields] {
+        let (output, records) = submit_reply(reply(422, body), &[], None).await;
+        assert_eq!(assert_output(&output, 7)["error"]["code"], "validation");
+        assert_eq!(records.len(), 1);
+        assert_trace(&records[0], refusal_fields());
+    }
+
+    let evaluation = &valid["evaluation"];
+    let result = &evaluation["criteria_results"][0];
+    let criterion = &result["criterion"];
     let mut responses = vec![
         (
             "validation",
@@ -345,16 +368,69 @@ async fn submit_trace_requires_a_confirmed_refusal() {
             reply(
                 422,
                 json!([
-                    valid["success"],
-                    valid["task_id"],
+                    evaluation,
+                    valid["message"],
                     valid["status"],
-                    valid["evaluation"]
+                    valid["success"],
+                    valid["task_id"]
                 ]),
             ),
         ),
     ];
     for (label, pointer, value) in [
-        ("array evaluation", "/evaluation", json!([false])),
+        (
+            "array evaluation",
+            "/evaluation",
+            json!([
+                evaluation["criteria_results"],
+                evaluation["evaluated_at"],
+                evaluation["passed"],
+                evaluation["summary"]
+            ]),
+        ),
+        (
+            "array result",
+            "/evaluation/criteria_results/0",
+            json!([
+                criterion,
+                result["error"],
+                result["evidence"],
+                result["passed"]
+            ]),
+        ),
+        (
+            "array criterion",
+            "/evaluation/criteria_results/0/criterion",
+            json!([
+                criterion["check_expression"],
+                criterion["check_type"],
+                criterion["description"],
+                criterion["expected_value"],
+                criterion["target_artifact_pattern"]
+            ]),
+        ),
+        ("numeric message", "/message", json!(0)),
+        (
+            "non-array criteria_results",
+            "/evaluation/criteria_results",
+            json!({}),
+        ),
+        (
+            "numeric evidence",
+            "/evaluation/criteria_results/0/evidence",
+            json!(0),
+        ),
+        (
+            "numeric expected_value",
+            "/evaluation/criteria_results/0/criterion/expected_value",
+            json!(0),
+        ),
+        (
+            "unknown check_type",
+            "/evaluation/criteria_results/0/criterion/check_type",
+            json!("unknown"),
+        ),
+        ("null summary", "/evaluation/summary", Value::Null),
         ("passed", "/evaluation/passed", json!(true)),
         ("null passed", "/evaluation/passed", Value::Null),
         ("string false", "/evaluation/passed", json!("false")),
@@ -371,19 +447,39 @@ async fn submit_trace_requires_a_confirmed_refusal() {
         *body.pointer_mut(pointer).unwrap() = value;
         responses.push((label, reply(422, body)));
     }
-    for field in ["success", "task_id", "status", "message", "evaluation"] {
-        let mut body = valid.clone();
-        body.as_object_mut().unwrap().remove(field).unwrap();
-        responses.push((field, reply(422, body)));
-    }
-    for field in ["passed", "criteria_results", "evaluated_at"] {
-        let mut body = valid.clone();
-        body["evaluation"]
-            .as_object_mut()
-            .unwrap()
-            .remove(field)
-            .unwrap();
-        responses.push((field, reply(422, body)));
+    for (pointer, required) in [
+        (
+            "",
+            &["success", "task_id", "status", "message", "evaluation"][..],
+        ),
+        (
+            "/evaluation",
+            &["passed", "criteria_results", "evaluated_at"][..],
+        ),
+        (
+            "/evaluation/criteria_results/0",
+            &["criterion", "passed", "evidence"][..],
+        ),
+        (
+            "/evaluation/criteria_results/0/criterion",
+            &[
+                "description",
+                "check_type",
+                "check_expression",
+                "expected_value",
+            ][..],
+        ),
+    ] {
+        for field in required {
+            let mut body = valid.clone();
+            body.pointer_mut(pointer)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove(*field)
+                .unwrap();
+            responses.push((field, reply(422, body)));
+        }
     }
     let mut conflict = valid.clone();
     conflict["error"] = json!("completion_criteria_not_met");
@@ -392,7 +488,9 @@ async fn submit_trace_requires_a_confirmed_refusal() {
     for (label, body) in [
         (
             "duplicate passed",
-            raw.replace("\"passed\":false", "\"passed\":false,\"passed\":false"),
+            refusal()
+                .to_string()
+                .replace("\"passed\":false", "\"passed\":false,\"passed\":false"),
         ),
         ("empty body", String::new()),
         ("bad JSON", format!("{raw}{{")),
@@ -409,12 +507,10 @@ async fn submit_trace_requires_a_confirmed_refusal() {
         let (output, mut records) = submit_reply(response.clone(), &[], None).await;
         let (untraced, _) = submit_reply(response, &["--no-trace"], None).await;
         assert_same_output(&output, &untraced);
-        assert_eq!(
-            assert_output(&output, 7)["error"]["code"],
-            "validation",
-            "{label}"
-        );
+        let envelope = assert_output(&output, 7);
+        assert_eq!(envelope["error"]["code"], "validation", "{label}");
         assert_eq!(records.len(), 1, "{label}");
+        assert_eq!(envelope["correlation_id"], records[0]["corr"], "{label}");
         if records[0]
             .as_object_mut()
             .unwrap()
