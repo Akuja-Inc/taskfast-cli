@@ -331,6 +331,33 @@ fn a_bad_option_in_any_format_is_found() {
     }
 }
 
+#[test]
+fn inline_run_instructions_require_ids_but_mentions_do_not() {
+    for (path, tick) in [("a.md", "`"), ("a.mjs", "\\`")] {
+        let errors = |lead: &str, command: &str| {
+            let text = format!("- {lead} {tick}{command}{tick} again.\n");
+            let (checked, wrong) = check(path, &text);
+            assert_eq!(checked, 1, "{path}: {text}");
+            wrong
+        };
+        for lead in ["Run", "Run:", "Then run"] {
+            assert!(
+                errors(lead, "taskfast task bids <task-id>").is_empty(),
+                "{path}: {lead}"
+            );
+            let wrong = errors(lead, "taskfast task bids");
+            assert!(
+                wrong.len() == 1 && wrong[0].contains("<ID>"),
+                "{path}: {lead}: {wrong:?}"
+            );
+        }
+        for lead in ["See", "After a budget overrun", "Do not run", "Never run"] {
+            let wrong = errors(lead, "taskfast task bids");
+            assert!(wrong.is_empty(), "{path}: {lead}: {wrong:?}");
+        }
+    }
+}
+
 /// People run the commands in the poster's event table as events arrive.
 #[test]
 fn poster_event_table_commands_parse() {
