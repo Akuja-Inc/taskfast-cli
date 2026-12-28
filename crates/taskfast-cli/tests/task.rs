@@ -7,7 +7,7 @@
 use std::io::Write;
 
 use serde_json::{json, Value};
-use wiremock::matchers::{header, method, path, query_param, query_param_is_missing};
+use wiremock::matchers::{body_json, header, method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, MockBuilder, MockServer, Request, ResponseTemplate};
 
 use taskfast_cli::cmd::task::{
@@ -2005,6 +2005,310 @@ async fn missing_api_key_errors_before_any_http_call() {
         .await
         .expect_err("no key → MissingApiKey");
     assert!(matches!(err, CmdError::MissingApiKey), "got {err:?}");
+}
+
+fn refused_submit_body(results: Vec<Value>) -> Value {
+    json!({
+        "success": false, "task_id": TASK_ID, "status": "in_progress",
+        "message": "Completion criteria not met",
+        "evaluation": {
+            "passed": false, "criteria_results": results,
+            "evaluated_at": "2026-12-28T00:00:00Z", "summary": "private summary"
+        }
+    })
+}
+
+fn submit_check(
+    description: &str,
+    check_type: &str,
+    expected_value: &str,
+    passed: bool,
+    evidence: &str,
+    error: Option<&str>,
+) -> Value {
+    json!({
+        "criterion": {
+            "description": description, "check_type": check_type, "expected_value": expected_value,
+            "check_expression": "private expression", "target_artifact_pattern": "private pattern"
+        },
+        "passed": passed, "evidence": evidence, "error": error
+    })
+}
+
+async fn run_refused_submit(response: ResponseTemplate) -> std::process::Output {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(format!("/tasks/{TASK_ID}/submit")))
+        .and(|request: &Request| request.url.query().is_none())
+        .and(header("x-api-key", "test-key"))
+        .and(header("api-version", "1.0.0"))
+        .and(header("content-type", "application/json"))
+        .and(body_json(json!({"summary": "work"})))
+        .respond_with(response.insert_header("x-request-id", "case492"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let output = run_cli(&server, &["task", "submit", TASK_ID, "--summary", "work"]).await;
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    server.verify().await;
+    output
+}
+
+fn submit_validation(output: &std::process::Output) -> Value {
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["ok"], false);
+    assert_eq!(envelope["environment"], "local");
+    assert_eq!(envelope["dry_run"], false);
+    assert_eq!(envelope["correlation_id"], "case492");
+    assert_eq!(
+        envelope["security_warnings"],
+        json!([{
+            "code": "custom_endpoints_allowed",
+            "message": "--allow-custom-endpoints is in effect: custom API endpoints are permitted."
+        }])
+    );
+    envelope
+}
+
+#[tokio::test]
+async fn submit_refusal_shows_failed_checks_in_server_order() {
+    let body = refused_submit_body(vec![
+        submit_check(
+            "Rows",
+            "count",
+            "50",
+            false,
+            "Count: 3, Expected: 50",
+            Some("too few"),
+        ),
+        submit_check("Title", "regex", "true", true, "Title matched", None),
+        submit_check(
+            "Report",
+            "file_exists",
+            "true",
+            false,
+            "No report",
+            Some("not found"),
+        ),
+    ]);
+    let output = run_refused_submit(ResponseTemplate::new(422).set_body_json(body)).await;
+    let envelope = submit_validation(&output);
+    assert_eq!(
+        envelope["error"],
+        json!({
+            "code": "validation",
+            "message": "validation [validation_error]: Completion criteria not met",
+            "completion": {
+                "failed_count": 2, "total_count": 3, "omitted_count": 0,
+                "failed_checks": [
+                    {
+                        "description": "Rows", "check_type": "count", "expected_value": "50",
+                        "evidence": "Count: 3, Expected: 50", "error": "too few", "truncated_fields": []
+                    },
+                    {
+                        "description": "Report", "check_type": "file_exists", "expected_value": "true",
+                        "evidence": "No report", "error": "not found", "truncated_fields": []
+                    }
+                ]
+            }
+        })
+    );
+}
+
+#[tokio::test]
+async fn submit_refusal_keeps_evidence_without_error() {
+    let first = submit_check("Report", "file_exists", "true", false, "A", Some("failed"));
+    let mut second = first.clone();
+    second["evidence"] = json!("B");
+    let results = vec![first, second];
+    let expected = |evidence, error| {
+        json!({
+            "description": "Report", "check_type": "file_exists", "expected_value": "true",
+            "evidence": evidence, "error": error, "truncated_fields": []
+        })
+    };
+    for (replacement, expected_error) in [
+        (Some(json!("failed")), Some("failed")),
+        (Some(Value::Null), None),
+        (None, None),
+    ] {
+        let mut results = results.clone();
+        if let Some(value) = replacement {
+            results[0]["error"] = value;
+        } else {
+            results[0].as_object_mut().unwrap().remove("error").unwrap();
+        }
+        let output = run_refused_submit(
+            ResponseTemplate::new(422).set_body_json(refused_submit_body(results)),
+        )
+        .await;
+        assert_eq!(
+            submit_validation(&output)["error"]["completion"],
+            json!({
+                "failed_count": 2, "total_count": 2, "omitted_count": 0,
+                "failed_checks": [expected("A", expected_error), expected("B", Some("failed"))]
+            })
+        );
+    }
+
+    let mut passed = results;
+    for row in &mut passed {
+        row["passed"] = json!(true);
+    }
+    let output =
+        run_refused_submit(ResponseTemplate::new(422).set_body_json(refused_submit_body(passed)))
+            .await;
+    assert_eq!(
+        submit_validation(&output)["error"]["completion"],
+        json!({"failed_count": 0, "total_count": 2, "omitted_count": 0, "failed_checks": []})
+    );
+}
+
+#[tokio::test]
+async fn submit_refusal_bounds_and_sanitizes_check_text() {
+    let controls = [
+        '\x1b', '\0', '\r', '\n', '\x7f', '\u{009b}', '\u{061c}', '\u{200e}', '\u{200f}',
+        '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}',
+        '\u{2068}', '\u{2069}', '\u{2028}', '\u{2029}',
+    ];
+    let input_controls: String = controls.iter().collect();
+    let prefix = "é".repeat(256 - controls.len());
+    let sanitized = format!("{}{prefix}", "�".repeat(controls.len()));
+    let base = submit_check("Rows", "count", "50", false, "Count: 3", Some("too few"));
+    for (field, pointer) in [
+        ("description", "/criterion/description"),
+        ("expected_value", "/criterion/expected_value"),
+        ("evidence", "/evidence"),
+        ("error", "/error"),
+    ] {
+        for (suffix, truncated_fields) in [("", json!([])), ("末", json!([field]))] {
+            let mut check = base.clone();
+            *check.pointer_mut(pointer).unwrap() =
+                json!(format!("{input_controls}{prefix}{suffix}"));
+            let output = run_refused_submit(
+                ResponseTemplate::new(422).set_body_json(refused_submit_body(vec![check])),
+            )
+            .await;
+            let completion = &submit_validation(&output)["error"]["completion"];
+            let line = std::str::from_utf8(&output.stdout)
+                .unwrap()
+                .strip_suffix('\n')
+                .unwrap();
+            let decoded = completion["failed_checks"][0][field].as_str().unwrap();
+            for ch in controls {
+                assert!(
+                    !line.contains(ch),
+                    "raw stdout contains {ch:?} from {field}"
+                );
+                assert!(!decoded.contains(ch), "decoded {field} contains {ch:?}");
+            }
+            let mut expected = json!({
+                "description": "Rows", "check_type": "count", "expected_value": "50",
+                "evidence": "Count: 3", "error": "too few", "truncated_fields": truncated_fields
+            });
+            expected[field] = json!(sanitized);
+            assert_eq!(
+                *completion,
+                json!({"failed_count": 1, "total_count": 1, "omitted_count": 0, "failed_checks": [expected]}),
+                "{field}, suffix {suffix:?}"
+            );
+        }
+    }
+
+    for (failed, omitted) in [(10, 0), (12, 2)] {
+        let mut results: Vec<_> = (0..failed)
+            .map(|i| submit_check(&format!("Rows {i}"), "count", "50", false, "Count: 3", None))
+            .collect();
+        results.insert(
+            1,
+            submit_check("Pass", "regex", "true", true, "matched", None),
+        );
+        let output = run_refused_submit(
+            ResponseTemplate::new(422).set_body_json(refused_submit_body(results)),
+        )
+        .await;
+        let completion = &submit_validation(&output)["error"]["completion"];
+        assert_eq!(completion["failed_count"], failed);
+        assert_eq!(completion["total_count"], failed + 1);
+        assert_eq!(completion["omitted_count"], omitted);
+        let names: Vec<_> = completion["failed_checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["description"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Rows 0", "Rows 1", "Rows 2", "Rows 3", "Rows 4", "Rows 5", "Rows 6", "Rows 7",
+                "Rows 8", "Rows 9"
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn submit_keeps_original_error_for_other_or_unreadable_422() {
+    let valid = refused_submit_body(vec![submit_check(
+        "Report",
+        "file_exists",
+        "true",
+        false,
+        "No report",
+        None,
+    )]);
+    let mut missing_results = valid.clone();
+    missing_results["evaluation"]
+        .as_object_mut()
+        .unwrap()
+        .remove("criteria_results")
+        .unwrap();
+    let missing_summary = json!({"error": "missing_summary", "message": "missing summary"});
+    let mut over_cap = valid.to_string();
+    over_cap.push_str(&" ".repeat(65_537 - over_cap.len()));
+    for (label, body, message) in [
+        (
+            "unrelated error",
+            missing_summary.to_string(),
+            "validation [missing_summary]: missing summary",
+        ),
+        (
+            "non-JSON",
+            "not json".into(),
+            "validation [validation_error]: not json",
+        ),
+        (
+            "cut JSON",
+            "{\"message\":".into(),
+            "validation [validation_error]: {\"message\":",
+        ),
+        (
+            "empty",
+            String::new(),
+            "validation [validation_error]: request body failed validation",
+        ),
+        (
+            "over cap",
+            over_cap,
+            "validation [validation_error]: request body failed validation",
+        ),
+        (
+            "missing results",
+            missing_results.to_string(),
+            "validation [validation_error]: Completion criteria not met",
+        ),
+    ] {
+        let output =
+            run_refused_submit(ResponseTemplate::new(422).set_body_raw(body, "application/json"))
+                .await;
+        assert_eq!(
+            submit_validation(&output)["error"],
+            json!({"code": "validation", "message": message}),
+            "{label}"
+        );
+    }
 }
 
 #[tokio::test]
