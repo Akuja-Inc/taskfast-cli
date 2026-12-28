@@ -86,7 +86,7 @@ const llms = `# taskfast-cli ${version}
 - Start with \`taskfast me\`. Continue only if status is active and ready_to_work is true.
 - Output is {ok, data | error{code,message,retry_after_seconds}, security_warnings}.
 - Ask a person before spending or moving money: post, escrow sign, bond post, task approve.
-- Accepting a bid or approving work does not move money by itself. Confirm \`settlement.payment_status\` with \`taskfast task get\`.
+- Accepting a bid or approving work does not move money by itself. Confirm \`settlement.payment_status\` with \`taskfast task get\`. If it reads failed or refunded, stop and tell a person.
 - Verify every change with a follow-up read. Stop on validation_error.
 - Exit 9 from task approve means it is approved: run \`taskfast escrow payout-approval <task-id> --wallet-password-file <file>\`, never approve again.
 - Never print keys, wallet passwords or signatures.

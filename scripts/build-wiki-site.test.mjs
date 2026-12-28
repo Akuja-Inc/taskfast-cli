@@ -115,13 +115,25 @@ test('every section link of the docs home is forwarded from the front page', (t)
   const ids = [...home.matchAll(/<h[1-6] id="([^"]+)"/g)].map((m) => m[1]);
   assert.ok(ids.length >= 5, ids.join());
   const forward = repo('site/index.html').match(/<script>([^<]*location\.replace[^<]*)<\/script>/)[1];
-  const goes = (hash) => {
+  // where the page sends a reader: on arrival, or when the hash changes on the open page
+  const goes = (hash, open = false) => {
     let to = null;
-    runInNewContext(forward, { location: { hash, replace: (url) => { to = url; } } });
+    const events = {};
+    const location = { hash: open ? '' : hash, replace: (url) => { to = url; } };
+    runInNewContext(forward, { location, addEventListener: (name, fn) => { events[name] = fn; } });
+    if (open) {
+      location.hash = hash;
+      events.hashchange?.();
+    }
     return to;
   };
-  for (const id of ids) assert.equal(goes('#' + id), 'Home.html#' + id);
-  for (const own of ['', '#story', '#agents']) assert.equal(goes(own), null, own);
+  const encoded = (id) => '%' + id.charCodeAt(0).toString(16) + id.slice(1);
+  for (const open of [false, true]) {
+    for (const id of ids) {
+      for (const hash of ['#' + id, '#' + encoded(id)]) assert.equal(goes(hash, open), 'Home.html#' + id, hash);
+    }
+    for (const own of ['', '#story', '#agents', '#%', '#%E0%A4%A', '#audience-x']) assert.equal(goes(own, open), null, own);
+  }
 });
 
 // A sidebar label or group title must not be able to add a second chapter.
