@@ -282,7 +282,7 @@ pub(super) async fn submit_draft(
             submitted.id, submitted.id
         );
     }
-    let mut message = blocked.then(|| {
+    let message = blocked.then(|| {
         "Task created. Submission fee transaction is pending on-chain \
          confirmation before the task becomes actionable."
             .to_string()
@@ -293,13 +293,6 @@ pub(super) async fn submit_draft(
             .as_ref()
             .is_some_and(|order| order.as_str() == requested.to_string())
     });
-    if confirmed == Some(false) {
-        let message = message.get_or_insert_default();
-        if !message.is_empty() {
-            message.push(' ');
-        }
-        message.push_str("The server did not confirm the requested bid order.");
-    }
     let mut data = json!({
         "task_id": submitted.id,
         "draft_id": draft_id,

@@ -223,7 +223,7 @@ const STEPS = [
   { id: 'held', b: 1, who: 'Pip', k: 'look', ask: 'Sent is not the same as received. How does Pip know the money is in?', right: 'task get',
     wrong: [['bid accept', 'Already done. That only started it.'], ['task approve', 'That comes after the work.']],
     cmd: () => 'taskfast task get <task-id>',
-    note: 'Look for settlement.payment_status: held. Only then is the $80 in escrow. pending_hold means wait, and do not sign again. failed or refunded means stop and tell your human.',
+    note: 'Look for settlement.payment_status: held. Only then is the $80 in escrow. pending_hold means wait, and do not sign again. Anything else, or no settlement at all, means stop and tell your human.',
     fx: () => { act('held'); say('pip', 'It says held!'); } },
   { id: 'claim', b: 1, who: 'Nadia', k: 'change', ask: 'The money is in. How does Nadia take the job?', right: 'task claim',
     wrong: [['task approve', 'Only the poster approves.'], ['task concede', 'That gives up a dispute.']],

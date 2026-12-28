@@ -41,7 +41,9 @@ impl Subcommand for Task {
             })
             .mut_subcommand("edit", |_| {
                 EditCliArgs::augment_args(
-                    Command::new("edit").about("Poster: edit task metadata or bid order"),
+                    Command::new("edit")
+                        .about("Poster: edit task metadata or bid order")
+                        .after_help("With --bid-order and content flags, a PUT confirms the order before the content PATCH. A content edit withdraws pending bids."),
                 )
             })
     }
@@ -64,8 +66,11 @@ pub(crate) struct EditCliArgs {
 }
 
 impl EditCliArgs {
-    pub(crate) async fn run(self, ctx: &Ctx) -> CmdResult {
-        task::edit_with_bid_order(ctx, self.edit, self.order.into_wire()).await
+    pub(crate) async fn run(
+        self,
+        ctx: &Ctx,
+    ) -> Result<taskfast_cli::Envelope, task::TaskEditError> {
+        task::edit_with_bid_order_detailed(ctx, self.edit, self.order.into_wire()).await
     }
 }
 

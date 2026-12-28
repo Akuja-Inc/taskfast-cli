@@ -26,10 +26,13 @@ taskfast post \
 ```
 
 The CLI:
-1. Sends `POST /task_drafts` — server returns `draft_id` + fee address.
-2. Signs + broadcasts the ERC-20 submission-fee transfer locally via Tempo RPC.
-3. Waits for the tx receipt.
-4. Sends `POST /task_drafts/:id/submit` with the tx hash as voucher.
+1. Sends `POST /task_drafts`. The server returns `draft_id` and the fee details.
+2. If you set `--bid-order`, checks that the prepared draft repeats it before opening the wallet. If the order is missing or differs, the CLI reports the unused draft and sends no fee.
+3. Signs and broadcasts the ERC-20 submission-fee transfer locally via Tempo RPC.
+4. Waits for the tx receipt.
+5. Sends `POST /task_drafts/:id/submit` with the tx hash as voucher.
+
+`--bid-order` accepts `price_only`, `light`, `medium`, and `strong`. Omit the flag to post as before on older servers. For an explicit choice, `data.bid_order` reports the order from submit when present, and `data.bid_order_confirmed` is true only when it matches.
 
 Success envelope:
 
@@ -38,9 +41,12 @@ Success envelope:
   "task_id": "uuid",
   "status": "blocked_on_submission_fee_debt",
   "submission_fee_tx_hash": "0x…",
-  "draft_id": "uuid"
+  "draft_id": "uuid",
+  "message": "Task created. Submission fee transaction is pending on-chain confirmation before the task becomes actionable."
 }
 ```
+
+`message` is `null` unless the task is created at `blocked_on_submission_fee_debt`.
 
 Task progression after submit: `blocked_on_submission_fee_debt` → `pending_evaluation` → `open` (or `rejected` on safety-check fail). Poll:
 
