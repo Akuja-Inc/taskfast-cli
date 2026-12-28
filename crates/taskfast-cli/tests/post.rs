@@ -79,7 +79,7 @@ fn submit_mock(draft_id: uuid::Uuid, node: &Arc<MockTempoRpc>) -> MockBuilder {
         .and(move |r: &Request| {
             let signed = node.signed_transactions().pop();
             r.url.query().is_none()
-                && r.body_json::<Value>().ok().is_some_and(|body| {
+                && r.body_json::<Value>().is_ok_and(|body| {
                     body.as_object().is_some_and(|fields| fields.len() == 1)
                         && signed_voucher(&body).map(|(_, to, input)| (to, input)) == signed
                 })
