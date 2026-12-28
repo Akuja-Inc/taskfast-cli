@@ -296,6 +296,48 @@ impl Journal {
     }
 }
 
+/// Keep the signed fee transfer of a draft before anything can send it. The
+/// error says why it is not on disk; the caller goes on and tells the user.
+pub(crate) fn save_draft(store: &StateStore, draft: Uuid, raw: &Bytes) -> Result<(), String> {
+    let why = |e: io::Error| e.to_string();
+    let dir = store
+        .pin()
+        .map_err(why)?
+        .ok_or("this config has no persistent state directory")?;
+    Journal { dir }
+        .update(None, |map| {
+            map.insert(draft.to_string(), raw.to_string());
+            true
+        })
+        .map_err(why)
+}
+
+/// The signed fee transfer saved for a draft. An absent or unsafe state
+/// directory has none; an unreadable journal refuses.
+pub(crate) fn saved_draft(store: &StateStore, draft: Uuid) -> Result<Option<Bytes>, CmdError> {
+    let Ok(Some(dir)) = store.pin_existing() else {
+        return Ok(None);
+    };
+    let journal = Journal { dir };
+    let map = journal.read().map_err(|e| journal_err(&journal.dir, e))?;
+    map.get(&draft.to_string())
+        .map(|raw| parse_saved(&journal.dir, draft, raw).map(|voucher| voucher.0))
+        .transpose()
+}
+
+/// Drop the saved transfer of a draft: TaskFast took it, or refused it unsent.
+pub(crate) fn forget_draft(store: &StateStore, draft: Uuid) {
+    let forgotten = store.pin_existing().and_then(|dir| match dir {
+        Some(dir) => Journal { dir }.update(None, |map| map.remove(&draft.to_string()).is_some()),
+        None => Ok(()),
+    });
+    if let Err(e) = forgotten {
+        eprintln!(
+            "taskfast: warning: could not clear the saved fee transfer of draft {draft}: {e}"
+        );
+    }
+}
+
 pub(crate) fn begin_auto(
     store: &StateStore,
     task: Uuid,

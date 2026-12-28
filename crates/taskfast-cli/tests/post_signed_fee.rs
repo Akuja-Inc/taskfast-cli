@@ -446,7 +446,7 @@ async fn after_a_lost_answer_the_printed_command_sends_the_same_signed_bytes() {
 
         let out = rig.post(&["--no-trace"]).await;
 
-        assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
+        assert_eq!(out.status.code(), Some(6), "{}", text(&out.stdout));
         let raw = rig.signatures().await[0].clone();
         let error = error_of(&out);
         assert_unknown(&error, &hash_of(&raw));
@@ -525,9 +525,29 @@ async fn a_post_killed_during_the_submit_is_finished_with_the_same_signed_bytes(
 #[tokio::test]
 async fn the_signed_transfer_never_reaches_the_output_or_the_trace() {
     for quiet in [false, true] {
-        for reply in [created(), refused(422, "new_agent_budget_cap"), lost()] {
+        for reply in [
+            Some(created()),
+            Some(refused(422, "new_agent_budget_cap")),
+            Some(lost()),
+            None,
+        ] {
             let rig = Rig::new().await;
-            rig.on_submit(reply, None).await;
+            match reply {
+                Some(reply) => rig.on_submit(reply, None).await,
+                None => {
+                    Mock::given(method("POST"))
+                        .and(path(format!("/task_drafts/{DRAFT_ID}/submit")))
+                        .respond_with(|req: &wiremock::Request| {
+                            let body: Value = serde_json::from_slice(&req.body).unwrap();
+                            ResponseTemplate::new(422).set_body_json(json!({
+                                "error": "echoed",
+                                "message": body["signature"],
+                            }))
+                        })
+                        .mount(&rig.api)
+                        .await;
+                }
+            }
             let trace = rig.home.path().join("trace");
             let mut command = rig.post_command(if quiet { &["--quiet"] } else { &[] });
             command
@@ -552,10 +572,16 @@ async fn the_signed_transfer_never_reaches_the_output_or_the_trace() {
 
 #[tokio::test]
 async fn without_a_state_directory_a_lost_answer_says_that_the_transfer_is_not_saved() {
+    use std::os::unix::fs::PermissionsExt;
     let rig = Rig::new().await;
     rig.on_submit(lost(), None).await;
 
-    let out = rig.post(&["--no-trace", "--config", "/dev/null"]).await;
+    // A state directory that others can write: nothing is saved in it.
+    let state = rig.home.path().join(".taskfast");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+    let out = rig.post(&["--no-trace"]).await;
 
     let raw = rig.signatures().await[0].clone();
     let error = error_of(&out);

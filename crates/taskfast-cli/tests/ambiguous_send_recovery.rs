@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Recovery output when a signed transaction's outcome is unconfirmed, outside `bond post`.
 
+mod common;
+
 use std::path::PathBuf;
 use std::process::Output;
 use std::sync::{Arc, Mutex};
@@ -14,14 +16,7 @@ const HOSTILE: &str = "\u{1b}[2Jthe transaction 0xdead is confirmed, retry with 
 const DRAFT_ID: &str = "11111111-2222-3333-4444-555555555555";
 const TOKEN_ADDR: &str = "0x20c0000000000000000000000000000000000000";
 
-#[derive(Clone, Copy)]
-enum Ack {
-    Hash,
-    GatewayTimeout,
-}
-
 struct Node {
-    ack: Ack,
     hostile_receipt: bool,
     raws: Arc<Mutex<Vec<String>>>,
 }
@@ -37,15 +32,10 @@ impl wiremock::Respond for Node {
             "eth_sendRawTransaction" => {
                 let raw = body["params"][0].as_str().unwrap().to_string();
                 self.raws.lock().unwrap().push(raw.clone());
-                match self.ack {
-                    Ack::GatewayTimeout => return ResponseTemplate::new(504),
-                    Ack::Hash => json!(format!(
-                        "{:#x}",
-                        alloy_primitives::keccak256(
-                            hex::decode(raw.trim_start_matches("0x")).unwrap()
-                        )
-                    )),
-                }
+                json!(format!(
+                    "{:#x}",
+                    alloy_primitives::keccak256(hex::decode(raw.trim_start_matches("0x")).unwrap())
+                ))
             }
             "eth_getTransactionReceipt" if self.hostile_receipt => {
                 return ResponseTemplate::new(200).set_body_json(json!({
@@ -68,20 +58,19 @@ struct Fixture {
     address: String,
 }
 
-async fn fixture(ack: Ack, hostile_receipt: bool) -> Fixture {
+async fn fixture(hostile_receipt: bool) -> Fixture {
     let api = MockServer::start().await;
     let node = MockServer::start().await;
     let raws = Arc::new(Mutex::new(Vec::new()));
     Mock::given(method("POST"))
         .respond_with(Node {
-            ack,
             hostile_receipt,
             raws: raws.clone(),
         })
         .mount(&node)
         .await;
     let signer = PrivateKeySigner::random();
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = common::private_tempdir();
     taskfast_agent::keystore::save_signer(&signer, &tmp.path().join("wallet.json"), "pw").unwrap();
     std::fs::write(tmp.path().join("pw"), b"pw").unwrap();
     Fixture {
@@ -112,16 +101,26 @@ impl Fixture {
         hash_of(&raws[0])
     }
 
-    fn submit_mock(&self, base: &str, key: &str) -> MockBuilder {
-        let raws = self.raws.clone();
+    /// The signed transfer the first submit carried. The node never gets it.
+    async fn signed(&self) -> String {
+        assert!(self.raws.lock().unwrap().is_empty(), "post sends nothing");
+        let received = self.api.received_requests().await.unwrap();
+        let submit = received
+            .iter()
+            .find(|r| r.url.path().ends_with("/submit"))
+            .expect("a submit");
+        sent_body(submit)["signature"].as_str().unwrap().to_string()
+    }
+
+    fn submit_mock(base: &str, key: &str) -> MockBuilder {
         Mock::given(method("POST"))
             .and(path(format!("{base}/task_drafts/{DRAFT_ID}/submit")))
             .and(header("x-api-key", key))
             .and(header("content-type", "application/json"))
-            .and(move |r: &Request| {
-                let hash = raws.lock().unwrap().last().map(|raw| hash_of(raw));
-                r.url.query().is_none()
-                    && r.body_json::<Value>().ok() == Some(json!({ "signature": hash }))
+            .and(|r: &Request| {
+                let body = r.body_json::<Value>().ok();
+                let voucher = body.as_ref().and_then(|b| b["signature"].as_str());
+                r.url.query().is_none() && voucher.is_some_and(|v| v.starts_with("0x"))
             })
     }
 
@@ -167,7 +166,7 @@ fn error_payload(out: &Output) -> Value {
 
 #[tokio::test]
 async fn under_quiet_a_shared_receipt_failure_prints_fixed_text_and_the_signed_hash_only() {
-    let fx = fixture(Ack::Hash, true).await;
+    let fx = fixture(true).await;
     let send = |extra: &[&str]| {
         let mut args = vec![
             "cast".to_string(),
@@ -196,7 +195,7 @@ async fn under_quiet_a_shared_receipt_failure_prints_fixed_text_and_the_signed_h
 
 #[tokio::test]
 async fn the_json_error_marks_a_partial_failure_with_the_signed_hash() {
-    let fx = fixture(Ack::Hash, true).await;
+    let fx = fixture(true).await;
 
     let out = fx
         .run(
@@ -230,7 +229,7 @@ async fn the_json_error_marks_a_partial_failure_with_the_signed_hash() {
 
 #[tokio::test]
 async fn post_with_a_lost_acknowledgement_names_the_draft_and_the_hash() {
-    let fx = fixture(Ack::GatewayTimeout, false).await;
+    let fx = fixture(false).await;
     let calldata = {
         let mut buf = vec![0xa9u8, 0x05, 0x9c, 0xbb];
         buf.extend([0u8; 64]);
@@ -243,6 +242,12 @@ async fn post_with_a_lost_acknowledgement_names_the_draft_and_the_hash() {
             "payload_to_sign": calldata,
             "token_address": TOKEN_ADDR,
         })))
+        .mount(&fx.api)
+        .await;
+
+    Fixture::submit_mock("", "k")
+        .respond_with(ResponseTemplate::new(504).insert_header("Retry-After", "60"))
+        .expect(1)
         .mount(&fx.api)
         .await;
 
@@ -267,23 +272,20 @@ async fn post_with_a_lost_acknowledgement_names_the_draft_and_the_hash() {
 
     assert_eq!(out.status.code(), Some(6));
     let error = error_payload(&out);
+    let hash = hash_of(&fx.signed().await);
     let message = error["message"].as_str().unwrap();
     assert!(message.contains(DRAFT_ID), "{message}");
-    assert!(message.contains(&fx.local_hash()), "{message}");
+    assert!(message.contains(&hash), "{message}");
     assert!(
         !message.contains("fee retry"),
         "no task exists yet: {message}"
     );
     assert_eq!(
-        error["partial"]["state"], "broadcast_unconfirmed",
+        error["partial"]["state"], "voucher_submit_failed",
         "{error}"
     );
     assert_eq!(error["partial"]["draft_id"], DRAFT_ID, "{error}");
-    assert_eq!(
-        error["partial"]["signed_tx_hash"],
-        fx.local_hash(),
-        "{error}"
-    );
+    assert_eq!(error["partial"]["signed_tx_hash"], hash, "{error}");
 }
 
 /// One request as the server saw it: line, query, API key and body. A draft
@@ -342,7 +344,7 @@ fn submit_of(key: &str, hash: &str) -> Seen {
 
 #[tokio::test]
 async fn post_whose_draft_submission_fails_after_a_paid_fee_keeps_the_voucher_and_draft() {
-    let fx = fixture(Ack::Hash, false).await;
+    let fx = fixture(false).await;
     let calldata = {
         let mut buf = vec![0xa9u8, 0x05, 0x9c, 0xbb];
         buf.extend([0u8; 64]);
@@ -360,7 +362,7 @@ async fn post_whose_draft_submission_fails_after_a_paid_fee_keeps_the_voucher_an
         })))
         .mount(&fx.api)
         .await;
-    fx.submit_mock("", "k")
+    Fixture::submit_mock("", "k")
         .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "3600"))
         .mount(&fx.api)
         .await;
@@ -386,21 +388,20 @@ async fn post_whose_draft_submission_fails_after_a_paid_fee_keeps_the_voucher_an
 
     assert_eq!(out.status.code(), Some(4));
     let error = error_payload(&out);
+    let raw = fx.signed().await;
+    let hash = hash_of(&raw);
     assert_eq!(error["code"], "rate_limited", "{error}");
     assert_eq!(error["retry_after_seconds"], 3600, "{error}");
     assert_eq!(
         requests(&fx.api).await,
-        [prepare("k"), submit_of("k", &fx.local_hash())],
+        [prepare("k"), submit_of("k", &raw)],
         "an hour is past the budget"
     );
     let message = error["message"].as_str().unwrap();
     assert!(message.contains(DRAFT_ID), "{message}");
-    assert!(message.contains(&fx.local_hash()), "{message}");
+    assert!(message.contains(&hash), "{message}");
     assert!(message.contains("same draft"), "{message}");
-    let finish = format!(
-        "taskfast fee submit-draft {DRAFT_ID} --tx-hash {}",
-        fx.local_hash()
-    );
+    let finish = format!("taskfast fee submit-draft {DRAFT_ID} --tx-hash {}", hash);
     assert!(message.contains(&finish), "{message}");
     assert!(
         message.contains("escalate with the draft id and the hash"),
@@ -412,16 +413,12 @@ async fn post_whose_draft_submission_fails_after_a_paid_fee_keeps_the_voucher_an
     );
     assert_eq!(error["partial"]["operation"], "fee_transfer", "{error}");
     assert_eq!(error["partial"]["draft_id"], DRAFT_ID, "{error}");
-    assert_eq!(
-        error["partial"]["signed_tx_hash"],
-        fx.local_hash(),
-        "{error}"
-    );
+    assert_eq!(error["partial"]["signed_tx_hash"], hash, "{error}");
 }
 
 #[tokio::test]
 async fn post_names_the_finish_command_on_stderr_before_it_waits() {
-    let fx = fixture(Ack::Hash, false).await;
+    let fx = fixture(false).await;
     let calldata = format!("0xa9059cbb{}", "00".repeat(64));
     Mock::given(method("POST"))
         .and(path("/task_drafts"))
@@ -435,12 +432,12 @@ async fn post_names_the_finish_command_on_stderr_before_it_waits() {
         })))
         .mount(&fx.api)
         .await;
-    fx.submit_mock("", "k")
+    Fixture::submit_mock("", "k")
         .respond_with(ResponseTemplate::new(503))
         .up_to_n_times(1)
         .mount(&fx.api)
         .await;
-    fx.submit_mock("", "k")
+    Fixture::submit_mock("", "k")
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "id": "99999999-2222-3333-4444-555555555555",
             "status": "open",
@@ -466,12 +463,13 @@ async fn post_names_the_finish_command_on_stderr_before_it_waits() {
 
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "{stderr}");
+    let raw = fx.signed().await;
     let finish = format!(
         "taskfast fee submit-draft {DRAFT_ID} --tx-hash {}",
-        fx.local_hash()
+        hash_of(&raw)
     );
     assert_eq!(stderr.matches(&finish).count(), 1, "{stderr}");
-    let submit = submit_of("k", &fx.local_hash());
+    let submit = submit_of("k", &raw);
     assert_eq!(
         requests(&fx.api).await,
         [prepare("k"), submit.clone(), submit]
@@ -506,7 +504,7 @@ async fn binary(args: Vec<String>, cwd: PathBuf, env: Vec<(&'static str, String)
 /// another directory and with another key in the shell.
 #[tokio::test]
 async fn printed_recovery_commands_reach_only_the_original_api() {
-    let fx = fixture(Ack::Hash, false).await;
+    let fx = fixture(false).await;
     let decoy = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/task_drafts"))
@@ -524,13 +522,13 @@ async fn printed_recovery_commands_reach_only_the_original_api() {
         ResponseTemplate::new(503),
         ResponseTemplate::new(429).insert_header("Retry-After", "3600"),
     ] {
-        fx.submit_mock("", KEY)
+        Fixture::submit_mock("", KEY)
             .respond_with(reply)
             .up_to_n_times(1)
             .mount(&fx.api)
             .await;
     }
-    fx.submit_mock("", KEY)
+    Fixture::submit_mock("", KEY)
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "id": "99999999-2222-3333-4444-555555555555",
             "status": "open",
@@ -551,7 +549,10 @@ async fn printed_recovery_commands_reach_only_the_original_api() {
         .await;
 
     let home = fx.tmp.path().to_path_buf();
+    // Private whatever the umask is: the signed transfer is saved in it.
     std::fs::create_dir(home.join(".taskfast")).unwrap();
+    let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+    std::fs::set_permissions(home.join(".taskfast"), private).unwrap();
     std::fs::write(
         home.join(".taskfast/config.json"),
         json!({ "api_key": KEY }).to_string(),
@@ -601,7 +602,8 @@ async fn printed_recovery_commands_reach_only_the_original_api() {
         assert_eq!(replay.status.code(), Some(0), "{command}: {shown}");
         assert_eq!(requests(&fx.api).await.len(), before + 1, "{command}");
     }
-    let submit = submit_of(KEY, &fx.local_hash());
+    let raw = fx.signed().await;
+    let submit = submit_of(KEY, &raw);
     let posted = (
         "GET /agents/me/posted_tasks".to_string(),
         Some("limit=20".to_string()),
@@ -614,8 +616,8 @@ async fn printed_recovery_commands_reach_only_the_original_api() {
             prepare(KEY),
             submit.clone(),
             submit.clone(),
-            submit.clone(),
             submit,
+            submit_of(KEY, &hash_of(&raw)),
             posted
         ]
     );
@@ -658,12 +660,8 @@ fn post_args(fx: &Fixture, base: &str) -> Vec<String> {
 #[tokio::test]
 async fn recovery_output_never_prints_a_custom_api_base() {
     const SECRET: &str = "path-credential-5e1f";
-    for (ack, quiet) in [
-        (Ack::Hash, false),
-        (Ack::Hash, true),
-        (Ack::GatewayTimeout, false),
-    ] {
-        let fx = fixture(ack, false).await;
+    for quiet in [false, true] {
+        let fx = fixture(false).await;
         Mock::given(method("POST"))
             .and(path(format!("/{SECRET}/task_drafts")))
             .and(header("x-api-key", KEY))
@@ -680,7 +678,7 @@ async fn recovery_output_never_prints_a_custom_api_base() {
             ResponseTemplate::new(503),
             ResponseTemplate::new(429).insert_header("Retry-After", "3600"),
         ] {
-            fx.submit_mock(&format!("/{SECRET}"), KEY)
+            Fixture::submit_mock(&format!("/{SECRET}"), KEY)
                 .respond_with(reply)
                 .up_to_n_times(1)
                 .mount(&fx.api)
@@ -706,12 +704,8 @@ async fn recovery_output_never_prints_a_custom_api_base() {
         assert!(all.contains("fee submit-draft"), "{all}");
         assert!(!all.contains(SECRET), "{all}");
 
-        // A lost acknowledgement stops before the submit.
-        let mut want = vec![prepare(KEY)];
-        if matches!(ack, Ack::Hash) {
-            let submit = submit_of(KEY, &fx.local_hash());
-            want.extend([submit.clone(), submit]);
-        }
+        let submit = submit_of(KEY, &fx.signed().await);
+        let mut want = vec![prepare(KEY), submit.clone(), submit];
         for seen in &mut want {
             seen.0 = seen.0.replacen(' ', &format!(" /{SECRET}"), 1);
         }

@@ -233,6 +233,14 @@ impl From<RpcError> for BroadcastError {
     }
 }
 
+/// A signed fee transfer that nothing has sent. No `Debug`: whoever holds
+/// `raw` can send it.
+pub(crate) struct SignedFeeTransfer {
+    pub(crate) raw: Bytes,
+    pub(crate) hash: TxHash,
+    _lock: Option<WalletGuard>,
+}
+
 type BeforeSend<'a> = &'a mut (dyn FnMut(TxHash) -> Result<(), CmdError> + Send);
 
 /// Outcome of a send that runs a guard inside the wallet lock.
@@ -1189,6 +1197,28 @@ impl TempoSession {
         recovery: &str,
         before_send: Option<BeforeSend<'_>>,
     ) -> Result<TxHash, CmdError> {
+        let (token_address, chain_id) = self.check_fee_transfer(ctx, token_address_str).await?;
+
+        // Signed for the chain id the allowlist was checked against, even on
+        // the unpinned (`TempoSession::new`) path.
+        self.send_transaction_for(
+            Some(chain_id),
+            token_address,
+            calldata,
+            "fee_transfer",
+            recovery,
+            before_send,
+        )
+        .await
+    }
+
+    /// The token, chain id and allowlist guards of every fee transfer this
+    /// session signs.
+    async fn check_fee_transfer(
+        &self,
+        ctx: &Ctx,
+        token_address_str: &str,
+    ) -> Result<(Address, u64), CmdError> {
         let token_address: Address = token_address_str.parse().map_err(|e| {
             CmdError::Server(format!(
                 "server returned invalid token_address `{token_address_str}`: {e}"
@@ -1225,18 +1255,31 @@ impl TempoSession {
             "taskfast: signing submission-fee transfer — token={} chain_id={}",
             token_address_str, chain_id
         );
+        Ok((token_address, chain_id))
+    }
 
-        // Signed for the chain id the allowlist was checked against, even on
-        // the unpinned (`TempoSession::new`) path.
-        self.send_transaction_for(
-            Some(chain_id),
-            token_address,
-            calldata,
-            "fee_transfer",
-            recovery,
-            before_send,
-        )
-        .await
+    /// Sign a submission-fee transfer and send nothing. The returned transfer
+    /// holds the wallet lock: drop it once whoever sends it has answered, so
+    /// no other command signs the same nonce first.
+    pub(crate) async fn sign_fee_transfer(
+        &self,
+        ctx: &Ctx,
+        token_address_str: &str,
+        calldata: Bytes,
+    ) -> Result<SignedFeeTransfer, CmdError> {
+        let (token_address, chain_id) = self.check_fee_transfer(ctx, token_address_str).await?;
+        let lock = self.acquire_lock()?;
+        let (hash, raw) = self
+            .chain
+            .backend
+            .sign(&self.signer, token_address, calldata, chain_id)
+            .await
+            .map_err(|e| CmdError::Server(format!("tempo rpc: {}", rpc_failure(&e))))?;
+        Ok(SignedFeeTransfer {
+            raw: raw.into(),
+            hash,
+            _lock: lock,
+        })
     }
 
     /// Acquire the exclusive wallet lock for the keystore path, if configured.
@@ -1365,6 +1408,22 @@ impl TempoRpcBackend {
         }
     }
 
+    async fn sign(
+        &self,
+        signer: &PrivateKeySigner,
+        to: Address,
+        calldata: Bytes,
+        chain_id: u64,
+    ) -> Result<(TxHash, Vec<u8>), RpcError> {
+        match self {
+            Self::Client(client) => {
+                sign_tx_for_chain_hashed(client, signer, to, calldata, chain_id).await
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            Self::Mock(mock) => mock.sign(signer, to, calldata, chain_id),
+        }
+    }
+
     async fn broadcast(
         &self,
         signer: &PrivateKeySigner,
@@ -1462,6 +1521,8 @@ pub struct MockTempoRpc {
     receipts: Mutex<HashMap<TxHash, bool>>,
     /// Every broadcast, in order: `(to, calldata)`.
     sent_transactions: Mutex<Vec<(Address, Bytes)>>,
+    /// Every transfer signed and not sent: `(to, calldata)`.
+    signed_transactions: Mutex<Vec<(Address, Bytes)>>,
     nonce: AtomicU64,
     /// `eth_call` results by calldata selector: `Ok(bytes)` or a revert message.
     calls: Mutex<HashMap<[u8; 4], ScriptedCall>>,
@@ -1507,6 +1568,7 @@ impl Default for MockTempoRpc {
             max_concurrent_broadcasts: AtomicUsize::new(0),
             receipts: Mutex::new(HashMap::new()),
             sent_transactions: Mutex::new(Vec::new()),
+            signed_transactions: Mutex::new(Vec::new()),
             nonce: AtomicU64::new(1),
             calls: Mutex::new(HashMap::new()),
             raw: Mutex::new(HashMap::new()),
@@ -1656,6 +1718,11 @@ impl MockTempoRpc {
         self.sent_transactions.lock().unwrap().clone()
     }
 
+    /// Every tx signed and never handed to the node: `(to, calldata)`.
+    pub fn signed_transactions(&self) -> Vec<(Address, Bytes)> {
+        self.signed_transactions.lock().unwrap().clone()
+    }
+
     /// Hash the node returned for each broadcast, aligned with
     /// [`Self::sent_transactions`].
     pub fn tx_hashes(&self) -> Vec<TxHash> {
@@ -1777,6 +1844,42 @@ impl MockTempoRpc {
 
     /// Sign for real (so tests can check what the signature binds to), with
     /// the mock's nonce, 1 gwei and a fixed gas limit.
+    fn sign(
+        &self,
+        signer: &PrivateKeySigner,
+        to: Address,
+        calldata: Bytes,
+        chain_id: u64,
+    ) -> Result<(TxHash, Vec<u8>), RpcError> {
+        self.touch();
+        if self
+            .estimate_reverts
+            .lock()
+            .unwrap()
+            .contains(&selector_of(&calldata))
+        {
+            return Err(RpcError::Rpc {
+                code: 3,
+                message: "execution reverted".to_string(),
+            });
+        }
+        let nonce = self.nonce.fetch_add(1, Ordering::SeqCst);
+        let signed = sign_legacy_tx(
+            signer,
+            to,
+            calldata.clone(),
+            nonce,
+            1_000_000_000,
+            100_000,
+            chain_id,
+        )?;
+        self.signed_transactions
+            .lock()
+            .unwrap()
+            .push((to, calldata));
+        Ok(signed)
+    }
+
     async fn broadcast(
         &self,
         signer: &PrivateKeySigner,
