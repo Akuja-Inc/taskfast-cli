@@ -8,8 +8,6 @@ import re
 import subprocess
 import sys
 
-BULLET_RE = re.compile(r"^(\s*)(?:[-+*]|\d+\.)([ \t]+)")
-
 
 def git(*args: str) -> str:
     return subprocess.run(
@@ -38,45 +36,17 @@ def added_changelog_lines(base: str, head: str) -> list[int]:
     return added
 
 
-def list_item_owner(lines: list[str], index: int) -> int | None:
-    """Index of the bullet whose Markdown list item owns lines[index], or
-    None when the line is standalone prose. A paragraph line continues the
-    item lazily across no blank line, or after a blank line only when it is
-    indented to the item's content column; anything else starts a new
-    paragraph outside the item."""
-    nearest = index - 1
-    while nearest >= 0 and not lines[nearest].strip():
-        nearest -= 1
-    if nearest < 0 or lines[nearest].lstrip().startswith("#"):
-        return None
-    top = nearest
-    while (
-        top > 0
-        and lines[top - 1].strip()
-        and not lines[top - 1].lstrip().startswith("#")
-    ):
-        top -= 1
-    match = BULLET_RE.match(lines[top])
-    if not match:
-        return None
-    if nearest == index - 1:
-        return top
-    indent = len(lines[index]) - len(lines[index].lstrip())
-    return top if indent >= match.end() else None
-
-
 def entry_classifications(base: str, head: str) -> tuple[list[tuple[int, str]], bool]:
+    """Every changed line of text counts as a changelog change: bullets,
+    continuations and loose prose alike. Blank lines, headings and link
+    definitions do not count."""
     lines = git("show", f"{head}:CHANGELOG.md").splitlines()
     violations = []
     unreleased_changed = False
     for number in added_changelog_lines(base, head):
-        text = lines[number - 1].lstrip()
-        marker = bool(re.match(r"^(?:[-+*]|\d+\.)\s+\S", text))
-        if not marker:
-            if not text or text.startswith("#") or re.match(r"^\[[^\]]+\]:", text):
-                continue
-            if list_item_owner(lines, number - 1) is None:
-                continue
+        text = lines[number - 1].strip()
+        if not text or text.startswith("#") or re.match(r"^\[[^\]]+\]:", text):
+            continue
         heading = next(
             (line for line in reversed(lines[:number]) if line.startswith("## ")),
             None,
@@ -110,8 +80,8 @@ def main(argv: list[str] | None = None) -> int:
     if code and not unreleased_changed:
         print(
             "This PR changes crates/** or spec/** without adding or updating an "
-            "entry under '## Unreleased'. Link repairs, formatting, and "
-            "standalone paragraphs are not entries.",
+            "entry under '## Unreleased'. Link repairs, blank lines, and "
+            "headings are not entries.",
             file=sys.stderr,
         )
         return 1

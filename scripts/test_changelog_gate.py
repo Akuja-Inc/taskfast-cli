@@ -110,7 +110,7 @@ class ChangelogGateTests(unittest.TestCase):
         self.commit("code with link repair")
         self.assertEqual(self.gate(), 1)
 
-    def test_code_with_standalone_unreleased_paragraph_is_rejected(self):
+    def test_code_with_standalone_unreleased_paragraph_passes(self):
         path = self.repo / "CHANGELOG.md"
         path.write_text(
             path.read_text().replace("## Unreleased\n", "## Unreleased\n\n- a\n")
@@ -122,13 +122,13 @@ class ChangelogGateTests(unittest.TestCase):
             path.read_text().replace("- a\n", "- a\n\ndetached prose\n")
         )
         self.commit("code with detached unreleased prose")
-        self.assertEqual(self.gate(), 1)
+        self.assertEqual(self.gate(), 0)
 
-    def test_docs_with_standalone_released_paragraph_passes(self):
+    def test_docs_with_standalone_released_paragraph_is_rejected(self):
         path = self.repo / "CHANGELOG.md"
         path.write_text(path.read_text() + "\ndetached released prose\n")
         self.commit("detached released prose")
-        self.assertEqual(self.gate(), 0)
+        self.assertEqual(self.gate(), 1)
 
     def test_code_with_unindented_continuation_under_unreleased_passes(self):
         path = self.repo / "CHANGELOG.md"
@@ -150,7 +150,7 @@ class ChangelogGateTests(unittest.TestCase):
         self.commit("docs continuation under release")
         self.assertEqual(self.gate(), 1)
 
-    def test_code_with_one_space_detached_prose_under_unreleased_is_rejected(self):
+    def test_code_with_one_space_detached_prose_under_unreleased_passes(self):
         path = self.repo / "CHANGELOG.md"
         path.write_text(
             path.read_text().replace("## Unreleased\n", "## Unreleased\n\n- a\n")
@@ -162,13 +162,13 @@ class ChangelogGateTests(unittest.TestCase):
             path.read_text().replace("- a\n", "- a\n\n detached prose\n")
         )
         self.commit("code with one-space detached prose")
-        self.assertEqual(self.gate(), 1)
+        self.assertEqual(self.gate(), 0)
 
-    def test_docs_with_one_space_detached_prose_under_released_passes(self):
+    def test_docs_with_one_space_detached_prose_under_released_is_rejected(self):
         path = self.repo / "CHANGELOG.md"
         path.write_text(path.read_text() + "\n detached prose\n")
         self.commit("docs one-space detached prose under release")
-        self.assertEqual(self.gate(), 0)
+        self.assertEqual(self.gate(), 1)
 
     def test_code_with_indented_continuation_after_blank_line_passes(self):
         path = self.repo / "CHANGELOG.md"
@@ -188,6 +188,47 @@ class ChangelogGateTests(unittest.TestCase):
         path = self.repo / "CHANGELOG.md"
         path.write_text(path.read_text() + "\n  more entry prose\n")
         self.commit("docs blank-line indented continuation")
+        self.assertEqual(self.gate(), 1)
+
+    def test_code_with_third_paragraph_change_inside_entry_passes(self):
+        path = self.repo / "CHANGELOG.md"
+        path.write_text(
+            path.read_text().replace(
+                "## Unreleased\n", "## Unreleased\n\n- a\n\n  second paragraph\n"
+            )
+        )
+        self.commit("entry with two paragraphs")
+        self.base_tip = self.head()
+        (self.repo / "crates/b.rs").write_text("fn b() {}\n")
+        path.write_text(
+            path.read_text().replace(
+                "  second paragraph\n", "  second paragraph\n\n  third paragraph\n"
+            )
+        )
+        self.commit("code with third paragraph change")
+        self.assertEqual(self.gate(), 0)
+
+    def test_docs_with_third_paragraph_change_inside_released_entry_is_rejected(self):
+        path = self.repo / "CHANGELOG.md"
+        path.write_text(
+            path.read_text() + "\n  second paragraph\n\n  third paragraph\n"
+        )
+        self.commit("third paragraph inside released entry")
+        self.assertEqual(self.gate(), 1)
+
+    def test_code_with_quote_line_under_unreleased_passes(self):
+        (self.repo / "crates/b.rs").write_text("fn b() {}\n")
+        path = self.repo / "CHANGELOG.md"
+        path.write_text(
+            path.read_text().replace("## Unreleased\n", "## Unreleased\n\n- a\n> quoted note\n")
+        )
+        self.commit("code with quoted note")
+        self.assertEqual(self.gate(), 0)
+
+    def test_docs_with_quote_line_under_released_is_rejected(self):
+        path = self.repo / "CHANGELOG.md"
+        path.write_text(path.read_text() + "> quoted released note\n")
+        self.commit("quoted note under release")
         self.assertEqual(self.gate(), 1)
 
     def test_code_with_released_entry_continuation_is_rejected(self):

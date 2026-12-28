@@ -647,17 +647,15 @@ def collect_results(
 ) -> tuple[dict, dict[str, str]]:
     """Write every successful trace as its future is collected, whatever the
     other futures do; a failure surfaces only after all successes are on disk.
+    An interrupt waits for nothing: it saves the futures that already finished
+    and then raises again.
     """
     results: dict[tuple[str, str, int], dict] = {}
     trace_paths: dict[str, str] = {}
     failure: Exception | None = None
-    for key, future in futures:
-        try:
-            result = results[key] = future.result()
-        except Exception as exc:  # collect the rest, then re-raise
-            if failure is None:
-                failure = exc
-            continue
+
+    def record(key: tuple[str, str, int], result: dict) -> None:
+        results[key] = result
         trace_id, trace_path = write_trace(run_id, key, result)
         trace_paths[trace_id] = trace_path
         print(
@@ -665,6 +663,22 @@ def collect_results(
             + (f" failures={result['failures']}" if result["failures"] else ""),
             flush=True,
         )
+
+    try:
+        for key, future in futures:
+            try:
+                record(key, future.result())
+            except Exception as exc:  # collect the rest, then re-raise
+                if failure is None:
+                    failure = exc
+    except KeyboardInterrupt:
+        for key, future in futures:
+            if key not in results and future.done():
+                try:
+                    record(key, future.result())
+                except Exception:
+                    pass
+        raise
     if failure is not None:
         raise failure
     return results, trace_paths

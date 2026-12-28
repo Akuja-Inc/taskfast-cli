@@ -3,8 +3,11 @@
 from pathlib import Path
 from types import SimpleNamespace
 import json
+import os
 import shutil
+import signal
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -245,6 +248,47 @@ class RerunEvidenceTests(unittest.TestCase):
                 self.assertFalse(
                     (root / "traces" / "C0" / f"{run_id}-t-C0-run1.json").exists()
                 )
+
+    def test_interrupt_saves_already_finished_futures_and_raises(self):
+        from concurrent.futures import Future
+
+        def completed(output, run_index):
+            future = Future()
+            future.set_result({
+                "task": "t", "condition": "C0", "run_index": run_index,
+                "passed": True, "n_calls": 1, "failures": [],
+                "model_agent": "stub", "output": output,
+            })
+            return future
+
+        blocked = Future()  # the earlier job the collector still waits on
+        futures = [
+            (("t", "C0", 0), blocked),
+            (("t", "C0", 1), completed("first", 1)),
+            (("t", "C0", 2), completed("second", 2)),
+        ]
+        # A real SIGINT while the main thread is blocked on run 0.
+        sigint = threading.Timer(0.2, lambda: os.kill(os.getpid(), signal.SIGINT))
+        sigint.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                with patch.object(coding, "HERE", root), patch.object(
+                    coding, "TRACES", root / "traces"
+                ):
+                    run_id = coding.new_run_id()
+                    with self.assertRaises(KeyboardInterrupt):
+                        coding.collect_results(futures, run_id)
+                    for run_index, output in ((1, "first"), (2, "second")):
+                        trace = root / "traces" / "C0" / f"{run_id}-t-C0-run{run_index}.json"
+                        self.assertEqual(
+                            json.loads(trace.read_text())["output"], output
+                        )
+                    self.assertFalse(
+                        (root / "traces" / "C0" / f"{run_id}-t-C0-run0.json").exists()
+                    )
+        finally:
+            sigint.join()
 
     def test_classification_manifest_resolves_inside_copied_evidence(self):
         result = {
