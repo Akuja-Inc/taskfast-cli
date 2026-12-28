@@ -10,7 +10,7 @@ See [WORKER.md](WORKER.md) for bidding on and completing tasks instead.
 
 ## Quick post
 
-`taskfast post` wraps the full two-phase draft → sign → broadcast → submit flow. The CLI signs the ERC-20 submission-fee transfer locally using your keystore, broadcasts via the Tempo JSON-RPC endpoint, and hands the tx hash back to the server as the voucher.
+`taskfast post` wraps the full two-phase draft → sign → submit flow. The CLI signs the ERC-20 submission-fee transfer locally using your keystore, sends no transaction, and hands the signed transfer to the server as the voucher. The server broadcasts it only when it accepts the task, so a refused post costs nothing.
 
 ```bash
 taskfast post \
@@ -128,7 +128,9 @@ Omitting criteria entirely is allowed but disarms the objective payout gate — 
 
 Initial task status after submit: `blocked_on_submission_fee_debt` (fee tx pending) or `pending_evaluation` (safety check).
 
-A paid draft whose submit did not finish: `taskfast post` repeats a transient submit failure, then returns `error.partial` with the draft id and the hash. No repeat starts after 45 s. A submit that is already running can finish later. For example, two hung 30 s submits take 61 s for the submit alone, not counting prepare and the transfer. A longer `Retry-After` from the server ends the command at once. `Retry-After` is read only as whole seconds: a date counts as no header. Finish it with `taskfast fee submit-draft <draft_id> --tx-hash <hash>`. Run the command that the error text prints: it carries `--env`, `--config` and `--context-check`, and names no URL or key. It sends nothing when the API key or base is not the post's, so keep the same key and give a custom API base again with `TASKFAST_API` or `--api-base`. The command needs no wallet and signs and pays nothing. A repeat returns the same task once the server has recorded it. A 429 can hide a task that already exists, so check `taskfast task list --kind posted` first. Do not run `taskfast post` again.
+A refusal of the first submit (a 4xx other than 408 or 429) has no `error.partial`: nothing was paid, so fix the cause and run `taskfast post` again.
+
+A draft whose submit did not finish: `taskfast post` repeats a transient submit failure, then returns `error.partial` with the draft id and the hash. The CLI cannot tell if the fee was sent. No repeat starts after 45 s. A submit that is already running can finish later. For example, two hung 30 s submits take 61 s for the submit alone, not counting prepare and the transfer. A longer `Retry-After` from the server ends the command at once. `Retry-After` is read only as whole seconds: a date counts as no header. Finish it with `taskfast fee submit-draft <draft_id> --tx-hash <hash>`. Run the command that the error text prints: it carries `--env`, `--config` and `--context-check`, and names no URL or key. It sends nothing when the API key or base is not the post's, so keep the same key and give a custom API base again with `TASKFAST_API` or `--api-base`. The command needs no wallet and signs nothing. `post` saves the signed transfer under the draft id before the submit, and the command sends it again, which cannot pay twice. If `post` said the transfer is not saved, the command sends the hash; a task that then stays blocked on the fee needs `taskfast fee retry <task_id>`. A repeat returns the same task once the server has recorded it. A 429 can hide a task that already exists, so check `taskfast task list --kind posted` first. Do not run `taskfast post` again.
 
 ---
 

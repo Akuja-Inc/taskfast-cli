@@ -130,7 +130,7 @@ enum Command {
     /// Bid operations (list, create, cancel, accept, reject, escrow-quote).
     #[command(subcommand)]
     Bid(Bid),
-    /// Poster: create a task (two-phase draft + sign + submit).
+    /// Poster: create a task (two-phase draft + sign + submit). Sends no transaction: TaskFast sends the signed fee only for a task it accepts.
     #[command(
         after_help = "With --bid-order, no fee is sent unless the prepared draft repeats the requested order."
     )]

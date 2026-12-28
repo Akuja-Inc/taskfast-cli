@@ -45,7 +45,7 @@ const SUBMIT_BUDGET: Duration = Duration::from_secs(45);
 /// [`fee::Command`].
 #[derive(Debug, Subcommand)]
 pub enum FeeCommand {
-    /// Poster: submit a draft whose fee is already paid. Signs and pays nothing.
+    /// Poster: finish a draft that `post` could not finish. Signs nothing and pays no second fee.
     SubmitDraft(SubmitDraftArgs),
     #[command(flatten)]
     Other(fee::Command),
@@ -54,11 +54,11 @@ pub enum FeeCommand {
 /// Arguments of `fee submit-draft`.
 #[derive(Debug, Parser)]
 pub struct SubmitDraftArgs {
-    /// Draft ID (UUID) that the fee transfer paid for.
+    /// Draft ID (UUID) that the fee transfer is for.
     #[arg(value_parser = parse_draft_id)]
     pub draft_id: Uuid,
 
-    /// Hash of the fee transfer already sent (0x + 64 hex).
+    /// Hash of the fee transfer (0x + 64 hex). A transfer that `post` saved for this draft is sent again as signed.
     #[arg(long, value_name = "HASH", value_parser = parse_tx_hash)]
     pub tx_hash: B256,
 }

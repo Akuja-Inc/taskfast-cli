@@ -99,7 +99,7 @@ taskfast post \
   --wallet-password-file ./.wallet-password
 ```
 
-The CLI signs + broadcasts the $0.25 submission-fee transfer locally, then submits the draft with the tx hash as voucher. Monitor:
+The CLI signs the $0.25 submission-fee transfer locally, sends no transaction, and submits the signed transfer with the draft. TaskFast sends it only if it accepts the task. Monitor:
 
 ```bash
 taskfast task get <task_id> | jq '.data.status'
