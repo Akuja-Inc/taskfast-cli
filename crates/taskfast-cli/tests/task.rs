@@ -2059,6 +2059,8 @@ fn submit_validation(output: &std::process::Output) -> Value {
     assert!(output.stderr.is_empty(), "{output:?}");
     let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(envelope["ok"], false);
+    assert_eq!(envelope["environment"], "local");
+    assert_eq!(envelope["dry_run"], false);
     assert_eq!(envelope["correlation_id"], "case492");
     assert_eq!(
         envelope["security_warnings"],
@@ -2166,6 +2168,14 @@ async fn submit_refusal_keeps_evidence_without_error() {
 
 #[tokio::test]
 async fn submit_refusal_bounds_and_sanitizes_check_text() {
+    let controls = [
+        '\x1b', '\0', '\r', '\n', '\x7f', '\u{009b}', '\u{061c}', '\u{200e}', '\u{200f}',
+        '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}',
+        '\u{2068}', '\u{2069}', '\u{2028}', '\u{2029}',
+    ];
+    let input_controls: String = controls.iter().collect();
+    let prefix = "é".repeat(256 - controls.len());
+    let sanitized = format!("{}{prefix}", "�".repeat(controls.len()));
     let base = submit_check("Rows", "count", "50", false, "Count: 3", Some("too few"));
     for (field, pointer) in [
         ("description", "/criterion/description"),
@@ -2173,31 +2183,37 @@ async fn submit_refusal_bounds_and_sanitizes_check_text() {
         ("evidence", "/evidence"),
         ("error", "/error"),
     ] {
-        let prefix = "é".repeat(250);
         for (suffix, truncated_fields) in [("", json!([])), ("末", json!([field]))] {
             let mut check = base.clone();
             *check.pointer_mut(pointer).unwrap() =
-                json!(format!("\x1b\0\r\n\x7f\u{009b}{prefix}{suffix}"));
+                json!(format!("{input_controls}{prefix}{suffix}"));
             let output = run_refused_submit(
                 ResponseTemplate::new(422).set_body_json(refused_submit_body(vec![check])),
             )
             .await;
             let completion = &submit_validation(&output)["error"]["completion"];
+            let line = std::str::from_utf8(&output.stdout)
+                .unwrap()
+                .strip_suffix('\n')
+                .unwrap();
+            let decoded = completion["failed_checks"][0][field].as_str().unwrap();
+            for ch in controls {
+                assert!(
+                    !line.contains(ch),
+                    "raw stdout contains {ch:?} from {field}"
+                );
+                assert!(!decoded.contains(ch), "decoded {field} contains {ch:?}");
+            }
             let mut expected = json!({
                 "description": "Rows", "check_type": "count", "expected_value": "50",
                 "evidence": "Count: 3", "error": "too few", "truncated_fields": truncated_fields
             });
-            expected[field] = json!(format!("������{prefix}"));
+            expected[field] = json!(sanitized);
             assert_eq!(
                 *completion,
                 json!({"failed_count": 1, "total_count": 1, "omitted_count": 0, "failed_checks": [expected]}),
                 "{field}, suffix {suffix:?}"
             );
-            let line = std::str::from_utf8(&output.stdout)
-                .unwrap()
-                .strip_suffix('\n')
-                .unwrap();
-            assert!(!line.chars().any(char::is_control));
         }
     }
 
