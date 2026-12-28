@@ -1042,26 +1042,72 @@ struct ErrorBody {
     retry_after_seconds: Option<u64>,
 }
 
+#[derive(Deserialize)]
+struct RefusalResponse {
+    evaluation: RefusalEvaluation,
+    #[serde(rename = "message")]
+    _message: String,
+    status: String,
+    success: bool,
+    task_id: uuid::Uuid,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct RefusalEvaluation {
+    criteria_results: Vec<RefusalResult>,
+    #[serde(rename = "evaluated_at")]
+    _evaluated_at: jiff::Timestamp,
+    passed: bool,
+    #[serde(default, rename = "summary")]
+    _summary: String,
+    #[serde(flatten)]
+    _extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct RefusalResult {
+    criterion: RefusalCriterion,
+    #[serde(rename = "error")]
+    _error: Option<String>,
+    #[serde(rename = "evidence")]
+    _evidence: String,
+    #[serde(rename = "passed")]
+    _passed: bool,
+    #[serde(flatten)]
+    _extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct RefusalCriterion {
+    #[serde(rename = "check_expression")]
+    _check_expression: String,
+    check_type: String,
+    #[serde(rename = "description")]
+    _description: String,
+    #[serde(rename = "expected_value")]
+    _expected_value: String,
+    #[serde(rename = "target_artifact_pattern")]
+    _target_artifact_pattern: Option<String>,
+    #[serde(flatten)]
+    _extra: serde_json::Map<String, serde_json::Value>,
+}
+
 fn is_completion_refusal(bytes: &[u8], task_id: &uuid::Uuid) -> bool {
-    let Ok(body) = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(bytes)
-    else {
-        return false;
-    };
-    let Some(evaluation) = body
-        .get("evaluation")
-        .and_then(serde_json::Value::as_object)
-    else {
-        return false;
-    };
-    !body.contains_key("error")
-        && evaluation.contains_key("criteria_results")
-        && serde_json::from_slice::<api::types::CompletionFailure>(bytes).is_ok_and(|body| {
-            !body.success
-                && body.task_id == *task_id
-                && body.status == "in_progress"
-                && body.evaluation.passed == Some(false)
-                && body.evaluation.evaluated_at.is_some()
-        })
+    serde_json::from_slice::<RefusalResponse>(bytes).is_ok_and(|body| {
+        !body.extra.contains_key("error")
+            && !body.success
+            && body.task_id == *task_id
+            && body.status == "in_progress"
+            && !body.evaluation.passed
+            && body.evaluation.criteria_results.iter().all(|result| {
+                matches!(
+                    result.criterion.check_type.as_str(),
+                    "json_schema" | "regex" | "count" | "http_status" | "file_exists"
+                )
+            })
+    })
 }
 
 /// Classify a non-2xx response by status code, reading the body to extract

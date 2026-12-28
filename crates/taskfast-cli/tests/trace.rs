@@ -487,10 +487,26 @@ async fn submit_trace_requires_a_confirmed_refusal() {
     let raw = valid.to_string();
     for (label, body) in [
         (
-            "duplicate passed",
+            "duplicate evaluation passed",
             refusal()
                 .to_string()
                 .replace("\"passed\":false", "\"passed\":false,\"passed\":false"),
+        ),
+        (
+            "duplicate result evidence",
+            raw.replacen(
+                "\"evidence\":",
+                "\"evidence\":\"duplicate\",\"evidence\":",
+                1,
+            ),
+        ),
+        (
+            "duplicate criterion description",
+            raw.replacen(
+                "\"description\":",
+                "\"description\":\"duplicate\",\"description\":",
+                1,
+            ),
         ),
         ("empty body", String::new()),
         ("bad JSON", format!("{raw}{{")),
