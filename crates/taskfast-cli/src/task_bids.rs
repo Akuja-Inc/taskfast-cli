@@ -60,7 +60,10 @@ pub(crate) struct BidsArgs {
         help = "Maximum bids per page. Omit to use the server default (25)."
     )]
     limit: Option<NonZeroU64>,
-    #[arg(long, help = "Bid order. Omit for lowest price first.")]
+    #[arg(
+        long,
+        help = "View sort only. Omit to use the task order. Use --sort price for lowest bid price first."
+    )]
     sort: Option<BidSort>,
     #[arg(
         long,
