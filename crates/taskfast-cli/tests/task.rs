@@ -104,12 +104,16 @@ async fn run_task_bids_binary(server: &MockServer, args: &[&str]) -> std::proces
 
 async fn run_cli(server: &MockServer, args: &[&str]) -> std::process::Output {
     let home = tempfile::tempdir().unwrap();
+    run_cli_at(&server.uri(), args, home.path()).await
+}
+
+async fn run_cli_at(base: &str, args: &[&str], home: &std::path::Path) -> std::process::Output {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"));
     command
-        .current_dir(home.path())
+        .current_dir(home)
         .env_clear()
         .args(["--no-trace", "--env", "local", "--allow-custom-endpoints"])
-        .args(["--api-base", &server.uri(), "--api-key", "test-key"])
+        .args(["--api-base", base, "--api-key", "test-key"])
         .stdin(std::process::Stdio::null())
         .args(args);
     tokio::task::spawn_blocking(move || command.output().unwrap())
@@ -246,13 +250,63 @@ async fn task_bids_legacy_hold_is_unknown() {
     order_only["sort"] = json!("task");
     for meta in [legacy, order_only, order_meta("medium", "task", false, 0)] {
         let server = MockServer::start().await;
-        mock_bid_page(unqueried_bids(), &server, &json!([]), &meta).await;
+        unqueried_bids()
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"data": [], "meta": meta})),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
         let output = run_task_bids_binary(&server, &[TASK_ID]).await;
-        assert_eq!(
-            bid_binary_success(&output)["data"],
-            json!({"task_id": TASK_ID, "bids": [], "meta": meta})
+        let library = run_library_bids(&server).await.unwrap();
+        let expected = json!({"task_id": TASK_ID, "bids": [], "meta": meta});
+        assert_eq!(bid_binary_success(&output)["data"], expected);
+        assert_eq!(envelope_value(&library)["data"], expected);
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+}
+
+async fn run_library_bids(server: &MockServer) -> Result<Envelope, CmdError> {
+    run(
+        &ctx_for(server, Some("test-key")),
+        Command::Bids(BidsArgs {
+            id: TASK_ID.into(),
+            cursor: None,
+            limit: 0,
+        }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn task_bids_rejects_duplicate_known_fields() {
+    let meta = empty_bid_meta();
+    let mut entry = bid_entry(BID_ID, "91.2500").to_string();
+    entry.insert_str(1, &format!(r#""id":"{SECOND_BID_ID}","#));
+    for (body, field) in [
+        (
+            format!(r#"{{"data":[],"meta":{meta},"meta":{meta}}}"#),
+            "meta",
+        ),
+        (
+            r#"{"data":[],"meta":{"bids_held_back":true,"bids_held_back":false}}"#.to_owned(),
+            "bids_held_back",
+        ),
+        (format!(r#"{{"data":[{entry}],"meta":{meta}}}"#), "id"),
+    ] {
+        let server = MockServer::start().await;
+        unqueried_bids()
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/json"))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let output = run_task_bids_binary(&server, &[TASK_ID]).await;
+        let expected = format!("duplicate field `{field}`");
+        assert!(edit_error(&output, 6, "decode").contains(&expected));
+        assert!(
+            matches!(run_library_bids(&server).await, Err(CmdError::Decode(msg)) if msg.contains(&expected))
         );
-        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
     }
 }
 
@@ -262,7 +316,7 @@ async fn task_bids_rejects_malformed_hold() {
         None,
         Some(json!(true)),
         Some(Value::Null),
-        Some(json!("true")),
+        Some(json!("false")),
     ] {
         let server = MockServer::start().await;
         let mut meta = empty_bid_meta();
@@ -278,15 +332,7 @@ async fn task_bids_rejects_malformed_hold() {
             .mount(&server)
             .await;
         let output = run_task_bids_binary(&server, &[TASK_ID]).await;
-        let public_result = run(
-            &ctx_for(&server, Some("test-key")),
-            Command::Bids(BidsArgs {
-                id: TASK_ID.to_owned(),
-                cursor: None,
-                limit: 0,
-            }),
-        )
-        .await;
+        let public_result = run_library_bids(&server).await;
         if flag.as_ref().is_some_and(|flag| !flag.is_boolean()) {
             assert_eq!(
                 output.status.code(),
@@ -352,34 +398,27 @@ fn exact_edit(patch: Value) -> MockBuilder {
         .and(move |r: &Request| r.body_json::<Value>().ok().as_ref() == Some(&patch))
 }
 
+fn exact_order_put(order: &str) -> MockBuilder {
+    task_request("PUT", "/bid_order")
+        .and(header("content-type", "application/json"))
+        .and(wiremock::matchers::body_json(json!({"bid_order": order})))
+}
+
 #[tokio::test]
 async fn poster_edits_bid_order_and_reads_released_bids() {
     let server = MockServer::start().await;
-    let detail =
-        json!({"id": TASK_ID, "title": "Same task", "status": "open", "bid_order": "strong"});
-    let mut before = detail.clone();
-    before["bid_order"] = json!("medium");
-    let preflight = task_request("GET", "")
-        .and(|r: &Request| r.body.is_empty())
-        .respond_with(ResponseTemplate::new(200).set_body_json(&before))
-        .expect(1)
-        .mount_as_scoped(&server)
-        .await;
-    exact_edit(json!({"bid_order": "strong"}))
+    let detail = json!({"id": TASK_ID, "title": "Same task", "status": "open",
+        "current_revision": 3, "bid_order": "strong"});
+    exact_order_put("strong")
         .respond_with(ResponseTemplate::new(200).set_body_json(&detail))
         .expect(1)
         .mount(&server)
         .await;
     let output = run_cli(&server, &["task", "edit", TASK_ID, "--bid-order", "strong"]).await;
-    assert_eq!(
-        bid_binary_success(&output)["data"]["task"]["bid_order"],
-        "strong"
-    );
+    assert_eq!(bid_binary_success(&output)["data"]["task"], detail);
     let requests = server.received_requests().await.unwrap();
-    assert_eq!(requests.len(), 2, "{requests:?}");
-    assert_eq!(requests[0].method.to_string(), "GET");
-    assert_eq!(requests[1].method.to_string(), "PATCH");
-    drop(preflight);
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(requests[0].method.to_string(), "PUT");
     task_request("GET", "")
         .and(|r: &Request| r.body.is_empty())
         .respond_with(ResponseTemplate::new(200).set_body_json(&detail))
@@ -387,10 +426,7 @@ async fn poster_edits_bid_order_and_reads_released_bids() {
         .mount(&server)
         .await;
     let output = run_cli(&server, &["task", "get", TASK_ID]).await;
-    assert_eq!(
-        bid_binary_success(&output)["data"]["task"]["bid_order"],
-        "strong"
-    );
+    assert_eq!(bid_binary_success(&output)["data"]["task"], detail);
 
     let held = order_meta("strong", "task", true, 0);
     let first = unqueried_bids()
@@ -416,7 +452,7 @@ async fn poster_edits_bid_order_and_reads_released_bids() {
         bid_binary_success(&output)["data"],
         json!({"task_id": TASK_ID, "bids": bids, "meta": released})
     );
-    assert_eq!(server.received_requests().await.unwrap().len(), 5);
+    assert_eq!(server.received_requests().await.unwrap().len(), 4);
 }
 
 #[tokio::test]
@@ -447,12 +483,9 @@ async fn rollback_order_edit_never_patches_legacy_writer() {
             })
             .mount(&server)
             .await;
-        task_request("PUT", "/bid_order")
-            .and(header("content-type", "application/json"))
-            .and(wiremock::matchers::body_json(
-                json!({"bid_order": "strong"}),
-            ))
+        exact_order_put("strong")
             .respond_with(ResponseTemplate::new(404))
+            .expect(1)
             .mount(&server)
             .await;
         let args: Vec<_> = ["task", "edit", TASK_ID, "--bid-order", "strong"]
@@ -522,65 +555,75 @@ async fn bid_order_rejects_unknown_choices_before_http() {
         )
         .await;
         assert_eq!(
-            bid_binary_success(&output)["data"]["patch"],
+            bid_binary_success(&output)["data"]["put"],
             json!({"bid_order": order})
         );
     }
+    let ctx = ctx_for(&server, Some("test-key"));
+    let edit = EditArgs {
+        id: TASK_ID.into(),
+        title: Some("New".into()),
+        description: None,
+        budget_max: None,
+        review_window_hours: None,
+        remedy_window_hours: None,
+    };
+    let null = taskfast_client::api::types::BidOrderInput(None);
+    let result = taskfast_cli::cmd::task::edit_with_bid_order(&ctx, edit, Some(null.clone())).await;
+    assert!(matches!(result, Err(CmdError::Usage(ref message)) if message.contains("--bid-order")));
+    let post = taskfast_cli::cmd::post::Args {
+        title: "Test task".into(),
+        description: "Task description".into(),
+        budget: Some("1.00".into()),
+        capabilities: vec![],
+        criteria: vec![],
+        criteria_file: None,
+        pickup_deadline_hours: 24,
+        execution_deadline: None,
+        venue: None,
+        wallet_address: Some("0x00000000000000000000000000000000000000aa".into()),
+        keystore: None,
+        wallet_password_file: None,
+        rpc_url: None,
+        yes: false,
+    };
+    let result = taskfast_cli::cmd::post::run_with_bid_order(&ctx, post, Some(null)).await;
+    assert!(matches!(result, Err(CmdError::Usage(ref message)) if message.contains("--bid-order")));
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn task_edit_distinguishes_omitted_order_and_dry_run() {
     let server = MockServer::start().await;
-    task_request("GET", "")
-        .and(|r: &Request| r.body.is_empty())
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(json!({"id": TASK_ID, "bid_order": "light"})),
-        )
+    exact_edit(json!({"title": "New"}))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": TASK_ID, "title": "New", "status": "open", "bid_order": "light",
+        })))
         .expect(1)
         .mount(&server)
         .await;
-    for (extra, patch, order) in [
-        (&[][..], json!({"title": "New"}), "light"),
-        (
-            &["--bid-order", "price_only"][..],
-            json!({"title": "New", "bid_order": "price_only"}),
-            "price_only",
-        ),
-    ] {
-        exact_edit(patch)
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "id": TASK_ID, "title": "New", "status": "open", "bid_order": order,
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let args: Vec<_> = ["task", "edit", TASK_ID, "--title", "New"]
-            .into_iter()
-            .chain(extra.iter().copied())
-            .collect();
-        let output = run_cli(&server, &args).await;
-        assert_eq!(
-            bid_binary_success(&output)["data"]["task"]["bid_order"],
-            order
-        );
-    }
-    let output = run_cli(
-        &server,
-        &[
+    let output = run_cli(&server, &["task", "edit", TASK_ID, "--title", "New"]).await;
+    assert_eq!(bid_binary_success(&output)["data"]["task"]["title"], "New");
+    for with_content in [false, true] {
+        let mut args = vec![
             "--dry-run",
             "task",
             "edit",
             TASK_ID,
             "--bid-order",
             "price_only",
-        ],
-    )
-    .await;
-    assert_eq!(
-        bid_binary_success(&output)["data"],
-        json!({"task_id": TASK_ID, "action": "would_edit", "patch": {"bid_order": "price_only"}})
-    );
+        ];
+        let mut expected =
+            json!({"task_id": TASK_ID, "action": "would_edit", "put": {"bid_order": "price_only"}});
+        if with_content {
+            args.extend(["--title", "New"]);
+            expected["patch"] = json!({"title": "New"});
+        }
+        assert_eq!(
+            bid_binary_success(&run_cli(&server, &args).await)["data"],
+            expected
+        );
+    }
     let output = run_cli(&server, &["task", "edit", TASK_ID]).await;
     assert_eq!(output.status.code(), Some(2));
     let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -605,40 +648,276 @@ async fn task_edit_distinguishes_omitted_order_and_dry_run() {
         .contains("--bid-order"));
     let requests = server.received_requests().await.unwrap();
     let methods: Vec<_> = requests.iter().map(|r| r.method.to_string()).collect();
-    assert_eq!(methods, ["PATCH", "GET", "PATCH"]);
+    assert_eq!(methods, ["PATCH"]);
+}
+
+const MIXED_EDIT: &[&str] = &[
+    "task",
+    "edit",
+    TASK_ID,
+    "--bid-order",
+    "strong",
+    "--title",
+    "New",
+];
+
+fn edit_error(output: &std::process::Output, exit: i32, code: &str) -> String {
+    assert_eq!(
+        output.status.code(),
+        Some(exit),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["ok"], false);
+    assert_eq!(envelope["error"]["code"], code);
+    envelope["error"]["message"].as_str().unwrap().to_owned()
 }
 
 #[tokio::test]
-async fn task_edit_bid_order_surfaces_forbidden() {
+async fn order_put_refusals_never_send_content() {
+    for (status, err, exit, code) in [
+        (401, Some("unauthorized"), 3, "auth"),
+        (403, Some("forbidden"), 3, "auth"),
+        (404, None, 7, "validation"),
+        (404, Some("not_found"), 7, "validation"),
+        (409, Some("edit_locked"), 7, "validation"),
+        (422, Some("validation_error"), 7, "validation"),
+    ] {
+        let server = MockServer::start().await;
+        let mut reply = ResponseTemplate::new(status);
+        if let Some(err) = err {
+            reply =
+                reply.set_body_json(json!({"error": err, "message": format!("refused: {err}")}));
+        }
+        exact_order_put("light")
+            .respond_with(reply)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let output = run_cli(
+            &server,
+            &[
+                "task",
+                "edit",
+                TASK_ID,
+                "--bid-order",
+                "light",
+                "--title",
+                "New",
+            ],
+        )
+        .await;
+        let message = edit_error(&output, exit, code);
+        for phrase in [
+            "task was not found",
+            "does not support bid order",
+            "nothing was changed",
+        ] {
+            assert_eq!(message.contains(phrase), status == 404, "{message}");
+        }
+        if status != 404 {
+            assert!(message.contains(err.unwrap()), "{message}");
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn mixed_edit_puts_order_then_patches_only_content() {
     let server = MockServer::start().await;
-    task_request("GET", "")
-        .and(|r: &Request| r.body.is_empty())
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(json!({"id": TASK_ID, "bid_order": "medium"})),
-        )
+    let mut detail =
+        json!({"id": TASK_ID, "title": "Old", "status": "open", "bid_order": "price_only"});
+    exact_order_put("price_only")
+        .respond_with(ResponseTemplate::new(200).set_body_json(&detail))
         .expect(1)
         .mount(&server)
         .await;
-    exact_edit(json!({"bid_order": "light"}))
-        .respond_with(
-            ResponseTemplate::new(403)
-                .set_body_json(json!({"error": "forbidden", "message": "not poster"})),
-        )
+    detail["title"] = json!("New");
+    exact_edit(json!({"title": "New"}))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&detail))
         .expect(1)
         .mount(&server)
         .await;
-    let output = run_cli(&server, &["task", "edit", TASK_ID, "--bid-order", "light"]).await;
-    assert_eq!(output.status.code(), Some(3));
-    let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(envelope["ok"], false);
-    assert_eq!(envelope["error"]["code"], "auth");
-    assert!(envelope["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("not poster"));
+    let output = run_cli(
+        &server,
+        &[
+            "task",
+            "edit",
+            TASK_ID,
+            "--bid-order",
+            "price_only",
+            "--title",
+            "New",
+        ],
+    )
+    .await;
+    assert_eq!(bid_binary_success(&output)["data"]["task"], detail);
     let requests = server.received_requests().await.unwrap();
-    let methods: Vec<_> = requests.iter().map(|r| r.method.to_string()).collect();
-    assert_eq!(methods, ["GET", "PATCH"]);
+    assert_eq!(
+        requests
+            .iter()
+            .map(|r| r.method.as_str())
+            .collect::<Vec<_>>(),
+        ["PUT", "PATCH"]
+    );
+}
+
+#[tokio::test]
+async fn mixed_edit_reports_partial_success() {
+    let order_set = json!({"id": TASK_ID, "bid_order": "strong"});
+    for (reply, exit, code, outcome) in [
+        (
+            ResponseTemplate::new(409)
+                .set_body_json(json!({"error": "edit_locked", "message": "locked"})),
+            7,
+            "validation",
+            "server rejected the content edit",
+        ),
+        (
+            ResponseTemplate::new(200).set_body_string("{"),
+            6,
+            "decode",
+            "content edit outcome is unknown",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        exact_order_put("strong")
+            .respond_with(ResponseTemplate::new(200).set_body_json(&order_set))
+            .expect(1)
+            .mount(&server)
+            .await;
+        exact_edit(json!({"title": "New"}))
+            .respond_with(reply)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let message = edit_error(&run_cli(&server, MIXED_EDIT).await, exit, code);
+        assert!(
+            message.contains("bid order was set to strong") && message.contains(outcome),
+            "{message}"
+        );
+        if code == "validation" {
+            assert!(message.contains("edit_locked"), "{message}");
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|r| r.method.as_str())
+                .collect::<Vec<_>>(),
+            ["PUT", "PATCH"]
+        );
+    }
+    let message = edit_error(&mixed_edit_disconnect(Some(order_set)).await, 6, "network");
+    assert!(
+        message.contains("bid order was set to strong")
+            && message.contains("content edit outcome is unknown"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn unconfirmed_put_stops_mixed_edit() {
+    for (reply, code) in [
+        (
+            ResponseTemplate::new(200).set_body_json(json!({"id": TASK_ID})),
+            "server",
+        ),
+        (
+            ResponseTemplate::new(200).set_body_json(json!({"id": TASK_ID, "bid_order": "medium"})),
+            "server",
+        ),
+        (ResponseTemplate::new(200).set_body_string("{"), "decode"),
+    ] {
+        let server = MockServer::start().await;
+        exact_order_put("strong")
+            .respond_with(reply)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let message = edit_error(&run_cli(&server, MIXED_EDIT).await, 6, code);
+        assert!(!message.contains("nothing was changed"), "{message}");
+        if code == "server" {
+            assert!(message.contains("bid order write unconfirmed"), "{message}");
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+    let message = edit_error(&mixed_edit_disconnect(None).await, 6, "network");
+    assert!(!message.contains("nothing was changed"), "{message}");
+}
+
+async fn mixed_edit_disconnect(put_reply: Option<Value>) -> std::process::Output {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let has_patch = put_reply.is_some();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let peer = tokio::spawn(async move {
+        let mut put_reply = put_reply;
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut head = String::new();
+            loop {
+                assert_ne!(reader.read_line(&mut head).await.unwrap(), 0);
+                if head.ends_with("\r\n\r\n") {
+                    break;
+                }
+            }
+            let lower = head.to_ascii_lowercase();
+            let size = lower
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .map_or(0, |size| size.parse().unwrap());
+            let mut bytes = vec![0; size];
+            reader.read_exact(&mut bytes).await.unwrap();
+            tx.send((head, bytes)).unwrap();
+            if let Some(reply) = put_reply.take() {
+                let reply = reply.to_string();
+                reader.get_mut().write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}", reply.len()).as_bytes()).await.unwrap();
+            }
+        }
+    });
+    let home = tempfile::tempdir().unwrap();
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        run_cli_at(&base, MIXED_EDIT, home.path()),
+    )
+    .await
+    .unwrap();
+    peer.abort();
+    assert!(peer.await.unwrap_err().is_cancelled());
+    let mut requests = vec![(
+        format!("PUT /tasks/{TASK_ID}/bid_order HTTP/1.1"),
+        json!({"bid_order": "strong"}),
+    )];
+    if has_patch {
+        requests.push((
+            format!("PATCH /tasks/{TASK_ID} HTTP/1.1"),
+            json!({"title": "New"}),
+        ));
+    }
+    for (line, body) in requests {
+        let (head, bytes) = rx.try_recv().unwrap();
+        assert_eq!(head.lines().next(), Some(line.as_str()));
+        for header in [
+            "x-api-key: test-key",
+            "api-version: 1.0.0",
+            "accept: application/json",
+            "content-type: application/json",
+        ] {
+            assert!(
+                head.lines().any(|line| line.eq_ignore_ascii_case(header)),
+                "{head}"
+            );
+        }
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), body);
+    }
+    assert!(rx.try_recv().is_err());
+    output
 }
 
 #[tokio::test]
@@ -695,6 +974,30 @@ async fn task_cancel_during_hold_needs_no_bid_read_or_prompt() {
 async fn bid_order_help_and_poster_guide_match() {
     let server = MockServer::start().await;
     let guide = include_str!("../skills/taskfast-agent/reference/POSTER.md");
+    let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let read = |path| std::fs::read_to_string(docs.join(path)).unwrap();
+    assert_eq!(guide, read("skills/taskfast-agent/reference/POSTER.md"));
+    let task_wiki = read("wiki/Commands-Task.md");
+    let post_wiki = read("wiki/Commands-Post.md");
+    let loop_wiki = read("wiki/Agent-Poster-Loop.md");
+    for text in [guide, &task_wiki, &loop_wiki] {
+        let put = text.find("`PUT` first").unwrap();
+        assert!(text[put..].contains("content `PATCH`"));
+        assert!(
+            text[put..].contains("withdraws pending bids")
+                || text[put..].contains("withdraw pending bids")
+        );
+        assert!(
+            text[put..].contains("partial success") && text[put..].contains("outcome is unknown")
+        );
+    }
+    for text in [guide, &post_wiki, &loop_wiki] {
+        for phrase in ["unused draft", "sends no fee", "`message` is `null` unless"] {
+            assert!(text.contains(phrase), "{phrase}");
+        }
+        assert!(!text.contains("did not confirm the requested order"));
+        assert!(!text.contains("did not confirm the requested bid order"));
+    }
     for args in [&["post", "--help"][..], &["task", "edit", "--help"][..]] {
         let output = run_cli(&server, args).await;
         assert!(output.status.success());

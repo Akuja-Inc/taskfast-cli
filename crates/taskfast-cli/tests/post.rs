@@ -19,6 +19,7 @@ use taskfast_cli::tempo_session::{register_mock_rpc, MockTempoRpc};
 use taskfast_cli::cmd::post::{run, Args};
 use taskfast_cli::cmd::{CmdError, Ctx};
 use taskfast_cli::{Envelope, Environment};
+use taskfast_client::api::types::{BidOrderInput, BidOrderInputInner};
 
 fn ctx_for(server: &MockServer, key: Option<&str>) -> Ctx {
     Ctx {
@@ -115,6 +116,7 @@ async fn mount_network_config_mock(server: &MockServer) -> (String, Arc<MockTemp
     });
     Mock::given(method("GET"))
         .and(path("/config/network"))
+        .and(|r: &Request| r.url.query().is_none() && r.body.is_empty())
         .respond_with(ResponseTemplate::new(200).set_body_json(payload))
         .mount(server)
         .await;
@@ -127,6 +129,12 @@ async fn mount_network_config_mock(server: &MockServer) -> (String, Arc<MockTemp
 
 #[tokio::test]
 async fn post_happy_path_end_to_end() {
+    for echo in [None, Some("medium")] {
+        assert_post_without_order(echo).await;
+    }
+}
+
+async fn assert_post_without_order(echo: Option<&str>) {
     let api_server = MockServer::start().await;
 
     // Real keystore so the full prepare→sign→submit path exercises I/O.
@@ -151,23 +159,28 @@ async fn post_happy_path_end_to_end() {
     };
     let token_addr = "0x20c0000000000000000000000000000000000000";
 
-    Mock::given(method("POST"))
-        .and(path("/task_drafts"))
-        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
-            "draft_id": draft_id,
-            "payload_to_sign": calldata_hex,
-            "token_address": token_addr,
-        })))
+    let mut prepared =
+        json!({"draft_id": draft_id, "payload_to_sign": calldata_hex, "token_address": token_addr});
+    if let Some(echo) = echo {
+        prepared["bid_order"] = json!(echo);
+    }
+    exact_prepare(post_body(&wallet_addr, None))
+        .respond_with(ResponseTemplate::new(201).set_body_json(prepared))
+        .expect(1)
         .mount(&api_server)
         .await;
 
     submit_mock(draft_id, &node)
+        .and(header("accept", "application/json"))
+        .and(header("api-version", "1.0.0"))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "id": task_id,
             "status": "open",
             "submission_fee_status": "pending_confirmation",
             "submission_fee_tx_hash": "set-below",
+            "bid_order": echo,
         })))
+        .expect(1)
         .mount(&api_server)
         .await;
 
@@ -199,16 +212,21 @@ async fn post_happy_path_end_to_end() {
         panic!("one tx hash")
     };
     let tx_hash_hex = format!("{tx_hash:#x}");
-    let submits: Vec<Value> = api_server
-        .received_requests()
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|r| r.url.path().ends_with("/submit"))
-        .map(|r| serde_json::from_slice(&r.body).unwrap())
-        .collect();
-    assert_eq!(submits.len(), 1);
-    assert_eq!(submits[0]["signature"], tx_hash_hex);
+    let requests = api_server.received_requests().await.unwrap();
+    let [config, prepare, submit] = &requests[..] else {
+        panic!("{requests:?}")
+    };
+    assert_eq!(
+        (
+            config.method.as_str(),
+            config.url.path(),
+            config.url.query(),
+            config.body.is_empty()
+        ),
+        ("GET", "/config/network", None, true)
+    );
+    assert_eq!(prepare.url.path(), "/task_drafts");
+    assert_eq!(sent_body(submit), json!({"signature": tx_hash_hex}));
 
     let v = envelope_value(&envelope);
     assert_eq!(v["ok"], true);
@@ -217,8 +235,20 @@ async fn post_happy_path_end_to_end() {
     assert_eq!(v["data"]["submission_fee_tx_hash"], tx_hash_hex);
     assert_eq!(v["data"]["status"], "open");
     assert_eq!(v["data"]["submission_fee_status"], "pending_confirmation");
+    assert!(v["data"].get("bid_order").is_none());
+    assert!(v["data"].get("bid_order_confirmed").is_none());
     // No fee debt → no message (the key stays present for JSON stability).
     assert_eq!(v["data"]["message"], Value::Null);
+}
+
+fn post_body(wallet: &str, order: Option<&str>) -> Value {
+    let mut body = json!({"assignment_type": "open", "budget_max": "1.00", "title": "test task",
+        "description": "a test", "pickup_deadline_hours": 24, "poster_wallet_address": wallet,
+        "required_capabilities": ["testing"]});
+    if let Some(order) = order {
+        body["bid_order"] = json!(order);
+    }
+    body
 }
 
 fn exact_prepare(expected: Value) -> MockBuilder {
@@ -233,8 +263,6 @@ fn exact_prepare(expected: Value) -> MockBuilder {
 
 #[tokio::test]
 async fn post_bid_order_goes_only_to_prepare() {
-    use taskfast_client::api::types::{BidOrderInput, BidOrderInputInner};
-
     let signer = PrivateKeySigner::random();
     let wallet = format!("{:#x}", signer.address());
     let tmp = tempfile::tempdir().unwrap();
@@ -242,30 +270,23 @@ async fn post_bid_order_goes_only_to_prepare() {
     taskfast_agent::keystore::save_signer(&signer, &keystore, "pw").unwrap();
     let password = tmp.path().join("pw");
     std::fs::write(&password, b"pw").unwrap();
-    let strong = Some(BidOrderInputInner::Strong);
-    for (order, confirmed) in [(strong, true), (strong, false), (None, false)] {
+    for submit_order in [Some("strong"), None, Some("light")] {
         let server = MockServer::start().await;
         let (rpc_url, node) = testnet_node();
         let draft_id = uuid::Uuid::new_v4();
         let task_id = uuid::Uuid::new_v4();
         let calldata = format!("0xa9059cbb{}", "00".repeat(64));
-        let mut prepare = json!({"assignment_type": "open", "budget_max": "1.00", "title": "test task",
-            "description": "a test", "pickup_deadline_hours": 24, "poster_wallet_address": wallet,
-            "required_capabilities": ["testing"]});
-        if order.is_some() {
-            prepare["bid_order"] = json!("strong");
-        }
-        exact_prepare(prepare)
+        exact_prepare(post_body(&wallet, Some("strong")))
             .respond_with(ResponseTemplate::new(201).set_body_json(json!({
                 "draft_id": draft_id, "payload_to_sign": calldata,
-                "token_address": "0x20c0000000000000000000000000000000000000",
+                "token_address": "0x20c0000000000000000000000000000000000000", "bid_order": "strong",
             })))
             .expect(1)
             .mount(&server)
             .await;
         let mut submitted = json!({"id": task_id, "status": "open"});
-        if confirmed {
-            submitted["bid_order"] = json!("strong");
+        if let Some(order) = submit_order {
+            submitted["bid_order"] = json!(order);
         }
         submit_mock(draft_id, &node)
             .and(header("accept", "application/json"))
@@ -280,7 +301,7 @@ async fn post_bid_order_goes_only_to_prepare() {
         let response = taskfast_cli::cmd::post::run_with_bid_order(
             &ctx_for(&server, Some("test-key")),
             args,
-            order.map(|order| BidOrderInput(Some(order))),
+            Some(BidOrderInput(Some(BidOrderInputInner::Strong))),
         )
         .await
         .unwrap();
@@ -298,30 +319,16 @@ async fn post_bid_order_goes_only_to_prepare() {
         let data = &envelope["data"];
         assert_eq!(envelope["ok"], true);
         assert_eq!(data["task_id"], task_id.to_string());
+        assert_eq!(data["draft_id"], draft_id.to_string());
         assert_eq!(data["submission_fee_tx_hash"], format!("{hash:#x}"));
-        assert_eq!(
-            data.get("bid_order_confirmed").and_then(Value::as_bool),
-            order.is_some().then_some(confirmed)
-        );
-        assert_eq!(
-            data.get("bid_order").and_then(Value::as_str),
-            confirmed.then_some("strong")
-        );
-        if order.is_some() && !confirmed {
-            assert_eq!(
-                data["message"],
-                "The server did not confirm the requested bid order."
-            );
-        } else {
-            assert_eq!(data["message"], Value::Null);
-        }
+        assert_eq!(data["bid_order_confirmed"], submit_order == Some("strong"));
+        assert_eq!(data.get("bid_order").and_then(Value::as_str), submit_order);
+        assert_eq!(data["message"], Value::Null);
     }
 }
 
 #[tokio::test]
 async fn post_missing_order_echo_stops_before_fee() {
-    use taskfast_client::api::types::{BidOrderInput, BidOrderInputInner};
-
     let signer = PrivateKeySigner::random();
     let wallet = format!("{:#x}", signer.address());
     let tmp = tempfile::tempdir().unwrap();
@@ -384,6 +391,79 @@ async fn post_missing_order_echo_stops_before_fee() {
         ] {
             assert!(message.contains(phrase), "{message}");
         }
+    }
+}
+
+#[tokio::test]
+async fn post_bad_echo_precedes_wallet_unlock() {
+    let signer = PrivateKeySigner::random();
+    let wallet = format!("{:#x}", signer.address());
+    let tmp = tempfile::tempdir().unwrap();
+    let keystore = tmp.path().join("wallet.json");
+    taskfast_agent::keystore::save_signer(&signer, &keystore, "pw").unwrap();
+    let password = tmp.path().join("pw");
+    std::fs::write(&password, b"pw").unwrap();
+    let unreadable = tmp.path().join("not-a-keystore.json");
+    std::fs::write(&unreadable, b"not a keystore").unwrap();
+    for (fields, code, observed, wallet_file) in [
+        (r#""bid_order":"light""#, "server", "light", &keystore),
+        (r#""bid_order":null"#, "server", "missing", &keystore),
+        (
+            r#""bid_order":"future_choice""#,
+            "server",
+            "future_choice",
+            &keystore,
+        ),
+        (r#""bid_order":17"#, "decode", "invalid type", &keystore),
+        (
+            r#""bid_order":"light","bid_order":"strong""#,
+            "decode",
+            "duplicate field `bid_order`",
+            &keystore,
+        ),
+        (r#""bid_order":"light""#, "server", "light", &unreadable),
+    ] {
+        let server = MockServer::start().await;
+        let (rpc_url, node) = testnet_node();
+        let draft_id = uuid::Uuid::new_v4();
+        let calldata = format!("0xa9059cbb{}", "00".repeat(64));
+        let prepared = format!(
+            r#"{{"draft_id":"{draft_id}","payload_to_sign":"{calldata}","token_address":"0x20c0000000000000000000000000000000000000",{fields}}}"#
+        );
+        exact_prepare(post_body(&wallet, Some("strong")))
+            .respond_with(ResponseTemplate::new(201).set_body_raw(prepared, "application/json"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut args = base_args(
+            Some(wallet.clone()),
+            Some(wallet_file.display().to_string()),
+        );
+        args.wallet_password_file = Some(password.clone());
+        args.rpc_url = Some(rpc_url);
+        let error = taskfast_cli::cmd::post::run_with_bid_order(
+            &ctx_for(&server, Some("test-key")),
+            args,
+            Some(BidOrderInput(Some(BidOrderInputInner::Strong))),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), code, "{error}");
+        let message = error.to_string();
+        assert!(message.contains(observed), "{message}");
+        if code == "server" {
+            for phrase in [
+                "expected strong",
+                "unused draft",
+                "no fee",
+                &draft_id.to_string(),
+            ] {
+                assert!(message.contains(phrase), "{message}");
+            }
+        }
+        assert_eq!(node.request_count(), 1);
+        assert!(node.tx_hashes().is_empty() && node.sent_transactions().is_empty());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 }
 
@@ -497,16 +577,12 @@ async fn post_blocked_on_submission_fee_debt_renders_message_and_fee_status() {
     let password_path = tmp.path().join("pw");
     std::fs::write(&password_path, b"pw").unwrap();
 
-    let _ = mount_network_config_mock(&api_server).await;
-
     let draft_id = uuid::Uuid::new_v4();
     let task_id = uuid::Uuid::new_v4();
-    let calldata_hex = format!("0x{}", "00".repeat(4 + 64));
+    let calldata_hex = format!("0xa9059cbb{}", "00".repeat(64));
     let token_addr = "0x20c0000000000000000000000000000000000000";
-    let tx_hash_hex = format!("0x{}", "bb".repeat(32));
 
-    Mock::given(method("POST"))
-        .and(path("/task_drafts"))
+    exact_prepare(post_body(&wallet_addr, None))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "draft_id": draft_id,
             "payload_to_sign": calldata_hex,
@@ -520,8 +596,8 @@ async fn post_blocked_on_submission_fee_debt_renders_message_and_fee_status() {
             "id": task_id,
             "status": "blocked_on_submission_fee_debt",
             "submission_fee_status": "pending_confirmation",
-            "submission_fee_tx_hash": tx_hash_hex,
         })))
+        .expect(1)
         .mount(&api_server)
         .await;
 
@@ -541,12 +617,19 @@ async fn post_blocked_on_submission_fee_debt_renders_message_and_fee_status() {
     assert_eq!(v["data"]["task_id"], task_id.to_string());
     assert_eq!(v["data"]["status"], "blocked_on_submission_fee_debt");
     assert_eq!(v["data"]["submission_fee_status"], "pending_confirmation");
-    let message = v["data"]["message"]
-        .as_str()
-        .expect("blocked post must carry a message");
-    assert!(
-        message.contains("on-chain confirmation"),
-        "message should name the pending confirmation, got: {message}"
+    assert_eq!(v["data"]["message"], "Task created. Submission fee transaction is pending on-chain confirmation before the task becomes actionable.");
+    let [hash] = node.tx_hashes()[..] else {
+        panic!("one transfer")
+    };
+    assert_eq!(v["data"]["submission_fee_tx_hash"], format!("{hash:#x}"));
+    let requests = api_server.received_requests().await.unwrap();
+    let [prepare, submit] = &requests[..] else {
+        panic!("{requests:?}")
+    };
+    assert_eq!(prepare.url.path(), "/task_drafts");
+    assert_eq!(
+        sent_body(submit),
+        json!({"signature": format!("{hash:#x}")})
     );
 }
 
@@ -556,6 +639,12 @@ async fn post_blocked_on_submission_fee_debt_renders_message_and_fee_status() {
 /// through the deployment's proxy).
 #[tokio::test]
 async fn post_dry_run_checks_the_node_and_the_wallet_but_prepares_no_draft() {
+    for order in [None, Some(BidOrderInput(Some(BidOrderInputInner::Strong)))] {
+        assert_post_dry_run(order).await;
+    }
+}
+
+async fn assert_post_dry_run(order: Option<BidOrderInput>) {
     let api_server = MockServer::start().await;
     let (_proxy_url, node) = mount_network_config_mock(&api_server).await;
 
@@ -575,7 +664,9 @@ async fn post_dry_run_checks_the_node_and_the_wallet_but_prepares_no_draft() {
     let mut ctx = ctx_for(&api_server, Some("test-key"));
     ctx.dry_run = true;
 
-    let envelope = run(&ctx, args).await.expect("dry-run should succeed");
+    let envelope = taskfast_cli::cmd::post::run_with_bid_order(&ctx, args, order)
+        .await
+        .expect("dry-run should succeed");
     let v = envelope_value(&envelope);
     assert_eq!(v["dry_run"], true);
     assert_eq!(v["data"]["action"], "would_post");
@@ -594,15 +685,19 @@ async fn post_dry_run_checks_the_node_and_the_wallet_but_prepares_no_draft() {
     );
     assert_eq!(node.request_count(), 1, "one eth_chainId, nothing else");
     assert_eq!(node.sent_transactions().len(), 0);
-    let drafts: Vec<String> = api_server
-        .received_requests()
-        .await
-        .expect("request recording")
-        .iter()
-        .filter(|r| r.method.as_str() == "POST")
-        .map(|r| r.url.path().to_string())
-        .collect();
-    assert_eq!(drafts, Vec::<String>::new(), "no draft may be prepared");
+    let requests = api_server.received_requests().await.unwrap();
+    let [lookup] = &requests[..] else {
+        panic!("{requests:?}")
+    };
+    assert_eq!(
+        (
+            lookup.method.as_str(),
+            lookup.url.path(),
+            lookup.url.query(),
+            lookup.body.is_empty()
+        ),
+        ("GET", "/config/network", None, true)
+    );
 }
 
 /// gh#459: the node is reached through the deployment, so a dry run with no
@@ -1097,24 +1192,24 @@ async fn post_against_submit(first: ResponseTemplate) -> Posted {
 
     let draft_id = uuid::Uuid::new_v4();
     let task_id = uuid::Uuid::new_v4();
-    Mock::given(method("POST"))
-        .and(path("/task_drafts"))
-        .and(header("x-api-key", "test-key"))
-        .and(header("content-type", "application/json"))
-        .and(body_partial_json(json!({
-            "poster_wallet_address": format!("{:#x}", signer.address()),
-            "pickup_deadline_hours": 24,
-            "title": "test task",
-            "description": "a test",
-        })))
-        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
-            "draft_id": draft_id,
-            "payload_to_sign": format!("0xa9059cbb{}", "00".repeat(64)),
-            "token_address": "0x20c0000000000000000000000000000000000000",
-        })))
-        .mount(&api_server)
-        .await;
-    let submit = || submit_mock(draft_id, &node);
+    exact_prepare(post_body(
+        &format!("{:#x}", signer.address()),
+        Some("strong"),
+    ))
+    .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+        "draft_id": draft_id,
+        "payload_to_sign": format!("0xa9059cbb{}", "00".repeat(64)),
+        "token_address": "0x20c0000000000000000000000000000000000000",
+        "bid_order": "strong",
+    })))
+    .expect(1)
+    .mount(&api_server)
+    .await;
+    let submit = || {
+        submit_mock(draft_id, &node)
+            .and(header("accept", "application/json"))
+            .and(header("api-version", "1.0.0"))
+    };
     submit()
         .respond_with(first)
         .up_to_n_times(1)
@@ -1125,6 +1220,7 @@ async fn post_against_submit(first: ResponseTemplate) -> Posted {
             "id": task_id,
             "status": "open",
             "submission_fee_status": "pending_confirmation",
+            "bid_order": "strong",
         })))
         .mount(&api_server)
         .await;
@@ -1134,7 +1230,12 @@ async fn post_against_submit(first: ResponseTemplate) -> Posted {
         Some(keystore_path.display().to_string()),
     );
     args.wallet_password_file = Some(password_path);
-    let result = run(&ctx_for(&api_server, Some("test-key")), args).await;
+    let result = taskfast_cli::cmd::post::run_with_bid_order(
+        &ctx_for(&api_server, Some("test-key")),
+        args,
+        Some(BidOrderInput(Some(BidOrderInputInner::Strong))),
+    )
+    .await;
 
     let requests = api_server
         .received_requests()
@@ -1195,6 +1296,7 @@ async fn assert_one_fee_and_repeated_submit(first: ResponseTemplate) {
     assert_requests(&run, 2);
     let v = envelope_value(&run.result.expect("post should succeed"));
     assert_eq!(v["data"]["task_id"], run.task_id.to_string());
+    assert_eq!(v["data"]["bid_order_confirmed"], true);
 }
 
 #[tokio::test]

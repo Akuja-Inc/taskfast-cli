@@ -20,7 +20,7 @@ use std::num::NonZeroU64;
 use serde_json::json;
 use taskfast_client::api::types::{
     BidListResponse, GetBidEscrowParamsReviewClock, ListTaskBidsMaxPrice,
-    ListTaskBidsMinTrustScore, ListTaskBidsSort,
+    ListTaskBidsMinTrustScore, ListTaskBidsSort, TaskDraftPrepareResponse,
 };
 use taskfast_client::api::{Client, Error};
 use taskfast_client::TaskFastClient;
@@ -38,6 +38,37 @@ fn authenticated_client(server: &MockServer) -> Client {
         .build()
         .unwrap();
     Client::new_with_client(&server.uri(), http)
+}
+
+#[test]
+fn prepare_response_accepts_legacy_and_current_orders() {
+    let draft_id = uuid::Uuid::from_u128(0xaa);
+    let payload = format!("0xa9059cbb{}", "00".repeat(64));
+    let token = "0x20c0000000000000000000000000000000000000";
+    let legacy = json!({"draft_id": draft_id, "payload_to_sign": payload, "token_address": token});
+    let mut current = legacy.clone();
+    current["bid_order"] = json!("light");
+    for (body, expected) in [(&legacy, None), (&current, Some("light"))] {
+        let decoded: TaskDraftPrepareResponse = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(
+            decoded.bid_order.as_ref().map(|order| order.as_str()),
+            expected
+        );
+        assert_eq!(decoded.draft_id, draft_id);
+        assert_eq!(decoded.payload_to_sign.to_string(), payload);
+        assert_eq!(decoded.token_address.to_string(), token);
+    }
+    for field in ["draft_id", "payload_to_sign", "token_address"] {
+        let mut body = current.clone();
+        body.as_object_mut().unwrap().remove(field).unwrap();
+        let error = serde_json::from_value::<TaskDraftPrepareResponse>(body)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!("missing field `{field}`")),
+            "{error}"
+        );
+    }
 }
 
 #[tokio::test]

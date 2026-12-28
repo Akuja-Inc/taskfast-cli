@@ -35,8 +35,12 @@ async fn mount_submit(api: &MockServer, reply: ResponseTemplate) {
         .and(path(format!("/task_drafts/{DRAFT_ID}/submit")))
         .and(header("x-api-key", "k"))
         .and(header("content-type", "application/json"))
+        .and(header("accept", "application/json"))
+        .and(header("api-version", "1.0.0"))
+        .and(|r: &wiremock::Request| r.url.query().is_none())
         .and(body_json(json!({ "signature": tx_hash() })))
         .respond_with(reply)
+        .expect(1)
         .mount(api)
         .await;
 }

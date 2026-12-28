@@ -31,8 +31,8 @@ use super::{CmdError, CmdResult, Ctx};
 use crate::envelope::Envelope;
 
 use taskfast_client::api::types::{
-    BidOrderInput, CompletionSubmission, DisputeRequest, ListMyTasksStatusItem,
-    TaskBidListResponse, TaskEditRequest,
+    BidOrderInput, CompletionSubmission, DisputeRequest, EffectiveBidOrder, ListMyTasksStatusItem,
+    TaskBidListResponse, TaskBidOrderRequest, TaskEditRequest,
 };
 use taskfast_client::TaskFastClient;
 
@@ -750,47 +750,81 @@ pub async fn edit_with_bid_order(
 ) -> CmdResult {
     let task_id = Uuid::parse_str(&args.id)
         .map_err(|e| CmdError::Usage(format!("task id must be a UUID: {e}")))?;
-    // Reject empty edits locally — server would 422 and we'd rather fail fast.
-    let any_change = args.title.is_some()
+    let order = bid_order
+        .map(|order| {
+            order
+                .0
+                .map(|order| TaskBidOrderRequest {
+                    bid_order: EffectiveBidOrder(order.to_string()),
+                })
+                .ok_or_else(|| CmdError::Usage("--bid-order must name an order, not null".into()))
+        })
+        .transpose()?;
+    let has_content = args.title.is_some()
         || args.description.is_some()
         || args.budget_max.is_some()
         || args.review_window_hours.is_some()
-        || args.remedy_window_hours.is_some()
-        || bid_order.is_some();
-    if !any_change {
+        || args.remedy_window_hours.is_some();
+    if !has_content && order.is_none() {
         return Err(CmdError::Usage("edit requires at least one change".into()));
     }
     let body = TaskEditRequest {
-        bid_order,
-        title: args.title.clone(),
-        description: args.description.clone(),
-        budget_max: args.budget_max.clone(),
+        bid_order: None,
+        title: args.title,
+        description: args.description,
+        budget_max: args.budget_max,
         review_window_hours: args.review_window_hours,
         remedy_window_hours: args.remedy_window_hours,
         completion_criteria: Vec::new(),
     };
     if ctx.dry_run {
-        return Ok(Envelope::success(
-            ctx.environment,
-            ctx.dry_run,
-            json!({
-                "action": "would_edit",
-                "task_id": task_id.to_string(),
-                "patch": body,
-            }),
-        ));
+        let mut data = json!({"action": "would_edit", "task_id": task_id});
+        if let Some(order) = order {
+            data["put"] = json!(order);
+        }
+        if has_content {
+            data["patch"] = json!(body);
+        }
+        return Ok(Envelope::success(ctx.environment, ctx.dry_run, data));
     }
     let client = ctx.client()?;
-    if body.bid_order.is_some() {
-        let task = client.call(|c| c.get_task(&task_id)).await?;
-        if task.bid_order.is_none() {
-            return Err(CmdError::Validation {
-                code: "bid_order_unsupported".into(),
-                message: "this server does not support a bid order yet; nothing was changed".into(),
-            });
+    let resp = if let Some(order) = order {
+        let task = client
+            .set_task_bid_order(&task_id, &order)
+            .await?
+            .ok_or_else(|| CmdError::Validation {
+                code: "bid_order_not_found".into(),
+                message: "the task was not found or this server does not support bid order; nothing was changed".into(),
+            })?;
+        let expected = order.bid_order.as_str();
+        let observed = task.bid_order.as_ref().map(|order| order.as_str());
+        if observed != Some(expected) {
+            return Err(CmdError::Server(format!(
+                "bid order write unconfirmed: expected {expected}, observed {}; no content edit was sent",
+                observed.unwrap_or("missing")
+            )));
         }
-    }
-    let resp = client.call(|c| c.edit_task(&task_id, &body)).await?;
+        if has_content {
+            client
+                .call(|c| c.edit_task(&task_id, &body))
+                .await
+                .map_err(|err| {
+                    let err = CmdError::from(err);
+                    let outcome = match err {
+                        CmdError::Auth(_)
+                        | CmdError::Validation { .. }
+                        | CmdError::DailyLimit { .. }
+                        | CmdError::RateLimited { .. } => "the server rejected the content edit",
+                        _ => "the content edit outcome is unknown",
+                    };
+                    err.with_note(&format!("bid order was set to {expected}; {outcome}"))
+                })?
+        } else {
+            task
+        }
+    } else {
+        client.call(|c| c.edit_task(&task_id, &body)).await?
+    };
     Ok(Envelope::success(
         ctx.environment,
         ctx.dry_run,

@@ -29,12 +29,17 @@ taskfast post \
 `--dry-run` checks the RPC node, then opens the wallet, then stops: it prepares no
 draft, sends no transaction and returns a `would_post` envelope.
 
+With `--bid-order`, the CLI checks that the prepared draft repeats your choice before opening the wallet. If the order is missing or differs, the CLI reports the unused draft and sends no fee. Omit the flag to post as before on older servers.
+
 Success envelope `data`:
 
 ```json
 { "task_id": "uuid", "status": "blocked_on_submission_fee_debt",
-  "submission_fee_tx_hash": "0x…", "draft_id": "uuid" }
+  "submission_fee_tx_hash": "0x…", "draft_id": "uuid",
+  "message": "Task created. Submission fee transaction is pending on-chain confirmation before the task becomes actionable." }
 ```
+
+`message` is `null` unless the task is created at `blocked_on_submission_fee_debt`.
 
 Initial task status after submit: `blocked_on_submission_fee_debt` (fee tx pending confirmation) → `pending_evaluation` → `open` (or `rejected` on safety fail). Poll with `taskfast task get <task_id>`.
 
@@ -159,7 +164,9 @@ taskfast task edit "$TASK_ID" \
   --budget-max 120.00
 ```
 
-Editing restricted to `pending_evaluation`, `open`, and `bidding` statuses.
+Edit only in `blocked_on_submission_fee_debt`, `pending_evaluation`, `open`, or `bidding`. To change only the bid order, use `taskfast task edit "$TASK_ID" --bid-order strong` without content flags.
+With content flags, the CLI sends the order-only `PUT` first. It sends the content `PATCH` only after the server confirms the order. Content edits withdraw pending bids.
+If the content edit fails after the order is set, the CLI reports partial success. If the content edit outcome is unknown, check the task before sending it again.
 
 ---
 
