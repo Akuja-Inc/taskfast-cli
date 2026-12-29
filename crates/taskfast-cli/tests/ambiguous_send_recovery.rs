@@ -999,15 +999,17 @@ async fn review_round_one_ephemeral_submit_prints_a_payable_replacement_command(
         .mount(&fx.api)
         .await;
 
-    let initial = binary(
-        hash_submit_args(OsStr::new("/dev/null")),
-        fx.tmp.path().into(),
-        vec![
-            ("TASKFAST_API", base.clone()),
-            ("TASKFAST_API_KEY", KEY.into()),
-        ],
-    )
-    .await;
+    let api_key = || vec![("TASKFAST_API_KEY", KEY.into())];
+    let initial = paste_with(
+        &format!("printf '{{}}' | taskfast --env local --allow-custom-endpoints --config /dev/stdin fee submit-draft {DRAFT_ID} --tx-hash {ORIGINAL_HASH}"),
+        fx.tmp.path(),
+        &base,
+        api_key(),
+    ).await;
+    assert!(
+        initial.status.success(),
+        "the stream config must allow the hash-only submit"
+    );
     let submitted = success_data(&initial);
     assert_eq!(submitted["status"], BLOCKED);
     assert_eq!(submitted["submission_fee_tx_hash"], ORIGINAL_HASH);
@@ -1019,10 +1021,15 @@ async fn review_round_one_ephemeral_submit_prints_a_payable_replacement_command(
     assert!(stderr.contains(message));
     assert!(message.contains("data.task.next_action") && message.contains("retry_submission_fee"));
     let lookup = printed(message, &format!("taskfast task get {RECOVERED_TASK_ID}"));
-    let api_key = || vec![("TASKFAST_API_KEY", KEY.into())];
-    let refused = paste_with(lookup, cwd, &decoy.uri(), api_key()).await;
+    let read_in_context = format!("printf '{{}}' | {lookup}");
+    let refused = paste_with(&read_in_context, cwd, &decoy.uri(), api_key()).await;
     assert_eq!(refused.status.code(), Some(2));
-    let detail = success_data(&paste_with(lookup, cwd, &base, api_key()).await);
+    let looked_up = paste_with(&read_in_context, cwd, &base, api_key()).await;
+    assert!(
+        looked_up.status.success(),
+        "the printed lookup must use the original account"
+    );
+    let detail = success_data(&looked_up);
     assert_eq!(detail["task"]["id"], RECOVERED_TASK_ID);
     assert_eq!(detail["task"]["submission_fee_tx_hash"], ORIGINAL_HASH);
     assert_eq!(detail["task"]["next_action"], "retry_submission_fee");
@@ -1038,7 +1045,7 @@ async fn review_round_one_ephemeral_submit_prints_a_payable_replacement_command(
     std::fs::write(&config, json!({ "api_key": KEY }).to_string()).unwrap();
     let wallet_env = || {
         vec![
-            ("TASKFAST_RETRY_CONFIG", config.as_os_str().to_owned()),
+            ("TASKFAST_CONFIG", config.as_os_str().to_owned()),
             ("TEMPO_WALLET_ADDRESS", fx.address.clone().into()),
             (
                 "TEMPO_KEY_SOURCE",
@@ -1052,7 +1059,8 @@ async fn review_round_one_ephemeral_submit_prints_a_payable_replacement_command(
         ]
     };
     let replacement = printed(message, &format!("taskfast fee retry {RECOVERED_TASK_ID}"));
-    let retried = paste_with(replacement, cwd, &base, wallet_env()).await;
+    let retry_in_context = format!("printf '{{}}' | {replacement}");
+    let retried = paste_with(&retry_in_context, cwd, &base, wallet_env()).await;
     assert_eq!(
         retried.status.code(),
         Some(0),
@@ -1063,12 +1071,15 @@ async fn review_round_one_ephemeral_submit_prints_a_payable_replacement_command(
     assert_eq!(retried["task_id"], RECOVERED_TASK_ID);
     assert_eq!(retried["status"], "pending_evaluation");
     assert_eq!(retried["submission_fee_voucher"], replacement_hash);
-    assert!(replacement.contains(r#"--config "${TASKFAST_RETRY_CONFIG:?set TASKFAST_RETRY_CONFIG to the private config path}""#));
-    assert!(!replacement.contains("/dev/null"));
-    assert!(message.contains("private") && message.contains("wallet"));
+    assert!(!replacement.contains("--config") && !replacement.contains("/dev/stdin"));
+    assert!(
+        message.contains("TASKFAST_CONFIG")
+            && message.contains("private")
+            && message.contains("wallet")
+    );
     assert!(state.path().join("fee_retries.run.lock").is_file());
 
-    let refused = paste_with(replacement, cwd, &decoy.uri(), wallet_env()).await;
+    let refused = paste_with(&retry_in_context, cwd, &decoy.uri(), wallet_env()).await;
     assert_eq!(refused.status.code(), Some(2));
     assert_eq!(
         requests(&fx.api).await,
