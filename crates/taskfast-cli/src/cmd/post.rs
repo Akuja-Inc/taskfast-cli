@@ -28,7 +28,7 @@ use clap::Parser;
 use serde_json::json;
 
 use super::fee_draft::{self, Voucher};
-use super::wallet_args::decode_0x_bytes;
+use super::wallet_args::{decode_0x_bytes, resolve_keystore_path};
 use super::{CmdError, CmdResult, Ctx};
 use crate::envelope::Envelope;
 use crate::fee_ledger;
@@ -328,6 +328,19 @@ fn preflight(ctx: &Ctx, args: &Args) -> Result<Preflight, CmdError> {
 
     if let Err(e) = ctx.enforce_budget_gate(args.budget.as_deref(), args.yes, "post a task") {
         problems.push(problem_text(&e));
+    }
+
+    // The recovery of a lost answer names both files as text.
+    let keystore = resolve_keystore_path(args.keystore.as_deref(), ctx.keystore_path.as_deref());
+    for (name, path) in [
+        ("config", Some(ctx.config_path.clone())),
+        ("keystore", keystore),
+    ] {
+        if path.is_some_and(|p| std::path::absolute(&p).unwrap_or(p).to_str().is_none()) {
+            problems.push(format!(
+                "the absolute {name} path is not UTF-8; use a UTF-8 path and working directory"
+            ));
+        }
     }
 
     let wallet_address = match args

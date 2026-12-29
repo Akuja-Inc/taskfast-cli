@@ -98,6 +98,16 @@ pub(super) enum Voucher {
 
 /// Run a `fee` verb.
 pub async fn run(ctx: &Ctx, cmd: FeeCommand) -> CmdResult {
+    run_as(ctx, cmd, false).await
+}
+
+/// [`run`] for the command `post` prints for a saved transfer:
+/// `submit-draft` sends the saved bytes or nothing, never the hash alone.
+pub async fn run_saved(ctx: &Ctx, cmd: FeeCommand) -> CmdResult {
+    run_as(ctx, cmd, true).await
+}
+
+async fn run_as(ctx: &Ctx, cmd: FeeCommand, saved_only: bool) -> CmdResult {
     match cmd {
         FeeCommand::SubmitDraft(args) => {
             if ctx.dry_run {
@@ -113,27 +123,48 @@ pub async fn run(ctx: &Ctx, cmd: FeeCommand) -> CmdResult {
             }
             // `_lock` keeps other commands off the nonce of a saved transfer
             // until its submit has an answer.
-            let (voucher, _lock) = match fee_ledger::saved_draft(&ctx.state_store(), args.draft_id)?
-            {
-                Some((raw, keystore)) if keccak256(raw.as_ref()) == args.tx_hash => {
-                    let lock = keystore
-                        .map(|path| wallet_lock::acquire(&path))
-                        .transpose()?;
+            let found = match fee_ledger::saved_draft(&ctx.state_store(), args.draft_id) {
+                Ok(found) => found.filter(|(raw, _)| keccak256(raw.as_ref()) == args.tx_hash),
+                Err(e) if saved_only => return Err(e),
+                // A hash that is already paid does not depend on this file.
+                Err(_) => {
+                    eprintln!(
+                        "taskfast: warning: the saved fee transfers cannot be read; sending \
+                         the hash as given"
+                    );
+                    None
+                }
+            };
+            let (voucher, _lock) = match found {
+                Some((raw, Some(keystore))) => {
+                    let lock = wallet_lock::acquire_off_executor(keystore).await?;
                     let voucher = Voucher::Signed {
                         raw,
                         hash: args.tx_hash,
                         saved: true,
                         earlier_attempt: true,
                     };
-                    (voucher, lock)
+                    (voucher, Some(lock))
                 }
-                _ => (Voucher::Sent(args.tx_hash), None),
+                None if !saved_only => (Voucher::Sent(args.tx_hash), None),
+                _ => return Err(saved_transfer_unusable(ctx, args.draft_id, args.tx_hash)),
             };
             let started = Instant::now();
             submit_draft(ctx, &ctx.client()?, args.draft_id, voucher, started, None).await
         }
         FeeCommand::Other(c) => fee::run(ctx, c).await,
     }
+}
+
+/// The command of a saved transfer found no bytes it can safely send.
+fn saved_transfer_unusable(ctx: &Ctx, draft_id: Uuid, tx_hash: B256) -> CmdError {
+    CmdError::Usage(format!(
+        "nothing was sent: the state directory of this --config does not hold the signed \
+         transfer {tx_hash:#x} of draft {draft_id} with its wallet lock path. It is removed \
+         once TaskFast answers, so check `taskfast task list --kind posted {}` first. Do not \
+         run `taskfast post` again. If there is no task, escalate with the draft id and the hash",
+        context_flags(ctx)
+    ))
 }
 
 /// One shell word, quoted only when it needs it.
@@ -285,19 +316,24 @@ pub(super) async fn submit_draft(
 
     // A process killed during the submit prints no envelope, so the ids must
     // be out before it.
+    if let Voucher::Signed { raw, .. } = &voucher {
+        crate::trace::withhold_from_corr(alloy_primitives::hex::encode(raw));
+    }
+    let mut finish = finish_command(ctx, &id, &tx_hash);
+    if matches!(voucher, Voucher::Signed { saved: true, .. }) {
+        finish.push_str(" --saved-transfer");
+    }
     let announced = raw.is_some();
     if announced && ctx.quiet {
         eprintln!(
             "taskfast: if this process stops, do not run `taskfast post` again. Draft {id}, \
-             fee transfer {tx_hash}: run `{}`",
-            finish_command(ctx, &id, &tx_hash)
+             fee transfer {tx_hash}: run `{finish}`"
         );
     } else if announced {
         eprintln!(
             "taskfast: submitting draft {id} with the signed fee transfer {tx_hash}, which \
              TaskFast sends if it accepts the task. If this process stops, do not run \
-             `taskfast post` again: run `{}`. {}",
-            finish_command(ctx, &id, &tx_hash),
+             `taskfast post` again: run `{finish}`. {}",
             recovery_context(ctx)
         );
     }
@@ -308,8 +344,7 @@ pub(super) async fn submit_draft(
             if !announced {
                 eprintln!(
                     "taskfast: the fee may be paid but the draft submit failed; trying again. Do not run `taskfast post` again. If this \
-                     process stops, run `{}`. {}",
-                    finish_command(ctx, &id, &tx_hash),
+                     process stops, run `{finish}`. {}",
                     recovery_context(ctx)
                 );
             }
@@ -618,7 +653,10 @@ fn signed_submit_failed(
     saved: bool,
     rate_limited: bool,
 ) -> CmdError {
-    let finish = finish_command(ctx, draft_id, tx_hash);
+    let mut finish = finish_command(ctx, draft_id, tx_hash);
+    if saved {
+        finish.push_str(" --saved-transfer");
+    }
     let context = recovery_context(ctx);
     let wait = wait.map_or_else(String::new, |w| {
         format!(" The server asked for a wait of {} s.", w.as_secs())
@@ -636,7 +674,8 @@ fn signed_submit_failed(
     } else {
         "The signed transfer is not saved, so this command sends its hash. That cannot pay \
          twice, but if TaskFast never got the transfer, the new task stays blocked on the fee: \
-         then run `taskfast fee retry <task_id>` for that task."
+         `taskfast fee retry <task_id>` works only if the server confirms that the fee can be \
+         replaced, and needs a --config whose state directory only you can write."
     };
     let retry = if matches!(err, CmdError::Decode(_)) {
         "The reply could not be read: retry the submission of the same draft once"

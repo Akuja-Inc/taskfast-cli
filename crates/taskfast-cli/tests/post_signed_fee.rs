@@ -184,15 +184,7 @@ impl Rig {
     /// Run a printed `taskfast …` command in another shell, as printed. It
     /// names no API base or key, so those come from the environment.
     async fn run_printed(&self, printed: &str) -> Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_taskfast"));
-        command
-            .current_dir("/")
-            .env_clear()
-            .env("TASKFAST_API", &self.api_base)
-            .env("TASKFAST_API_KEY", "k")
-            .env("TASKFAST_TRACE", "0")
-            .args(printed.split_whitespace().skip(1));
-        output(command).await
+        output(shell(printed, &self.api_base)).await
     }
 
     /// The `signature` of every submit the API got.
@@ -268,6 +260,22 @@ impl Rig {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
+}
+
+/// `sh -c <printed>`, with the binary under test as `taskfast`.
+fn shell(printed: &str, api_base: &str) -> Command {
+    let bin = std::path::Path::new(env!("CARGO_BIN_EXE_taskfast"));
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", printed])
+        .current_dir("/")
+        .env_clear()
+        .env("PATH", bin.parent().unwrap())
+        .env("TASKFAST_API", api_base)
+        .env("TASKFAST_API_KEY", "k")
+        .env("TASKFAST_TRACE", "0")
+        .stdin(Stdio::null());
+    command
 }
 
 async fn output(mut command: Command) -> Output {
@@ -351,7 +359,31 @@ async fn a_refused_post_sends_no_transaction_and_keeps_the_server_refusal() {
         );
         assert!(!message.contains("was sent"), "{message}");
         assert!(error.get("partial").is_none_or(Value::is_null), "{error}");
-        assert_eq!(rig.signatures().await.len(), 1, "{code}");
+        let requests = rig.api.received_requests().await.unwrap();
+        let seen: Vec<_> = requests
+            .iter()
+            .map(|r| {
+                (
+                    format!("{} {}", r.method, r.url.path()),
+                    r.url.query().map(String::from),
+                    r.headers["x-api-key"].to_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        let post = |path: String| (format!("POST {path}"), None, "k".to_string());
+        assert_eq!(
+            seen,
+            [
+                post("/task_drafts".into()),
+                post(format!("/task_drafts/{DRAFT_ID}/submit")),
+            ],
+            "{code}"
+        );
+        let prepare: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(prepare["poster_wallet_address"], rig.address.as_str());
+        assert_eq!(prepare["pickup_deadline_hours"], 24);
+        let submit: Value = serde_json::from_slice(&requests[1].body).unwrap();
+        assert_eq!(submit.as_object().unwrap().len(), 1, "{submit}");
         assert_eq!(rig.journal(), json!({}), "{code}");
     }
 }
@@ -434,7 +466,7 @@ fn drop_first_submit_answer(upstream: &str) -> String {
 
 #[tokio::test]
 async fn after_a_lost_answer_the_printed_command_sends_the_same_signed_bytes() {
-    for closed in [false, true] {
+    for (closed, odd) in [(false, false), (true, false), (false, true)] {
         let mut rig = Rig::new().await;
         if closed {
             rig.api_base = drop_first_submit_answer(&rig.api.uri());
@@ -445,13 +477,32 @@ async fn after_a_lost_answer_the_printed_command_sends_the_same_signed_bytes() {
         }
         rig.on_submit(created(), None).await;
 
-        let out = rig.post(&["--no-trace"]).await;
+        let state = rig
+            .home
+            .path()
+            .join(if odd { "a dir/it's" } else { ".taskfast" });
+        if odd {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&state)
+                .unwrap();
+        }
+        let config = state.join("config.json");
+        let journal = || -> Value {
+            serde_json::from_slice(&std::fs::read(state.join("fee_retries.json")).unwrap()).unwrap()
+        };
+
+        let out = rig
+            .post(&["--no-trace", "--config", config.to_str().unwrap()])
+            .await;
 
         assert_eq!(out.status.code(), Some(6), "{}", text(&out.stdout));
         let raw = rig.signatures().await[0].clone();
         let error = error_of(&out);
         assert_unknown(&error, &hash_of(&raw));
-        assert_eq!(rig.journal()[DRAFT_KEY], raw.as_str());
+        assert_eq!(journal()[DRAFT_KEY], raw.as_str());
 
         let finished = rig.run_printed(&printed_command(&message_of(&error))).await;
 
@@ -468,7 +519,7 @@ async fn after_a_lost_answer_the_printed_command_sends_the_same_signed_bytes() {
             envelope(&finished)["data"]["submission_fee_tx_hash"],
             hash_of(&raw)
         );
-        assert_eq!(rig.journal(), json!({}));
+        assert_eq!(journal(), json!({}));
         assert_eq!(rig.sends().await, 0);
     }
 }
@@ -629,6 +680,11 @@ async fn without_a_state_directory_a_lost_answer_says_that_the_transfer_is_not_s
         "{message}"
     );
     assert!(message.contains("taskfast fee retry"), "{message}");
+    assert!(
+        message.contains("only if the server confirms that the fee can be replaced"),
+        "{message}"
+    );
+    assert!(!message.contains("--saved-transfer"), "{message}");
     let finished = rig.run_printed(&printed_command(&message)).await;
     assert_eq!(rig.signatures().await.last(), Some(&hash_of(&raw)));
     let shown = text(&finished.stdout) + &text(&finished.stderr);
@@ -659,16 +715,8 @@ async fn the_wallet_lock_is_held_until_the_submit_has_its_answer() {
     let finish = printed_command(&message_of(&error_of(&out)));
     rig.on_submit(created().set_delay(Duration::from_secs(3)), Some(1))
         .await;
-    let mut repeat = Command::new(env!("CARGO_BIN_EXE_taskfast"));
-    repeat
-        .current_dir("/")
-        .env_clear()
-        .env("TASKFAST_API", &rig.api_base)
-        .env("TASKFAST_API_KEY", "k")
-        .env("TASKFAST_TRACE", "0")
-        .args(finish.split_whitespace().skip(1))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    let mut repeat = shell(&finish, &rig.api_base);
+    repeat.stdout(Stdio::null()).stderr(Stdio::null());
     let mut child = repeat.spawn().unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     while rig.signatures().await.len() < 2 {
@@ -755,10 +803,69 @@ async fn a_dry_run_signs_nothing_and_writes_no_file() {
     assert_eq!(rig.rpc_methods().await, ["eth_chainId"]);
 }
 
+/// Lose one answer, so the post prints the command of a saved transfer.
+async fn saved_command(rig: &Rig) -> String {
+    rig.on_submit(lost(), Some(1)).await;
+    rig.on_submit(created(), None).await;
+    let out = rig.post(&["--no-trace"]).await;
+    let command = printed_command(&message_of(&error_of(&out)));
+    assert!(command.contains("--saved-transfer"), "{command}");
+    command
+}
+
 #[tokio::test]
 async fn an_unreadable_saved_transfer_file_stops_submit_draft_before_any_request() {
     let rig = Rig::new().await;
+    let command = saved_command(&rig).await;
+    std::fs::write(rig.journal_path(), "not json").unwrap();
+
+    let out = rig.run_printed(&command).await;
+
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stdout));
+    let message = message_of(&error_of(&out));
+    assert!(message.contains("nothing was sent"), "{message}");
+    assert!(message.contains("fee_retries.json"), "{message}");
+    assert_eq!(rig.signatures().await.len(), 1, "only the post submitted");
+    assert_eq!(
+        std::fs::read_to_string(rig.journal_path()).unwrap(),
+        "not json"
+    );
+}
+
+#[tokio::test]
+async fn a_saved_transfer_command_never_falls_back_to_the_hash() {
+    for case in ["no entry", "other bytes", "no lock path", "no file"] {
+        let rig = Rig::new().await;
+        let command = saved_command(&rig).await;
+        let mut journal = rig.journal();
+        match case {
+            "no entry" => journal = json!({}),
+            "other bytes" => journal[DRAFT_KEY] = json!("0x01"),
+            "no lock path" => {
+                let map = journal.as_object_mut().unwrap();
+                map.retain(|key, _| !key.starts_with("draft-lock:"));
+            }
+            _ => {}
+        }
+        std::fs::write(rig.journal_path(), journal.to_string()).unwrap();
+        if case == "no file" {
+            std::fs::remove_file(rig.journal_path()).unwrap();
+        }
+
+        let out = rig.run_printed(&command).await;
+
+        assert_eq!(out.status.code(), Some(2), "{case}: {}", text(&out.stdout));
+        let message = message_of(&error_of(&out));
+        assert!(message.contains("nothing was sent"), "{case}: {message}");
+        assert_eq!(rig.signatures().await.len(), 1, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn an_already_paid_hash_submits_with_a_corrupt_fee_journal() {
+    let rig = Rig::new().await;
     rig.seed_journal("not json");
+    rig.on_submit(created(), None).await;
     let hash = format!("0x{}", "ab".repeat(32));
 
     let out = output(rig.command(
@@ -767,13 +874,143 @@ async fn an_unreadable_saved_transfer_file_stops_submit_draft_before_any_request
     ))
     .await;
 
-    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stdout));
-    let message = message_of(&error_of(&out));
-    assert!(message.contains("nothing was sent"), "{message}");
-    assert!(message.contains("fee_retries.json"), "{message}");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stdout));
+    assert_eq!(rig.signatures().await, [hash]);
+}
+
+#[tokio::test]
+async fn post_refuses_paths_that_are_not_utf8_before_it_prepares() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let rig = Rig::new().await;
+    let odd = rig.home.path().join(OsStr::from_bytes(b"d\xff"));
+    std::fs::create_dir(&odd).unwrap();
+    let utf8_config = rig.home.path().join(".taskfast/config.json");
+    let odd_config = odd.join("config.json");
+
+    for (cwd, config, keystore) in [
+        (rig.home.path(), &odd_config, "wallet.json"),
+        (odd.as_path(), &utf8_config, "../wallet.json"),
+    ] {
+        let mut command = rig.post_command(&["--no-trace"]);
+        command
+            .current_dir(cwd)
+            .arg("--config")
+            .arg(config)
+            .env("TEMPO_KEY_SOURCE", keystore);
+        let args: Vec<_> = command.get_args().map(OsStr::to_owned).collect();
+        let at = args.iter().position(|a| a == "--keystore").unwrap();
+        let mut again = Command::new(env!("CARGO_BIN_EXE_taskfast"));
+        again
+            .current_dir(cwd)
+            .env_clear()
+            .env("TEMPO_KEY_SOURCE", keystore)
+            .args(args[..at].iter().chain(&args[at + 2..]));
+
+        let out = output(again).await;
+
+        assert_eq!(out.status.code(), Some(2), "{}", text(&out.stdout));
+        assert!(message_of(&error_of(&out)).contains("UTF-8"));
+    }
     assert!(rig.api.received_requests().await.unwrap().is_empty());
-    assert_eq!(
-        std::fs::read_to_string(rig.journal_path()).unwrap(),
-        "not json"
-    );
+    assert_eq!(rig.rpc_methods().await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_correlation_id_that_echoes_the_signed_transfer_is_dropped() {
+    for globals in [&[][..], &["--quiet"]] {
+        for echo in [None, Some(false), Some(true)] {
+            let rig = Rig::new().await;
+            Mock::given(method("POST"))
+                .and(path(format!("/task_drafts/{DRAFT_ID}/submit")))
+                .respond_with(move |req: &wiremock::Request| {
+                    let body: Value = serde_json::from_slice(&req.body).unwrap();
+                    let raw = body["signature"].as_str().unwrap();
+                    let id = match echo {
+                        None => "req-normal".to_string(),
+                        Some(false) => format!("id-{raw}"),
+                        Some(true) => raw[2..].to_ascii_uppercase(),
+                    };
+                    created().insert_header("x-request-id", id.as_str())
+                })
+                .mount(&rig.api)
+                .await;
+            let trace = rig.home.path().join("trace");
+            let mut command = rig.post_command(globals);
+            command.env("TASKFAST_TRACE_DIR", &trace);
+
+            let out = output(command).await;
+
+            assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+            let needle = rig.signatures().await[0][2..].to_string();
+            let mut seen = String::new();
+            for entry in std::fs::read_dir(&trace).expect("a trace") {
+                seen += &std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            }
+            if echo.is_none() {
+                assert!(seen.contains("req-normal"), "{seen}");
+                if globals.is_empty() {
+                    assert!(text(&out.stdout).contains("req-normal"));
+                }
+            }
+            seen += &text(&out.stdout);
+            seen += &text(&out.stderr);
+            assert!(!seen.to_ascii_lowercase().contains(&needle), "{seen}");
+        }
+    }
+}
+
+#[test]
+fn two_replays_on_one_thread_do_not_hang() {
+    use taskfast_cli::cmd::fee_draft::{run, FeeCommand, SubmitDraftArgs};
+
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let rig = Rig::new().await;
+            rig.on_submit(created().set_delay(Duration::from_millis(300)), None)
+                .await;
+            let raw = format!("0x{}", "f8".repeat(40));
+            let keystore = rig.home.path().join("wallet.json");
+            rig.seed_journal(
+                &json!({
+                    DRAFT_KEY: raw,
+                    format!("draft-lock:{DRAFT_ID}"): keystore.to_str().unwrap(),
+                })
+                .to_string(),
+            );
+            let ctx = taskfast_cli::cmd::Ctx {
+                api_key: Some("k".into()),
+                environment: taskfast_cli::Environment::Local,
+                api_base: Some(rig.api_base.clone()),
+                config_path: rig.home.path().join(".taskfast/config.json"),
+                allow_custom_endpoints: true,
+                quiet: true,
+                ..Default::default()
+            };
+            let replay = || {
+                let args = SubmitDraftArgs {
+                    draft_id: DRAFT_ID.parse().unwrap(),
+                    tx_hash: hash_of(&raw).parse().unwrap(),
+                };
+                run(&ctx, FeeCommand::SubmitDraft(args))
+            };
+            let (a, b) = tokio::join!(replay(), replay());
+            done.send((
+                a.is_ok(),
+                b.is_ok(),
+                rig.signatures().await == [raw.clone(), raw.clone()],
+            ))
+            .unwrap();
+        });
+    });
+
+    let outcome = finished
+        .recv_timeout(Duration::from_secs(20))
+        .expect("two replays joined on one thread must not hang");
+    assert_eq!(outcome, (true, true, true));
 }

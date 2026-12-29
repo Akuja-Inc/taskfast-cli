@@ -580,7 +580,7 @@ async fn printed_recovery_commands_reach_only_the_original_api() {
         printed(&message, "taskfast fee submit-draft"),
         printed(&message, "taskfast task list --kind posted"),
     ];
-    for command in commands {
+    for (at, command) in commands.into_iter().enumerate() {
         let args: Vec<String> = command
             .split_whitespace()
             .skip(1)
@@ -599,6 +599,14 @@ async fn printed_recovery_commands_reach_only_the_original_api() {
 
         let replay = binary(args, elsewhere.path().into(), shell(fx.api.uri())).await;
         let shown = String::from_utf8_lossy(&replay.stdout);
+        // The first replay got the task, so the saved bytes are gone: the
+        // same command of a saved transfer now sends nothing.
+        if at == 1 {
+            assert_eq!(replay.status.code(), Some(2), "{command}: {shown}");
+            assert!(shown.contains("nothing was sent"), "{shown}");
+            assert_eq!(requests(&fx.api).await.len(), before, "{command}");
+            continue;
+        }
         assert_eq!(replay.status.code(), Some(0), "{command}: {shown}");
         assert_eq!(requests(&fx.api).await.len(), before + 1, "{command}");
     }
@@ -612,14 +620,7 @@ async fn printed_recovery_commands_reach_only_the_original_api() {
     );
     assert_eq!(
         requests(&fx.api).await,
-        [
-            prepare(KEY),
-            submit.clone(),
-            submit.clone(),
-            submit,
-            submit_of(KEY, &hash_of(&raw)),
-            posted
-        ]
+        [prepare(KEY), submit.clone(), submit.clone(), submit, posted]
     );
     assert_eq!(requests(&decoy).await, []);
 }

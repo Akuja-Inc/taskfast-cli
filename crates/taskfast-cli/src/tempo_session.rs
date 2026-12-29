@@ -1269,7 +1269,10 @@ impl TempoSession {
         calldata: Bytes,
     ) -> Result<SignedFeeTransfer, CmdError> {
         let (token_address, chain_id) = self.check_fee_transfer(ctx, token_address_str).await?;
-        let lock = self.acquire_lock()?;
+        let lock = match self.keystore_path.clone() {
+            Some(path) => Some(wallet_lock::acquire_off_executor(path).await?),
+            None => None,
+        };
         let (hash, raw) = self
             .chain
             .backend
