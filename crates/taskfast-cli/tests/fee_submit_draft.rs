@@ -133,6 +133,7 @@ async fn a_blocked_hash_only_submit_defers_payment_advice_to_task_detail() {
         (Some(hash.as_str()), Some("pending_confirmation")),
         (Some(hash.as_str()), None),
         (None, None),
+        (None, Some("pending_confirmation")),
     ] {
         for next_action in [None, Some("retry_submission_fee")] {
             let api = MockServer::start().await;
@@ -239,7 +240,7 @@ async fn a_blocked_hash_only_submit_defers_payment_advice_to_task_detail() {
             assert!(message.contains("retry_submission_fee"), "{message}");
             if server_hash.is_none() {
                 assert!(
-                    message.contains("TaskFast has not recorded a fee transfer for this task yet."),
+                    message.contains("TaskFast did not return a fee hash."),
                     "{message}"
                 );
             }
@@ -289,6 +290,41 @@ async fn a_hash_only_submit_reports_the_different_server_fee_hash_without_paying
             "message": message,
         })
     );
+}
+
+#[tokio::test]
+async fn a_hash_only_submit_ignores_a_server_hash_of_the_wrong_length() {
+    for len in [31, 33] {
+        let api = MockServer::start().await;
+        let invalid = format!("0x{}", "fe".repeat(len));
+        mount_submit(
+            &api,
+            ResponseTemplate::new(201).set_body_json(json!({
+                "id": TASK_ID,
+                "status": "blocked_on_submission_fee_debt",
+                "bid_order": "medium",
+                "submission_fee_status": "pending_confirmation",
+                "submission_fee_tx_hash": invalid,
+            })),
+        )
+        .await;
+        let out = submit_draft(&api, &[], &tx_hash()).await;
+        assert!(out.status.success());
+        assert_eq!(requests(&api).await, one_submit());
+        for stream in [&out.stdout, &out.stderr] {
+            assert!(
+                !String::from_utf8_lossy(stream).contains(&invalid),
+                "printed an invalid fee hash"
+            );
+        }
+        let data = &envelope(&out)["data"];
+        assert_eq!(data["submission_fee_tx_hash"], tx_hash());
+        assert_eq!(data["submission_fee_status"], "pending_confirmation");
+        assert!(data["message"]
+            .as_str()
+            .unwrap()
+            .contains("did not return a fee hash"));
+    }
 }
 
 #[tokio::test]

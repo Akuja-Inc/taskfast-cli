@@ -792,6 +792,60 @@ async fn the_signed_transfer_never_reaches_the_output_or_the_trace() {
 }
 
 #[tokio::test]
+async fn a_hash_only_response_cannot_print_or_trace_signed_fee_bytes_as_a_hash() {
+    let rig = Rig::new().await;
+    rig.on_submit(created(), Some(1)).await;
+    let post = rig.post(&["--no-trace"]).await;
+    assert!(post.status.success());
+    let raw = rig.signatures().await.remove(0);
+    assert_signed_transfer(&raw, &rig.address);
+    let hash = hash_of(&raw);
+    rig.on_submit(
+        ResponseTemplate::new(201).set_body_json(json!({
+            "id": TASK_ID,
+            "status": "blocked_on_submission_fee_debt",
+            "bid_order": "medium",
+            "submission_fee_status": "pending_confirmation",
+            "submission_fee_tx_hash": raw,
+        })),
+        None,
+    )
+    .await;
+    let trace_dir = rig.home.path().join("trace");
+    let mut command = rig.command(
+        &["--verbose=warn"],
+        &["fee", "submit-draft", DRAFT_ID, "--tx-hash", &hash],
+    );
+    command.env("TASKFAST_TRACE_DIR", &trace_dir);
+
+    let finished = output(command).await;
+
+    assert!(finished.status.success());
+    assert_eq!(rig.api.received_requests().await.unwrap().len(), 3);
+    assert_eq!(rig.signatures().await.last(), Some(&hash));
+    assert_eq!(rig.sends().await, 0);
+    for stream in [&finished.stdout, &finished.stderr] {
+        assert!(
+            !text(stream).to_ascii_lowercase().contains(&raw[2..]),
+            "printed the signed fee"
+        );
+    }
+    let files: Vec<_> = std::fs::read_dir(&trace_dir)
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(files.len(), 1);
+    let trace = std::fs::read_to_string(files[0].path()).unwrap();
+    assert!(
+        !trace.to_ascii_lowercase().contains(&raw[2..]),
+        "traced the signed fee"
+    );
+    let record: Value = serde_json::from_str(trace.trim()).unwrap();
+    assert_eq!(record["tx_hash"], hash);
+    assert_eq!(envelope(&finished)["data"]["submission_fee_tx_hash"], hash);
+}
+
+#[tokio::test]
 async fn without_a_state_directory_a_lost_answer_says_that_the_transfer_is_not_saved() {
     use std::os::unix::fs::PermissionsExt;
     let rig = Rig::new().await;

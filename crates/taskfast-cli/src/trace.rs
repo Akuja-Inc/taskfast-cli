@@ -362,12 +362,33 @@ mod tests {
     #[test]
     fn tx_hash_matches_prefixed_keys() {
         // Commands surface the hash under varied keys; all must populate it.
-        let data = json!({ "submission_fee_tx_hash": "0xfee" });
-        assert_eq!(tx_hash_from(Some(&data)).as_deref(), Some("0xfee"));
+        let hash = format!("0x{}", "fe".repeat(32));
+        let approval = format!("0x{}", "ab".repeat(32));
+        let data = json!({ "submission_fee_tx_hash": hash });
+        assert_eq!(tx_hash_from(Some(&data)).as_deref(), Some(hash.as_str()));
         // The canonical key wins when both are present.
-        let data = json!({ "tx_hash": "0xprimary", "approval_tx_hash": "0xappr" });
-        assert_eq!(tx_hash_from(Some(&data)).as_deref(), Some("0xprimary"));
+        let data = json!({ "tx_hash": hash, "approval_tx_hash": approval });
+        assert_eq!(tx_hash_from(Some(&data)).as_deref(), Some(hash.as_str()));
         assert_eq!(tx_hash_from(Some(&json!({ "other": 1 }))), None);
+    }
+
+    #[test]
+    fn tx_hash_trace_discards_invalid_envelope_strings() {
+        let bad = format!("0x{}", "ab".repeat(35));
+        let valid = format!("0x{}", "cd".repeat(32));
+        assert!(
+            tx_hash_from(Some(&json!({ "tx_hash": bad }))).is_none(),
+            "trace accepted a non-hash"
+        );
+        assert!(
+            tx_hash_from(Some(&json!({ "approval_tx_hash": bad }))).is_none(),
+            "trace accepted a non-hash"
+        );
+        let with_fallback = json!({ "tx_hash": bad, "approval_tx_hash": valid });
+        assert_eq!(
+            tx_hash_from(Some(&with_fallback)).as_deref(),
+            Some(valid.as_str())
+        );
     }
 
     #[test]
@@ -388,6 +409,7 @@ mod tests {
 
     #[test]
     fn success_record_pulls_allowlisted_ids_only() {
+        let hash = format!("0x{}", "de".repeat(32));
         let record = build_record(
             "2026-06-29T00:00:00.000Z".into(),
             "poster-1".into(),
@@ -395,13 +417,13 @@ mod tests {
             Some("req-9".into()),
             &Ok(ok_envelope(json!({
                 "task_id": "task_abc",
-                "tx_hash": "0xdead",
+                "tx_hash": hash,
                 "wallet_password": "should-never-appear",
                 "api_key": "am_live_secret",
             }))),
         );
         assert_eq!(record.task_id.as_deref(), Some("task_abc"));
-        assert_eq!(record.tx_hash.as_deref(), Some("0xdead"));
+        assert_eq!(record.tx_hash.as_deref(), Some(hash.as_str()));
         assert_eq!(record.corr.as_deref(), Some("req-9"));
         assert!(record.ok);
         assert_eq!(record.exit, 0);
