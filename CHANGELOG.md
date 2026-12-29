@@ -15,7 +15,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
-- Keep signed submission-fee bytes out of CLI diagnostics. `fee submit-draft` sends only the hash unless `--saved-transfer` is set. Saved replays check the journal under the wallet lock, then release the lock before waiting for TaskFast. The success envelope and trace report TaskFast's fee hash only if it is a valid 32-byte hash; otherwise they retain the submitted hash for lookup. Recovery does not print mangled config paths and explains how to use the same API account, base and wallet with a private, persistent config if TaskFast authorizes a replacement. (#499)
+- Redact hex runs longer than 64 digits in draft-submit responses and correlation IDs without hiding 32-byte hashes. `fee submit-draft` sends only the hash unless `--saved-transfer` is set. Saved replays check the journal under the wallet lock, then release the lock before waiting for TaskFast. The success envelope and trace use a valid 32-byte server fee hash or retain the supplied hash for lookup. A blocked task with another recorded fee hash still requires TaskFast to authorize a replacement. The printed replacement command keeps the original usable config and journal. If you need a private, persistent config, reuse the one you used for any earlier replacement attempt on that task. (#499)
 
 ## [6.1.0] - 2026-12-29
 

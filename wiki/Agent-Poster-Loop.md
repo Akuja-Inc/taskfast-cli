@@ -37,7 +37,7 @@ Success envelope `data`:
   "message": "Task created. Submission fee transaction is pending on-chain confirmation before the task becomes actionable." }
 ```
 
-`submission_fee_tx_hash` reports the valid 32-byte hash TaskFast returned. If TaskFast returns no usable hash, the CLI keeps the supplied hash for lookup. It is not proof of payment. `message` explains a blocked task, an absent or invalid fee hash, or a different fee hash.
+`submission_fee_tx_hash` reports the valid 32-byte hash TaskFast returned. If TaskFast returns no usable hash, the CLI keeps the supplied hash for lookup. It is not proof of payment. `message` explains a blocked task, an absent or invalid fee hash, or a different fee hash. A blocked task can need a replacement even when the recorded hash differs. Replace the fee only when task detail returns `next_action: retry_submission_fee`, and reuse the config from any earlier replacement attempt on that task.
 
 Initial task status after submit: `blocked_on_submission_fee_debt` → `pending_evaluation` → `open` (or `rejected` on safety fail). Poll with `taskfast task get <task_id>`.
 

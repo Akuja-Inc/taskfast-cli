@@ -642,8 +642,15 @@ async fn after_a_lost_answer_the_printed_command_sends_the_same_signed_bytes() {
 }
 
 async fn mount_lost_answer_refusal(rig: &Rig, first: u16, status: u16, code: &str) {
-    rig.on_submit(ResponseTemplate::new(first), Some(1)).await;
-    rig.on_submit(refused(status, code), None).await;
+    signed_submit_request(&rig.address)
+        .respond_with(ResponseTemplate::new(first))
+        .up_to_n_times(1)
+        .mount(&rig.api)
+        .await;
+    signed_submit_request(&rig.address)
+        .respond_with(refused(status, code))
+        .mount(&rig.api)
+        .await;
 }
 
 #[tokio::test]
@@ -1482,7 +1489,7 @@ async fn post_refuses_paths_that_are_not_utf8_before_it_prepares() {
 }
 
 #[tokio::test]
-async fn a_correlation_id_that_echoes_the_signed_transfer_is_dropped() {
+async fn a_correlation_id_that_echoes_the_signed_transfer_is_redacted() {
     for globals in [&[][..], &["--quiet"]] {
         for echo in [None, Some(false), Some(true)] {
             let rig = Rig::new().await;
@@ -1511,15 +1518,24 @@ async fn a_correlation_id_that_echoes_the_signed_transfer_is_dropped() {
             for entry in std::fs::read_dir(&trace).expect("a trace") {
                 seen += &std::fs::read_to_string(entry.unwrap().path()).unwrap();
             }
-            if echo.is_none() {
-                assert!(seen.contains("req-normal"), "{seen}");
-                if globals.is_empty() {
-                    assert!(text(&out.stdout).contains("req-normal"));
-                }
+            let expected = match echo {
+                None => "req-normal",
+                Some(false) => "id-[redacted]",
+                Some(true) => "[redacted]",
+            };
+            assert!(
+                seen.contains(expected),
+                "trace lost the sanitized correlation id"
+            );
+            if globals.is_empty() {
+                assert_eq!(envelope(&out)["correlation_id"], expected);
             }
             seen += &text(&out.stdout);
             seen += &text(&out.stderr);
-            assert!(!seen.to_ascii_lowercase().contains(&needle), "{seen}");
+            assert!(
+                !seen.to_ascii_lowercase().contains(&needle),
+                "output exposed the signed transfer"
+            );
         }
     }
 }

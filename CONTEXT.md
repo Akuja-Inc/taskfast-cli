@@ -109,7 +109,7 @@ _Avoid_: doc, guide.
 > **Domain expert:** "No — network is derived from **Environment**; no flag exists. To target mainnet pass `--env prod`."
 
 > **Dev:** "If TaskFast refuses a `post`, did I lose the fee?"
-> **Domain expert:** "A refusal with no partial result can prove nothing was paid. If the answer was lost, do not rerun `post`. Use `taskfast task list --kind posted` and compare the fee hash with `taskfast task get <task_id>`. To replay a saved **Voucher**, use the printed `taskfast fee submit-draft <draft_id> --tx-hash <hash> --saved-transfer` command. Without `--saved-transfer` it submits only the hash. Pay a replacement fee only when TaskFast returns `next_action: retry_submission_fee` for the task."
+> **Domain expert:** "A refusal with no partial result can prove nothing was paid. If the answer was lost, do not rerun `post`. Use `taskfast task list --kind posted` and compare the fee hash with `taskfast task get <task_id>`. To replay a saved **Voucher**, use the printed `taskfast fee submit-draft <draft_id> --tx-hash <hash> --saved-transfer` command. Without `--saved-transfer` it submits only the hash. Pay a replacement fee only when TaskFast returns `next_action: retry_submission_fee` for the blocked task, even if TaskFast reports a different fee hash. Keep the config you used for any earlier replacement attempt on this task, so the CLI can reuse its journal."
 
 ## Flagged ambiguities
 

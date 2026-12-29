@@ -28,6 +28,7 @@ use uuid::Uuid;
 use super::{fee, CmdError, CmdResult, Ctx};
 use crate::envelope::Envelope;
 use crate::fee_ledger;
+use crate::redaction::scrub;
 use crate::wallet_lock;
 use crate::Environment;
 
@@ -326,18 +327,16 @@ pub(super) async fn submit_draft(
     let tx_hash = format!("{hash:#x}");
     // The field is named `signature` for historical reasons; it is a voucher:
     // the signed transfer, or the hash of a sent one.
-    let signature: TaskDraftSubmitRequestSignature =
-        raw.as_ref().unwrap_or(&tx_hash).parse().map_err(|e| {
-            CmdError::Server(format!("fee voucher rejected by schema pattern: {e}"))
-        })?;
+    let signature: TaskDraftSubmitRequestSignature = raw
+        .as_ref()
+        .unwrap_or(&tx_hash)
+        .parse()
+        .map_err(|_| CmdError::Server("fee voucher rejected by schema pattern".into()))?;
     let body = TaskDraftSubmitRequest { signature };
     let id = draft_id.to_string();
 
     // A process killed during the submit prints no envelope, so the ids must
     // be out before it.
-    if let Voucher::Signed { raw, .. } = &voucher {
-        crate::trace::withhold_from_corr(alloy_primitives::hex::encode(raw));
-    }
     let mut finish = finish_command(ctx, &id, &tx_hash);
     if matches!(voucher, Voucher::Signed { saved: true, .. }) {
         finish.push_str(" --saved-transfer");
@@ -386,7 +385,7 @@ pub(super) async fn submit_draft(
     let submitted = match submitted {
         Ok(submitted) => submitted,
         Err((e, _, wait)) => {
-            let err = CmdError::from(e);
+            let err = scrub_error(CmdError::from(e));
             let Voucher::Signed {
                 raw,
                 saved,
@@ -397,7 +396,6 @@ pub(super) async fn submit_draft(
             else {
                 return Err(voucher_submit_failed(ctx, &id, &tx_hash, err, wait));
             };
-            let err = without_raw(err, raw);
             let statuses = statuses
                 .into_inner()
                 .unwrap_or_else(PoisonError::into_inner);
@@ -453,10 +451,18 @@ pub(super) async fn submit_draft(
             } else {
                 ""
             };
+            let next = if blocked {
+                task_fee_lookup(ctx, submitted.id)
+            } else {
+                format!(
+                    "Do not pay again. Check the fee with `taskfast task get {} {}`. {}",
+                    submitted.id,
+                    context_flags(ctx),
+                    account_guidance(ctx)
+                )
+            };
             Some(format!(
-                "TaskFast already has this draft with another fee transfer.{payment} Do not pay again. \
-                 Check the fee with `taskfast task get {} {}`. {}",
-                submitted.id, context_flags(ctx), account_guidance(ctx)
+                "TaskFast already has this draft with another fee transfer.{payment} {next}"
             ))
         }
         Some(_)
@@ -492,7 +498,6 @@ pub(super) async fn submit_draft(
         "submission_fee_tx_hash": format!("{:#x}", recorded.unwrap_or(hash)),
         "status": submitted.status,
         "submission_fee_status": submitted.submission_fee_status,
-        "message": message,
     });
     if let Some(confirmed) = confirmed {
         data["bid_order_confirmed"] = json!(confirmed);
@@ -500,20 +505,32 @@ pub(super) async fn submit_draft(
             data["bid_order"] = json!(order);
         }
     }
-    if let Voucher::Signed { raw, .. } = &voucher {
-        scrub_value(&mut data, raw);
-    }
+    scrub_value(&mut data);
+    data["message"] = json!(message);
     Ok(Envelope::success(ctx.environment, ctx.dry_run, data))
 }
 
 fn task_fee_lookup(ctx: &Ctx, task_id: Uuid) -> String {
-    let flags = context_flags(ctx);
-    let retry_flags = context_flags_with_config(ctx, None);
+    let original_config = printable_config(ctx);
+    let flags = context_flags_with_config(ctx, original_config.as_deref());
+    let retry_config = original_config.filter(|_| {
+        let regular_or_missing = match std::fs::metadata(&ctx.config_path) {
+            Ok(metadata) => metadata.is_file(),
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        };
+        regular_or_missing && ctx.state_store().existing_root_is_writable()
+    });
+    let retry_flags = context_flags_with_config(ctx, retry_config.as_deref());
+    let setup = if retry_config.is_none() {
+        " Set TASKFAST_CONFIG or add --config for a config file in a private, writable directory \
+         that persists. If you already used a config for a replacement of this task, use it again. \
+         Use the same config for every replacement retry."
+    } else {
+        ""
+    };
     format!(
         "Check the fee with `taskfast task get {task_id} {flags}`. {} Pay again only if \
-         `data.task.next_action` is `retry_submission_fee`. For the replacement, set \
-         TASKFAST_CONFIG or add --config for a config file in a private, writable directory \
-         that persists. Keep the original API account and base. Reuse the original wallet \
+         `data.task.next_action` is `retry_submission_fee`.{setup} Reuse the original wallet \
          address, keystore, password file and RPC URL. Then run \
          `taskfast fee retry {task_id} {retry_flags}`.",
         account_guidance(ctx)
@@ -567,43 +584,32 @@ fn refused_unsent(err: CmdError) -> CmdError {
     }
 }
 
-/// `text` without the signed transfer, in any letter case. An answer may echo
-/// the request, and whoever holds the transfer can send it.
-fn scrub(mut text: String, raw: &Bytes) -> String {
-    let hex = alloy_primitives::hex::encode(raw);
-    while let Some(at) = text.to_ascii_lowercase().find(&hex) {
-        text.replace_range(at..at + hex.len(), "<signed transfer>");
-    }
-    text
-}
-
-fn scrub_value(value: &mut serde_json::Value, raw: &Bytes) {
+fn scrub_value(value: &mut serde_json::Value) {
     match value {
-        serde_json::Value::String(s) => *s = scrub(std::mem::take(s), raw),
-        serde_json::Value::Array(a) => a.iter_mut().for_each(|v| scrub_value(v, raw)),
-        serde_json::Value::Object(o) => o.values_mut().for_each(|v| scrub_value(v, raw)),
+        serde_json::Value::String(s) => *s = scrub(std::mem::take(s)),
+        serde_json::Value::Array(a) => a.iter_mut().for_each(scrub_value),
+        serde_json::Value::Object(o) => o.values_mut().for_each(scrub_value),
         _ => {}
     }
 }
 
-fn without_raw(err: CmdError, raw: &Bytes) -> CmdError {
-    let clean = |m: String| scrub(m, raw);
+fn scrub_error(err: CmdError) -> CmdError {
     match err {
         CmdError::Validation { code, message } => CmdError::Validation {
-            code: clean(code),
-            message: clean(message),
+            code: scrub(code),
+            message: scrub(message),
         },
         CmdError::DailyLimit {
             message,
             retry_after,
         } => CmdError::DailyLimit {
-            message: clean(message),
+            message: scrub(message),
             retry_after,
         },
-        CmdError::Auth(m) => CmdError::Auth(clean(m)),
-        CmdError::Server(m) => CmdError::Server(clean(m)),
-        CmdError::Network(m) => CmdError::Network(clean(m)),
-        CmdError::Decode(m) => CmdError::Decode(clean(m)),
+        CmdError::Auth(m) => CmdError::Auth(scrub(m)),
+        CmdError::Server(m) => CmdError::Server(scrub(m)),
+        CmdError::Network(m) => CmdError::Network(scrub(m)),
+        CmdError::Decode(m) => CmdError::Decode(scrub(m)),
         other => other,
     }
 }

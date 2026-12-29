@@ -21,12 +21,12 @@
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
 
 use alloy_primitives::B256;
 use serde::Serialize;
 
 use crate::cmd::CmdResult;
+use crate::redaction::scrub;
 
 const TRACE_DIR_ENV: &str = "TASKFAST_TRACE_DIR";
 const TRACE_TOGGLE_ENV: &str = "TASKFAST_TRACE";
@@ -116,25 +116,12 @@ fn toggle_from_env(value: Option<&str>) -> bool {
     }
 }
 
-/// Secrets that no correlation id may carry to stdout or the trace.
-static WITHHELD: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-/// Drop a correlation id that contains `secret` (lowercase hex), in any case.
-pub(crate) fn withhold_from_corr(secret: String) {
-    let mut withheld = WITHHELD.lock().unwrap_or_else(PoisonError::into_inner);
-    withheld.push(secret);
-}
-
 /// Take the last-captured server correlation id (`x-request-id`), if any.
 /// Consumes it — the caller must take it exactly once per invocation and
 /// share the value between the trace line and the stdout envelope (gh#91),
 /// since a second take always sees `None`.
 pub fn take_corr() -> Option<String> {
-    taskfast_client::take_last_corr().filter(|id| {
-        let withheld = WITHHELD.lock().unwrap_or_else(PoisonError::into_inner);
-        let id = id.to_ascii_lowercase();
-        !withheld.iter().any(|secret| id.contains(secret))
-    })
+    taskfast_client::take_last_corr().map(scrub)
 }
 
 /// Emit a trace line for one invocation. Best-effort: never propagates errors.
@@ -277,7 +264,7 @@ fn build_record(
         agent,
         op: op.to_string(),
         kind: "cli",
-        corr,
+        corr: corr.map(scrub),
         task_id: id_from(data, "task_id"),
         bid_id: id_from(data, "bid_id"),
         escrow_id: id_from(data, "escrow_id"),
@@ -291,7 +278,7 @@ fn build_record(
 /// Pull a top-level string id out of a success envelope's `data`. Only the
 /// allowlisted keys are ever read — arbitrary response fields never leak.
 fn id_from(data: Option<&serde_json::Value>, key: &str) -> Option<String> {
-    data?.get(key)?.as_str().map(str::to_string)
+    data?.get(key)?.as_str().map(|id| scrub(id.to_owned()))
 }
 
 #[doc = "Extract a validated 32-byte hash. Envelope keys do not make their values safe to trace."]
