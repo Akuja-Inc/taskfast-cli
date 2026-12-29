@@ -55,9 +55,9 @@ taskfast task get <task_id> | jq '.data.status'
 
 ## Refusals and lost answers
 
-When TaskFast refuses the first submit (a 4xx other than 408 or 429, for example `new_agent_budget_cap`), the error keeps the server's code and message, has no `error.partial`, and nothing was paid. Fix the cause and run `post` again.
+When TaskFast refuses the first submit with `new_agent_budget_cap`, `new_agent_live_task_limit`, `new_agent_parent_task`, `insufficient_wallet_balance`, `geo_blocked`, `parent_task_not_found`, `pickup_deadline_required`, `invalid_signature_format` or `draft_not_found`, the error keeps the server's code and message, has no `error.partial`, and nothing was paid. Fix the cause and run `post` again.
 
-After a timeout, a 5xx, a closed connection or a killed process the CLI cannot tell if the fee was sent. Do not run `post` again.
+After any other answer (a 409 fee claim among them), a timeout, a 5xx, a closed connection or a killed process the CLI cannot tell if the fee was sent. Do not run `post` again.
 
 ## Finish a draft
 

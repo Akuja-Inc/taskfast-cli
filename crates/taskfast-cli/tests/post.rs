@@ -1327,8 +1327,9 @@ async fn post_does_not_repeat_a_refused_submit() {
 
     assert_requests(&run, 1);
     let err = run.result.expect_err("a refusal is final");
-    assert!(err.recovery().is_none(), "nothing to recover: {err}");
-    assert!(err.to_string().contains("nothing was paid"), "{err}");
+    let text = &err.recovery().expect("recovery").text;
+    assert!(text.contains("task list --kind posted"), "{text}");
+    assert!(!err.to_string().contains("nothing was paid"), "{err}");
     assert!(
         err.to_string().contains("submission_fee_charge_failed"),
         "{err}"

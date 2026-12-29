@@ -253,7 +253,12 @@ pub async fn run_with_bid_order(
         .sign_fee_transfer(ctx, &prep.token_address, Bytes::from(calldata))
         .await
         .map_err(|e| e.with_draft_id(&draft_id))?;
-    let saved = fee_ledger::save_draft(&ctx.state_store(), prep.draft_id, &signed.raw);
+    let saved = fee_ledger::save_draft(
+        &ctx.state_store(),
+        prep.draft_id,
+        &signed.raw,
+        signed.keystore.as_deref(),
+    );
     if let Err(why) = &saved {
         eprintln!("taskfast: warning: the signed fee transfer is not saved: {why}");
     }

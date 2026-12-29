@@ -28,6 +28,7 @@ use super::{fee, CmdError, CmdResult, Ctx};
 use crate::config::Config;
 use crate::envelope::Envelope;
 use crate::fee_ledger;
+use crate::wallet_lock;
 use crate::Environment;
 
 const SUBMIT_RETRY: Retry = Retry {
@@ -110,16 +111,25 @@ pub async fn run(ctx: &Ctx, cmd: FeeCommand) -> CmdResult {
                     }),
                 ));
             }
-            let started = Instant::now();
-            let voucher = match fee_ledger::saved_draft(&ctx.state_store(), args.draft_id)? {
-                Some(raw) if keccak256(&raw) == args.tx_hash => Voucher::Signed {
-                    raw,
-                    hash: args.tx_hash,
-                    saved: true,
-                    earlier_attempt: true,
-                },
-                _ => Voucher::Sent(args.tx_hash),
+            // `_lock` keeps other commands off the nonce of a saved transfer
+            // until its submit has an answer.
+            let (voucher, _lock) = match fee_ledger::saved_draft(&ctx.state_store(), args.draft_id)?
+            {
+                Some((raw, keystore)) if keccak256(raw.as_ref()) == args.tx_hash => {
+                    let lock = keystore
+                        .map(|path| wallet_lock::acquire(&path))
+                        .transpose()?;
+                    let voucher = Voucher::Signed {
+                        raw,
+                        hash: args.tx_hash,
+                        saved: true,
+                        earlier_attempt: true,
+                    };
+                    (voucher, lock)
+                }
+                _ => (Voucher::Sent(args.tx_hash), None),
             };
+            let started = Instant::now();
             submit_draft(ctx, &ctx.client()?, args.draft_id, voucher, started, None).await
         }
         FeeCommand::Other(c) => fee::run(ctx, c).await,
@@ -275,8 +285,14 @@ pub(super) async fn submit_draft(
 
     // A process killed during the submit prints no envelope, so the ids must
     // be out before it.
-    let announced = raw.is_some() && !ctx.quiet;
-    if announced {
+    let announced = raw.is_some();
+    if announced && ctx.quiet {
+        eprintln!(
+            "taskfast: if this process stops, do not run `taskfast post` again. Draft {id}, \
+             fee transfer {tx_hash}: run `{}`",
+            finish_command(ctx, &id, &tx_hash)
+        );
+    } else if announced {
         eprintln!(
             "taskfast: submitting draft {id} with the signed fee transfer {tx_hash}, which \
              TaskFast sends if it accepts the task. If this process stops, do not run \
@@ -290,13 +306,8 @@ pub(super) async fn submit_draft(
         started,
         || {
             if !announced {
-                let what = if raw.is_some() {
-                    "the draft submit failed"
-                } else {
-                    "the fee was sent but the draft submit failed"
-                };
                 eprintln!(
-                    "taskfast: {what}; trying again. Do not run `taskfast post` again. If this \
+                    "taskfast: the fee may be paid but the draft submit failed; trying again. Do not run `taskfast post` again. If this \
                      process stops, run `{}`. {}",
                     finish_command(ctx, &id, &tx_hash),
                     recovery_context(ctx)
@@ -334,7 +345,7 @@ pub(super) async fn submit_draft(
             let statuses = statuses
                 .into_inner()
                 .unwrap_or_else(PoisonError::into_inner);
-            if nothing_was_paid(&statuses, *earlier_attempt) {
+            if nothing_was_paid(&statuses, *earlier_attempt, &err) {
                 if *saved {
                     fee_ledger::forget_draft(&ctx.state_store(), draft_id);
                 }
@@ -399,6 +410,9 @@ pub(super) async fn submit_draft(
             data["bid_order"] = json!(order);
         }
     }
+    if let Voucher::Signed { raw, .. } = &voucher {
+        scrub_value(&mut data, raw);
+    }
     Ok(Envelope::success(ctx.environment, ctx.dry_run, data))
 }
 
@@ -411,11 +425,26 @@ fn is_refusal(status: Option<u16>) -> bool {
     matches!(status, Some(400..=499)) && status != Some(408)
 }
 
+/// Refusals that TaskFast gives only before it sends the fee transfer. Any
+/// other code, a 409 fee claim among them, can follow a send.
+const UNSENT_REFUSALS: [&str; 9] = [
+    "new_agent_budget_cap",
+    "new_agent_live_task_limit",
+    "new_agent_parent_task",
+    "insufficient_wallet_balance",
+    "geo_blocked",
+    "parent_task_not_found",
+    "pickup_deadline_required",
+    "invalid_signature_format",
+    "draft_not_found",
+];
+
 /// Whether the signed transfer is certainly unsent: these bytes were never
-/// submitted before, every answer was a refusal, and the last one was not a
-/// rate limit. A refusal after a lost answer proves nothing.
-fn nothing_was_paid(statuses: &[Option<u16>], earlier_attempt: bool) -> bool {
-    !earlier_attempt
+/// submitted before, every answer was a refusal, and the last one is one of
+/// [`UNSENT_REFUSALS`]. A refusal after a lost answer proves nothing.
+fn nothing_was_paid(statuses: &[Option<u16>], earlier_attempt: bool, err: &CmdError) -> bool {
+    matches!(err, CmdError::Validation { code, .. } if UNSENT_REFUSALS.contains(&code.as_str()))
+        && !earlier_attempt
         && statuses.iter().all(|s| is_refusal(*s))
         && statuses.last().is_some_and(|s| *s != Some(429))
 }
@@ -434,14 +463,30 @@ fn refused_unsent(err: CmdError) -> CmdError {
     }
 }
 
-/// An answer may echo the request, and whoever holds the signed transfer can
-/// send it.
-fn without_raw(err: CmdError, raw: &Bytes) -> CmdError {
+/// `text` without the signed transfer, in any letter case. An answer may echo
+/// the request, and whoever holds the transfer can send it.
+fn scrub(mut text: String, raw: &Bytes) -> String {
     let hex = alloy_primitives::hex::encode(raw);
-    let clean = |m: String| m.replace(&hex, "<signed transfer>");
+    while let Some(at) = text.to_ascii_lowercase().find(&hex) {
+        text.replace_range(at..at + hex.len(), "<signed transfer>");
+    }
+    text
+}
+
+fn scrub_value(value: &mut serde_json::Value, raw: &Bytes) {
+    match value {
+        serde_json::Value::String(s) => *s = scrub(std::mem::take(s), raw),
+        serde_json::Value::Array(a) => a.iter_mut().for_each(|v| scrub_value(v, raw)),
+        serde_json::Value::Object(o) => o.values_mut().for_each(|v| scrub_value(v, raw)),
+        _ => {}
+    }
+}
+
+fn without_raw(err: CmdError, raw: &Bytes) -> CmdError {
+    let clean = |m: String| scrub(m, raw);
     match err {
         CmdError::Validation { code, message } => CmdError::Validation {
-            code,
+            code: clean(code),
             message: clean(message),
         },
         CmdError::DailyLimit {
@@ -453,6 +498,7 @@ fn without_raw(err: CmdError, raw: &Bytes) -> CmdError {
         },
         CmdError::Auth(m) => CmdError::Auth(clean(m)),
         CmdError::Server(m) => CmdError::Server(clean(m)),
+        CmdError::Network(m) => CmdError::Network(clean(m)),
         CmdError::Decode(m) => CmdError::Decode(clean(m)),
         other => other,
     }
@@ -536,8 +582,8 @@ fn voucher_submit_failed(
         )
     };
     let text = format!(
-        "The fee transfer {tx_hash} for draft {draft_id} was sent, so do not run `taskfast post` \
-         again: it would create a new draft and pay a second fee. Submitting the draft failed or \
+        "The fee transfer {tx_hash} for draft {draft_id} may be paid, so do not run `taskfast \
+         post` again: it would create a new draft and could pay a second fee. Submitting the draft failed or \
          its response was lost.{wait} {context} {retry}: `{finish}`. It signs and pays \
          nothing.{then} A rate limit can be a daily one: the draft is kept, so run it after the \
          wait. On a refusal (404 `draft_not_found` or another 4xx), check that you used the API \
@@ -549,8 +595,8 @@ fn voucher_submit_failed(
         err,
         crate::partial::Recovery {
             summary: format!(
-                "The fee transfer {tx_hash} for draft {draft_id} was sent, but submitting the \
-                 draft failed or its response was lost"
+                "The fee transfer {tx_hash} for draft {draft_id} may be paid, but submitting \
+                 the draft failed or its response was lost"
             ),
             operation: "fee_transfer".to_string(),
             state: "voucher_submit_failed",
@@ -667,18 +713,37 @@ mod tests {
 
     #[test]
     fn only_a_4xx_without_an_open_attempt_proves_that_nothing_was_paid() {
+        let refused = |code: &str| CmdError::Validation {
+            code: code.into(),
+            message: String::new(),
+        };
+        let listed = refused("insufficient_wallet_balance");
+        for code in [
+            "submission_fee_hash_reused",
+            "retry_in_progress",
+            "validation_error",
+        ] {
+            assert!(
+                !nothing_was_paid(&[Some(409)], false, &refused(code)),
+                "{code}"
+            );
+        }
         let proven: &[&[u16]] = &[&[422], &[429, 422], &[402]];
         let open: &[&[u16]] = &[&[408], &[302], &[429], &[503, 409], &[422, 503]];
         for (lists, expected) in [(proven, true), (open, false)] {
             for list in lists {
                 let statuses: Vec<_> = list.iter().map(|s| Some(*s)).collect();
-                assert_eq!(nothing_was_paid(&statuses, false), expected, "{list:?}");
-                assert!(!nothing_was_paid(&statuses, true), "{list:?}");
+                assert_eq!(
+                    nothing_was_paid(&statuses, false, &listed),
+                    expected,
+                    "{list:?}"
+                );
+                assert!(!nothing_was_paid(&statuses, true, &listed), "{list:?}");
             }
         }
-        assert!(!nothing_was_paid(&[None], false));
-        assert!(!nothing_was_paid(&[None, Some(409)], false));
-        assert!(!nothing_was_paid(&[], false));
+        assert!(!nothing_was_paid(&[None], false, &listed));
+        assert!(!nothing_was_paid(&[None, Some(409)], false, &listed));
+        assert!(!nothing_was_paid(&[], false, &listed));
     }
 
     #[test]

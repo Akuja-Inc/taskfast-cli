@@ -2,6 +2,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use alloy_primitives::{hex, Bytes, B256};
@@ -298,7 +299,12 @@ impl Journal {
 
 /// Keep the signed fee transfer of a draft before anything can send it. The
 /// error says why it is not on disk; the caller goes on and tells the user.
-pub(crate) fn save_draft(store: &StateStore, draft: Uuid, raw: &Bytes) -> Result<(), String> {
+pub(crate) fn save_draft(
+    store: &StateStore,
+    draft: Uuid,
+    raw: &Bytes,
+    keystore: Option<&Path>,
+) -> Result<(), String> {
     let why = |e: io::Error| e.to_string();
     let dir = store
         .pin()
@@ -306,29 +312,50 @@ pub(crate) fn save_draft(store: &StateStore, draft: Uuid, raw: &Bytes) -> Result
         .ok_or("this config has no persistent state directory")?;
     Journal { dir }
         .update(None, |map| {
-            map.insert(draft.to_string(), raw.to_string());
+            map.insert(draft_key(draft), raw.to_string());
+            let keystore = keystore.and_then(|k| std::path::absolute(k).ok());
+            if let Some(keystore) = keystore.as_deref().and_then(Path::to_str) {
+                map.insert(draft_lock_key(draft), keystore.to_string());
+            }
             true
         })
         .map_err(why)
 }
 
-/// The signed fee transfer saved for a draft. An absent or unsafe state
-/// directory has none; an unreadable journal refuses.
-pub(crate) fn saved_draft(store: &StateStore, draft: Uuid) -> Result<Option<Bytes>, CmdError> {
+/// Draft entries have their own keys: no task id may read a signed transfer.
+fn draft_key(draft: Uuid) -> String {
+    format!("draft:{draft}")
+}
+
+/// The keystore whose wallet lock guards the nonce of a saved transfer.
+fn draft_lock_key(draft: Uuid) -> String {
+    format!("draft-lock:{draft}")
+}
+
+/// The signed fee transfer saved for a draft, and its keystore. An absent or
+/// unsafe state directory has none; an unreadable journal refuses.
+pub(crate) fn saved_draft(
+    store: &StateStore,
+    draft: Uuid,
+) -> Result<Option<(Bytes, Option<PathBuf>)>, CmdError> {
     let Ok(Some(dir)) = store.pin_existing() else {
         return Ok(None);
     };
     let journal = Journal { dir };
     let map = journal.read().map_err(|e| journal_err(&journal.dir, e))?;
-    map.get(&draft.to_string())
-        .map(|raw| parse_saved(&journal.dir, draft, raw).map(|voucher| voucher.0))
+    let keystore = map.get(&draft_lock_key(draft)).map(PathBuf::from);
+    map.get(&draft_key(draft))
+        .map(|raw| parse_saved(&journal.dir, draft, raw).map(|voucher| (voucher.0, keystore)))
         .transpose()
 }
 
 /// Drop the saved transfer of a draft: TaskFast took it, or refused it unsent.
 pub(crate) fn forget_draft(store: &StateStore, draft: Uuid) {
     let forgotten = store.pin_existing().and_then(|dir| match dir {
-        Some(dir) => Journal { dir }.update(None, |map| map.remove(&draft.to_string()).is_some()),
+        Some(dir) => Journal { dir }.update(None, |map| {
+            map.remove(&draft_lock_key(draft));
+            map.remove(&draft_key(draft)).is_some()
+        }),
         None => Ok(()),
     });
     if let Err(e) = forgotten {
@@ -732,6 +759,22 @@ mod tests {
 
     fn store_in(dir: &std::path::Path) -> StateStore {
         StateStore::from_config_path(&dir.join("config.json"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_draft_entry_is_never_read_as_a_task_entry() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = store_in(&tmp.path().join("state"));
+        let id = Uuid::new_v4();
+        let raw = Bytes::from_static(&[0xf8; 40]);
+        save_draft(&store, id, &raw, None).expect("saved");
+
+        let plan = begin_auto(&store, id, true).expect("a dry run plan");
+
+        assert!(matches!(plan, AutoPlan::Fresh(None)));
     }
 
     fn fresh_lease(store: &StateStore, task: Uuid) -> Lease {

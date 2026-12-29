@@ -325,7 +325,7 @@ A few design choices are important if you are extending the Rust codebase:
 - `taskfast-cli` is designed for orchestrators, so command handlers do local validation first where practical: UUID parsing, empty-field checks, and artifact existence checks fail before any network round-trip.
 - Stable `CmdError` codes and exit-code buckets are treated as part of the CLI contract, not just internal details.
 - `taskfast-cli` depends on `taskfast-client` for API access and pulls reusable wallet/bootstrap/signing logic from `taskfast-agent` instead of duplicating it in each command.
-- The poster path in `taskfast post` is one of the clearest examples of that reuse: it resolves keystore input, uses Tempo RPC helpers from `taskfast-agent`, signs and broadcasts the ERC-20 transfer locally, then submits the draft with the resulting transaction hash.
+- The poster path in `taskfast post` is one of the clearest examples of that reuse: it resolves keystore input, uses Tempo RPC helpers from `taskfast-agent`, signs the ERC-20 transfer locally without sending it, then submits the draft with the signed transfer, which TaskFast sends only for a task it accepts.
 - `taskfast events poll` reads one page through `taskfast-agent`. Use `taskfast events stream` to follow live events over WebSocket.
 - `taskfast init` persists agent state to `./.taskfast/config.json` (mode 0600, atomic temp + rename); every subcommand loads it via `Config::load` and layers CLI/env overrides on top.
 

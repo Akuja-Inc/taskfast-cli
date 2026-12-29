@@ -238,6 +238,7 @@ impl From<RpcError> for BroadcastError {
 pub(crate) struct SignedFeeTransfer {
     pub(crate) raw: Bytes,
     pub(crate) hash: TxHash,
+    pub(crate) keystore: Option<PathBuf>,
     _lock: Option<WalletGuard>,
 }
 
@@ -1278,6 +1279,7 @@ impl TempoSession {
         Ok(SignedFeeTransfer {
             raw: raw.into(),
             hash,
+            keystore: self.keystore_path.clone(),
             _lock: lock,
         })
     }

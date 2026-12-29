@@ -19,6 +19,7 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const DRAFT_ID: &str = "11111111-2222-3333-4444-555555555555";
+const DRAFT_KEY: &str = "draft:11111111-2222-3333-4444-555555555555";
 const TASK_ID: &str = "99999999-2222-3333-4444-555555555555";
 const OTHER_TASK: &str = "00000000-0000-0000-0000-0000000000aa";
 const TOKEN: &str = "0x20c0000000000000000000000000000000000000";
@@ -450,7 +451,7 @@ async fn after_a_lost_answer_the_printed_command_sends_the_same_signed_bytes() {
         let raw = rig.signatures().await[0].clone();
         let error = error_of(&out);
         assert_unknown(&error, &hash_of(&raw));
-        assert_eq!(rig.journal()[DRAFT_ID], raw.as_str());
+        assert_eq!(rig.journal()[DRAFT_KEY], raw.as_str());
 
         let finished = rig.run_printed(&printed_command(&message_of(&error))).await;
 
@@ -488,61 +489,97 @@ async fn a_refusal_after_a_lost_answer_does_not_claim_that_nothing_was_paid() {
         let error = error_of(&out);
         assert_unknown(&error, &hash_of(&raw));
         assert!(message_of(&error).contains(code), "{error}");
-        assert_eq!(rig.journal()[DRAFT_ID], raw.as_str());
+        assert_eq!(rig.journal()[DRAFT_KEY], raw.as_str());
+    }
+}
+
+#[tokio::test]
+async fn a_fee_claim_conflict_as_first_reply_keeps_the_saved_transfer() {
+    for code in ["submission_fee_hash_reused", "retry_in_progress"] {
+        let rig = Rig::new().await;
+        rig.on_submit(refused(409, code), None).await;
+
+        let out = rig.post(&["--no-trace"]).await;
+
+        let raw = rig.signatures().await[0].clone();
+        let error = error_of(&out);
+        assert_unknown(&error, &hash_of(&raw));
+        let message = message_of(&error);
+        assert!(message.contains(code), "{message}");
+        assert!(
+            message.contains("Do not run `taskfast post` again"),
+            "{message}"
+        );
+        assert_eq!(rig.journal()[DRAFT_KEY], raw.as_str());
     }
 }
 
 #[tokio::test]
 async fn a_post_killed_during_the_submit_is_finished_with_the_same_signed_bytes() {
     use std::os::unix::fs::PermissionsExt;
-    let rig = Rig::new().await;
-    rig.on_submit(created().set_delay(Duration::from_secs(20)), Some(1))
-        .await;
-    rig.on_submit(created(), None).await;
-    let mut command = rig.post_command(&["--no-trace"]);
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn().unwrap();
-    rig.submit_arrived().await;
-    child.kill().unwrap();
-    let out = child.wait_with_output().unwrap();
+    for globals in [&["--no-trace"][..], &["--no-trace", "--quiet"]] {
+        let rig = Rig::new().await;
+        rig.on_submit(created().set_delay(Duration::from_secs(20)), Some(1))
+            .await;
+        rig.on_submit(created(), None).await;
+        let mut command = rig.post_command(globals);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        rig.submit_arrived().await;
+        child.kill().unwrap();
+        let out = child.wait_with_output().unwrap();
 
-    let raw = rig.signatures().await[0].clone();
-    assert_eq!(rig.journal()[DRAFT_ID], raw.as_str());
-    let mode = std::fs::metadata(rig.journal_path()).unwrap().permissions();
-    assert_eq!(mode.mode() & 0o777, 0o600);
-    let finished = rig.run_printed(&printed_command(&text(&out.stderr))).await;
+        assert!(out.stdout.is_empty(), "{}", text(&out.stdout));
+        let raw = rig.signatures().await[0].clone();
+        assert_eq!(rig.journal()[DRAFT_KEY], raw.as_str());
+        let mode = std::fs::metadata(rig.journal_path()).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o777, 0o600);
+        let finished = rig.run_printed(&printed_command(&text(&out.stderr))).await;
 
-    assert_eq!(
-        finished.status.code(),
-        Some(0),
-        "{}",
-        text(&finished.stdout)
-    );
-    assert_eq!(rig.signatures().await, [raw.clone(), raw]);
-    assert_eq!(rig.sends().await, 0);
+        assert_eq!(
+            finished.status.code(),
+            Some(0),
+            "{}",
+            text(&finished.stdout)
+        );
+        assert_eq!(rig.signatures().await, [raw.clone(), raw]);
+        assert_eq!(rig.sends().await, 0);
+    }
 }
 
 #[tokio::test]
 async fn the_signed_transfer_never_reaches_the_output_or_the_trace() {
     for quiet in [false, true] {
-        for reply in [
+        for (case, reply) in [
             Some(created()),
             Some(refused(422, "new_agent_budget_cap")),
             Some(lost()),
             None,
-        ] {
+            None,
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let rig = Rig::new().await;
             match reply {
                 Some(reply) => rig.on_submit(reply, None).await,
                 None => {
                     Mock::given(method("POST"))
                         .and(path(format!("/task_drafts/{DRAFT_ID}/submit")))
-                        .respond_with(|req: &wiremock::Request| {
+                        .respond_with(move |req: &wiremock::Request| {
                             let body: Value = serde_json::from_slice(&req.body).unwrap();
-                            ResponseTemplate::new(422).set_body_json(json!({
-                                "error": "echoed",
-                                "message": body["signature"],
-                            }))
+                            let raw = body["signature"].as_str().unwrap();
+                            let loud = raw.to_ascii_uppercase();
+                            if case == 3 {
+                                ResponseTemplate::new(422)
+                                    .set_body_json(json!({"error": loud, "message": raw}))
+                            } else {
+                                ResponseTemplate::new(201).set_body_json(json!({
+                                    "id": TASK_ID,
+                                    "status": raw,
+                                    "submission_fee_status": loud,
+                                }))
+                            }
                         })
                         .mount(&rig.api)
                         .await;
@@ -565,7 +602,7 @@ async fn the_signed_transfer_never_reaches_the_output_or_the_trace() {
                 files += 1;
             }
             assert!(files > 0);
-            assert!(!seen.contains(needle), "{seen}");
+            assert!(!seen.to_ascii_lowercase().contains(needle), "{seen}");
         }
     }
 }
@@ -592,6 +629,11 @@ async fn without_a_state_directory_a_lost_answer_says_that_the_transfer_is_not_s
         "{message}"
     );
     assert!(message.contains("taskfast fee retry"), "{message}");
+    let finished = rig.run_printed(&printed_command(&message)).await;
+    assert_eq!(rig.signatures().await.last(), Some(&hash_of(&raw)));
+    let shown = text(&finished.stdout) + &text(&finished.stderr);
+    assert!(shown.contains("may be paid"), "{shown}");
+    assert!(!shown.contains("was sent"), "{shown}");
     assert_eq!(rig.sends().await, 0);
 }
 
@@ -611,6 +653,36 @@ async fn a_wallet_that_cannot_pay_the_fee_stops_before_the_submit() {
 
 #[tokio::test]
 async fn the_wallet_lock_is_held_until_the_submit_has_its_answer() {
+    let rig = Rig::new().await;
+    rig.on_submit(lost(), Some(1)).await;
+    let out = rig.post(&["--no-trace"]).await;
+    let finish = printed_command(&message_of(&error_of(&out)));
+    rig.on_submit(created().set_delay(Duration::from_secs(3)), Some(1))
+        .await;
+    let mut repeat = Command::new(env!("CARGO_BIN_EXE_taskfast"));
+    repeat
+        .current_dir("/")
+        .env_clear()
+        .env("TASKFAST_API", &rig.api_base)
+        .env("TASKFAST_API_KEY", "k")
+        .env("TASKFAST_TRACE", "0")
+        .args(finish.split_whitespace().skip(1))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = repeat.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while rig.signatures().await.len() < 2 {
+        assert!(Instant::now() < deadline, "no repeat arrived");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let lock = std::fs::File::open(rig.home.path().join(".taskfast-wallet.lock")).unwrap();
+    assert!(
+        fs4::FileExt::try_lock(&lock).is_err(),
+        "free during a repeat"
+    );
+    assert!(child.wait().unwrap().success());
+    drop(lock);
+
     let rig = Rig::new().await;
     rig.on_submit(created().set_delay(Duration::from_secs(3)), None)
         .await;
@@ -698,6 +770,7 @@ async fn an_unreadable_saved_transfer_file_stops_submit_draft_before_any_request
     assert_eq!(out.status.code(), Some(2), "{}", text(&out.stdout));
     let message = message_of(&error_of(&out));
     assert!(message.contains("nothing was sent"), "{message}");
+    assert!(message.contains("fee_retries.json"), "{message}");
     assert!(rig.api.received_requests().await.unwrap().is_empty());
     assert_eq!(
         std::fs::read_to_string(rig.journal_path()).unwrap(),
