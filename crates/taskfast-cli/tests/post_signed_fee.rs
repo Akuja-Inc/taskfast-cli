@@ -54,7 +54,9 @@ impl wiremock::Respond for Node {
             "eth_sendRawTransaction" => {
                 json!(hash_of(body["params"][0].as_str().unwrap()))
             }
-            "eth_getTransactionReceipt" => json!({"status": "0x1"}),
+            "eth_getTransactionReceipt" => {
+                json!({"status": "0x1", "transactionHash": body["params"][0]})
+            }
             other => panic!("unexpected rpc method {other}"),
         };
         ResponseTemplate::new(200)

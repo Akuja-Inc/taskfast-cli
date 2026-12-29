@@ -186,6 +186,7 @@ async fn assert_post_without_order(echo: Option<&str>) {
         .mount(&api_server)
         .await;
 
+    let echo = echo.map(str::to_owned);
     submit_mock(draft_id, &node)
         .and(header("accept", "application/json"))
         .and(header("api-version", "1.0.0"))
