@@ -10,6 +10,7 @@
 //! `submit-draft` is not a semver break.
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -59,7 +60,7 @@ pub struct SubmitDraftArgs {
     #[arg(value_parser = parse_draft_id)]
     pub draft_id: Uuid,
 
-    /// Hash of the fee transfer (0x + 64 hex). A transfer that `post` saved for this draft is sent again as signed.
+    #[doc = "Fee hash (0x + 64 hex). Sends only the hash unless --saved-transfer is set."]
     #[arg(long, value_name = "HASH", value_parser = parse_tx_hash)]
     pub tx_hash: B256,
 }
@@ -74,9 +75,8 @@ fn parse_draft_id(s: &str) -> Result<Uuid, String> {
 
 fn parse_tx_hash(s: &str) -> Result<B256, String> {
     s.parse().map_err(|_| {
-        "nothing was sent. Give the 0x + 64 hex hash of the fee transfer already sent \
-         (`error.partial.signed_tx_hash`); do not run `taskfast post` again, the fee may \
-         already be paid"
+        "nothing was sent. Give the 0x + 64 hex fee hash (`error.partial.signed_tx_hash`); \
+         do not run `taskfast post` again, the fee may already be paid"
             .to_string()
     })
 }
@@ -91,6 +91,7 @@ pub(super) enum Voucher {
         hash: B256,
         /// `raw` is in the fee journal under the draft id.
         saved: bool,
+        keystore: Option<PathBuf>,
         /// An earlier process may have submitted these bytes.
         earlier_attempt: bool,
     },
@@ -121,33 +122,10 @@ async fn run_as(ctx: &Ctx, cmd: FeeCommand, saved_only: bool) -> CmdResult {
                     }),
                 ));
             }
-            // `_lock` keeps other commands off the nonce of a saved transfer
-            // until its submit has an answer.
-            let found = match fee_ledger::saved_draft(&ctx.state_store(), args.draft_id) {
-                Ok(found) => found.filter(|(raw, _)| keccak256(raw.as_ref()) == args.tx_hash),
-                Err(e) if saved_only => return Err(e),
-                // A hash that is already paid does not depend on this file.
-                Err(_) => {
-                    eprintln!(
-                        "taskfast: warning: the saved fee transfers cannot be read; sending \
-                         the hash as given"
-                    );
-                    None
-                }
-            };
-            let (voucher, _lock) = match found {
-                Some((raw, Some(keystore))) => {
-                    let lock = wallet_lock::acquire_off_executor(keystore).await?;
-                    let voucher = Voucher::Signed {
-                        raw,
-                        hash: args.tx_hash,
-                        saved: true,
-                        earlier_attempt: true,
-                    };
-                    (voucher, Some(lock))
-                }
-                None if !saved_only => (Voucher::Sent(args.tx_hash), None),
-                _ => return Err(saved_transfer_unusable(ctx, args.draft_id, args.tx_hash)),
+            let voucher = if saved_only {
+                saved_voucher(ctx, &args).await?
+            } else {
+                Voucher::Sent(args.tx_hash)
             };
             let started = Instant::now();
             submit_draft(ctx, &ctx.client()?, args.draft_id, voucher, started, None).await
@@ -156,15 +134,52 @@ async fn run_as(ctx: &Ctx, cmd: FeeCommand, saved_only: bool) -> CmdResult {
     }
 }
 
-/// The command of a saved transfer found no bytes it can safely send.
-fn saved_transfer_unusable(ctx: &Ctx, draft_id: Uuid, tx_hash: B256) -> CmdError {
-    CmdError::Usage(format!(
-        "nothing was sent: the state directory of this --config does not hold the signed \
-         transfer {tx_hash:#x} of draft {draft_id} with its wallet lock path. It is removed \
-         once TaskFast answers, so check `taskfast task list --kind posted {}` first. Do not \
-         run `taskfast post` again. If there is no task, escalate with the draft id and the hash",
-        context_flags(ctx)
-    ))
+async fn saved_voucher(ctx: &Ctx, args: &SubmitDraftArgs) -> Result<Voucher, CmdError> {
+    let SubmitDraftArgs { draft_id, tx_hash } = *args;
+    let store = ctx.state_store();
+    let advice = |reason: &str| saved_transfer_unusable(ctx, draft_id, tx_hash, reason);
+    let read = || {
+        fee_ledger::saved_draft(&store, draft_id).map_err(|error| match error {
+            CmdError::Usage(reason) => CmdError::Usage(advice(&reason)),
+            other => other,
+        })
+    };
+    let Some((raw, Some(keystore))) = read()?.filter(|(raw, _)| keccak256(raw.as_ref()) == tx_hash)
+    else {
+        return Err(CmdError::Usage(advice(
+            "no matching saved transfer and wallet lock path",
+        )));
+    };
+    let lock = wallet_lock::acquire_off_executor(keystore.clone())
+        .await
+        .map_err(|error| match error {
+            CmdError::Keystore(reason) => CmdError::Keystore(advice(&reason)),
+            other => other,
+        })?;
+    if !read()?.is_some_and(|(current, path)| {
+        current == raw && path.is_some_and(|path| path.as_os_str() == keystore.as_os_str())
+    }) {
+        return Err(CmdError::Usage(advice(
+            "the saved transfer or wallet lock path changed while waiting",
+        )));
+    }
+    drop(lock);
+    Ok(Voucher::Signed {
+        raw,
+        hash: tx_hash,
+        saved: true,
+        keystore: Some(keystore),
+        earlier_attempt: true,
+    })
+}
+
+fn saved_transfer_unusable(ctx: &Ctx, draft_id: Uuid, tx_hash: B256, reason: &str) -> String {
+    format!(
+        "nothing was sent for draft {draft_id} and fee hash {tx_hash:#x}: {reason}. The draft \
+         may already be finished. Do not pay again or run `taskfast post` again. {} If you \
+         cannot find a matching task, escalate with the draft id and the hash.",
+        posted_task_lookup(ctx)
+    )
 }
 
 /// One shell word, quoted only when it needs it.
@@ -280,14 +295,20 @@ pub(super) fn account_guidance(ctx: &Ctx) -> String {
     format!("Keep the same API key ({}).{base}", key_source(ctx))
 }
 
-/// What a caller needs next to [`finish_command`] once a submit was sent: the
-/// posted-task lookup in the same context, then [`account_guidance`].
+fn posted_task_lookup(ctx: &Ctx) -> String {
+    let flags = context_flags(ctx);
+    format!(
+        "Run `taskfast task list --kind posted {flags}`. Check each candidate with \
+         `taskfast task get <task_id> {flags}` and compare `data.task.submission_fee_tx_hash` \
+         with the fee hash. Use `--cursor` to check more pages. {}",
+        account_guidance(ctx)
+    )
+}
+
 fn recovery_context(ctx: &Ctx) -> String {
     format!(
-        "A task may already exist, even after a rate limit: check \
-         `taskfast task list --kind posted {}` first. {}",
-        context_flags(ctx),
-        account_guidance(ctx)
+        "A task may already exist, even after a rate limit. {}",
+        posted_task_lookup(ctx)
     )
 }
 
@@ -370,6 +391,7 @@ pub(super) async fn submit_draft(
             let Voucher::Signed {
                 raw,
                 saved,
+                keystore,
                 earlier_attempt,
                 ..
             } = &voucher
@@ -382,7 +404,12 @@ pub(super) async fn submit_draft(
                 .unwrap_or_else(PoisonError::into_inner);
             if nothing_was_paid(&statuses, *earlier_attempt, &err) {
                 if *saved {
-                    fee_ledger::forget_draft(&ctx.state_store(), draft_id);
+                    fee_ledger::forget_draft(
+                        &ctx.state_store(),
+                        draft_id,
+                        raw,
+                        keystore.as_deref(),
+                    );
                 }
                 return Err(refused_unsent(err));
             }
@@ -400,31 +427,57 @@ pub(super) async fn submit_draft(
             ));
         }
     };
-    if matches!(voucher, Voucher::Signed { saved: true, .. }) {
-        fee_ledger::forget_draft(&ctx.state_store(), draft_id);
+    if let Voucher::Signed {
+        raw,
+        saved: true,
+        keystore,
+        ..
+    } = &voucher
+    {
+        fee_ledger::forget_draft(&ctx.state_store(), draft_id, raw, keystore.as_deref());
     }
 
-    // gh#156: a task created at `blocked_on_submission_fee_debt` looks like a
-    // stalled post unless the envelope says otherwise. The draft-submit
-    // response carries no server `message` (the server's message exists only
-    // on the direct `POST /tasks` create view), so when the task lands
-    // blocked we mirror the server's canonical create message.
+    let recorded = submitted.submission_fee_tx_hash.as_deref();
+    let hash_only = matches!(voucher, Voucher::Sent(_));
     let blocked = submitted.status == "blocked_on_submission_fee_debt";
-    if blocked {
-        // stderr audit line: a CI log must show WHY the task is not `open`
-        // yet and how to watch it.
-        eprintln!(
-            "taskfast: task {} parked at blocked_on_submission_fee_debt — \
-             submission-fee transfer confirming on-chain; it opens automatically \
-             once confirmed. Poll `taskfast task get {}`.",
-            submitted.id, submitted.id
-        );
+    let message = match recorded {
+        None => Some(format!(
+            "TaskFast has not recorded a fee transfer for this task yet. {}",
+            task_fee_lookup(ctx, submitted.id)
+        )),
+        Some(actual) if !actual.eq_ignore_ascii_case(&tx_hash) => {
+            let payment = if hash_only {
+                " This run paid nothing more."
+            } else {
+                ""
+            };
+            Some(format!(
+                "TaskFast already has this draft with another fee transfer.{payment} Do not pay again. \
+                 Check the fee with `taskfast task get {} {}`. {}",
+                submitted.id, context_flags(ctx), account_guidance(ctx)
+            ))
+        }
+        Some(_)
+            if blocked
+                && (hash_only
+                    || submitted.submission_fee_status.as_deref()
+                        != Some("pending_confirmation")) =>
+        {
+            Some(format!(
+                "Task created but blocked on the submission fee. {}",
+                task_fee_lookup(ctx, submitted.id)
+            ))
+        }
+        Some(_) if blocked => Some(
+            "Task created. Submission fee transaction is pending on-chain \
+             confirmation before the task becomes actionable."
+                .to_string(),
+        ),
+        Some(_) => None,
+    };
+    if let Some(message) = &message {
+        eprintln!("taskfast: task {}: {message}", submitted.id);
     }
-    let message = blocked.then(|| {
-        "Task created. Submission fee transaction is pending on-chain \
-         confirmation before the task becomes actionable."
-            .to_string()
-    });
     let confirmed = requested_bid_order.map(|requested| {
         submitted
             .bid_order
@@ -434,7 +487,7 @@ pub(super) async fn submit_draft(
     let mut data = json!({
         "task_id": submitted.id,
         "draft_id": draft_id,
-        "submission_fee_tx_hash": tx_hash,
+        "submission_fee_tx_hash": recorded.unwrap_or(&tx_hash),
         "status": submitted.status,
         "submission_fee_status": submitted.submission_fee_status,
         "message": message,
@@ -449,6 +502,16 @@ pub(super) async fn submit_draft(
         scrub_value(&mut data, raw);
     }
     Ok(Envelope::success(ctx.environment, ctx.dry_run, data))
+}
+
+fn task_fee_lookup(ctx: &Ctx, task_id: Uuid) -> String {
+    let flags = context_flags(ctx);
+    format!(
+        "Check the fee with `taskfast task get {task_id} {flags}`. Pay again only if \
+         `data.task.next_action` is `retry_submission_fee`. Then use \
+         `taskfast fee retry {task_id} {flags}`. {}",
+        account_guidance(ctx)
+    )
 }
 
 /// A failed submit: the error, the HTTP status if a reply arrived, and the
@@ -622,9 +685,7 @@ fn voucher_submit_failed(
          its response was lost.{wait} {context} {retry}: `{finish}`. It signs and pays \
          nothing.{then} A rate limit can be a daily one: the draft is kept, so run it after the \
          wait. On a refusal (404 `draft_not_found` or another 4xx), check that you used the API \
-         key and base of the post, then escalate with the draft id and the hash. Only if the \
-         transfer is confirmed reverted on chain and the API created no task is a fresh \
-         `taskfast post` safe"
+         key and base of the post, then escalate with the draft id and the hash."
     );
     CmdError::partial(
         err,
@@ -673,9 +734,9 @@ fn signed_submit_failed(
         "It sends the same signed transfer again, which cannot pay twice."
     } else {
         "The signed transfer is not saved, so this command sends its hash. That cannot pay \
-         twice, but if TaskFast never got the transfer, the new task stays blocked on the fee: \
-         `taskfast fee retry <task_id>` works only if the server confirms that the fee can be \
-         replaced, and needs a --config whose state directory only you can write."
+         twice. If the task is blocked, check it with `taskfast task get <task_id>`. \
+         Run `taskfast fee retry <task_id>` only if the server confirms that the fee can be replaced \
+         (`data.task.next_action` is `retry_submission_fee`)."
     };
     let retry = if matches!(err, CmdError::Decode(_)) {
         "The reply could not be read: retry the submission of the same draft once"
@@ -689,8 +750,7 @@ fn signed_submit_failed(
         "{summary}. Do not run `taskfast post` again: a new draft signs a new transfer and can \
          pay a second fee.{wait} {context} {retry}: `{finish}`. {repeat} On a refusal, check \
          that you used the API key and base of the post, then escalate with the draft id and the \
-         hash. Only if the transfer is confirmed reverted on chain and the API created no task \
-         is a fresh `taskfast post` safe"
+         hash."
     );
     CmdError::partial(
         err,

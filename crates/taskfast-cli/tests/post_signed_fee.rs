@@ -707,6 +707,8 @@ async fn a_wrong_type_fee_error_never_exposes_the_signed_payment_in_verbose_outp
 
 #[tokio::test]
 async fn the_signed_transfer_never_reaches_the_output_or_the_trace() {
+    use std::os::unix::fs::PermissionsExt;
+
     for quiet in [false, true] {
         for (case, reply) in [
             Some(created()),
@@ -714,11 +716,17 @@ async fn the_signed_transfer_never_reaches_the_output_or_the_trace() {
             Some(lost()),
             None,
             None,
+            Some(lost()),
         ]
         .into_iter()
         .enumerate()
         {
             let rig = Rig::new().await;
+            if case == 5 {
+                let state = rig.journal_path().parent().unwrap().to_owned();
+                std::fs::create_dir(&state).unwrap();
+                std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o777)).unwrap();
+            }
             match reply {
                 Some(reply) => rig.on_submit(reply, None).await,
                 None => {
@@ -763,7 +771,16 @@ async fn the_signed_transfer_never_reaches_the_output_or_the_trace() {
                 files += 1;
             }
             assert!(files > 0);
-            assert!(!seen.to_ascii_lowercase().contains(needle), "{seen}");
+            assert!(
+                !seen.to_ascii_lowercase().contains(needle),
+                "output or trace exposed the signed voucher"
+            );
+            if case == 2 {
+                let journal = std::fs::metadata(rig.journal_path()).unwrap();
+                assert_eq!(journal.permissions().mode() & 0o777, 0o600);
+            } else if case == 5 {
+                assert!(!rig.journal_path().exists());
+            }
         }
     }
 }
@@ -1502,11 +1519,19 @@ async fn a_replay_answer_does_not_clear_a_newer_saved_entry() {
 
 #[tokio::test]
 async fn overlapping_saved_replays_can_only_submit_the_same_draft_and_bytes() {
-    for success_first in [None, Some(false), Some(true)] {
+    for (success_first, transient) in [
+        (None, false),
+        (None, true),
+        (Some(false), false),
+        (Some(true), false),
+    ] {
         let rig = Rig::new().await;
         let raw = rig.save_fixture();
         let ctx = rig.saved_context();
         let conflict = refused(409, "retry_in_progress");
+        if transient {
+            rig.on_submit(ResponseTemplate::new(503), Some(1)).await;
+        }
         let (first, second) = if success_first == Some(true) {
             (created(), conflict)
         } else {
@@ -1550,7 +1575,11 @@ async fn overlapping_saved_replays_can_only_submit_the_same_draft_and_bytes() {
         } else {
             assert_unknown_replay(other.err().unwrap(), &raw);
         }
-        let expected = if success_first.is_some() { 2 } else { 1 };
+        let expected = if success_first.is_some() || transient {
+            2
+        } else {
+            1
+        };
         let seen = rig.signatures().await;
         assert_eq!(seen.len(), expected);
         assert!(seen.iter().all(|s| *s == raw), "same bytes on all submits");

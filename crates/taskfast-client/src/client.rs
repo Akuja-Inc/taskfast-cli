@@ -1188,7 +1188,13 @@ fn parse_error_body(code: u16, body: &str) -> ErrorBody {
         Ok(p) => p,
         Err(e) => {
             if !body.is_empty() {
-                tracing::warn!(error = %e, %code, "classify_response: body is not JSON; using raw text");
+                tracing::warn!(
+                    kind = ?e.classify(),
+                    line = e.line(),
+                    column = e.column(),
+                    code,
+                    "classify_response: invalid error envelope"
+                );
             }
             ErrorBody {
                 error: String::new(),

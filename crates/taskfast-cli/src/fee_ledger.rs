@@ -218,8 +218,17 @@ impl Journal {
     fn read(&self) -> io::Result<BTreeMap<String, String>> {
         match self.dir.read_asset(StateAsset::FeeRetries)? {
             None => Ok(BTreeMap::new()),
-            Some(raw) => serde_json::from_slice(&raw)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+            Some(raw) => serde_json::from_slice(&raw).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "invalid fee journal JSON ({:?} at {}:{})",
+                        e.classify(),
+                        e.line(),
+                        e.column()
+                    ),
+                )
+            }),
         }
     }
 
@@ -304,22 +313,28 @@ pub(crate) fn save_draft(
     draft: Uuid,
     raw: &Bytes,
     keystore: Option<&Path>,
-) -> Result<(), String> {
+) -> Result<Option<PathBuf>, String> {
     let why = |e: io::Error| e.to_string();
     let dir = store
         .pin()
         .map_err(why)?
         .ok_or("this config has no persistent state directory")?;
+    let keystore = keystore
+        .and_then(|path| std::path::absolute(path).ok())
+        .filter(|path| path.to_str().is_some());
     Journal { dir }
         .update(None, |map| {
             map.insert(draft_key(draft), raw.to_string());
-            let keystore = keystore.and_then(|k| std::path::absolute(k).ok());
+            let lock_key = draft_lock_key(draft);
             if let Some(keystore) = keystore.as_deref().and_then(Path::to_str) {
-                map.insert(draft_lock_key(draft), keystore.to_string());
+                map.insert(lock_key, keystore.to_string());
+            } else {
+                map.remove(&lock_key);
             }
             true
         })
-        .map_err(why)
+        .map_err(why)?;
+    Ok(keystore)
 }
 
 /// Draft entries have their own keys: no task id may read a signed transfer.
@@ -350,11 +365,25 @@ pub(crate) fn saved_draft(
 }
 
 /// Drop the saved transfer of a draft: TaskFast took it, or refused it unsent.
-pub(crate) fn forget_draft(store: &StateStore, draft: Uuid) {
+pub(crate) fn forget_draft(store: &StateStore, draft: Uuid, raw: &Bytes, keystore: Option<&Path>) {
+    let key = draft_key(draft);
+    let lock_key = draft_lock_key(draft);
     let forgotten = store.pin_existing().and_then(|dir| match dir {
         Some(dir) => Journal { dir }.update(None, |map| {
-            map.remove(&draft_lock_key(draft));
-            map.remove(&draft_key(draft)).is_some()
+            let same_bytes = map.get(&key).is_some_and(|saved| {
+                saved
+                    .parse::<FeeVoucher>()
+                    .is_ok_and(|saved| saved.0 == *raw)
+            });
+            let same_path =
+                map.get(&lock_key).map(String::as_str) == keystore.and_then(Path::to_str);
+            if same_bytes && same_path {
+                map.remove(&lock_key);
+                map.remove(&key);
+                true
+            } else {
+                false
+            }
         }),
         None => Ok(()),
     });

@@ -85,7 +85,7 @@ _Avoid_: chain session, connection (a `ChainConnection` is only its first half).
 The `taskfast post` flow: prepare draft (`POST /api/task_drafts`) → locally sign the ERC-20 submission-fee transfer → submit the draft with the signed transfer as Voucher. The CLI sends no transaction: TaskFast broadcasts it only for a task it accepts.
 
 **Voucher**:
-What `POST /api/task_drafts/{id}/submit` takes for the fee: the raw RLP signed transfer (what `post` sends; the server broadcasts it) or the `0x`-prefixed 64-hex hash of a transfer already sent (what `fee submit-draft` sends for an older CLI; the server polls for confirmation).
+What `POST /api/task_drafts/{id}/submit` takes for the fee: the raw RLP signed transfer (`post` or `fee submit-draft --saved-transfer`) or the `0x`-prefixed 64-hex hash (`fee submit-draft` without the flag). A hash alone does not confirm broadcast or payment. The success envelope reports the server's `submission_fee_tx_hash` when known, or keeps the supplied hash for lookup.
 _Avoid_: receipt, proof.
 
 **Headless agent creation**:
@@ -109,7 +109,7 @@ _Avoid_: doc, guide.
 > **Domain expert:** "No — network is derived from **Environment**; no flag exists. To target mainnet pass `--env prod`."
 
 > **Dev:** "If TaskFast refuses a `post`, did I lose the fee?"
-> **Domain expert:** "No. `post` sends no transaction, and TaskFast refuses before it broadcasts. If the answer is lost, the CLI cannot tell: do not re-run `post`, check `taskfast task list --kind posted`, then run `taskfast fee submit-draft <draft_id> --tx-hash <hash>`, which sends the saved **Voucher** again."
+> **Domain expert:** "A refusal with no partial result can prove nothing was paid. If the answer was lost, do not rerun `post`. Use `taskfast task list --kind posted` and compare the fee hash with `taskfast task get <task_id>`. To replay a saved **Voucher**, use the printed `taskfast fee submit-draft <draft_id> --tx-hash <hash> --saved-transfer` command. Without `--saved-transfer` it submits only the hash. Pay a replacement fee only when TaskFast returns `next_action: retry_submission_fee` for the task."
 
 ## Flagged ambiguities
 

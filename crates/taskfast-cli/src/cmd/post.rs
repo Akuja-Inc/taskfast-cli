@@ -268,6 +268,7 @@ pub async fn run_with_bid_order(
         raw: signed.raw.clone(),
         hash: signed.hash,
         saved: saved.is_ok(),
+        keystore: saved.ok().flatten(),
         earlier_attempt: false,
     };
     fee_draft::submit_draft(

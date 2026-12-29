@@ -45,12 +45,12 @@ Success envelope:
 }
 ```
 
-`message` is `null` unless the task is created at `blocked_on_submission_fee_debt`.
+`submission_fee_tx_hash` is the fee hash returned by TaskFast. If TaskFast returns no hash, the CLI keeps the supplied hash for lookup. A successful submit is not proof of payment. `message` explains a blocked task, a missing recorded fee, or a different fee hash.
 
 Task progression after submit: `blocked_on_submission_fee_debt` → `pending_evaluation` → `open` (or `rejected` on safety-check fail). Poll:
 
 ```bash
-taskfast task get <task_id> | jq '.data.status'
+taskfast task get <task_id> | jq '.data.task.status'
 ```
 
 ## Refusals and lost answers
@@ -64,10 +64,15 @@ After any other answer (a 409 fee claim among them), a timeout, a 5xx, a closed 
 `post` repeats the submit on a 429, a 5xx or a network failure, but never on a daily limit (429 `velocity_limit`): do not repeat the call before the wait has ended. No repeat starts after 45 s. A submit that is already running can finish later. For example, two hung 30 s submits take 61 s for the submit alone, not counting prepare and the signing. A longer `Retry-After` from the server ends the command at once. `Retry-After` is read only as whole seconds: a date counts as no header. If it still fails, the error carries the draft id and the transfer hash in `error.partial`:
 
 ```bash
-taskfast fee submit-draft <draft_id> --tx-hash <hash>
+taskfast fee submit-draft <draft_id> --tx-hash <hash> --saved-transfer
 ```
 
-It submits the same draft again. The command `post` prints for a saved transfer carries `--saved-transfer`: it sends the saved bytes under the wallet lock, or nothing when they are missing, unreadable or differ. Without the flag, a hash that is already paid submits even when the state file cannot be read. It needs no wallet and signs nothing. If `post` said the transfer is not saved and the new task stays blocked on the fee, run `taskfast fee retry <task_id> --wallet-password-file ./.wallet-password`, which works only if the server confirms that the fee can be replaced and needs a `--config` whose state directory only you can write. Run the command that the error text prints: it carries `--env`, `--config` and `--context-check`, and names no URL or key. It sends nothing when the API key or base is not the post's, so keep the same key and give a custom API base again with `TASKFAST_API` or `--api-base`. A repeat returns the same task once the server has recorded it. A 429 can hide a task that already exists, so check `taskfast task list --kind posted` first. Do not run `post` again: that can pay a second fee.
+Run the printed command with its `--env`, `--config` and `--context-check` flags. Use the same API key and, if you used a custom base, give it again with `TASKFAST_API` or `--api-base`.
+
+- With `--saved-transfer`, the CLI checks the saved bytes and wallet lock path under the lock, then releases the lock before submit. If the record is missing, unreadable, or changed, the CLI sends nothing. The draft may already be finished.
+- Without `--saved-transfer`, the CLI sends only the hash, even if the state directory contains a matching record. It needs no wallet and signs nothing. Task creation does not mean the fee was sent. If the task is blocked, check `data.task.next_action` in `taskfast task get <task_id>`. Run `taskfast fee retry <task_id> --wallet-password-file ./.wallet-password` only when the value is `retry_submission_fee`.
+
+A task may already exist, even after a 429. Run `taskfast task list --kind posted` and use `taskfast task get <task_id>` to compare each candidate's `data.task.submission_fee_tx_hash` with the original hash. If TaskFast reports a different transfer for the draft, do not pay again. If you cannot find a match, escalate with the draft id and hash. Do not run `post` again.
 
 ## Completion criteria
 
