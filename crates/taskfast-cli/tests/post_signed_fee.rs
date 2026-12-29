@@ -878,6 +878,8 @@ async fn an_already_paid_hash_submits_with_a_corrupt_fee_journal() {
     assert_eq!(rig.signatures().await, [hash]);
 }
 
+// Linux only: macOS refuses to create a directory whose name is not UTF-8.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn post_refuses_paths_that_are_not_utf8_before_it_prepares() {
     use std::ffi::OsStr;
