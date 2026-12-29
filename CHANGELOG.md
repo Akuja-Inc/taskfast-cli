@@ -13,6 +13,8 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+## [6.1.0] - 2026-12-29
+
 ### Fixed
 
 - A refused `taskfast post` costs nothing. `post` signs the submission fee and sends no transaction: TaskFast gets the signed transfer with the draft and sends it only for a task it accepts. After a lost answer the error says that the CLI cannot tell if the fee was sent, and the printed `fee submit-draft` command of a saved transfer sends the same signed transfer again or nothing. When the transfer could not be saved, the printed command sends its hash. `post` refuses a config or keystore path that is not UTF-8. (#497)
