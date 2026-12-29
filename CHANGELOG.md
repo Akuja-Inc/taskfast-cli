@@ -13,6 +13,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Fixed
+
+- Keep signed submission-fee bytes out of CLI diagnostics. `fee submit-draft` sends only the hash unless `--saved-transfer` is set. Saved replays check the journal under the wallet lock, then release the lock before waiting for TaskFast. The success envelope reports TaskFast's `submission_fee_tx_hash` when known, or retains the supplied hash for lookup. Recovery explains when nothing was sent and requires TaskFast's confirmation before paying a replacement fee. (#499)
+
 ## [6.1.0] - 2026-12-29
 
 ### Fixed
