@@ -641,6 +641,35 @@ async fn after_a_lost_answer_the_printed_command_sends_the_same_signed_bytes() {
     }
 }
 
+async fn mount_lost_answer_refusal(rig: &Rig, first: u16, status: u16, code: &str) {
+    rig.on_submit(ResponseTemplate::new(first), Some(1)).await;
+    rig.on_submit(refused(status, code), None).await;
+}
+
+#[tokio::test]
+async fn a_lost_answer_refusal_fixture_rejects_a_hash_before_either_reply() {
+    let rig = Rig::new().await;
+    mount_lost_answer_refusal(&rig, 503, 409, "new_agent_live_task_limit").await;
+    let hash = format!("0x{}", "ab".repeat(32));
+    let api = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut statuses = Vec::new();
+    for _ in 0..2 {
+        statuses.push(
+            api.post(format!("{}/task_drafts/{DRAFT_ID}/submit", rig.api_base))
+                .header("x-api-key", "k")
+                .header("api-version", "1.0.0")
+                .header("accept", "application/json")
+                .json(&json!({"signature": hash}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+        );
+    }
+    assert_eq!(statuses, [reqwest::StatusCode::NOT_FOUND; 2]);
+    assert_eq!(rig.api.received_requests().await.unwrap().len(), 2);
+}
+
 #[tokio::test]
 async fn a_refusal_after_a_lost_answer_does_not_claim_that_nothing_was_paid() {
     for (first, status, code) in [
@@ -648,8 +677,7 @@ async fn a_refusal_after_a_lost_answer_does_not_claim_that_nothing_was_paid() {
         (504, 402, "submission_fee_hash_reused"),
     ] {
         let rig = Rig::new().await;
-        rig.on_submit(ResponseTemplate::new(first), Some(1)).await;
-        rig.on_submit(refused(status, code), None).await;
+        mount_lost_answer_refusal(&rig, first, status, code).await;
 
         let out = rig.post(&["--no-trace"]).await;
 
@@ -924,6 +952,154 @@ async fn a_hash_only_response_cannot_print_or_trace_signed_fee_bytes_as_a_hash()
     let record: Value = serde_json::from_str(trace.trim()).unwrap();
     assert_eq!(record["tx_hash"], hash);
     assert_eq!(envelope(&finished)["data"]["submission_fee_tx_hash"], hash);
+}
+
+#[tokio::test]
+async fn hash_only_recovery_redacts_long_hex_in_all_server_text_without_reading_saved_bytes() {
+    let rig = Rig::new().await;
+    rig.on_submit(lost(), Some(1)).await;
+    let post = rig.post(&["--no-trace"]).await;
+    assert_eq!(post.status.code(), Some(6));
+    let raw = rig.signatures().await.remove(0);
+    let hash = hash_of(&raw);
+    let upper = raw[2..].to_ascii_uppercase();
+    let journal = std::fs::read(rig.journal_path()).unwrap();
+    let lock_path = rig.home.path().join(".taskfast-wallet.lock");
+    std::fs::remove_file(&lock_path).unwrap();
+    let rpc = rig.rpc_methods().await;
+    let cases = [
+        (
+            "status",
+            ResponseTemplate::new(201).set_body_json(json!({
+                "id": TASK_ID, "status": format!("invalid-{raw}"), "bid_order": "medium",
+                "submission_fee_status": "pending_confirmation", "submission_fee_tx_hash": hash,
+            })),
+        ),
+        (
+            "fee-status",
+            ResponseTemplate::new(201).set_body_json(json!({
+                "id": TASK_ID, "status": "blocked_on_submission_fee_debt", "bid_order": "medium",
+                "submission_fee_status": upper, "submission_fee_tx_hash": hash,
+            })),
+        ),
+        (
+            "error-message",
+            ResponseTemplate::new(422).set_body_json(json!({
+                "error": "new_agent_budget_cap", "message": format!("refused: {raw}"),
+            })),
+        ),
+        (
+            "error-code",
+            ResponseTemplate::new(422).set_body_json(json!({
+                "error": format!("bad-{upper}"), "message": "refused",
+            })),
+        ),
+        (
+            "normal",
+            ResponseTemplate::new(201).set_body_json(json!({
+                "id": TASK_ID, "status": "open", "bid_order": "medium",
+                "submission_fee_status": null, "submission_fee_tx_hash": hash,
+            })),
+        ),
+    ];
+    let mut disclosures = Vec::new();
+    let mut responses = Vec::new();
+    for (index, (case, response)) in cases.into_iter().enumerate() {
+        let corr = if case == "normal" {
+            "ordinary-request".into()
+        } else {
+            format!("echo-{upper}")
+        };
+        submit_request()
+            .and(body_json(json!({"signature": hash})))
+            .respond_with(response.insert_header("x-request-id", corr.as_str()))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&rig.api)
+            .await;
+        let trace = rig.home.path().join(format!("trace-{index}"));
+        let mut command = rig.command(
+            &["--verbose=warn"],
+            &["fee", "submit-draft", DRAFT_ID, "--tx-hash", &hash],
+        );
+        command.env("TASKFAST_TRACE_DIR", &trace);
+        let out = output(command).await;
+        let files: Vec<_> = std::fs::read_dir(&trace)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(files.len(), 1);
+        let line = std::fs::read_to_string(files[0].path()).unwrap();
+        for (label, stream) in [
+            ("stdout", text(&out.stdout)),
+            ("stderr", text(&out.stderr)),
+            ("trace", line.clone()),
+        ] {
+            if stream.to_ascii_lowercase().contains(&raw[2..]) {
+                disclosures.push((case, label));
+            }
+        }
+        responses.push((
+            case,
+            out,
+            serde_json::from_str::<Value>(line.trim()).unwrap(),
+        ));
+    }
+
+    assert!(
+        disclosures.is_empty(),
+        "signed voucher leaked in {disclosures:?}"
+    );
+    for (case, out, trace) in responses {
+        let data = envelope(&out);
+        let corr = if case == "normal" {
+            "ordinary-request"
+        } else {
+            "echo-[redacted]"
+        };
+        assert_eq!(trace["corr"], corr);
+        assert_eq!(data["correlation_id"], corr);
+        match case {
+            "status" => {
+                assert_eq!(data["data"]["status"], "invalid-[redacted]");
+                assert_eq!(
+                    data["data"]["submission_fee_status"],
+                    "pending_confirmation"
+                );
+            }
+            "fee-status" => {
+                assert_eq!(data["data"]["status"], "blocked_on_submission_fee_debt");
+                assert_eq!(data["data"]["submission_fee_status"], "[redacted]");
+            }
+            "error-message" | "error-code" => {
+                assert_eq!(out.status.code(), Some(7));
+                assert_eq!(data["error"]["partial"]["signed_tx_hash"], hash);
+                let message = data["error"]["message"].as_str().unwrap();
+                assert!(message.contains("[redacted]"));
+                let code = if case == "error-message" {
+                    "new_agent_budget_cap"
+                } else {
+                    "bad-[redacted]"
+                };
+                assert!(message.contains(code));
+            }
+            _ => assert_eq!(data["data"]["status"], "open"),
+        }
+        if out.status.success() {
+            assert_eq!(data["data"]["submission_fee_tx_hash"], hash);
+            assert_eq!(trace["tx_hash"], hash);
+        }
+    }
+    assert_eq!(rig.api.received_requests().await.unwrap().len(), 7);
+    let sent = rig.signatures().await;
+    assert_eq!(sent.len(), 6);
+    assert!(sent[1..].iter().all(|voucher| *voucher == hash));
+    assert_eq!(rig.rpc_methods().await, rpc);
+    assert!(!lock_path.exists());
+    assert!(
+        std::fs::read(rig.journal_path()).unwrap() == journal,
+        "saved journal changed"
+    );
 }
 
 #[tokio::test]

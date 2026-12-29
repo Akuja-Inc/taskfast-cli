@@ -5,7 +5,7 @@
 mod common;
 
 use std::path::Path;
-use std::process::Output;
+use std::process::{Command, Output};
 
 use serde_json::{json, Value};
 use wiremock::matchers::{body_json, header, method, path};
@@ -13,6 +13,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const DRAFT_ID: &str = "11111111-2222-3333-4444-555555555555";
 const TASK_ID: &str = "99999999-2222-3333-4444-555555555555";
+const BLOCKED: &str = "blocked_on_submission_fee_debt";
 
 fn tx_hash() -> String {
     format!("0x{}", "ab".repeat(32))
@@ -30,7 +31,7 @@ async fn submit_draft(api: &MockServer, extra: &[&str], hash: &str) -> Output {
 }
 
 async fn run_cli(api: &MockServer, home: &Path, extra: &[&str], args: &[&str]) -> Output {
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_taskfast"));
     command
         .current_dir(home)
         .env_clear()
@@ -92,6 +93,61 @@ fn envelope(out: &Output) -> Value {
     serde_json::from_slice(&out.stdout).expect("a JSON envelope")
 }
 
+async fn mount_blocked_task_detail(api: &MockServer, hash: &str, next_action: Option<&str>) {
+    Mock::given(method("GET"))
+        .and(path(format!("/tasks/{TASK_ID}")))
+        .and(header("x-api-key", "k"))
+        .and(header("accept", "application/json"))
+        .and(header("api-version", "1.0.0"))
+        .and(|r: &wiremock::Request| {
+            r.url.query().is_none() && r.body.is_empty() && !r.headers.contains_key("content-type")
+        })
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": TASK_ID,
+            "status": BLOCKED,
+            "bid_order": "medium",
+            "submission_fee_tx_hash": hash,
+            "submission_fee_status": "failed",
+            "actionable": false,
+            "blocked_reason": "submission_fee_debt",
+            "next_action": next_action,
+        })))
+        .expect(1)
+        .mount(api)
+        .await;
+}
+
+async fn assert_blocked_task_detail(
+    api: &MockServer,
+    got: &Output,
+    hash: &str,
+    next_action: Option<&str>,
+) {
+    assert_eq!(got.status.code(), Some(0), "{got:?}");
+    let detail = envelope(got);
+    assert_eq!(detail["ok"], true);
+    assert_eq!(detail["environment"], "local");
+    let task = &detail["data"]["task"];
+    assert_eq!(task["id"], TASK_ID);
+    assert_eq!(task["status"], BLOCKED);
+    assert_eq!(task["submission_fee_tx_hash"], hash);
+    assert_eq!(task["submission_fee_status"], "failed");
+    assert_eq!(task["next_action"], json!(next_action));
+    let [post] = one_submit();
+    assert_eq!(
+        requests(api).await,
+        [
+            post,
+            (
+                format!("GET /tasks/{TASK_ID}"),
+                None,
+                Some("k".into()),
+                Value::Null,
+            ),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn fee_submit_draft_makes_the_task_with_one_request_and_no_wallet() {
     let api = MockServer::start().await;
@@ -126,7 +182,6 @@ async fn fee_submit_draft_makes_the_task_with_one_request_and_no_wallet() {
 
 #[tokio::test]
 async fn a_blocked_hash_only_submit_defers_payment_advice_to_task_detail() {
-    const BLOCKED: &str = "blocked_on_submission_fee_debt";
     let hash = tx_hash();
     let lookup = format!("taskfast task get {TASK_ID}");
     for (server_hash, fee_status) in [
@@ -149,29 +204,7 @@ async fn a_blocked_hash_only_submit_defers_payment_advice_to_task_detail() {
                 })),
             )
             .await;
-            Mock::given(method("GET"))
-                .and(path(format!("/tasks/{TASK_ID}")))
-                .and(header("x-api-key", "k"))
-                .and(header("accept", "application/json"))
-                .and(header("api-version", "1.0.0"))
-                .and(|r: &wiremock::Request| {
-                    r.url.query().is_none()
-                        && r.body.is_empty()
-                        && !r.headers.contains_key("content-type")
-                })
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                    "id": TASK_ID,
-                    "status": BLOCKED,
-                    "bid_order": "medium",
-                    "submission_fee_tx_hash": hash,
-                    "submission_fee_status": "failed",
-                    "actionable": false,
-                    "blocked_reason": "submission_fee_debt",
-                    "next_action": next_action,
-                })))
-                .expect(1)
-                .mount(&api)
-                .await;
+            mount_blocked_task_detail(&api, &hash, next_action).await;
 
             let submitted = run_cli(
                 &api,
@@ -198,27 +231,7 @@ async fn a_blocked_hash_only_submit_defers_payment_advice_to_task_detail() {
                 })
             );
             let got = run_cli(&api, home.path(), &[], &["task", "get", TASK_ID]).await;
-            assert_eq!(got.status.code(), Some(0), "{got:?}");
-            let detail = envelope(&got);
-            assert_eq!(detail["ok"], true);
-            let task = &detail["data"]["task"];
-            assert_eq!(task["id"], TASK_ID);
-            assert_eq!(task["status"], BLOCKED);
-            assert_eq!(task["submission_fee_status"], "failed");
-            assert_eq!(task["next_action"], json!(next_action));
-            let [post] = one_submit();
-            assert_eq!(
-                requests(&api).await,
-                [
-                    post,
-                    (
-                        format!("GET /tasks/{TASK_ID}"),
-                        None,
-                        Some("k".into()),
-                        Value::Null
-                    ),
-                ]
-            );
+            assert_blocked_task_detail(&api, &got, &hash, next_action).await;
 
             let stderr = String::from_utf8_lossy(&submitted.stderr);
             for text in [message, stderr.as_ref()] {
@@ -244,6 +257,86 @@ async fn a_blocked_hash_only_submit_defers_payment_advice_to_task_detail() {
                     "{message}"
                 );
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_blocked_draft_with_a_different_fee_hash_defers_to_task_detail() {
+    let hash = tx_hash();
+    let server_hash = format!("0x{}", "cd".repeat(32));
+    let lookup_prefix = format!("taskfast task get {TASK_ID} ");
+    let replacement_prefix = format!("taskfast fee retry {TASK_ID} ");
+    for next_action in [None, Some("retry_submission_fee")] {
+        let api = MockServer::start().await;
+        let home = common::private_tempdir();
+        let config = "poster's config.json";
+        std::fs::write(
+            home.path().join(config),
+            json!({"api_key": "k"}).to_string(),
+        )
+        .unwrap();
+        mount_submit(
+            &api,
+            ResponseTemplate::new(201).set_body_json(json!({
+                "id": TASK_ID,
+                "status": BLOCKED,
+                "bid_order": "medium",
+                "submission_fee_status": "failed",
+                "submission_fee_tx_hash": server_hash,
+            })),
+        )
+        .await;
+        mount_blocked_task_detail(&api, &server_hash, next_action).await;
+
+        let submitted = run_cli(
+            &api,
+            home.path(),
+            &["--config", config],
+            &["fee", "submit-draft", DRAFT_ID, "--tx-hash", &hash],
+        )
+        .await;
+        assert_eq!(submitted.status.code(), Some(0), "{submitted:?}");
+        assert_eq!(requests(&api).await, one_submit());
+        let submit = envelope(&submitted);
+        assert_eq!(submit["ok"], true);
+        assert_eq!(submit["data"]["status"], BLOCKED);
+        assert_eq!(submit["data"]["submission_fee_tx_hash"], server_hash);
+        let message = submit["data"]["message"].as_str().unwrap();
+        let lookup = message
+            .split('`')
+            .find(|part| part.starts_with(&lookup_prefix))
+            .unwrap_or_else(|| panic!("no task lookup in: {message}"));
+        let bin = Path::new(env!("CARGO_BIN_EXE_taskfast"));
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", lookup])
+            .current_dir(home.path())
+            .env_clear()
+            .env("PATH", bin.parent().unwrap())
+            .env("TASKFAST_API", api.uri())
+            .env("TASKFAST_API_KEY", "wrong-key")
+            .env("TASKFAST_ENV", "prod")
+            .env("TASKFAST_TRACE", "0")
+            .env("TEMPO_RPC_URL", api.uri());
+        let got = tokio::task::spawn_blocking(move || command.output().unwrap())
+            .await
+            .unwrap();
+        assert_blocked_task_detail(&api, &got, &server_hash, next_action).await;
+
+        let stderr = String::from_utf8_lossy(&submitted.stderr);
+        for text in [message, stderr.as_ref()] {
+            assert!(
+                text.contains("TaskFast already has this draft with another fee transfer."),
+                "{text}"
+            );
+            assert!(text.contains("This run paid nothing more."), "{text}");
+            let (_, after_lookup) = text.split_once(lookup).expect("the same task lookup");
+            let (_, after_condition) = after_lookup
+                .split_once("Pay again only if `data.task.next_action` is `retry_submission_fee`.")
+                .unwrap_or_else(|| panic!("missing conditional replacement advice: {text}"));
+            assert!(after_condition.contains(&replacement_prefix), "{text}");
+            assert!(!text.contains("Do not pay again."), "{text}");
         }
     }
 }

@@ -1099,6 +1099,150 @@ async fn review_round_one_ephemeral_submit_prints_a_payable_replacement_command(
     assert_eq!(requests(&decoy).await.len(), 0);
 }
 
+#[tokio::test]
+async fn printed_retry_reuses_the_replacement_saved_in_the_original_config() {
+    use std::io::Write;
+
+    const SAVED: &str = "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    let fx = fixture(false).await;
+    let decoy = MockServer::start().await;
+    let base = fx.api.uri();
+    let original_dir = fx.tmp.path();
+    let config = "poster's config.json";
+    let elsewhere = common::private_tempdir();
+    let decoy_config = elsewhere.path().join(config);
+    let write_private = |path: &Path, data: Value| {
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .unwrap()
+            .write_all(data.to_string().as_bytes())
+            .unwrap();
+    };
+    write_private(&original_dir.join(config), json!({"api_key": KEY}));
+    write_private(&decoy_config, json!({"api_key": "decoy-config-key"}));
+    write_private(
+        &original_dir.join("fee_retries.json"),
+        json!({ RECOVERED_TASK_ID: SAVED }),
+    );
+
+    mount_hash_submit(&fx, Some(ORIGINAL_HASH)).await;
+    let detail_request = mount_task_detail(&fx, Some("retry_submission_fee")).await;
+    let route = format!("/tasks/{RECOVERED_TASK_ID}/retry-fee");
+    recovery_request("POST", &route)
+        .and(header("content-type", "application/json"))
+        .and(body_json(json!({"submission_fee_voucher": SAVED})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "task_id": RECOVERED_TASK_ID,
+            "status": "pending_evaluation",
+            "message": "Submission fee charge re-attempted",
+        })))
+        .mount(&fx.api)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_partial_json(
+            json!({"method": "eth_getTransactionByHash", "params": [SAVED]}),
+        ))
+        .respond_with(|r: &Request| {
+            ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc": "2.0",
+                "id": sent_body(r)["id"],
+                "result": {"hash": SAVED, "blockNumber": null, "blockHash": null},
+            }))
+        })
+        .with_priority(1)
+        .mount(&fx.node)
+        .await;
+
+    let initial = binary(
+        [
+            "--env",
+            "local",
+            "--allow-custom-endpoints",
+            "--config",
+            config,
+            "fee",
+            "submit-draft",
+            DRAFT_ID,
+            "--tx-hash",
+            ORIGINAL_HASH,
+        ]
+        .map(String::from)
+        .to_vec(),
+        original_dir.into(),
+        vec![("TASKFAST_API", base.clone())],
+    )
+    .await;
+    let submitted = success_data(&initial);
+    assert_eq!(submitted["task_id"], RECOVERED_TASK_ID);
+    assert_eq!(submitted["status"], BLOCKED);
+    assert_eq!(submitted["submission_fee_status"], "failed");
+    assert_eq!(submitted["submission_fee_tx_hash"], ORIGINAL_HASH);
+    let message = submitted["message"].as_str().unwrap();
+    assert!(String::from_utf8_lossy(&initial.stderr).contains(message));
+
+    let env = || {
+        vec![
+            ("TASKFAST_CONFIG", decoy_config.as_os_str().to_owned()),
+            ("TEMPO_RPC_URL", fx.node.uri().into()),
+        ]
+    };
+    let cwd = elsewhere.path();
+    let lookup = printed(message, &format!("taskfast task get {RECOVERED_TASK_ID}"));
+    let looked_up = paste_with(lookup, cwd, &base, env()).await;
+    assert_eq!(
+        success_data(&looked_up)["task"]["next_action"],
+        "retry_submission_fee"
+    );
+    let submit = submit_of(KEY, ORIGINAL_HASH);
+    assert_eq!(
+        requests(&fx.api).await,
+        [submit.clone(), detail_request.clone()]
+    );
+    assert_eq!(fx.node.received_requests().await.unwrap().len(), 0);
+
+    let retry = printed(message, &format!("taskfast fee retry {RECOVERED_TASK_ID}"));
+    let refused = paste_with(retry, cwd, &decoy.uri(), env()).await;
+    assert_eq!(refused.status.code(), Some(2));
+    let retried = paste_with(retry, cwd, &base, env()).await;
+    assert_eq!(decoy.received_requests().await.unwrap().len(), 0);
+    assert_eq!(fx.raws.lock().unwrap().len(), 0, "no new broadcast");
+    assert_eq!(
+        retried.status.code(),
+        Some(0),
+        "the printed retry must use the original --config from another directory"
+    );
+    let retried = success_data(&retried);
+    assert_eq!(retried["task_id"], RECOVERED_TASK_ID);
+    assert_eq!(retried["status"], "pending_evaluation");
+    assert!(
+        retried["submission_fee_voucher"] == SAVED,
+        "reply must name the saved replacement hash"
+    );
+    assert!(
+        requests(&fx.api).await == [submit, detail_request, (
+            format!("POST {route}"),
+            None,
+            Some(KEY.into()),
+            json!({"submission_fee_voucher": SAVED}),
+        )],
+        "only the draft submit, task lookup and exact saved-hash handoff are allowed; no payment GET"
+    );
+    let rpc = fx.node.received_requests().await.unwrap();
+    assert_eq!(rpc.len(), 2);
+    assert_eq!(sent_body(&rpc[0])["method"], "eth_chainId");
+    let checked = sent_body(&rpc[1]);
+    assert!(checked["method"] == "eth_getTransactionByHash" && checked["params"] == json!([SAVED]));
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn review_round_one_non_utf8_config_recovery_uses_the_original_path() {

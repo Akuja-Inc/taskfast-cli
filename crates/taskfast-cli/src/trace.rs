@@ -438,6 +438,25 @@ mod tests {
     }
 
     #[test]
+    fn correlation_fields_keep_hashes_but_redact_long_hex_runs() {
+        let hash = format!("0x{}", "da".repeat(32));
+        let digits = "aBc".repeat(22);
+        let corr = format!("ref:{hash}; 0X{digits} / {digits} / end");
+        let record = build_record(
+            "2026-06-29T00:00:00.000Z".into(),
+            "poster-1".into(),
+            "fee submit-draft",
+            Some(corr),
+            &Ok(ok_envelope(json!({"submission_fee_tx_hash": hash}))),
+        );
+        assert!(
+            record.corr == Some(format!("ref:{hash}; [redacted] / [redacted] / end")),
+            "only long hex must be redacted"
+        );
+        assert_eq!(record.tx_hash, Some(hash));
+    }
+
+    #[test]
     fn error_record_uses_stable_category_not_message() {
         let err = CmdError::Auth("token rejected for user@example.com".into());
         let code = err.code();
