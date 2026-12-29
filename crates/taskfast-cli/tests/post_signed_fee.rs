@@ -582,7 +582,10 @@ async fn a_refusal_after_a_lost_answer_does_not_claim_that_nothing_was_paid() {
         let error = error_of(&out);
         assert_unknown(&error, &hash_of(first));
         assert!(message_of(&error).contains(code), "{error}");
-        assert!(rig.journal()[DRAFT_KEY] == first.as_str());
+        assert!(
+            rig.journal()[DRAFT_KEY] == first.as_str(),
+            "keep the original voucher"
+        );
     }
 }
 
@@ -701,7 +704,10 @@ async fn a_wrong_type_fee_error_never_exposes_the_signed_payment_in_verbose_outp
     assert_eq!(warning["fields"]["column"], prefix.len() + raw.len() + 2);
     assert_eq!(out.status.code(), Some(7));
     assert_unknown(&error_of(&out), &hash_of(raw));
-    assert!(rig.journal()[DRAFT_KEY] == raw.as_str());
+    assert!(
+        rig.journal()[DRAFT_KEY] == raw.as_str(),
+        "keep the original voucher"
+    );
     assert_eq!(rig.sends().await, 0);
 }
 
@@ -1456,7 +1462,10 @@ async fn a_waiting_saved_replay_rechecks_the_entry_before_submitting() {
         assert!(rig.rpc_methods().await.is_empty());
         if case == "unchanged" {
             assert!(result.is_ok());
-            assert!(rig.signatures().await == std::slice::from_ref(&raw));
+            assert!(
+                rig.signatures().await == std::slice::from_ref(&raw),
+                "send the original voucher once"
+            );
             assert_eq!(rig.api.received_requests().await.unwrap().len(), 1);
         } else {
             assert_eq!(
@@ -1511,7 +1520,10 @@ async fn a_replay_answer_does_not_clear_a_newer_saved_entry() {
             rig.journal() == journal,
             "{case}: preserve every other entry"
         );
-        assert!(rig.signatures().await == std::slice::from_ref(&raw));
+        assert!(
+            rig.signatures().await == std::slice::from_ref(&raw),
+            "send the original voucher once"
+        );
         assert_eq!(rig.api.received_requests().await.unwrap().len(), 1);
         assert!(rig.rpc_methods().await.is_empty());
     }
@@ -1563,7 +1575,10 @@ async fn overlapping_saved_replays_can_only_submit_the_same_draft_and_bytes() {
             let first = a.await;
             assert_eq!(first.is_ok(), success_first == Some(true));
             if let Err(error) = first {
-                assert!(rig.journal()[DRAFT_KEY] == raw.as_str());
+                assert!(
+                    rig.journal()[DRAFT_KEY] == raw.as_str(),
+                    "a conflict keeps the voucher"
+                );
                 assert_unknown_replay(error, &raw);
             }
             b.await
@@ -1592,7 +1607,10 @@ async fn overlapping_saved_replays_can_only_submit_the_same_draft_and_bytes() {
                 Some(2)
             );
         } else {
-            assert!(rig.journal()[DRAFT_KEY] == raw.as_str());
+            assert!(
+                rig.journal()[DRAFT_KEY] == raw.as_str(),
+                "a conflict keeps the voucher"
+            );
         }
         assert_eq!(rig.api.received_requests().await.unwrap().len(), expected);
         assert!(rig.rpc_methods().await.is_empty());

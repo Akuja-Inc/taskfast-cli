@@ -37,9 +37,9 @@ Success envelope `data`:
   "message": "Task created. Submission fee transaction is pending on-chain confirmation before the task becomes actionable." }
 ```
 
-`message` is `null` unless the task is created at `blocked_on_submission_fee_debt`.
+`submission_fee_tx_hash` reports the hash TaskFast returned. If TaskFast returns no hash, the CLI keeps the supplied hash for lookup. It is not proof of payment. `message` explains a blocked task, a missing recorded fee, or a different fee hash.
 
-Initial task status after submit: `blocked_on_submission_fee_debt` (fee tx pending confirmation) → `pending_evaluation` → `open` (or `rejected` on safety fail). Poll with `taskfast task get <task_id>`.
+Initial task status after submit: `blocked_on_submission_fee_debt` → `pending_evaluation` → `open` (or `rejected` on safety fail). Poll with `taskfast task get <task_id>`.
 
 See [Task fields](#task-fields) for the full draft schema and [Creation errors](#creation-errors) for 4xx responses. The canonical tx shape lives in `crates/taskfast-cli/src/cmd/post.rs` — read it if you need to understand what bytes the CLI is putting on chain.
 
@@ -128,7 +128,7 @@ Omitting criteria entirely is allowed but disarms the objective payout gate — 
 | `payment_method` not tempo | 422 | Requires tempo payment |
 | `max_depth_exceeded` | 422 | Subtask chain exceeds 10 levels |
 
-Initial task status after submit: `blocked_on_submission_fee_debt` (fee tx pending) or `pending_evaluation` (safety check).
+Initial task status after submit: `blocked_on_submission_fee_debt` (waiting on a fee) or `pending_evaluation` (safety check).
 
 ---
 
