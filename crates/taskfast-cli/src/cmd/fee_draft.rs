@@ -26,7 +26,6 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::{fee, CmdError, CmdResult, Ctx};
-use crate::config::Config;
 use crate::envelope::Envelope;
 use crate::fee_ledger;
 use crate::wallet_lock;
@@ -203,14 +202,24 @@ fn context_fingerprint(base: &str, key: &str) -> String {
 /// config, API base and key. It names no URL and no credential:
 /// [`pin_context`] checks the base and key against `--context-check`.
 fn context_flags(ctx: &Ctx) -> String {
+    context_flags_with_config(ctx, printable_config(ctx).as_deref())
+}
+
+fn printable_config(ctx: &Ctx) -> Option<String> {
+    std::path::absolute(&ctx.config_path)
+        .ok()?
+        .to_str()
+        .map(shell_word)
+}
+
+fn context_flags_with_config(ctx: &Ctx, config: Option<&str>) -> String {
     let env = ctx.environment.to_possible_value();
     let env = env.as_ref().map_or("", |v| v.get_name());
-    let config = std::path::absolute(&ctx.config_path);
-    let config = config.as_deref().unwrap_or(&ctx.config_path);
-    let mut flags = format!(
-        "--env {env} --config {}",
-        shell_word(&config.display().to_string())
-    );
+    let mut flags = format!("--env {env}");
+    if let Some(config) = config {
+        flags.push_str(" --config ");
+        flags.push_str(config);
+    }
     if let Some(key) = &ctx.api_key {
         flags.push_str(" --context-check ");
         flags.push_str(&context_fingerprint(ctx.base_url(), key));
@@ -258,24 +267,6 @@ pub fn pin_context(
     ))
 }
 
-/// Where the API key came from, by name, so the caller can keep it.
-fn key_source(ctx: &Ctx) -> &'static str {
-    let key = ctx.api_key.as_deref();
-    if key.is_some() && std::env::var("TASKFAST_API_KEY").ok().as_deref() == key {
-        "the TASKFAST_API_KEY variable"
-    } else if key.is_some()
-        && Config::load(&ctx.config_path)
-            .ok()
-            .and_then(|c| c.api_key)
-            .as_deref()
-            == key
-    {
-        "the api_key in that --config file"
-    } else {
-        "the value you gave to --api-key"
-    }
-}
-
 /// The command that finishes a paid draft in this context.
 pub(super) fn finish_command(ctx: &Ctx, draft_id: &str, tx_hash: &str) -> String {
     format!(
@@ -289,10 +280,17 @@ pub(super) fn account_guidance(ctx: &Ctx) -> String {
     let base = if ctx.base_url() == ctx.environment.api_base() {
         ""
     } else {
-        " The post used a custom API base, which is not printed: give that base again with \
-         TASKFAST_API or --api-base."
+        " Supply the original custom API base again with TASKFAST_API or --api-base."
     };
-    format!("Keep the same API key ({}).{base}", key_source(ctx))
+    let config = if printable_config(ctx).is_none() {
+        " Use the original --config path for lookups and draft submission. It cannot be \
+         printed exactly. Resolve a relative path from the original working directory."
+    } else if crate::state_store::is_stream_alias(&ctx.config_path) {
+        " Supply the original config on the same input stream for lookups and draft submission."
+    } else {
+        ""
+    };
+    format!("Keep the same API key, using the config, TASKFAST_API_KEY or --api-key.{base}{config}")
 }
 
 fn posted_task_lookup(ctx: &Ctx) -> String {
@@ -348,7 +346,8 @@ pub(super) async fn submit_draft(
     if announced && ctx.quiet {
         eprintln!(
             "taskfast: if this process stops, do not run `taskfast post` again. Draft {id}, \
-             fee transfer {tx_hash}: run `{finish}`"
+             fee transfer {tx_hash}: run `{finish}`. {}",
+            account_guidance(ctx)
         );
     } else if announced {
         eprintln!(
@@ -437,15 +436,18 @@ pub(super) async fn submit_draft(
         fee_ledger::forget_draft(&ctx.state_store(), draft_id, raw, keystore.as_deref());
     }
 
-    let recorded = submitted.submission_fee_tx_hash.as_deref();
+    let recorded = submitted
+        .submission_fee_tx_hash
+        .as_deref()
+        .and_then(|value| value.parse::<B256>().ok());
     let hash_only = matches!(voucher, Voucher::Sent(_));
     let blocked = submitted.status == "blocked_on_submission_fee_debt";
     let message = match recorded {
         None => Some(format!(
-            "TaskFast has not recorded a fee transfer for this task yet. {}",
+            "TaskFast did not return a fee hash. {}",
             task_fee_lookup(ctx, submitted.id)
         )),
-        Some(actual) if !actual.eq_ignore_ascii_case(&tx_hash) => {
+        Some(actual) if actual != hash => {
             let payment = if hash_only {
                 " This run paid nothing more."
             } else {
@@ -487,7 +489,7 @@ pub(super) async fn submit_draft(
     let mut data = json!({
         "task_id": submitted.id,
         "draft_id": draft_id,
-        "submission_fee_tx_hash": recorded.unwrap_or(&tx_hash),
+        "submission_fee_tx_hash": format!("{:#x}", recorded.unwrap_or(hash)),
         "status": submitted.status,
         "submission_fee_status": submitted.submission_fee_status,
         "message": message,
@@ -506,10 +508,14 @@ pub(super) async fn submit_draft(
 
 fn task_fee_lookup(ctx: &Ctx, task_id: Uuid) -> String {
     let flags = context_flags(ctx);
+    let retry_flags = context_flags_with_config(ctx, None);
     format!(
-        "Check the fee with `taskfast task get {task_id} {flags}`. Pay again only if \
-         `data.task.next_action` is `retry_submission_fee`. Then use \
-         `taskfast fee retry {task_id} {flags}`. {}",
+        "Check the fee with `taskfast task get {task_id} {flags}`. {} Pay again only if \
+         `data.task.next_action` is `retry_submission_fee`. For the replacement, set \
+         TASKFAST_CONFIG or add --config for a config file in a private, writable directory \
+         that persists. Keep the original API account and base. Reuse the original wallet \
+         address, keystore, password file and RPC URL. Then run \
+         `taskfast fee retry {task_id} {retry_flags}`.",
         account_guidance(ctx)
     )
 }
@@ -734,9 +740,9 @@ fn signed_submit_failed(
         "It sends the same signed transfer again, which cannot pay twice."
     } else {
         "The signed transfer is not saved, so this command sends its hash. That cannot pay \
-         twice. If the task is blocked, check it with `taskfast task get <task_id>`. \
-         Run `taskfast fee retry <task_id>` only if the server confirms that the fee can be replaced \
-         (`data.task.next_action` is `retry_submission_fee`)."
+         twice. If the task is blocked, use the lookup command above. Pay a replacement only if \
+         the server confirms that the fee can be replaced (`data.task.next_action` is \
+         `retry_submission_fee`)."
     };
     let retry = if matches!(err, CmdError::Decode(_)) {
         "The reply could not be read: retry the submission of the same draft once"

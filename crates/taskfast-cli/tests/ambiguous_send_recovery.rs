@@ -1014,7 +1014,7 @@ async fn review_round_one_ephemeral_submit_prints_a_payable_replacement_command(
     assert_eq!(submitted["status"], BLOCKED);
     assert_eq!(submitted["submission_fee_tx_hash"], ORIGINAL_HASH);
     assert_eq!(requests(&fx.api).await, [submit_of(KEY, ORIGINAL_HASH)]);
-    assert!(fx.node.received_requests().await.unwrap().is_empty());
+    assert_eq!(fx.node.received_requests().await.unwrap().len(), 0);
 
     let message = submitted["message"].as_str().unwrap();
     let stderr = String::from_utf8_lossy(&initial.stderr);
@@ -1037,8 +1037,8 @@ async fn review_round_one_ephemeral_submit_prints_a_payable_replacement_command(
         requests(&fx.api).await,
         [submit_of(KEY, ORIGINAL_HASH), detail_request.clone()]
     );
-    assert!(requests(&decoy).await.is_empty());
-    assert!(fx.node.received_requests().await.unwrap().is_empty());
+    assert_eq!(requests(&decoy).await.len(), 0);
+    assert_eq!(fx.node.received_requests().await.unwrap().len(), 0);
 
     let state = common::private_tempdir();
     let config = state.path().join("retry config.json");
@@ -1095,7 +1095,7 @@ async fn review_round_one_ephemeral_submit_prints_a_payable_replacement_command(
             ),
         ],
     );
-    assert!(requests(&decoy).await.is_empty());
+    assert_eq!(requests(&decoy).await.len(), 0);
 }
 
 #[cfg(target_os = "linux")]

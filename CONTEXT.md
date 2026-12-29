@@ -85,7 +85,7 @@ _Avoid_: chain session, connection (a `ChainConnection` is only its first half).
 The `taskfast post` flow: prepare draft (`POST /api/task_drafts`) → locally sign the ERC-20 submission-fee transfer → submit the draft with the signed transfer as Voucher. The CLI sends no transaction: TaskFast broadcasts it only for a task it accepts.
 
 **Voucher**:
-What `POST /api/task_drafts/{id}/submit` takes for the fee: the raw RLP signed transfer (`post` or `fee submit-draft --saved-transfer`) or the `0x`-prefixed 64-hex hash (`fee submit-draft` without the flag). A hash alone does not confirm broadcast or payment. The success envelope reports the server's `submission_fee_tx_hash` when known, or keeps the supplied hash for lookup.
+What `POST /api/task_drafts/{id}/submit` takes for the fee: the raw RLP signed transfer (`post` or `fee submit-draft --saved-transfer`) or the `0x`-prefixed 64-hex hash (`fee submit-draft` without the flag). A hash alone does not confirm broadcast or payment. The success envelope reports the server's `submission_fee_tx_hash` only if it is a valid 32-byte hash. Otherwise it keeps the supplied hash for lookup.
 _Avoid_: receipt, proof.
 
 **Headless agent creation**:

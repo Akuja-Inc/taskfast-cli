@@ -23,6 +23,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
+use alloy_primitives::B256;
 use serde::Serialize;
 
 use crate::cmd::CmdResult;
@@ -293,19 +294,18 @@ fn id_from(data: Option<&serde_json::Value>, key: &str) -> Option<String> {
     data?.get(key)?.as_str().map(str::to_string)
 }
 
-/// Pull the transaction hash, which commands surface under varied keys
-/// (`tx_hash`, `submission_fee_tx_hash`, `approval_tx_hash`, ...). A tx hash is
-/// a public on-chain value — never secret — and a response carries one primary
-/// hash, so taking any top-level `*tx_hash` key is safe and unambiguous.
+#[doc = "Extract a validated 32-byte hash. Envelope keys do not make their values safe to trace."]
 fn tx_hash_from(data: Option<&serde_json::Value>) -> Option<String> {
     let obj = data?.as_object()?;
-    if let Some(v) = obj.get("tx_hash").and_then(serde_json::Value::as_str) {
-        return Some(v.to_string());
-    }
-    obj.iter()
-        .find(|(k, _)| k.ends_with("tx_hash"))
-        .and_then(|(_, v)| v.as_str())
-        .map(str::to_string)
+    let parse = |value: &serde_json::Value| value.as_str()?.parse::<B256>().ok();
+    obj.get("tx_hash")
+        .and_then(parse)
+        .or_else(|| {
+            obj.iter()
+                .filter(|(key, _)| key.ends_with("tx_hash"))
+                .find_map(|(_, value)| parse(value))
+        })
+        .map(|hash| format!("{hash:#x}"))
 }
 
 #[derive(Debug, PartialEq, Eq)]

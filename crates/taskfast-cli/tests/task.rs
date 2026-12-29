@@ -1248,7 +1248,7 @@ async fn bid_order_help_and_poster_guide_match() {
         for phrase in [
             "unused draft",
             "sends no fee",
-            "`message` explains a blocked task, a missing recorded fee, or a different fee hash.",
+            "`message` explains a blocked task, an absent or invalid fee hash, or a different fee hash.",
         ] {
             assert!(text.contains(phrase), "{phrase}");
         }

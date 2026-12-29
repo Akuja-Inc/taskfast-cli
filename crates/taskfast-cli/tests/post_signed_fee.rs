@@ -24,8 +24,8 @@ use taskfast_cli::tempo_session::{
     ChainConnection, ChainTarget, Guarded, TempoSession, WalletOpts,
 };
 use taskfast_cli::Environment;
-use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::matchers::{body_json, header, method, path};
+use wiremock::{Mock, MockBuilder, MockServer, Request, ResponseTemplate};
 
 const DRAFT_ID: &str = "11111111-2222-3333-4444-555555555555";
 const DRAFT_KEY: &str = "draft:11111111-2222-3333-4444-555555555555";
@@ -102,15 +102,58 @@ fn lost() -> ResponseTemplate {
     ResponseTemplate::new(504).insert_header("retry-after", "60")
 }
 
+fn prepare_body(address: &str) -> Value {
+    json!({
+        "assignment_type": "open", "budget_max": "1.00", "description": "d",
+        "pickup_deadline_hours": 24, "poster_wallet_address": address, "title": "t",
+    })
+}
+
+fn draft_request(route: &str) -> MockBuilder {
+    Mock::given(method("POST"))
+        .and(path(route))
+        .and(header("x-api-key", "k"))
+        .and(header("api-version", "1.0.0"))
+        .and(header("accept", "application/json"))
+        .and(header("content-type", "application/json"))
+        .and(|r: &Request| r.url.query().is_none())
+}
+
+fn voucher_from(request: &Request) -> Option<String> {
+    let body = request.body_json::<Value>().ok()?;
+    let fields = body.as_object()?;
+    let voucher = fields.get("signature")?.as_str()?;
+    let digits = voucher.strip_prefix("0x")?;
+    (fields.len() == 1
+        && !digits.is_empty()
+        && digits.len().is_multiple_of(2)
+        && digits.bytes().all(|b| b.is_ascii_hexdigit()))
+    .then(|| voucher.to_owned())
+}
+
+fn submit_request() -> MockBuilder {
+    draft_request(&format!("/task_drafts/{DRAFT_ID}/submit"))
+        .and(|r: &Request| voucher_from(r).is_some())
+}
+
+fn signed_submit_request(address: &str) -> MockBuilder {
+    let address = address.to_owned();
+    submit_request().and(move |r: &Request| {
+        voucher_from(r).is_some_and(|voucher| is_signed_transfer(&voucher, &address))
+    })
+}
+
 impl Rig {
     async fn new() -> Self {
         Self::with_node(false).await
     }
 
     async fn with_node(empty_wallet: bool) -> Self {
+        let signer = PrivateKeySigner::random();
+        let address = format!("{:#x}", signer.address());
         let api = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/task_drafts"))
+        draft_request("/task_drafts")
+            .and(body_json(prepare_body(&address)))
             .respond_with(ResponseTemplate::new(201).set_body_json(json!({
                 "draft_id": DRAFT_ID,
                 "payload_to_sign": format!("0x{}", hex::encode(calldata())),
@@ -124,7 +167,6 @@ impl Rig {
             .mount(&node)
             .await;
         let home = common::private_tempdir();
-        let signer = PrivateKeySigner::random();
         taskfast_agent::keystore::save_signer(&signer, &home.path().join("wallet.json"), "pw")
             .unwrap();
         std::fs::write(home.path().join("pw"), b"pw").unwrap();
@@ -133,15 +175,13 @@ impl Rig {
             api,
             node,
             home,
-            address: format!("{:#x}", signer.address()),
+            address,
         }
     }
 
     /// Answer the next submit (and every later one, unless `times` is set).
     async fn on_submit(&self, reply: ResponseTemplate, times: Option<u64>) {
-        let mock = Mock::given(method("POST"))
-            .and(path(format!("/task_drafts/{DRAFT_ID}/submit")))
-            .respond_with(reply);
+        let mock = submit_request().respond_with(reply);
         match times {
             Some(n) => mock.up_to_n_times(n).mount(&self.api).await,
             None => mock.mount(&self.api).await,
@@ -351,7 +391,11 @@ async fn a_refused_post_checks_the_full_signed_request_contract() {
         (402, "insufficient_wallet_balance"),
     ] {
         let rig = Rig::new().await;
-        rig.on_submit(refused(status, code), None).await;
+        signed_submit_request(&rig.address)
+            .respond_with(refused(status, code))
+            .expect(1)
+            .mount(&rig.api)
+            .await;
 
         let out = rig.post(&["--no-trace"]).await;
 
@@ -397,14 +441,7 @@ async fn a_refused_post_checks_the_full_signed_request_contract() {
         }
         assert_eq!(
             requests[0].body_json::<Value>().unwrap(),
-            json!({
-                "assignment_type": "open",
-                "budget_max": "1.00",
-                "description": "d",
-                "pickup_deadline_hours": 24,
-                "poster_wallet_address": rig.address,
-                "title": "t",
-            })
+            prepare_body(&rig.address)
         );
         let submit: Value = requests[1].body_json().unwrap();
         assert_eq!(submit.as_object().unwrap().len(), 1);
@@ -412,6 +449,44 @@ async fn a_refused_post_checks_the_full_signed_request_contract() {
         assert_signed_transfer(raw, &rig.address);
         assert_eq!(rig.journal(), json!({}), "{code}");
     }
+}
+
+#[tokio::test]
+async fn a_refusal_fixture_does_not_answer_requests_that_break_the_contract() {
+    let rig = Rig::new().await;
+    signed_submit_request(&rig.address)
+        .respond_with(refused(422, "new_agent_budget_cap"))
+        .expect(0)
+        .mount(&rig.api)
+        .await;
+    let prepare = prepare_body(&rig.address);
+    let mut wrong_body = prepare.clone();
+    wrong_body["pickup_deadline_hours"] = json!(4);
+    let submit = format!("/task_drafts/{DRAFT_ID}/submit");
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for (route, version, body) in [
+        ("/task_drafts", "0.0.0", prepare.clone()),
+        ("/task_drafts?extra=1", "1.0.0", prepare),
+        ("/task_drafts", "1.0.0", wrong_body),
+        (
+            submit.as_str(),
+            "1.0.0",
+            json!({"signature": format!("0x{}", "ab".repeat(32))}),
+        ),
+    ] {
+        let response = client
+            .post(format!("{}{route}", rig.api_base))
+            .header("x-api-key", "k")
+            .header("api-version", version)
+            .header("accept", "application/json")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+    }
+    assert_eq!(rig.api.received_requests().await.unwrap().len(), 4);
+    assert_eq!(rig.rpc_methods().await.len(), 0);
 }
 
 #[tokio::test]
@@ -436,23 +511,31 @@ async fn a_post_hands_over_the_signed_transfer_and_prints_its_ids() {
 }
 
 fn assert_signed_transfer(raw: &str, address: &str) {
-    let bytes = hex::decode(raw.strip_prefix("0x").unwrap()).expect("hex voucher");
-    let mut encoded = bytes.as_slice();
-    let tx = TxEnvelope::decode_2718(&mut encoded).expect("a signed transaction");
-    assert!(encoded.is_empty(), "no trailing bytes");
-    let TxEnvelope::Legacy(signed) = &tx else {
-        panic!("expected a legacy transaction")
+    assert!(
+        is_signed_transfer(raw, address),
+        "signed voucher did not match the fixture"
+    );
+}
+
+fn is_signed_transfer(raw: &str, address: &str) -> bool {
+    let Some(bytes) = raw.strip_prefix("0x").and_then(|hex| hex::decode(hex).ok()) else {
+        return false;
     };
+    let mut encoded = bytes.as_slice();
+    let Ok(TxEnvelope::Legacy(signed)) = TxEnvelope::decode_2718(&mut encoded) else {
+        return false;
+    };
+    let tx = signed.tx();
     let signer = signed
         .signature()
-        .recover_address_from_prehash(&signed.tx().signature_hash())
-        .unwrap();
-    assert_eq!(format!("{signer:#x}"), address);
-    assert_eq!(tx.to(), Some(TOKEN.parse::<Address>().unwrap()));
-    assert_eq!(tx.input().as_ref(), calldata());
-    assert_eq!(tx.chain_id(), Some(42431));
-    assert_eq!(tx.nonce(), 0);
-    assert!(tx.value().is_zero());
+        .recover_address_from_prehash(&tx.signature_hash());
+    encoded.is_empty()
+        && signer.is_ok_and(|signer| format!("{signer:#x}") == address)
+        && tx.to() == Some(TOKEN.parse::<Address>().unwrap())
+        && tx.input().as_ref() == calldata()
+        && tx.chain_id() == Some(42431)
+        && tx.nonce() == 0
+        && tx.value().is_zero()
 }
 
 /// Forwards to `upstream`, and closes the first submit without an answer.
@@ -647,8 +730,7 @@ async fn a_post_killed_during_the_submit_is_finished_with_the_same_signed_bytes(
 async fn a_wrong_type_fee_error_never_exposes_the_signed_payment_in_verbose_output() {
     let rig = Rig::new().await;
     let prefix = "\"retry_after_seconds\":";
-    Mock::given(method("POST"))
-        .and(path(format!("/task_drafts/{DRAFT_ID}/submit")))
+    signed_submit_request(&rig.address)
         .respond_with(move |req: &wiremock::Request| {
             let body: Value = req.body_json().unwrap();
             let raw = body["signature"].as_str().unwrap();
@@ -736,8 +818,7 @@ async fn the_signed_transfer_never_reaches_the_output_or_the_trace() {
             match reply {
                 Some(reply) => rig.on_submit(reply, None).await,
                 None => {
-                    Mock::given(method("POST"))
-                        .and(path(format!("/task_drafts/{DRAFT_ID}/submit")))
+                    signed_submit_request(&rig.address)
                         .respond_with(move |req: &wiremock::Request| {
                             let body: Value = serde_json::from_slice(&req.body).unwrap();
                             let raw = body["signature"].as_str().unwrap();
@@ -866,7 +947,18 @@ async fn without_a_state_directory_a_lost_answer_says_that_the_transfer_is_not_s
         message.contains("signed transfer is not saved"),
         "{message}"
     );
-    assert!(message.contains("taskfast fee retry"), "{message}");
+    assert!(
+        message.contains("`taskfast task get <task_id> --env local --config "),
+        "{message}"
+    );
+    assert!(
+        !message.contains("`taskfast task get <task_id>`"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("`taskfast fee retry <task_id>`"),
+        "{message}"
+    );
     assert!(
         message.contains("only if the server confirms that the fee can be replaced"),
         "{message}"
@@ -1218,8 +1310,7 @@ async fn a_correlation_id_that_echoes_the_signed_transfer_is_dropped() {
     for globals in [&[][..], &["--quiet"]] {
         for echo in [None, Some(false), Some(true)] {
             let rig = Rig::new().await;
-            Mock::given(method("POST"))
-                .and(path(format!("/task_drafts/{DRAFT_ID}/submit")))
+            signed_submit_request(&rig.address)
                 .respond_with(move |req: &wiremock::Request| {
                     let body: Value = serde_json::from_slice(&req.body).unwrap();
                     let raw = body["signature"].as_str().unwrap();

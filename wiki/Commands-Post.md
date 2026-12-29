@@ -45,7 +45,7 @@ Success envelope:
 }
 ```
 
-`submission_fee_tx_hash` is the fee hash returned by TaskFast. If TaskFast returns no hash, the CLI keeps the supplied hash for lookup. A successful submit is not proof of payment. `message` explains a blocked task, a missing recorded fee, or a different fee hash.
+`submission_fee_tx_hash` is the valid 32-byte fee hash returned by TaskFast. If TaskFast returns no usable hash, the CLI keeps the supplied hash for lookup. A successful submit is not proof of payment. `message` explains a blocked task, an absent or invalid fee hash, or a different fee hash.
 
 Task progression after submit: `blocked_on_submission_fee_debt` → `pending_evaluation` → `open` (or `rejected` on safety-check fail). Poll:
 
@@ -67,10 +67,10 @@ After any other answer (a 409 fee claim among them), a timeout, a 5xx, a closed 
 taskfast fee submit-draft <draft_id> --tx-hash <hash> --saved-transfer
 ```
 
-Run the printed command with its `--env`, `--config` and `--context-check` flags. Use the same API key and, if you used a custom base, give it again with `TASKFAST_API` or `--api-base`.
+Run the printed command with its `--env` and `--context-check` flags. If the CLI cannot print the original config path exactly, supply that path with `--config` yourself. Use the same API key and, if you used a custom base, give it again with `TASKFAST_API` or `--api-base`.
 
 - With `--saved-transfer`, the CLI checks the saved bytes and wallet lock path under the lock, then releases the lock before submit. If the record is missing, unreadable, or changed, the CLI sends nothing. The draft may already be finished.
-- Without `--saved-transfer`, the CLI sends only the hash, even if the state directory contains a matching record. It needs no wallet and signs nothing. Task creation does not mean the fee was sent. If the task is blocked, check `data.task.next_action` in `taskfast task get <task_id>`. Run `taskfast fee retry <task_id> --wallet-password-file ./.wallet-password` only when the value is `retry_submission_fee`.
+- Without `--saved-transfer`, the CLI sends only the hash, even if the state directory contains a matching record. It needs no wallet and signs nothing. Task creation does not mean the fee was sent. If the task is blocked, check `data.task.next_action` in `taskfast task get <task_id>`. Only if the value is `retry_submission_fee`, set `TASKFAST_CONFIG` or add `--config` for a private, writable, persistent config and run the printed replacement command. Keep the original API account, API base and wallet inputs.
 
 A task may already exist, even after a 429. Run `taskfast task list --kind posted` and use `taskfast task get <task_id>` to compare each candidate's `data.task.submission_fee_tx_hash` with the original hash. If TaskFast reports a different transfer for the draft, do not pay again. If you cannot find a match, escalate with the draft id and hash. Do not run `post` again.
 
