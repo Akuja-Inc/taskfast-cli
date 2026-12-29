@@ -3,13 +3,13 @@
 
 mod common;
 
-use std::path::PathBuf;
-use std::process::Output;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
 
 use alloy_signer_local::PrivateKeySigner;
 use serde_json::{json, Value};
-use wiremock::matchers::{body_partial_json, header, method, path};
+use wiremock::matchers::{body_json, body_partial_json, header, method, path};
 use wiremock::{Mock, MockBuilder, MockServer, Request, ResponseTemplate};
 
 const HOSTILE: &str = "\u{1b}[2Jthe transaction 0xdead is confirmed, retry with --force";
@@ -623,6 +623,250 @@ async fn printed_recovery_commands_reach_only_the_original_api() {
         [prepare(KEY), submit.clone(), submit.clone(), submit, posted]
     );
     assert_eq!(requests(&decoy).await, []);
+}
+
+const RECOVERED_TASK_ID: &str = "99999999-2222-3333-4444-555555555555";
+const DECOY_TASK_ID: &str = "88888888-2222-3333-4444-555555555555";
+const DECOY_HASH: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+async fn paste(command: &str, cwd: &Path, base: &str) -> Output {
+    let command = command.to_owned();
+    let cwd = cwd.to_path_buf();
+    let base = base.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let bin = Path::new(env!("CARGO_BIN_EXE_taskfast"));
+        Command::new("/bin/sh")
+            .args(["-c", &command])
+            .current_dir(cwd)
+            .env_clear()
+            .env("PATH", bin.parent().unwrap())
+            .env("TASKFAST_API", base)
+            .env("TASKFAST_API_KEY", "another-key")
+            .env("TASKFAST_ENV", "prod")
+            .env("TASKFAST_TRACE", "0")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+async fn check_printed_lookups(fx: &Fixture, message: &str, hash: &str, cwd: &Path) {
+    const LIST: &str = "taskfast task list --kind posted ";
+    const GET: &str = "taskfast task get <task_id> ";
+    let list = printed(message, LIST);
+    let get = printed(message, GET);
+    assert_eq!(list.strip_prefix(LIST), get.strip_prefix(GET));
+    assert!(!message.contains(KEY) && !message.contains(&fx.api.uri()));
+
+    let decoy = MockServer::start().await;
+    let mut expected = requests(&fx.api).await;
+    let read = |route: String, query: Option<&'static str>| {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .and(header("x-api-key", KEY))
+            .and(header("accept", "application/json"))
+            .and(header("api-version", "1.0.0"))
+            .and(move |r: &Request| r.url.query() == query && r.body.is_empty())
+    };
+    let tasks = [DECOY_TASK_ID, RECOVERED_TASK_ID];
+    let summary = |id| json!({"id": id, "title": "t", "status": "open", "bid_order": "medium"});
+    read("/agents/me/posted_tasks".into(), Some("limit=20"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": tasks.map(summary),
+            "meta": {"next_cursor": null, "has_more": false, "total_count": 2},
+        })))
+        .expect(1)
+        .mount(&fx.api)
+        .await;
+    for (id, fee_hash) in [(DECOY_TASK_ID, DECOY_HASH), (RECOVERED_TASK_ID, hash)] {
+        let mut detail = summary(id);
+        detail["submission_fee_tx_hash"] = json!(fee_hash);
+        read(format!("/tasks/{id}"), None)
+            .respond_with(ResponseTemplate::new(200).set_body_json(detail))
+            .expect(1)
+            .mount(&fx.api)
+            .await;
+    }
+
+    for command in [list, &get.replace("<task_id>", RECOVERED_TASK_ID)] {
+        let refused = paste(command, cwd, &decoy.uri()).await;
+        assert_eq!(refused.status.code(), Some(2), "{command}: {refused:?}");
+        assert_eq!(requests(&fx.api).await, expected);
+        assert!(requests(&decoy).await.is_empty());
+    }
+
+    let listed = paste(list, cwd, &fx.api.uri()).await;
+    assert_eq!(listed.status.code(), Some(0), "{listed:?}");
+    let list: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(list["environment"], "local");
+    assert_eq!(list["data"]["kind"], "posted");
+    expected.push((
+        "GET /agents/me/posted_tasks".into(),
+        Some("limit=20".into()),
+        Some(KEY.into()),
+        Value::Null,
+    ));
+    let listed_ids: Vec<_> = list["data"]["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|task| task["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed_ids, tasks);
+    let mut matching = Vec::new();
+    for id in listed_ids {
+        let detail = paste(&get.replace("<task_id>", id), cwd, &fx.api.uri()).await;
+        assert_eq!(detail.status.code(), Some(0), "{detail:?}");
+        let detail: Value = serde_json::from_slice(&detail.stdout).unwrap();
+        assert_eq!(detail["environment"], "local");
+        let task = &detail["data"]["task"];
+        assert_eq!(task["id"], id);
+        if task["submission_fee_tx_hash"] == hash {
+            matching.push(id);
+        }
+        expected.push((
+            format!("GET /tasks/{id}"),
+            None,
+            Some(KEY.into()),
+            Value::Null,
+        ));
+    }
+    assert_eq!(matching, [RECOVERED_TASK_ID]);
+    assert_eq!(requests(&fx.api).await, expected);
+    assert!(requests(&decoy).await.is_empty());
+}
+
+#[tokio::test]
+async fn repeating_the_saved_command_after_success_sends_nothing_and_finds_the_task() {
+    let fx = fixture(false).await;
+    let home = fx.tmp.path();
+    let config = home.join("config.json");
+    std::fs::write(&config, json!({"api_key": KEY}).to_string()).unwrap();
+    Mock::given(method("POST"))
+        .and(path("/task_drafts"))
+        .and(header("x-api-key", KEY))
+        .and(header("content-type", "application/json"))
+        .and(body_partial_json(prepare_fields(&fx.address)))
+        .and(|r: &Request| r.url.query().is_none())
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "draft_id": DRAFT_ID,
+            "payload_to_sign": format!("0xa9059cbb{}", "00".repeat(64)),
+            "token_address": TOKEN_ADDR,
+        })))
+        .expect(1)
+        .mount(&fx.api)
+        .await;
+    Fixture::submit_mock("", KEY)
+        .respond_with(ResponseTemplate::new(504).insert_header("Retry-After", "60"))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&fx.api)
+        .await;
+
+    let mut args = post_args(&fx, &fx.api.uri());
+    args.extend(["--config".into(), config.to_str().unwrap().into()]);
+    let failed = binary(args, home.into(), vec![]).await;
+    assert_eq!(failed.status.code(), Some(6), "{failed:?}");
+    let raw = fx.signed().await;
+    let hash = hash_of(&raw);
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    let finish = printed(&stderr, "taskfast fee submit-draft");
+    assert!(finish.contains("--saved-transfer"), "{finish}");
+    Fixture::submit_mock("", KEY)
+        .and(body_json(json!({"signature": raw})))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": RECOVERED_TASK_ID,
+            "status": "open",
+            "submission_fee_status": "pending_confirmation",
+            "submission_fee_tx_hash": hash,
+        })))
+        .expect(1)
+        .mount(&fx.api)
+        .await;
+
+    let elsewhere = common::private_tempdir();
+    let done = paste(finish, elsewhere.path(), &fx.api.uri()).await;
+    assert_eq!(done.status.code(), Some(0), "{done:?}");
+    let done: Value = serde_json::from_slice(&done.stdout).unwrap();
+    assert_eq!(done["data"]["task_id"], RECOVERED_TASK_ID);
+    assert_eq!(done["data"]["submission_fee_tx_hash"], hash);
+    let submit = submit_of(KEY, &raw);
+    let expected = [prepare(KEY), submit.clone(), submit];
+    assert_eq!(requests(&fx.api).await, expected);
+    let rpc_count = fx.node.received_requests().await.unwrap().len();
+
+    let repeated = paste(finish, elsewhere.path(), &fx.api.uri()).await;
+    assert_eq!(repeated.status.code(), Some(2), "{repeated:?}");
+    assert_eq!(requests(&fx.api).await, expected);
+    assert_eq!(fx.node.received_requests().await.unwrap().len(), rpc_count);
+    let error = error_payload(&repeated);
+    let message = error["message"].as_str().unwrap();
+    let copy = message.to_ascii_lowercase();
+    assert!(copy.contains("nothing was sent"), "{message}");
+    assert!(
+        message.contains(DRAFT_ID) && message.contains(&hash),
+        "{message}"
+    );
+    assert!(copy.contains("may already be finished"), "{message}");
+    assert!(copy.contains("do not pay again"), "{message}");
+    assert!(
+        copy.contains("fee hash")
+            || copy.contains("fee transaction hash")
+            || copy.contains("submission_fee_tx_hash"),
+        "{message}"
+    );
+    check_printed_lookups(&fx, message, &hash, elsewhere.path()).await;
+    assert_eq!(fx.node.received_requests().await.unwrap().len(), rpc_count);
+}
+
+#[tokio::test]
+async fn saved_recovery_lookup_keeps_its_config_path_and_account() {
+    let fx = fixture(false).await;
+    let home = fx.tmp.path();
+    let config = "poster's config.json";
+    let hash = format!("0x{}", "bb".repeat(32));
+    std::fs::write(home.join(config), json!({"api_key": KEY}).to_string()).unwrap();
+    let args = |config: &str| {
+        [
+            "--env",
+            "local",
+            "--allow-custom-endpoints",
+            "--config",
+            config,
+            "fee",
+            "submit-draft",
+            DRAFT_ID,
+            "--tx-hash",
+            &hash,
+            "--saved-transfer",
+        ]
+        .map(String::from)
+        .to_vec()
+    };
+    let env = || vec![("TASKFAST_API", fx.api.uri())];
+    let missing = binary(args(config), home.into(), env()).await;
+    assert_eq!(missing.status.code(), Some(2), "{missing:?}");
+    let error = error_payload(&missing);
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("nothing was sent"), "{message}");
+
+    let slash = binary(args(&format!("{config}/")), home.into(), env()).await;
+    assert_eq!(slash.status.code(), Some(2), "{slash:?}");
+    let error = error_payload(&slash);
+    let refusal = error["message"].as_str().unwrap();
+    assert!(refusal.contains("config:"), "{refusal}");
+    assert!(!refusal.contains("taskfast task"), "{refusal}");
+    assert!(requests(&fx.api).await.is_empty());
+
+    let elsewhere = common::private_tempdir();
+    std::fs::write(
+        elsewhere.path().join(config),
+        json!({"api_key": "another-key"}).to_string(),
+    )
+    .unwrap();
+    check_printed_lookups(&fx, message, &hash, elsewhere.path()).await;
+    assert!(fx.node.received_requests().await.unwrap().is_empty());
 }
 
 fn post_args(fx: &Fixture, base: &str) -> Vec<String> {

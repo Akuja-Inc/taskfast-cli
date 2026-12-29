@@ -4,10 +4,13 @@
 
 mod common;
 
+use std::future::{poll_fn, Future};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::pin::pin;
 use std::process::{Command, Output, Stdio};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use alloy_consensus::{SignableTransaction, Transaction, TxEnvelope};
@@ -15,6 +18,12 @@ use alloy_eips::eip2718::Decodable2718;
 use alloy_primitives::{keccak256, Address};
 use alloy_signer_local::PrivateKeySigner;
 use serde_json::{json, Value};
+use taskfast_cli::cmd::fee_draft::{run_saved, FeeCommand, SubmitDraftArgs};
+use taskfast_cli::cmd::{CmdError, CmdResult, Ctx};
+use taskfast_cli::tempo_session::{
+    ChainConnection, ChainTarget, Guarded, TempoSession, WalletOpts,
+};
+use taskfast_cli::Environment;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -333,7 +342,7 @@ fn assert_unknown(error: &Value, hash: &str) {
 }
 
 #[tokio::test]
-async fn a_refused_post_sends_no_transaction_and_keeps_the_server_refusal() {
+async fn a_refused_post_checks_the_full_signed_request_contract() {
     for (status, code) in [
         (422, "new_agent_budget_cap"),
         (409, "new_agent_live_task_limit"),
@@ -379,11 +388,26 @@ async fn a_refused_post_sends_no_transaction_and_keeps_the_server_refusal() {
             ],
             "{code}"
         );
-        let prepare: Value = serde_json::from_slice(&requests[0].body).unwrap();
-        assert_eq!(prepare["poster_wallet_address"], rig.address.as_str());
-        assert_eq!(prepare["pickup_deadline_hours"], 24);
-        let submit: Value = serde_json::from_slice(&requests[1].body).unwrap();
-        assert_eq!(submit.as_object().unwrap().len(), 1, "{submit}");
+        for request in &requests {
+            assert_eq!(request.headers["accept"], "application/json");
+            assert_eq!(request.headers["content-type"], "application/json");
+            assert_eq!(request.headers["api-version"], "1.0.0");
+        }
+        assert_eq!(
+            requests[0].body_json::<Value>().unwrap(),
+            json!({
+                "assignment_type": "open",
+                "budget_max": "1.00",
+                "description": "d",
+                "pickup_deadline_hours": 24,
+                "poster_wallet_address": rig.address,
+                "title": "t",
+            })
+        );
+        let submit: Value = requests[1].body_json().unwrap();
+        assert_eq!(submit.as_object().unwrap().len(), 1);
+        let raw = submit["signature"].as_str().unwrap();
+        assert_signed_transfer(raw, &rig.address);
         assert_eq!(rig.journal(), json!({}), "{code}");
     }
 }
@@ -399,19 +423,7 @@ async fn a_post_hands_over_the_signed_transfer_and_prints_its_ids() {
     let [raw] = &rig.signatures().await[..] else {
         panic!("one submit")
     };
-    let bytes = hex::decode(raw.trim_start_matches("0x")).unwrap();
-    let tx = TxEnvelope::decode_2718(&mut bytes.as_slice()).expect("a signed transaction");
-    let TxEnvelope::Legacy(signed) = &tx else {
-        panic!("a legacy transaction: {tx:?}")
-    };
-    let signer = signed
-        .signature()
-        .recover_address_from_prehash(&signed.tx().signature_hash())
-        .unwrap();
-    assert_eq!(format!("{signer:#x}"), rig.address);
-    assert_eq!(tx.to(), Some(TOKEN.parse::<Address>().unwrap()));
-    assert_eq!(tx.input().as_ref(), calldata());
-    assert_eq!(tx.chain_id(), Some(42431));
+    assert_signed_transfer(raw, &rig.address);
     let data = envelope(&out)["data"].clone();
     assert_eq!(data["draft_id"], DRAFT_ID);
     assert_eq!(data["task_id"], TASK_ID);
@@ -419,6 +431,26 @@ async fn a_post_hands_over_the_signed_transfer_and_prints_its_ids() {
     assert_eq!(data["submission_fee_tx_hash"], hash_of(raw));
     assert_eq!(rig.sends().await, 0);
     assert_eq!(rig.journal(), json!({}));
+}
+
+fn assert_signed_transfer(raw: &str, address: &str) {
+    let bytes = hex::decode(raw.strip_prefix("0x").unwrap()).expect("hex voucher");
+    let mut encoded = bytes.as_slice();
+    let tx = TxEnvelope::decode_2718(&mut encoded).expect("a signed transaction");
+    assert!(encoded.is_empty(), "no trailing bytes");
+    let TxEnvelope::Legacy(signed) = &tx else {
+        panic!("expected a legacy transaction")
+    };
+    let signer = signed
+        .signature()
+        .recover_address_from_prehash(&signed.tx().signature_hash())
+        .unwrap();
+    assert_eq!(format!("{signer:#x}"), address);
+    assert_eq!(tx.to(), Some(TOKEN.parse::<Address>().unwrap()));
+    assert_eq!(tx.input().as_ref(), calldata());
+    assert_eq!(tx.chain_id(), Some(42431));
+    assert_eq!(tx.nonce(), 0);
+    assert!(tx.value().is_zero());
 }
 
 /// Forwards to `upstream`, and closes the first submit without an answer.
@@ -536,11 +568,19 @@ async fn a_refusal_after_a_lost_answer_does_not_claim_that_nothing_was_paid() {
 
         let out = rig.post(&["--no-trace"]).await;
 
-        let raw = rig.signatures().await[0].clone();
+        let signatures = rig.signatures().await;
+        let [first, second] = &signatures[..] else {
+            panic!("expected two submits")
+        };
+        assert!(first == second, "repeated submit must use identical bytes");
+        let requests = rig.api.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].url.path(), "/task_drafts");
+        assert_eq!(rig.sends().await, 0);
         let error = error_of(&out);
-        assert_unknown(&error, &hash_of(&raw));
+        assert_unknown(&error, &hash_of(first));
         assert!(message_of(&error).contains(code), "{error}");
-        assert_eq!(rig.journal()[DRAFT_KEY], raw.as_str());
+        assert!(rig.journal()[DRAFT_KEY] == first.as_str());
     }
 }
 
@@ -599,6 +639,71 @@ async fn a_post_killed_during_the_submit_is_finished_with_the_same_signed_bytes(
 }
 
 #[tokio::test]
+async fn a_wrong_type_fee_error_never_exposes_the_signed_payment_in_verbose_output() {
+    let rig = Rig::new().await;
+    let prefix = "\"retry_after_seconds\":";
+    Mock::given(method("POST"))
+        .and(path(format!("/task_drafts/{DRAFT_ID}/submit")))
+        .respond_with(move |req: &wiremock::Request| {
+            let body: Value = req.body_json().unwrap();
+            let raw = body["signature"].as_str().unwrap();
+            ResponseTemplate::new(422)
+                .set_body_raw(format!("{{\n{prefix}\"{raw}\"\n}}"), "application/json")
+        })
+        .expect(1)
+        .mount(&rig.api)
+        .await;
+    let trace = rig.home.path().join("trace");
+    let mut command = rig.post_command(&["--verbose=warn", "--log-format", "json"]);
+    command.env("TASKFAST_TRACE_DIR", &trace);
+
+    let out = output(command).await;
+
+    let requests = rig.api.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].url.path(), "/task_drafts");
+    let signatures = rig.signatures().await;
+    let [raw] = &signatures[..] else {
+        panic!("expected exactly one submit")
+    };
+    let needle = raw[2..].to_ascii_lowercase();
+    let stderr = text(&out.stderr);
+    let stdout = text(&out.stdout);
+    assert!(
+        !stderr.to_ascii_lowercase().contains(&needle),
+        "stderr exposed the signed voucher"
+    );
+    assert!(
+        !stdout.to_ascii_lowercase().contains(&needle),
+        "stdout exposed the signed voucher"
+    );
+    let files: Vec<_> = std::fs::read_dir(trace)
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(!files.is_empty());
+    for file in files {
+        let trace = std::fs::read_to_string(file.path()).unwrap();
+        assert!(
+            !trace.to_ascii_lowercase().contains(&needle),
+            "trace exposed the signed voucher"
+        );
+    }
+    let warning = stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|event| event["level"] == "WARN" && event["fields"]["code"] == 422)
+        .expect("parse warning");
+    assert_eq!(warning["fields"]["kind"], "Data");
+    assert_eq!(warning["fields"]["line"], 2);
+    assert_eq!(warning["fields"]["column"], prefix.len() + raw.len() + 2);
+    assert_eq!(out.status.code(), Some(7));
+    assert_unknown(&error_of(&out), &hash_of(raw));
+    assert!(rig.journal()[DRAFT_KEY] == raw.as_str());
+    assert_eq!(rig.sends().await, 0);
+}
+
+#[tokio::test]
 async fn the_signed_transfer_never_reaches_the_output_or_the_trace() {
     for quiet in [false, true] {
         for (case, reply) in [
@@ -623,13 +728,16 @@ async fn the_signed_transfer_never_reaches_the_output_or_the_trace() {
                             let loud = raw.to_ascii_uppercase();
                             if case == 3 {
                                 ResponseTemplate::new(422)
+                                    .insert_header("x-request-id", loud.as_str())
                                     .set_body_json(json!({"error": loud, "message": raw}))
                             } else {
-                                ResponseTemplate::new(201).set_body_json(json!({
-                                    "id": TASK_ID,
-                                    "status": raw,
-                                    "submission_fee_status": loud,
-                                }))
+                                ResponseTemplate::new(201)
+                                    .insert_header("x-request-id", loud.as_str())
+                                    .set_body_json(json!({
+                                        "id": TASK_ID,
+                                        "status": raw,
+                                        "submission_fee_status": loud,
+                                    }))
                             }
                         })
                         .mount(&rig.api)
@@ -708,7 +816,7 @@ async fn a_wallet_that_cannot_pay_the_fee_stops_before_the_submit() {
 }
 
 #[tokio::test]
-async fn the_wallet_lock_is_held_until_the_submit_has_its_answer() {
+async fn only_a_fresh_post_holds_the_wallet_lock_while_waiting_for_submit() {
     let rig = Rig::new().await;
     rig.on_submit(lost(), Some(1)).await;
     let out = rig.post(&["--no-trace"]).await;
@@ -724,12 +832,16 @@ async fn the_wallet_lock_is_held_until_the_submit_has_its_answer() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let lock = std::fs::File::open(rig.home.path().join(".taskfast-wallet.lock")).unwrap();
-    assert!(
-        fs4::FileExt::try_lock(&lock).is_err(),
-        "free during a repeat"
-    );
+    let unlocked = fs4::FileExt::try_lock(&lock);
+    if unlocked.is_ok() {
+        fs4::FileExt::unlock(&lock).unwrap();
+    }
     assert!(child.wait().unwrap().success());
-    drop(lock);
+    let signed = rig.signatures().await;
+    assert_eq!(signed.len(), 2);
+    assert!(signed[0] == signed[1], "same signed voucher");
+    assert_eq!(rig.sends().await, 0);
+    assert!(unlocked.is_ok(), "saved replay held the lock during HTTP");
 
     let rig = Rig::new().await;
     rig.on_submit(created().set_delay(Duration::from_secs(3)), None)
@@ -743,6 +855,58 @@ async fn the_wallet_lock_is_held_until_the_submit_has_its_answer() {
     assert!(fs4::FileExt::try_lock(&lock).is_err(), "the lock is free");
     assert!(child.wait().unwrap().success());
     fs4::FileExt::try_lock(&lock).expect("free after the post");
+    let signatures = rig.signatures().await;
+    assert_eq!(signatures.len(), 1);
+    assert_signed_transfer(&signatures[0], &rig.address);
+    assert_eq!(rig.sends().await, 0);
+}
+
+#[tokio::test]
+async fn an_explicit_hash_ignores_matching_incomplete_and_corrupt_journals() {
+    for case in ["matching", "incomplete", "corrupt"] {
+        let rig = Rig::new().await;
+        let raw = format!("0x{}", "f8".repeat(40));
+        let hash = hash_of(&raw);
+        let mut journal = json!({ DRAFT_KEY: raw });
+        if case == "matching" {
+            journal[format!("draft-lock:{DRAFT_ID}")] = json!(rig.home.path().join("wallet.json"));
+        }
+        let before = if case == "corrupt" {
+            "not json".into()
+        } else {
+            journal.to_string()
+        };
+        rig.seed_journal(&before);
+        rig.on_submit(created(), None).await;
+
+        let out = output(rig.command(
+            &["--no-trace"],
+            &["fee", "submit-draft", DRAFT_ID, "--tx-hash", &hash],
+        ))
+        .await;
+
+        assert_eq!(out.status.code(), Some(0), "{case}");
+        let signatures = rig.signatures().await;
+        assert!(
+            signatures == std::slice::from_ref(&hash),
+            "{case}: expected only the supplied hash"
+        );
+        assert_eq!(rig.api.received_requests().await.unwrap().len(), 1);
+        let data = envelope(&out)["data"].clone();
+        assert_eq!(data["draft_id"], DRAFT_ID);
+        assert_eq!(data["task_id"], TASK_ID);
+        assert_eq!(data["submission_fee_tx_hash"], hash);
+        assert!(rig.rpc_methods().await.is_empty());
+        assert!(
+            !rig.home.path().join(".taskfast-wallet.lock").exists(),
+            "{case}"
+        );
+        assert!(!text(&out.stderr).contains("cannot be read"), "{case}");
+        assert!(
+            std::fs::read_to_string(rig.journal_path()).unwrap() == before,
+            "{case}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -834,7 +998,16 @@ async fn an_unreadable_saved_transfer_file_stops_submit_draft_before_any_request
 
 #[tokio::test]
 async fn a_saved_transfer_command_never_falls_back_to_the_hash() {
-    for case in ["no entry", "other bytes", "no lock path", "no file"] {
+    for case in [
+        "valid",
+        "no entry",
+        "other bytes",
+        "no lock path",
+        "no file",
+        "corrupt",
+        "unsafe",
+        "unavailable lock",
+    ] {
         let rig = Rig::new().await;
         let command = saved_command(&rig).await;
         let mut journal = rig.journal();
@@ -845,19 +1018,62 @@ async fn a_saved_transfer_command_never_falls_back_to_the_hash() {
                 let map = journal.as_object_mut().unwrap();
                 map.retain(|key, _| !key.starts_with("draft-lock:"));
             }
+            "unavailable lock" => {
+                journal[format!("draft-lock:{DRAFT_ID}")] =
+                    json!(rig.home.path().join("missing/wallet.json"));
+            }
             _ => {}
         }
-        std::fs::write(rig.journal_path(), journal.to_string()).unwrap();
+        let raw = rig.signatures().await.remove(0);
+        let file = rig.journal_path();
+        let bytes = if case == "corrupt" {
+            json!(raw).to_string()
+        } else {
+            journal.to_string()
+        };
+        std::fs::write(&file, &bytes).unwrap();
         if case == "no file" {
-            std::fs::remove_file(rig.journal_path()).unwrap();
+            std::fs::remove_file(&file).unwrap();
+        } else if case == "unsafe" {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
         }
-
+        let rpc_before = rig.rpc_methods().await;
         let out = rig.run_printed(&command).await;
-
-        assert_eq!(out.status.code(), Some(2), "{case}: {}", text(&out.stdout));
+        assert_eq!(rig.rpc_methods().await, rpc_before, "{case}");
+        let signatures = rig.signatures().await;
+        if case == "valid" {
+            assert!(out.status.success());
+            assert!(signatures == [raw.clone(), raw], "one exact replay");
+            assert_eq!(rig.journal(), json!({}));
+            continue;
+        }
+        assert_eq!(
+            out.status.code(),
+            Some(if case == "unavailable lock" { 5 } else { 2 }),
+            "{case}"
+        );
         let message = message_of(&error_of(&out));
+        assert!(
+            !message.to_ascii_lowercase().contains(&raw[2..]),
+            "{case}: exposed the signed voucher"
+        );
         assert!(message.contains("nothing was sent"), "{case}: {message}");
-        assert_eq!(rig.signatures().await.len(), 1, "{case}");
+        assert!(message.contains("Do not pay again"), "{case}: {message}");
+        assert_eq!(signatures.len(), 1, "{case}");
+        assert_eq!(
+            rig.api.received_requests().await.unwrap().len(),
+            2,
+            "{case}"
+        );
+        if case == "no file" {
+            assert!(!file.exists());
+        } else {
+            assert!(
+                std::fs::read_to_string(file).unwrap() == bytes,
+                "{case}: journal changed"
+            );
+        }
     }
 }
 
@@ -962,57 +1178,399 @@ async fn a_correlation_id_that_echoes_the_signed_transfer_is_dropped() {
     }
 }
 
-#[test]
-fn two_replays_on_one_thread_do_not_hang() {
-    use taskfast_cli::cmd::fee_draft::{run, FeeCommand, SubmitDraftArgs};
+impl Rig {
+    fn saved_context(&self) -> Ctx {
+        Ctx {
+            api_key: Some("k".into()),
+            environment: Environment::Local,
+            api_base: Some(self.api_base.clone()),
+            config_path: self.home.path().join(".taskfast/config.json"),
+            allow_custom_endpoints: true,
+            quiet: true,
+            ..Default::default()
+        }
+    }
 
+    fn keystore(&self) -> PathBuf {
+        self.home.path().join("wallet.json")
+    }
+
+    fn save_fixture(&self) -> String {
+        let raw = format!("0x{}", "f8".repeat(40));
+        self.seed_journal(
+            &json!({
+                DRAFT_KEY: raw,
+                format!("draft-lock:{DRAFT_ID}"): self.keystore(),
+                OTHER_TASK: format!("0x{}", "cd".repeat(32)),
+            })
+            .to_string(),
+        );
+        raw
+    }
+
+    async fn session(&self, ctx: &Ctx) -> TempoSession {
+        let rpc_url = self.node.uri();
+        let keystore = self.keystore();
+        let password = self.home.path().join("pw");
+        ChainConnection::connect(
+            ctx,
+            &ctx.client().unwrap(),
+            Some(&rpc_url),
+            ChainTarget::Node,
+        )
+        .await
+        .unwrap()
+        .unlock(
+            ctx,
+            &WalletOpts {
+                keystore: keystore.to_str(),
+                password_file: Some(&password),
+                wallet_address: Some(&self.address),
+                rpc_url: Some(&rpc_url),
+                receipt_timeout: None,
+            },
+            "fixture",
+        )
+        .unwrap()
+    }
+}
+
+async fn replay_saved(ctx: &Ctx, raw: &str) -> CmdResult {
+    run_saved(
+        ctx,
+        FeeCommand::SubmitDraft(SubmitDraftArgs {
+            draft_id: DRAFT_ID.parse().unwrap(),
+            tx_hash: hash_of(raw).parse().unwrap(),
+        }),
+    )
+    .await
+}
+
+async fn poll_pending<T>(mut future: std::pin::Pin<&mut impl Future<Output = T>>) {
+    poll_fn(|cx| {
+        assert!(future.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+}
+
+fn on_one_thread(test: impl Future<Output = ()> + Send + 'static) {
     let (done, finished) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
+    let thread = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .unwrap();
-        runtime.block_on(async move {
-            let rig = Rig::new().await;
-            rig.on_submit(created().set_delay(Duration::from_millis(300)), None)
-                .await;
-            let raw = format!("0x{}", "f8".repeat(40));
-            let keystore = rig.home.path().join("wallet.json");
-            rig.seed_journal(
-                &json!({
-                    DRAFT_KEY: raw,
-                    format!("draft-lock:{DRAFT_ID}"): keystore.to_str().unwrap(),
-                })
-                .to_string(),
-            );
-            let ctx = taskfast_cli::cmd::Ctx {
-                api_key: Some("k".into()),
-                environment: taskfast_cli::Environment::Local,
-                api_base: Some(rig.api_base.clone()),
-                config_path: rig.home.path().join(".taskfast/config.json"),
-                allow_custom_endpoints: true,
-                quiet: true,
-                ..Default::default()
-            };
-            let replay = || {
-                let args = SubmitDraftArgs {
-                    draft_id: DRAFT_ID.parse().unwrap(),
-                    tx_hash: hash_of(&raw).parse().unwrap(),
-                };
-                run(&ctx, FeeCommand::SubmitDraft(args))
-            };
-            let (a, b) = tokio::join!(replay(), replay());
-            done.send((
-                a.is_ok(),
-                b.is_ok(),
-                rig.signatures().await == [raw.clone(), raw.clone()],
-            ))
-            .unwrap();
-        });
+            .unwrap()
+            .block_on(test);
+        done.send(()).unwrap();
     });
+    match finished.recv_timeout(Duration::from_secs(40)) {
+        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => thread.join().unwrap(),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("wallet operations blocked the single runtime thread")
+        }
+    }
+}
 
-    let outcome = finished
-        .recv_timeout(Duration::from_secs(20))
-        .expect("two replays joined on one thread must not hang");
-    assert_eq!(outcome, (true, true, true));
+async fn saved_replay_overlaps_send(guarded: bool, replay_first: bool, refuse: bool) {
+    let rig = Rig::new().await;
+    let raw = rig.save_fixture();
+    let ctx = rig.saved_context();
+    let session = rig.session(&ctx).await;
+    Mock::given(method("POST"))
+        .and(|req: &wiremock::Request| {
+            req.body_json::<Value>().unwrap()["method"] == "eth_sendRawTransaction"
+        })
+        .respond_with(|req: &wiremock::Request| {
+            wiremock::Respond::respond(
+                &Node {
+                    empty_wallet: false,
+                },
+                req,
+            )
+            .set_delay(Duration::from_millis(600))
+        })
+        .with_priority(1)
+        .mount(&rig.node)
+        .await;
+    rig.on_submit(created().set_delay(Duration::from_secs(3)), None)
+        .await;
+    let guard_ran = tokio::sync::Notify::new();
+    let mut replay = pin!(replay_saved(&ctx, &raw));
+    let mut send = pin!(async {
+        let target = TOKEN.parse().unwrap();
+        if guarded {
+            let result = session
+                .send_transaction_and_wait_guarded(
+                    target,
+                    calldata().into(),
+                    "fixture",
+                    None,
+                    || async {
+                        let lock =
+                            std::fs::File::open(rig.home.path().join(".taskfast-wallet.lock"))
+                                .unwrap();
+                        assert!(
+                            fs4::FileExt::try_lock(&lock).is_err(),
+                            "guard must run under the wallet lock"
+                        );
+                        guard_ran.notify_one();
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                        if refuse {
+                            Err(CmdError::Usage("guard refused".into()))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+                .await;
+            if refuse {
+                assert!(
+                    matches!(result, Err(Guarded::Refused(CmdError::Usage(m))) if m == "guard refused")
+                );
+                Err(())
+            } else {
+                result.map_err(|_| ())
+            }
+        } else {
+            session
+                .send_transaction(target, calldata().into())
+                .await
+                .map_err(|_| ())
+        }
+    });
+    let (replayed, sent) = if replay_first {
+        tokio::select! {
+            _ = &mut replay => panic!("replay must be awaiting its HTTP answer"),
+            () = rig.submit_arrived() => {}
+        }
+        let sent = tokio::select! {
+            result = &mut send => result,
+            _ = &mut replay => panic!("normal send must finish before the delayed replay reply"),
+        };
+        (replay.await, sent)
+    } else {
+        tokio::select! {
+            _ = &mut send => panic!("send must be awaiting its HTTP answer or its guard"),
+            () = async {
+                if guarded {
+                    guard_ran.notified().await;
+                } else {
+                    while rig.sends().await == 0 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }
+            } => {}
+        }
+        poll_pending(replay.as_mut()).await;
+        tokio::join!(replay, send)
+    };
+    assert!(replayed.is_ok());
+    assert_eq!(sent.is_err(), refuse);
+    assert_eq!(rig.sends().await, usize::from(!refuse));
+    assert!(
+        rig.signatures().await == std::slice::from_ref(&raw),
+        "one saved voucher"
+    );
+    assert_eq!(rig.api.received_requests().await.unwrap().len(), 1);
+}
+
+#[test]
+fn a_saved_replay_and_a_normal_send_finish_on_one_runtime_thread() {
+    on_one_thread(async {
+        for replay_first in [false, true] {
+            saved_replay_overlaps_send(false, replay_first, false).await;
+        }
+    });
+}
+
+#[test]
+fn a_guarded_send_and_a_saved_replay_finish_without_weakening_the_guard() {
+    on_one_thread(async {
+        for (replay_first, refuse) in [(false, false), (true, false), (false, true)] {
+            saved_replay_overlaps_send(true, replay_first, refuse).await;
+        }
+    });
+}
+
+#[tokio::test]
+async fn a_waiting_saved_replay_rechecks_the_entry_before_submitting() {
+    for case in [
+        "unchanged",
+        "missing",
+        "new bytes",
+        "new path",
+        "unreadable",
+    ] {
+        let rig = Rig::new().await;
+        let raw = rig.save_fixture();
+        let ctx = rig.saved_context();
+        let mut journal = rig.journal();
+        rig.on_submit(created(), None).await;
+        let lock_path = rig.home.path().join(".taskfast-wallet.lock");
+        let lock = std::fs::File::create_new(lock_path).unwrap();
+        fs4::FileExt::lock(&lock).unwrap();
+        let mut replay = pin!(replay_saved(&ctx, &raw));
+        poll_pending(replay.as_mut()).await;
+        assert!(rig.api.received_requests().await.unwrap().is_empty());
+
+        match case {
+            "missing" => {
+                journal.as_object_mut().unwrap().remove(DRAFT_KEY);
+            }
+            "new bytes" => journal[DRAFT_KEY] = json!("0x01"),
+            "new path" => {
+                journal[format!("draft-lock:{DRAFT_ID}")] =
+                    json!(rig.home.path().join("second.json"))
+            }
+            _ => {}
+        }
+        let expected = if case == "unreadable" {
+            "not json".into()
+        } else {
+            journal.to_string()
+        };
+        std::fs::write(rig.journal_path(), &expected).unwrap();
+        drop(lock);
+        let result = replay.await;
+
+        assert!(rig.rpc_methods().await.is_empty());
+        if case == "unchanged" {
+            assert!(result.is_ok());
+            assert!(rig.signatures().await == std::slice::from_ref(&raw));
+            assert_eq!(rig.api.received_requests().await.unwrap().len(), 1);
+        } else {
+            assert_eq!(
+                result.err().map(|e| e.exit_code().as_u8()),
+                Some(2),
+                "{case}: replay must refuse"
+            );
+            assert!(
+                rig.api.received_requests().await.unwrap().is_empty(),
+                "{case}"
+            );
+            assert!(
+                std::fs::read_to_string(rig.journal_path()).unwrap() == expected,
+                "{case}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_replay_answer_does_not_clear_a_newer_saved_entry() {
+    for case in ["unchanged", "new bytes", "new path"] {
+        let rig = Rig::new().await;
+        let raw = rig.save_fixture();
+        let ctx = rig.saved_context();
+        let mut journal = rig.journal();
+        rig.on_submit(created().set_delay(Duration::from_millis(500)), None)
+            .await;
+        let mut replay = pin!(replay_saved(&ctx, &raw));
+        tokio::select! {
+            _ = &mut replay => panic!("replay finished before the update"),
+            () = rig.submit_arrived() => {}
+        }
+        match case {
+            "new bytes" => journal[DRAFT_KEY] = json!("0x01"),
+            "new path" => {
+                journal[format!("draft-lock:{DRAFT_ID}")] =
+                    json!(rig.home.path().join("second.json"))
+            }
+            _ => {}
+        }
+        std::fs::write(rig.journal_path(), journal.to_string()).unwrap();
+
+        assert!(replay.await.is_ok());
+
+        if case == "unchanged" {
+            let map = journal.as_object_mut().unwrap();
+            map.remove(DRAFT_KEY);
+            map.remove(&format!("draft-lock:{DRAFT_ID}"));
+        }
+        assert!(
+            rig.journal() == journal,
+            "{case}: preserve every other entry"
+        );
+        assert!(rig.signatures().await == std::slice::from_ref(&raw));
+        assert_eq!(rig.api.received_requests().await.unwrap().len(), 1);
+        assert!(rig.rpc_methods().await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn overlapping_saved_replays_can_only_submit_the_same_draft_and_bytes() {
+    for success_first in [None, Some(false), Some(true)] {
+        let rig = Rig::new().await;
+        let raw = rig.save_fixture();
+        let ctx = rig.saved_context();
+        let conflict = refused(409, "retry_in_progress");
+        let (first, second) = if success_first == Some(true) {
+            (created(), conflict)
+        } else {
+            (conflict, created())
+        };
+        rig.on_submit(first.set_delay(Duration::from_millis(500)), Some(1))
+            .await;
+        if success_first.is_some() {
+            rig.on_submit(second.set_delay(Duration::from_millis(800)), Some(1))
+                .await;
+        }
+
+        let mut a = pin!(replay_saved(&ctx, &raw));
+        tokio::select! {
+            _ = &mut a => panic!("first replay finished before overlap"),
+            () = rig.submit_arrived() => {}
+        }
+        let other = if success_first.is_some() {
+            let mut b = pin!(replay_saved(&ctx, &raw));
+            tokio::select! {
+                _ = &mut a => panic!("first replay finished before the second request"),
+                _ = &mut b => panic!("second replay finished before both requests arrived"),
+                () = async {
+                    while rig.signatures().await.len() < 2 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                } => {}
+            }
+            let first = a.await;
+            assert_eq!(first.is_ok(), success_first == Some(true));
+            if let Err(error) = first {
+                assert!(rig.journal()[DRAFT_KEY] == raw.as_str());
+                assert_unknown_replay(error, &raw);
+            }
+            b.await
+        } else {
+            a.await
+        };
+        if success_first == Some(false) {
+            assert!(other.is_ok());
+        } else {
+            assert_unknown_replay(other.err().unwrap(), &raw);
+        }
+        let expected = if success_first.is_some() { 2 } else { 1 };
+        let seen = rig.signatures().await;
+        assert_eq!(seen.len(), expected);
+        assert!(seen.iter().all(|s| *s == raw), "same bytes on all submits");
+        if success_first.is_some() {
+            assert_eq!(
+                replay_saved(&ctx, &raw)
+                    .await
+                    .err()
+                    .map(|e| e.exit_code().as_u8()),
+                Some(2)
+            );
+        } else {
+            assert!(rig.journal()[DRAFT_KEY] == raw.as_str());
+        }
+        assert_eq!(rig.api.received_requests().await.unwrap().len(), expected);
+        assert!(rig.rpc_methods().await.is_empty());
+    }
+}
+
+fn assert_unknown_replay(error: CmdError, raw: &str) {
+    let recovery = error.recovery().unwrap();
+    assert_eq!(recovery.signed_tx_hash, hash_of(raw));
+    assert!(recovery.text.contains("Do not run `taskfast post` again"));
+    assert!(!recovery.text.contains("a fresh `taskfast post` safe"));
 }

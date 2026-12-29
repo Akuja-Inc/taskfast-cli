@@ -2,6 +2,9 @@
 //! `taskfast fee submit-draft`: finish a draft whose fee is already paid, with
 //! the real binary, an empty environment and no wallet.
 
+mod common;
+
+use std::path::Path;
 use std::process::Output;
 
 use serde_json::{json, Value};
@@ -16,15 +19,26 @@ fn tx_hash() -> String {
 }
 
 async fn submit_draft(api: &MockServer, extra: &[&str], hash: &str) -> Output {
-    let home = tempfile::tempdir().unwrap();
+    let home = common::private_tempdir();
+    run_cli(
+        api,
+        home.path(),
+        extra,
+        &["fee", "submit-draft", DRAFT_ID, "--tx-hash", hash],
+    )
+    .await
+}
+
+async fn run_cli(api: &MockServer, home: &Path, extra: &[&str], args: &[&str]) -> Output {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"));
     command
-        .current_dir(home.path())
+        .current_dir(home)
         .env_clear()
+        .env("TEMPO_RPC_URL", api.uri())
         .args(["--no-trace", "--env", "local", "--allow-custom-endpoints"])
         .args(["--api-base", &api.uri(), "--api-key", "k"])
         .args(extra)
-        .args(["fee", "submit-draft", DRAFT_ID, "--tx-hash", hash]);
+        .args(args);
     tokio::task::spawn_blocking(move || command.output().unwrap())
         .await
         .unwrap()
@@ -86,7 +100,9 @@ async fn fee_submit_draft_makes_the_task_with_one_request_and_no_wallet() {
         ResponseTemplate::new(201).set_body_json(json!({
             "id": TASK_ID,
             "status": "open",
-            "submission_fee_status": "pending_confirmation",
+            "bid_order": "medium",
+            "submission_fee_status": null,
+            "submission_fee_tx_hash": tx_hash(),
         })),
     )
     .await;
@@ -102,8 +118,175 @@ async fn fee_submit_draft_makes_the_task_with_one_request_and_no_wallet() {
             "draft_id": DRAFT_ID,
             "submission_fee_tx_hash": tx_hash(),
             "status": "open",
-            "submission_fee_status": "pending_confirmation",
+            "submission_fee_status": null,
             "message": null,
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_blocked_hash_only_submit_defers_payment_advice_to_task_detail() {
+    const BLOCKED: &str = "blocked_on_submission_fee_debt";
+    let hash = tx_hash();
+    let lookup = format!("taskfast task get {TASK_ID}");
+    for (server_hash, fee_status) in [
+        (Some(hash.as_str()), Some("pending_confirmation")),
+        (Some(hash.as_str()), None),
+        (None, None),
+    ] {
+        for next_action in [None, Some("retry_submission_fee")] {
+            let api = MockServer::start().await;
+            let home = common::private_tempdir();
+            mount_submit(
+                &api,
+                ResponseTemplate::new(201).set_body_json(json!({
+                    "id": TASK_ID,
+                    "status": BLOCKED,
+                    "bid_order": "medium",
+                    "submission_fee_status": fee_status,
+                    "submission_fee_tx_hash": server_hash,
+                })),
+            )
+            .await;
+            Mock::given(method("GET"))
+                .and(path(format!("/tasks/{TASK_ID}")))
+                .and(header("x-api-key", "k"))
+                .and(header("accept", "application/json"))
+                .and(header("api-version", "1.0.0"))
+                .and(|r: &wiremock::Request| {
+                    r.url.query().is_none()
+                        && r.body.is_empty()
+                        && !r.headers.contains_key("content-type")
+                })
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "id": TASK_ID,
+                    "status": BLOCKED,
+                    "bid_order": "medium",
+                    "submission_fee_tx_hash": hash,
+                    "submission_fee_status": "failed",
+                    "actionable": false,
+                    "blocked_reason": "submission_fee_debt",
+                    "next_action": next_action,
+                })))
+                .expect(1)
+                .mount(&api)
+                .await;
+
+            let submitted = run_cli(
+                &api,
+                home.path(),
+                &[],
+                &["fee", "submit-draft", DRAFT_ID, "--tx-hash", &hash],
+            )
+            .await;
+            assert_eq!(submitted.status.code(), Some(0), "{submitted:?}");
+            assert_eq!(requests(&api).await, one_submit());
+            let submit = envelope(&submitted);
+            assert_eq!(submit["ok"], true);
+            let data = &submit["data"];
+            let message = data["message"].as_str().unwrap();
+            assert_eq!(
+                *data,
+                json!({
+                    "task_id": TASK_ID,
+                    "draft_id": DRAFT_ID,
+                    "submission_fee_tx_hash": hash,
+                    "status": BLOCKED,
+                    "submission_fee_status": fee_status,
+                    "message": message,
+                })
+            );
+            let got = run_cli(&api, home.path(), &[], &["task", "get", TASK_ID]).await;
+            assert_eq!(got.status.code(), Some(0), "{got:?}");
+            let detail = envelope(&got);
+            assert_eq!(detail["ok"], true);
+            let task = &detail["data"]["task"];
+            assert_eq!(task["id"], TASK_ID);
+            assert_eq!(task["status"], BLOCKED);
+            assert_eq!(task["submission_fee_status"], "failed");
+            assert_eq!(task["next_action"], json!(next_action));
+            let [post] = one_submit();
+            assert_eq!(
+                requests(&api).await,
+                [
+                    post,
+                    (
+                        format!("GET /tasks/{TASK_ID}"),
+                        None,
+                        Some("k".into()),
+                        Value::Null
+                    ),
+                ]
+            );
+
+            let stderr = String::from_utf8_lossy(&submitted.stderr);
+            for text in [message, stderr.as_ref()] {
+                let lower = text.to_ascii_lowercase();
+                assert!(
+                    ![
+                        "confirming",
+                        "pending on-chain confirmation",
+                        "once confirmed"
+                    ]
+                    .into_iter()
+                    .any(|phrase| lower.contains(phrase)),
+                    "{text}"
+                );
+                assert!(text.contains(&lookup), "{text}");
+                assert!(!text.contains("taskfast task retry-fee"), "{text}");
+            }
+            assert!(message.contains("data.task.next_action"), "{message}");
+            assert!(message.contains("retry_submission_fee"), "{message}");
+            if server_hash.is_none() {
+                assert!(
+                    message.contains("TaskFast has not recorded a fee transfer for this task yet."),
+                    "{message}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_hash_only_submit_reports_the_different_server_fee_hash_without_paying_again() {
+    let api = MockServer::start().await;
+    let server_hash = format!("0x{}", "cd".repeat(32));
+    mount_submit(
+        &api,
+        ResponseTemplate::new(201).set_body_json(json!({
+            "id": TASK_ID,
+            "status": "open",
+            "bid_order": "medium",
+            "submission_fee_status": null,
+            "submission_fee_tx_hash": server_hash,
+        })),
+    )
+    .await;
+
+    let out = submit_draft(&api, &[], &tx_hash()).await;
+
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(requests(&api).await, one_submit());
+    let submit = envelope(&out);
+    assert_eq!(submit["ok"], true);
+    assert_eq!(submit["data"]["submission_fee_tx_hash"], server_hash);
+    let message = submit["data"]["message"].as_str().unwrap();
+    for sentence in [
+        "TaskFast already has this draft with another fee transfer.",
+        "This run paid nothing more.",
+        "Do not pay again.",
+    ] {
+        assert!(message.contains(sentence), "{message}");
+    }
+    assert_eq!(
+        submit["data"],
+        json!({
+            "task_id": TASK_ID,
+            "draft_id": DRAFT_ID,
+            "submission_fee_tx_hash": server_hash,
+            "status": "open",
+            "submission_fee_status": null,
+            "message": message,
         })
     );
 }
@@ -156,16 +339,63 @@ async fn fee_submit_draft_reports_a_server_refusal_and_keeps_the_ids() {
 async fn fee_submit_draft_dry_run_sends_nothing() {
     let api = MockServer::start().await;
 
-    let out = submit_draft(&api, &["--dry-run"], &tx_hash()).await;
+    let home = common::private_tempdir();
+    let state = home.path().join(".taskfast");
+    taskfast_cli::config::Config::default()
+        .save(&state.join("config.json"))
+        .unwrap();
+    let journal = state.join("fee_retries.json");
+    let hash = format!("{:#x}", alloy_primitives::keccak256([1u8]));
+    let original = json!({
+        format!("draft:{DRAFT_ID}"): "0x01",
+        format!("draft-lock:{DRAFT_ID}"): home.path().join("wallet.json"),
+    })
+    .to_string();
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    use std::io::Write;
+    options
+        .write(true)
+        .create_new(true)
+        .open(&journal)
+        .unwrap()
+        .write_all(original.as_bytes())
+        .unwrap();
 
-    assert_eq!(out.status.code(), Some(0));
-    assert_eq!(requests(&api).await, []);
-    assert_eq!(
-        envelope(&out)["data"],
-        json!({
-            "action": "would_submit_draft",
-            "draft_id": DRAFT_ID,
-            "submission_fee_tx_hash": tx_hash(),
-        })
-    );
+    for flags in [
+        ["--dry-run"].as_slice(),
+        ["--dry-run", "--saved-transfer"].as_slice(),
+    ] {
+        let out = run_cli(
+            &api,
+            home.path(),
+            flags,
+            &["fee", "submit-draft", DRAFT_ID, "--tx-hash", &hash],
+        )
+        .await;
+
+        assert_eq!(out.status.code(), Some(0), "{flags:?}: {out:?}");
+        let dry_run = envelope(&out);
+        assert_eq!(dry_run["ok"], true);
+        assert_eq!(dry_run["dry_run"], true);
+        assert_eq!(
+            dry_run["data"],
+            json!({
+                "action": "would_submit_draft",
+                "draft_id": DRAFT_ID,
+                "submission_fee_tx_hash": hash,
+            }),
+            "{flags:?}"
+        );
+        assert_eq!(requests(&api).await, [], "{flags:?}");
+        assert_eq!(
+            std::fs::read(&journal).unwrap(),
+            original.as_bytes(),
+            "{flags:?}"
+        );
+    }
 }
