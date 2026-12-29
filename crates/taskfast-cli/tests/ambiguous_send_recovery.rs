@@ -693,7 +693,7 @@ async fn check_printed_lookups(fx: &Fixture, message: &str, hash: &str, cwd: &Pa
         let refused = paste(command, cwd, &decoy.uri()).await;
         assert_eq!(refused.status.code(), Some(2), "{command}: {refused:?}");
         assert_eq!(requests(&fx.api).await, expected);
-        assert!(requests(&decoy).await.is_empty());
+        assert_eq!(requests(&decoy).await.len(), 0);
     }
 
     let listed = paste(list, cwd, &fx.api.uri()).await;
@@ -734,7 +734,7 @@ async fn check_printed_lookups(fx: &Fixture, message: &str, hash: &str, cwd: &Pa
     }
     assert_eq!(matching, [RECOVERED_TASK_ID]);
     assert_eq!(requests(&fx.api).await, expected);
-    assert!(requests(&decoy).await.is_empty());
+    assert_eq!(requests(&decoy).await.len(), 0);
 }
 
 #[tokio::test]
@@ -857,7 +857,7 @@ async fn saved_recovery_lookup_keeps_its_config_path_and_account() {
     let refusal = error["message"].as_str().unwrap();
     assert!(refusal.contains("config:"), "{refusal}");
     assert!(!refusal.contains("taskfast task"), "{refusal}");
-    assert!(requests(&fx.api).await.is_empty());
+    assert_eq!(requests(&fx.api).await.len(), 0);
 
     let elsewhere = common::private_tempdir();
     std::fs::write(

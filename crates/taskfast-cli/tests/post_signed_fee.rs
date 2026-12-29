@@ -921,7 +921,7 @@ async fn an_explicit_hash_ignores_matching_incomplete_and_corrupt_journals() {
         assert_eq!(data["draft_id"], DRAFT_ID);
         assert_eq!(data["task_id"], TASK_ID);
         assert_eq!(data["submission_fee_tx_hash"], hash);
-        assert!(rig.rpc_methods().await.is_empty());
+        assert_eq!(rig.rpc_methods().await.len(), 0);
         assert!(
             !rig.home.path().join(".taskfast-wallet.lock").exists(),
             "{case}"
@@ -1459,7 +1459,7 @@ async fn a_waiting_saved_replay_rechecks_the_entry_before_submitting() {
         drop(lock);
         let result = replay.await;
 
-        assert!(rig.rpc_methods().await.is_empty());
+        assert_eq!(rig.rpc_methods().await.len(), 0);
         if case == "unchanged" {
             assert!(result.is_ok());
             assert!(
@@ -1525,7 +1525,7 @@ async fn a_replay_answer_does_not_clear_a_newer_saved_entry() {
             "send the original voucher once"
         );
         assert_eq!(rig.api.received_requests().await.unwrap().len(), 1);
-        assert!(rig.rpc_methods().await.is_empty());
+        assert_eq!(rig.rpc_methods().await.len(), 0);
     }
 }
 
@@ -1613,7 +1613,7 @@ async fn overlapping_saved_replays_can_only_submit_the_same_draft_and_bytes() {
             );
         }
         assert_eq!(rig.api.received_requests().await.unwrap().len(), expected);
-        assert!(rig.rpc_methods().await.is_empty());
+        assert_eq!(rig.rpc_methods().await.len(), 0);
     }
 }
 
