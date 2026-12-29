@@ -933,6 +933,7 @@ async fn mount_task_detail(fx: &Fixture, next_action: Option<&str>) -> Seen {
     (format!("GET {route}"), None, Some(KEY.into()), Value::Null)
 }
 
+#[cfg(target_os = "linux")]
 fn hash_submit_args(config: &OsStr) -> Vec<OsString> {
     let mut args = ["--env", "local", "--allow-custom-endpoints", "--config"]
         .map(OsString::from)
