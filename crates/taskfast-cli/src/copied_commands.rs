@@ -148,22 +148,38 @@ fn game_commands(html: &str) -> String {
 }
 
 /// The commands named inside a sentence: `code` spans in markdown, and the
-/// escaped ones in the script that writes llms.txt.
-fn inline_commands(path: &str, text: &str) -> Vec<String> {
-    let spans: Vec<&str> = match path.rsplit_once('.') {
+/// escaped ones in the script that writes llms.txt. Each comes with whether
+/// the word before it says to run it.
+fn inline_commands(path: &str, text: &str) -> Vec<(String, bool)> {
+    let pieces: Vec<Vec<&str>> = match path.rsplit_once('.') {
         Some((_, "md")) => text
             .split("```")
             .step_by(2)
-            .flat_map(|prose| prose.split('`').skip(1).step_by(2))
+            .map(|prose| prose.split('`').collect())
             .collect(),
-        Some((_, "mjs")) => text.split("\\`").skip(1).step_by(2).collect(),
+        Some((_, "mjs")) => vec![text.split("\\`").collect()],
         _ => Vec::new(),
     };
-    spans
-        .into_iter()
-        .filter(|span| span.starts_with("taskfast ") && !span.contains("<command>"))
-        // A table cell writes a pipe as `\|`.
-        .map(|span| span.replace("\\|", "|"))
+    pieces
+        .iter()
+        // Text and spans take turns.
+        .flat_map(|parts| parts.as_chunks::<2>().0)
+        .filter(|pair| pair[1].starts_with("taskfast ") && !pair[1].contains("<command>"))
+        .map(|pair| {
+            let before = pair[0].trim_end();
+            let before = before
+                .strip_suffix(':')
+                .unwrap_or(before)
+                .to_ascii_lowercase();
+            let mut said = before
+                .split_whitespace()
+                .rev()
+                .map(|word| word.trim_start_matches(|c: char| !c.is_ascii_alphabetic()));
+            let told_to_run = said.next() == Some("run")
+                && !matches!(said.next(), Some("not" | "never" | "don't" | "don’t"));
+            // A table cell writes a pipe as `\|`.
+            (pair[1].replace("\\|", "|"), told_to_run)
+        })
         .collect()
 }
 
@@ -217,15 +233,16 @@ fn check(path: &str, text: &str) -> (usize, Vec<String>) {
     let whole = commands(&shell);
     let inline = inline_commands(path, text);
     let checked = whole.len() + inline.len();
-    for (command, in_sentence) in whole
+    for (command, in_sentence, told_to_run) in whole
         .into_iter()
-        .map(|c| (c, false))
-        .chain(inline.into_iter().map(|c| (c, true)))
+        .map(|c| (c, false, true))
+        .chain(inline.into_iter().map(|(c, told)| (c, true, told)))
     {
         let words = words(&fill_placeholders(&command));
         match Cli::try_parse_from(&words) {
             // A sentence may name a command without all it needs, or ask for
-            // its help. An example must have all its arguments.
+            // its help. An example, or a command the reader is told to run,
+            // must have all its arguments.
             Err(e)
                 if in_sentence
                     && match e.kind() {
@@ -233,7 +250,7 @@ fn check(path: &str, text: &str) -> (usize, Vec<String>) {
                         | ErrorKind::DisplayVersion
                         | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => true,
                         ErrorKind::MissingRequiredArgument | ErrorKind::MissingSubcommand => {
-                            !is_example(&command)
+                            !told_to_run && !is_example(&command)
                         }
                         _ => false,
                     } => {}
@@ -272,7 +289,30 @@ fn documented_commands_parse() {
         );
         wrong.extend(errors);
     }
+    wrong.extend(event_table_errors(&root));
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// People run the commands in the poster's event table as events arrive, in
+/// either shipped copy of the guide.
+fn event_table_errors(root: &std::path::Path) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for path in [
+        "skills/taskfast-agent/reference/POSTER.md",
+        "crates/taskfast-cli/skills/taskfast-agent/reference/POSTER.md",
+    ] {
+        let text = std::fs::read_to_string(root.join(path))
+            .unwrap_or_else(|e| panic!("{path}: {e}"))
+            .replace("\r\n", "\n");
+        let (_, table) = text
+            .split_once("\n## Poster event dispatch\n")
+            .unwrap_or_else(|| panic!("{path}: no event table"));
+        let rows: Vec<&str> = table.lines().filter(|line| line.starts_with('|')).collect();
+        let (checked, errors) = check(path, &rows.join("\n"));
+        assert!(checked > 0, "{path}: no command in the event table");
+        wrong.extend(errors);
+    }
+    wrong
 }
 
 /// Pages that say to read bids again. The rest of their commands are not all
@@ -316,8 +356,37 @@ fn a_bad_option_in_any_format_is_found() {
             "a.md",
             "`taskfast escrow payout-approval --wallet-password-file f`\n",
         ),
+        ("a.md", "Then run `taskfast task bids` again.\n"),
+        ("a.mjs", "- Then run \\`taskfast task bids\\` again.\n"),
     ] {
         let (_, wrong) = check(path, text);
         assert_eq!(wrong.len(), 1, "{path}: {text}");
+    }
+}
+
+#[test]
+fn inline_run_instructions_require_ids_but_mentions_do_not() {
+    for (path, tick) in [("a.md", "`"), ("a.mjs", "\\`")] {
+        let errors = |lead: &str, command: &str| {
+            let text = format!("- {lead} {tick}{command}{tick} again.\n");
+            let (checked, wrong) = check(path, &text);
+            assert_eq!(checked, 1, "{path}: {text}");
+            wrong
+        };
+        for lead in ["Run", "Run:", "Then run"] {
+            assert!(
+                errors(lead, "taskfast task bids <task-id>").is_empty(),
+                "{path}: {lead}"
+            );
+            let wrong = errors(lead, "taskfast task bids");
+            assert!(
+                wrong.len() == 1 && wrong[0].contains("<ID>"),
+                "{path}: {lead}: {wrong:?}"
+            );
+        }
+        for lead in ["See", "After a budget overrun", "Do not run", "Never run"] {
+            let wrong = errors(lead, "taskfast task bids");
+            assert!(wrong.is_empty(), "{path}: {lead}: {wrong:?}");
+        }
     }
 }
