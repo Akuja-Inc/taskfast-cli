@@ -1,6 +1,6 @@
 [package]
 name = "taskfast-client"
-version = "6.1.0"
+version = "6.1.1"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true

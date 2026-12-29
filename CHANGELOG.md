@@ -13,6 +13,8 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+## [6.1.1] - 2026-12-29
+
 ### Fixed
 
 - Redact hex runs longer than 64 digits in draft-submit responses and correlation IDs without hiding 32-byte hashes. `fee submit-draft` sends only the hash unless `--saved-transfer` is set. Saved replays check the journal under the wallet lock, then release the lock before waiting for TaskFast. The success envelope and trace use a valid 32-byte server fee hash or retain the supplied hash for lookup. A blocked task with another recorded fee hash still requires TaskFast to authorize a replacement. The printed replacement command defaults to the usable draft-submit config. The config from an earlier replacement attempt takes precedence so the CLI can reuse its journal. (#499)
