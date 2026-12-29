@@ -289,7 +289,30 @@ fn documented_commands_parse() {
         );
         wrong.extend(errors);
     }
+    wrong.extend(event_table_errors(&root));
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// People run the commands in the poster's event table as events arrive, in
+/// either shipped copy of the guide.
+fn event_table_errors(root: &std::path::Path) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for path in [
+        "skills/taskfast-agent/reference/POSTER.md",
+        "crates/taskfast-cli/skills/taskfast-agent/reference/POSTER.md",
+    ] {
+        let text = std::fs::read_to_string(root.join(path))
+            .unwrap_or_else(|e| panic!("{path}: {e}"))
+            .replace("\r\n", "\n");
+        let (_, table) = text
+            .split_once("\n## Poster event dispatch\n")
+            .unwrap_or_else(|| panic!("{path}: no event table"));
+        let rows: Vec<&str> = table.lines().filter(|line| line.starts_with('|')).collect();
+        let (checked, errors) = check(path, &rows.join("\n"));
+        assert!(checked > 0, "{path}: no command in the event table");
+        wrong.extend(errors);
+    }
+    wrong
 }
 
 /// Pages that say to read bids again. The rest of their commands are not all
@@ -366,21 +389,4 @@ fn inline_run_instructions_require_ids_but_mentions_do_not() {
             assert!(wrong.is_empty(), "{path}: {lead}: {wrong:?}");
         }
     }
-}
-
-/// People run the commands in the poster's event table as events arrive.
-#[test]
-fn poster_event_table_commands_parse() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let path = "skills/taskfast-agent/reference/POSTER.md";
-    let text = std::fs::read_to_string(root.join(path))
-        .unwrap()
-        .replace("\r\n", "\n");
-    let (_, table) = text
-        .split_once("\n## Poster event dispatch\n")
-        .expect("the event table");
-    let rows: Vec<&str> = table.lines().filter(|line| line.starts_with('|')).collect();
-    let (checked, wrong) = check(path, &rows.join("\n"));
-    assert!(checked > 0, "{path}: no command in the event table");
-    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
