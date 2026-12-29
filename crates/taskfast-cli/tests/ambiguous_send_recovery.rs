@@ -1227,6 +1227,7 @@ async fn assert_saved_replacement_retry(used_another_config: bool) {
     let retry_prefix = format!("taskfast fee retry {RECOVERED_TASK_ID}");
     let retry = printed(message, &retry_prefix);
     let config_flag = |path: &Path| {
+        let path = path.canonicalize().unwrap();
         format!(
             "--config '{}'",
             path.to_str().unwrap().replace('\'', "'\\''")
@@ -1248,7 +1249,9 @@ async fn assert_saved_replacement_retry(used_another_config: bool) {
             advice.contains("If you already tried a replacement for this task, set the retry command's `--config` to the config you used then."),
             "the advice before the retry command must give the earlier replacement config precedence: {advice}"
         );
-        retry.replacen(&submit_flag, &config_flag(&earlier_config), 1)
+        let replacement = retry.replacen(&submit_flag, &config_flag(&earlier_config), 1);
+        assert_ne!(replacement, retry, "must swap in the earlier config");
+        replacement
     } else {
         retry.to_owned()
     };
