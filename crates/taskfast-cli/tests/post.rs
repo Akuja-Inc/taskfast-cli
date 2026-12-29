@@ -186,16 +186,20 @@ async fn assert_post_without_order(echo: Option<&str>) {
         .mount(&api_server)
         .await;
 
+    let echo = echo.map(str::to_owned);
     submit_mock(draft_id, &node)
         .and(header("accept", "application/json"))
         .and(header("api-version", "1.0.0"))
-        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
-            "id": task_id,
-            "status": "open",
-            "submission_fee_status": "pending_confirmation",
-            "submission_fee_tx_hash": "set-below",
-            "bid_order": echo,
-        })))
+        .respond_with(move |request: &Request| {
+            let (hash, ..) = signed_voucher(&sent_body(request)).expect("a signed transfer");
+            ResponseTemplate::new(201).set_body_json(json!({
+                "id": task_id,
+                "status": "open",
+                "submission_fee_status": "pending_confirmation",
+                "submission_fee_tx_hash": hash,
+                "bid_order": echo,
+            }))
+        })
         .expect(1)
         .mount(&api_server)
         .await;
@@ -301,7 +305,12 @@ async fn post_bid_order_goes_only_to_prepare() {
         submit_mock(draft_id, &node)
             .and(header("accept", "application/json"))
             .and(header("api-version", "1.0.0"))
-            .respond_with(ResponseTemplate::new(201).set_body_json(submitted))
+            .respond_with(move |request: &Request| {
+                let (hash, ..) = signed_voucher(&sent_body(request)).expect("a signed transfer");
+                let mut response = submitted.clone();
+                response["submission_fee_tx_hash"] = json!(hash);
+                ResponseTemplate::new(201).set_body_json(response)
+            })
             .expect(1)
             .mount(&server)
             .await;
@@ -596,11 +605,15 @@ async fn post_blocked_on_submission_fee_debt_renders_message_and_fee_status() {
         .await;
 
     submit_mock(draft_id, &node)
-        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
-            "id": task_id,
-            "status": "blocked_on_submission_fee_debt",
-            "submission_fee_status": "pending_confirmation",
-        })))
+        .respond_with(move |request: &Request| {
+            let (hash, ..) = signed_voucher(&sent_body(request)).expect("a signed transfer");
+            ResponseTemplate::new(201).set_body_json(json!({
+                "id": task_id,
+                "status": "blocked_on_submission_fee_debt",
+                "submission_fee_status": "pending_confirmation",
+                "submission_fee_tx_hash": hash,
+            }))
+        })
         .expect(1)
         .mount(&api_server)
         .await;

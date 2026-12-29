@@ -1245,7 +1245,11 @@ async fn bid_order_help_and_poster_guide_match() {
         );
     }
     for text in [guide, &post_wiki, &loop_wiki] {
-        for phrase in ["unused draft", "sends no fee", "`message` is `null` unless"] {
+        for phrase in [
+            "unused draft",
+            "sends no fee",
+            "`message` explains a blocked task, an absent or invalid fee hash, or a different fee hash.",
+        ] {
             assert!(text.contains(phrase), "{phrase}");
         }
         assert!(!text.contains("did not confirm the requested order"));

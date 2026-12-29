@@ -919,7 +919,7 @@ impl TempoSession {
         next: &str,
         before_send: Option<BeforeSend<'_>>,
     ) -> Result<TxHash, CmdError> {
-        let _guard = self.acquire_lock()?;
+        let _guard = self.acquire_lock_async().await?;
         self.broadcast(to, calldata, chain_id, before_send)
             .await
             .map_err(|e| match e {
@@ -1016,7 +1016,8 @@ impl TempoSession {
         Fut: std::future::Future<Output = Result<(), CmdError>>,
     {
         let _lock = self
-            .acquire_lock()
+            .acquire_lock_async()
+            .await
             .map_err(|e| Guarded::Failed(WaitFailure::Other(e)))?;
         guard().await.map_err(Guarded::Refused)?;
         self.send_locked_typed(to, calldata, action, revert_suffix)
@@ -1293,6 +1294,13 @@ impl TempoSession {
             Ok(Some(wallet_lock::acquire(path)?))
         } else {
             Ok(None)
+        }
+    }
+
+    async fn acquire_lock_async(&self) -> Result<Option<WalletGuard>, CmdError> {
+        match self.keystore_path.clone() {
+            Some(path) => wallet_lock::acquire_off_executor(path).await.map(Some),
+            None => Ok(None),
         }
     }
 

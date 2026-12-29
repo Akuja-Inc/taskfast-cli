@@ -7,12 +7,19 @@
 //!   - 422 → `Error::Validation`     → exit code 7
 //!   - 429 → `Error::RateLimited`    → exit code 4
 
+use std::collections::BTreeMap;
+use std::fmt::Debug;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use taskfast_client::api::types::TaskDraftSubmitRequest;
 use taskfast_client::{Error, TaskFastClient};
-use wiremock::matchers::{header, method, path};
+use tracing::field::Field;
+use tracing::instrument::WithSubscriber as _;
+use tracing::span::{Attributes, Id, Record};
+use tracing::{Event, Level, Metadata, Subscriber};
+use wiremock::matchers::{body_json, header, method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 /// `GET /platform/config` is the ideal fixture endpoint — no auth required
@@ -80,6 +87,115 @@ async fn status_422_maps_to_validation_error() {
             assert_eq!(message, "name is required");
         }
         other => panic!("expected Validation, got {other:?}"),
+    }
+}
+
+type WarningFields = BTreeMap<&'static str, String>;
+
+#[derive(Clone, Default)]
+struct CaptureWarnings(Arc<Mutex<Vec<WarningFields>>>);
+
+impl Subscriber for CaptureWarnings {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        metadata.is_event()
+            && metadata.target().starts_with("taskfast_client::")
+            && *metadata.level() == Level::WARN
+    }
+
+    fn event(&self, event: &Event<'_>) {
+        let mut fields = BTreeMap::new();
+        event.record(&mut |field: &Field, value: &dyn Debug| {
+            fields.insert(field.name(), format!("{value:?}"));
+        });
+        self.0.lock().unwrap().push(fields);
+    }
+
+    fn new_span(&self, _: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+
+    fn record(&self, _: &Id, _: &Record<'_>) {}
+    fn record_follows_from(&self, _: &Id, _: &Id) {}
+    fn enter(&self, _: &Id) {}
+    fn exit(&self, _: &Id) {}
+}
+
+#[tokio::test]
+async fn invalid_error_field_logs_category_and_position_without_the_value() {
+    const MARKER: &str = "0xfeedfacecafebabe";
+    let draft_id = "11111111-2222-3333-4444-555555555555".parse().unwrap();
+    let request = TaskDraftSubmitRequest {
+        signature: MARKER
+            .parse()
+            .unwrap_or_else(|_| panic!("invalid synthetic request voucher")),
+    };
+    let prefix = "{\"error\":\"invalid_signature\",\"message\":\"signature rejected\",\n\"retry_after_seconds\":";
+    let cases = [
+        (format!("{prefix}7}}"), None),
+        (format!("{prefix}\"{MARKER}\"}}"), Some(("Data", "42"))),
+        (format!("{prefix}!}}"), Some(("Syntax", "23"))),
+        (format!("{prefix}7"), Some(("Eof", "23"))),
+    ];
+
+    for (body, diagnostic) in cases {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("/task_drafts/{draft_id}/submit")))
+            .and(|r: &Request| r.url.query().is_none())
+            .and(header("x-api-key", "test-key-123"))
+            .and(header("api-version", "1.0.0"))
+            .and(header("content-type", "application/json"))
+            .and(header("accept", "application/json"))
+            .and(body_json(serde_json::json!({ "signature": MARKER })))
+            .respond_with(
+                ResponseTemplate::new(422).set_body_raw(body.as_bytes(), "application/json"),
+            )
+            .mount(&server)
+            .await;
+
+        let client = fixture_client(&server.uri());
+        let capture = CaptureWarnings::default();
+        let result = client
+            .submit_task_draft_keeping_wait(&draft_id, &request)
+            .with_subscriber(capture.clone())
+            .await;
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        let Err((Error::Validation { code, message }, Some(422), None)) = result else {
+            panic!("expected the matched HTTP 422 validation error with no retry wait");
+        };
+        let warnings = capture.0.lock().unwrap();
+
+        if let Some((kind, column)) = diagnostic {
+            assert!(
+                code == "validation_error" && message == body,
+                "malformed HTTP 422 must preserve the raw-body fallback"
+            );
+            let [fields] = warnings.as_slice() else {
+                panic!("expected one {kind} parse warning");
+            };
+            assert!(
+                !fields.values().any(|value| value.contains(MARKER)),
+                "parse warning exposed the synthetic voucher"
+            );
+            assert!(fields.len() == 5 && fields.contains_key("message"));
+            for (key, expected) in [
+                ("kind", kind),
+                ("line", "2"),
+                ("column", column),
+                ("code", "422"),
+            ] {
+                assert!(
+                    fields.get(key).is_some_and(|v| v == expected),
+                    "wrong {key} on the {kind} parse warning"
+                );
+            }
+        } else {
+            assert!(code == "invalid_signature" && message == "signature rejected");
+            assert!(
+                warnings.is_empty(),
+                "valid error must not produce a warning"
+            );
+        }
     }
 }
 

@@ -1136,6 +1136,16 @@ pub(super) fn open_dir_pinned_existing(dir: &Path) -> io::Result<Option<Verified
     open_dir_with(dir, false, true)
 }
 
+pub(super) fn is_writable(dir: &VerifiedDir) -> bool {
+    accessat(
+        &dir.0,
+        ".",
+        Access::WRITE_OK | Access::EXEC_OK,
+        AtFlags::EACCESS,
+    )
+    .is_ok()
+}
+
 pub(super) fn lock_in(dir_fd: &VerifiedDir, leaf: &str, wait: bool) -> io::Result<OwnedFd> {
     let path = dir_fd.1.join(leaf);
     let mut attempts = 0;

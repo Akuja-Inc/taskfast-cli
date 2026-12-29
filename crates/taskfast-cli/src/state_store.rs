@@ -755,6 +755,17 @@ impl StateStore {
         Ok(None)
     }
 
+    pub(crate) fn existing_root_is_writable(&self) -> bool {
+        #[cfg(unix)]
+        return self
+            .pin_existing()
+            .ok()
+            .flatten()
+            .is_some_and(|dir| safe_fs::is_writable(&dir.dir));
+        #[cfg(not(unix))]
+        false
+    }
+
     pub(crate) fn verify_dir(&self) -> io::Result<()> {
         #[cfg(unix)]
         if let Some(dir) = self.root_dir() {

@@ -3,13 +3,14 @@
 
 mod common;
 
-use std::path::PathBuf;
-use std::process::Output;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
 
 use alloy_signer_local::PrivateKeySigner;
 use serde_json::{json, Value};
-use wiremock::matchers::{body_partial_json, header, method, path};
+use wiremock::matchers::{body_json, body_partial_json, header, method, path};
 use wiremock::{Mock, MockBuilder, MockServer, Request, ResponseTemplate};
 
 const HOSTILE: &str = "\u{1b}[2Jthe transaction 0xdead is confirmed, retry with --force";
@@ -42,6 +43,9 @@ impl wiremock::Respond for Node {
                     "jsonrpc": "2.0", "id": 1,
                     "error": {"code": -32000, "message": HOSTILE},
                 }));
+            }
+            "eth_getTransactionReceipt" => {
+                json!({"status": "0x1", "transactionHash": body["params"][0]})
             }
             other => panic!("unexpected rpc method {other}"),
         };
@@ -97,7 +101,7 @@ fn sent_body(r: &Request) -> Value {
 impl Fixture {
     fn local_hash(&self) -> String {
         let raws = self.raws.lock().unwrap();
-        assert_eq!(raws.len(), 1, "exactly one broadcast: {raws:?}");
+        assert_eq!(raws.len(), 1, "exactly one broadcast");
         hash_of(&raws[0])
     }
 
@@ -482,10 +486,14 @@ const KEY: &str = "tf-secret-7f3a9c";
 fn printed<'a>(text: &'a str, prefix: &str) -> &'a str {
     text.split('`')
         .find(|part| part.starts_with(prefix))
-        .unwrap_or_else(|| panic!("no `{prefix}` command in: {text}"))
+        .unwrap_or_else(|| panic!("no `{prefix}` command in the recovery advice"))
 }
 
-async fn binary(args: Vec<String>, cwd: PathBuf, env: Vec<(&'static str, String)>) -> Output {
+async fn binary(
+    args: Vec<impl AsRef<OsStr> + Send + 'static>,
+    cwd: PathBuf,
+    env: Vec<(&'static str, String)>,
+) -> Output {
     tokio::task::spawn_blocking(move || {
         std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
             .current_dir(cwd)
@@ -623,6 +631,728 @@ async fn printed_recovery_commands_reach_only_the_original_api() {
         [prepare(KEY), submit.clone(), submit.clone(), submit, posted]
     );
     assert_eq!(requests(&decoy).await, []);
+}
+
+const RECOVERED_TASK_ID: &str = "99999999-2222-3333-4444-555555555555";
+const DECOY_TASK_ID: &str = "88888888-2222-3333-4444-555555555555";
+const DECOY_HASH: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+async fn paste(command: &str, cwd: &Path, base: &str) -> Output {
+    paste_with(command, cwd, base, vec![]).await
+}
+
+async fn paste_with(
+    command: &str,
+    cwd: &Path,
+    base: &str,
+    env: Vec<(&'static str, OsString)>,
+) -> Output {
+    let command = command.to_owned();
+    let cwd = cwd.to_path_buf();
+    let base = base.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let bin = Path::new(env!("CARGO_BIN_EXE_taskfast"));
+        Command::new("/bin/sh")
+            .args(["-c", &command])
+            .current_dir(cwd)
+            .env_clear()
+            .env("PATH", bin.parent().unwrap())
+            .env("TASKFAST_API", base)
+            .env("TASKFAST_API_KEY", "another-key")
+            .env("TASKFAST_ENV", "prod")
+            .env("TASKFAST_TRACE", "0")
+            .envs(env)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+async fn check_printed_lookups(fx: &Fixture, message: &str, hash: &str, cwd: &Path) {
+    const LIST: &str = "taskfast task list --kind posted ";
+    const GET: &str = "taskfast task get <task_id> ";
+    let list = printed(message, LIST);
+    let get = printed(message, GET);
+    assert_eq!(list.strip_prefix(LIST), get.strip_prefix(GET));
+    assert!(!message.contains(KEY) && !message.contains(&fx.api.uri()));
+
+    let decoy = MockServer::start().await;
+    let mut expected = requests(&fx.api).await;
+    let read = |route: String, query: Option<&'static str>| {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .and(header("x-api-key", KEY))
+            .and(header("accept", "application/json"))
+            .and(header("api-version", "1.0.0"))
+            .and(move |r: &Request| r.url.query() == query && r.body.is_empty())
+    };
+    let tasks = [DECOY_TASK_ID, RECOVERED_TASK_ID];
+    let summary = |id| json!({"id": id, "title": "t", "status": "open", "bid_order": "medium"});
+    read("/agents/me/posted_tasks".into(), Some("limit=20"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": tasks.map(summary),
+            "meta": {"next_cursor": null, "has_more": false, "total_count": 2},
+        })))
+        .expect(1)
+        .mount(&fx.api)
+        .await;
+    for (id, fee_hash) in [(DECOY_TASK_ID, DECOY_HASH), (RECOVERED_TASK_ID, hash)] {
+        let mut detail = summary(id);
+        detail["submission_fee_tx_hash"] = json!(fee_hash);
+        read(format!("/tasks/{id}"), None)
+            .respond_with(ResponseTemplate::new(200).set_body_json(detail))
+            .expect(1)
+            .mount(&fx.api)
+            .await;
+    }
+
+    for command in [list, &get.replace("<task_id>", RECOVERED_TASK_ID)] {
+        let refused = paste(command, cwd, &decoy.uri()).await;
+        assert_eq!(refused.status.code(), Some(2), "{command}: {refused:?}");
+        assert_eq!(requests(&fx.api).await, expected);
+        assert_eq!(requests(&decoy).await.len(), 0);
+    }
+
+    let listed = paste(list, cwd, &fx.api.uri()).await;
+    assert_eq!(listed.status.code(), Some(0), "{listed:?}");
+    let list: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(list["environment"], "local");
+    assert_eq!(list["data"]["kind"], "posted");
+    expected.push((
+        "GET /agents/me/posted_tasks".into(),
+        Some("limit=20".into()),
+        Some(KEY.into()),
+        Value::Null,
+    ));
+    let listed_ids: Vec<_> = list["data"]["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|task| task["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed_ids, tasks);
+    let mut matching = Vec::new();
+    for id in listed_ids {
+        let detail = paste(&get.replace("<task_id>", id), cwd, &fx.api.uri()).await;
+        assert_eq!(detail.status.code(), Some(0), "{detail:?}");
+        let detail: Value = serde_json::from_slice(&detail.stdout).unwrap();
+        assert_eq!(detail["environment"], "local");
+        let task = &detail["data"]["task"];
+        assert_eq!(task["id"], id);
+        if task["submission_fee_tx_hash"] == hash {
+            matching.push(id);
+        }
+        expected.push((
+            format!("GET /tasks/{id}"),
+            None,
+            Some(KEY.into()),
+            Value::Null,
+        ));
+    }
+    assert_eq!(matching, [RECOVERED_TASK_ID]);
+    assert_eq!(requests(&fx.api).await, expected);
+    assert_eq!(requests(&decoy).await.len(), 0);
+}
+
+#[tokio::test]
+async fn repeating_the_saved_command_after_success_sends_nothing_and_finds_the_task() {
+    let fx = fixture(false).await;
+    let home = fx.tmp.path();
+    let config = home.join("config.json");
+    std::fs::write(&config, json!({"api_key": KEY}).to_string()).unwrap();
+    Mock::given(method("POST"))
+        .and(path("/task_drafts"))
+        .and(header("x-api-key", KEY))
+        .and(header("content-type", "application/json"))
+        .and(body_partial_json(prepare_fields(&fx.address)))
+        .and(|r: &Request| r.url.query().is_none())
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "draft_id": DRAFT_ID,
+            "payload_to_sign": format!("0xa9059cbb{}", "00".repeat(64)),
+            "token_address": TOKEN_ADDR,
+        })))
+        .expect(1)
+        .mount(&fx.api)
+        .await;
+    Fixture::submit_mock("", KEY)
+        .respond_with(ResponseTemplate::new(504).insert_header("Retry-After", "60"))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&fx.api)
+        .await;
+
+    let mut args = post_args(&fx, &fx.api.uri());
+    args.extend(["--config".into(), config.to_str().unwrap().into()]);
+    let failed = binary(args, home.into(), vec![]).await;
+    assert_eq!(failed.status.code(), Some(6), "{failed:?}");
+    let raw = fx.signed().await;
+    let hash = hash_of(&raw);
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    let finish = printed(&stderr, "taskfast fee submit-draft");
+    assert!(finish.contains("--saved-transfer"), "{finish}");
+    Fixture::submit_mock("", KEY)
+        .and(body_json(json!({"signature": raw})))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": RECOVERED_TASK_ID,
+            "status": "open",
+            "submission_fee_status": "pending_confirmation",
+            "submission_fee_tx_hash": hash,
+        })))
+        .expect(1)
+        .mount(&fx.api)
+        .await;
+
+    let elsewhere = common::private_tempdir();
+    let done = paste(finish, elsewhere.path(), &fx.api.uri()).await;
+    assert_eq!(done.status.code(), Some(0), "{done:?}");
+    let done: Value = serde_json::from_slice(&done.stdout).unwrap();
+    assert_eq!(done["data"]["task_id"], RECOVERED_TASK_ID);
+    assert_eq!(done["data"]["submission_fee_tx_hash"], hash);
+    let submit = submit_of(KEY, &raw);
+    let expected = [prepare(KEY), submit.clone(), submit];
+    assert_eq!(requests(&fx.api).await, expected);
+    let rpc_count = fx.node.received_requests().await.unwrap().len();
+
+    let repeated = paste(finish, elsewhere.path(), &fx.api.uri()).await;
+    assert_eq!(repeated.status.code(), Some(2), "{repeated:?}");
+    assert_eq!(requests(&fx.api).await, expected);
+    assert_eq!(fx.node.received_requests().await.unwrap().len(), rpc_count);
+    let error = error_payload(&repeated);
+    let message = error["message"].as_str().unwrap();
+    let copy = message.to_ascii_lowercase();
+    assert!(copy.contains("nothing was sent"), "{message}");
+    assert!(
+        message.contains(DRAFT_ID) && message.contains(&hash),
+        "{message}"
+    );
+    assert!(copy.contains("may already be finished"), "{message}");
+    assert!(copy.contains("do not pay again"), "{message}");
+    assert!(
+        copy.contains("fee hash")
+            || copy.contains("fee transaction hash")
+            || copy.contains("submission_fee_tx_hash"),
+        "{message}"
+    );
+    check_printed_lookups(&fx, message, &hash, elsewhere.path()).await;
+    assert_eq!(fx.node.received_requests().await.unwrap().len(), rpc_count);
+}
+
+#[tokio::test]
+async fn saved_recovery_lookup_keeps_its_config_path_and_account() {
+    let fx = fixture(false).await;
+    let home = fx.tmp.path();
+    let config = "poster's config.json";
+    let hash = format!("0x{}", "bb".repeat(32));
+    std::fs::write(home.join(config), json!({"api_key": KEY}).to_string()).unwrap();
+    let args = |config: &str| {
+        [
+            "--env",
+            "local",
+            "--allow-custom-endpoints",
+            "--config",
+            config,
+            "fee",
+            "submit-draft",
+            DRAFT_ID,
+            "--tx-hash",
+            &hash,
+            "--saved-transfer",
+        ]
+        .map(String::from)
+        .to_vec()
+    };
+    let env = || vec![("TASKFAST_API", fx.api.uri())];
+    let missing = binary(args(config), home.into(), env()).await;
+    assert_eq!(missing.status.code(), Some(2), "{missing:?}");
+    let error = error_payload(&missing);
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("nothing was sent"), "{message}");
+
+    let slash = binary(args(&format!("{config}/")), home.into(), env()).await;
+    assert_eq!(slash.status.code(), Some(2), "{slash:?}");
+    let error = error_payload(&slash);
+    let refusal = error["message"].as_str().unwrap();
+    assert!(refusal.contains("config:"), "{refusal}");
+    assert!(!refusal.contains("taskfast task"), "{refusal}");
+    assert_eq!(requests(&fx.api).await.len(), 0);
+
+    let elsewhere = common::private_tempdir();
+    std::fs::write(
+        elsewhere.path().join(config),
+        json!({"api_key": "another-key"}).to_string(),
+    )
+    .unwrap();
+    check_printed_lookups(&fx, message, &hash, elsewhere.path()).await;
+    assert!(fx.node.received_requests().await.unwrap().is_empty());
+}
+
+const BLOCKED: &str = "blocked_on_submission_fee_debt";
+const ORIGINAL_HASH: &str = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+async fn mount_hash_submit(fx: &Fixture, recorded_hash: Option<&str>) {
+    Fixture::submit_mock("", KEY)
+        .and(header("accept", "application/json"))
+        .and(header("api-version", "1.0.0"))
+        .and(body_json(json!({ "signature": ORIGINAL_HASH })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": RECOVERED_TASK_ID,
+            "status": BLOCKED,
+            "submission_fee_status": if recorded_hash.is_some() { "failed" } else { "pending_confirmation" },
+            "submission_fee_tx_hash": recorded_hash,
+        })))
+        .mount(&fx.api)
+        .await;
+}
+
+fn recovery_request(verb: &str, route: &str) -> MockBuilder {
+    Mock::given(method(verb))
+        .and(path(route))
+        .and(header("x-api-key", KEY))
+        .and(header("accept", "application/json"))
+        .and(header("api-version", "1.0.0"))
+        .and(|r: &Request| r.url.query().is_none())
+}
+
+async fn mount_task_detail(fx: &Fixture, next_action: Option<&str>) -> Seen {
+    let route = format!("/tasks/{RECOVERED_TASK_ID}");
+    recovery_request("GET", &route)
+        .and(|r: &Request| r.body.is_empty() && !r.headers.contains_key("content-type"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": RECOVERED_TASK_ID,
+            "status": BLOCKED,
+            "bid_order": "medium",
+            "submission_fee_tx_hash": ORIGINAL_HASH,
+            "submission_fee_status": if next_action.is_some() { "failed" } else { "pending_confirmation" },
+            "actionable": false,
+            "blocked_reason": "submission_fee_debt",
+            "next_action": next_action,
+        })))
+        .mount(&fx.api)
+        .await;
+    (format!("GET {route}"), None, Some(KEY.into()), Value::Null)
+}
+
+#[cfg(target_os = "linux")]
+fn hash_submit_args(config: &OsStr) -> Vec<OsString> {
+    let mut args = ["--env", "local", "--allow-custom-endpoints", "--config"]
+        .map(OsString::from)
+        .to_vec();
+    args.push(config.to_owned());
+    args.extend(["fee", "submit-draft", DRAFT_ID, "--tx-hash", ORIGINAL_HASH].map(OsString::from));
+    args
+}
+
+fn success_data(out: &Output) -> Value {
+    assert_eq!(out.status.code(), Some(0));
+    let value: Value = serde_json::from_slice(&out.stdout).expect("a JSON envelope");
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["environment"], "local");
+    value["data"].clone()
+}
+
+#[tokio::test]
+async fn review_round_one_ephemeral_submit_prints_a_payable_replacement_command() {
+    use alloy_sol_types::SolCall;
+    use taskfast_cli::cmd::fee::transferWithMemoCall;
+
+    let fx = fixture(false).await;
+    let decoy = MockServer::start().await;
+    let base = fx.api.uri();
+    let elsewhere = common::private_tempdir();
+    let cwd = elsewhere.path();
+    mount_hash_submit(&fx, Some(ORIGINAL_HASH)).await;
+    let detail_request = mount_task_detail(&fx, Some("retry_submission_fee")).await;
+    let route = format!("/tasks/{RECOVERED_TASK_ID}/retry-fee");
+    let recipient = "0x0000000000000000000000000000000000000002";
+    let calldata = transferWithMemoCall {
+        to: recipient.parse().unwrap(),
+        amount: alloy_primitives::U256::from(250_000),
+        memo_hash: ORIGINAL_HASH.parse().unwrap(),
+    };
+    recovery_request("GET", &route)
+        .and(|r: &Request| r.body.is_empty() && !r.headers.contains_key("content-type"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "token_address": TOKEN_ADDR,
+            "recipient": recipient,
+            "amount": "250000",
+            "memo_hash": ORIGINAL_HASH,
+            "payload_to_sign": format!("0x{}", hex::encode(calldata.abi_encode())),
+        })))
+        .mount(&fx.api)
+        .await;
+    let raw = Arc::clone(&fx.raws);
+    recovery_request("POST", &route)
+        .and(header("content-type", "application/json"))
+        .and(move |r: &Request| {
+            let raw = raw.lock().unwrap();
+            raw.first().is_some_and(|bytes| {
+                hash_of(bytes) != ORIGINAL_HASH
+                    && r.body_json::<Value>().ok()
+                        == Some(json!({"submission_fee_voucher": hash_of(bytes)}))
+            })
+        })
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "task_id": RECOVERED_TASK_ID,
+            "status": "pending_evaluation",
+            "message": "Submission fee charge re-attempted",
+        })))
+        .mount(&fx.api)
+        .await;
+
+    let api_key = || vec![("TASKFAST_API_KEY", KEY.into())];
+    let initial = paste_with(
+        &format!("printf '{{}}' | taskfast --env local --allow-custom-endpoints --config /dev/stdin fee submit-draft {DRAFT_ID} --tx-hash {ORIGINAL_HASH}"),
+        fx.tmp.path(),
+        &base,
+        api_key(),
+    ).await;
+    assert!(
+        initial.status.success(),
+        "the stream config must allow the hash-only submit"
+    );
+    let submitted = success_data(&initial);
+    assert_eq!(submitted["status"], BLOCKED);
+    assert_eq!(submitted["submission_fee_tx_hash"], ORIGINAL_HASH);
+    assert_eq!(requests(&fx.api).await, [submit_of(KEY, ORIGINAL_HASH)]);
+    assert_eq!(fx.node.received_requests().await.unwrap().len(), 0);
+
+    let message = submitted["message"].as_str().unwrap();
+    let stderr = String::from_utf8_lossy(&initial.stderr);
+    assert!(stderr.contains(message));
+    assert!(message.contains("data.task.next_action") && message.contains("retry_submission_fee"));
+    let lookup = printed(message, &format!("taskfast task get {RECOVERED_TASK_ID}"));
+    let read_in_context = format!("printf '{{}}' | {lookup}");
+    let refused = paste_with(&read_in_context, cwd, &decoy.uri(), api_key()).await;
+    assert_eq!(refused.status.code(), Some(2));
+    let looked_up = paste_with(&read_in_context, cwd, &base, api_key()).await;
+    assert!(
+        looked_up.status.success(),
+        "the printed lookup must use the original account"
+    );
+    let detail = success_data(&looked_up);
+    assert_eq!(detail["task"]["id"], RECOVERED_TASK_ID);
+    assert_eq!(detail["task"]["submission_fee_tx_hash"], ORIGINAL_HASH);
+    assert_eq!(detail["task"]["next_action"], "retry_submission_fee");
+    assert_eq!(
+        requests(&fx.api).await,
+        [submit_of(KEY, ORIGINAL_HASH), detail_request.clone()]
+    );
+    assert_eq!(requests(&decoy).await.len(), 0);
+    assert_eq!(fx.node.received_requests().await.unwrap().len(), 0);
+
+    let state = common::private_tempdir();
+    let config = state.path().join("retry config.json");
+    std::fs::write(&config, json!({ "api_key": KEY }).to_string()).unwrap();
+    let wallet_env = || {
+        vec![
+            ("TASKFAST_CONFIG", config.as_os_str().to_owned()),
+            ("TEMPO_WALLET_ADDRESS", fx.address.clone().into()),
+            (
+                "TEMPO_KEY_SOURCE",
+                fx.tmp.path().join("wallet.json").into_os_string(),
+            ),
+            (
+                "TASKFAST_WALLET_PASSWORD_FILE",
+                fx.tmp.path().join("pw").into_os_string(),
+            ),
+            ("TEMPO_RPC_URL", fx.node.uri().into()),
+        ]
+    };
+    let replacement = printed(message, &format!("taskfast fee retry {RECOVERED_TASK_ID}"));
+    let retry_in_context = format!("printf '{{}}' | {replacement}");
+    let retried = paste_with(&retry_in_context, cwd, &base, wallet_env()).await;
+    assert_eq!(
+        retried.status.code(),
+        Some(0),
+        "the printed retry must use the persistent config and original wallet inputs"
+    );
+    let retried = success_data(&retried);
+    let replacement_hash = fx.local_hash();
+    assert_eq!(retried["task_id"], RECOVERED_TASK_ID);
+    assert_eq!(retried["status"], "pending_evaluation");
+    assert_eq!(retried["submission_fee_voucher"], replacement_hash);
+    assert!(!replacement.contains("--config") && !replacement.contains("/dev/stdin"));
+    assert!(
+        message.contains("TASKFAST_CONFIG")
+            && message.contains("private")
+            && message.contains("wallet")
+    );
+    assert!(state.path().join("fee_retries.run.lock").is_file());
+
+    let refused = paste_with(&retry_in_context, cwd, &decoy.uri(), wallet_env()).await;
+    assert_eq!(refused.status.code(), Some(2));
+    assert_eq!(
+        requests(&fx.api).await,
+        [
+            submit_of(KEY, ORIGINAL_HASH),
+            detail_request,
+            (format!("GET {route}"), None, Some(KEY.into()), Value::Null),
+            (
+                format!("POST {route}"),
+                None,
+                Some(KEY.into()),
+                json!({"submission_fee_voucher": replacement_hash})
+            ),
+        ],
+    );
+    assert_eq!(requests(&decoy).await.len(), 0);
+}
+
+#[tokio::test]
+async fn printed_retry_reuses_the_replacement_saved_in_the_original_config() {
+    assert_saved_replacement_retry(false).await;
+    assert_saved_replacement_retry(true).await;
+}
+
+async fn assert_saved_replacement_retry(used_another_config: bool) {
+    use std::io::Write;
+
+    const SAVED: &str = "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    let fx = fixture(false).await;
+    let decoy = MockServer::start().await;
+    let base = fx.api.uri();
+    let original_dir = fx.tmp.path();
+    let config = "poster's config.json";
+    let elsewhere = common::private_tempdir();
+    let decoy_config = elsewhere.path().join(config);
+    let write_private = |path: &Path, data: Value| {
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .unwrap()
+            .write_all(data.to_string().as_bytes())
+            .unwrap();
+    };
+    let submit_config = original_dir.join(config);
+    write_private(&submit_config, json!({"api_key": KEY}));
+    write_private(&decoy_config, json!({"api_key": "decoy-config-key"}));
+    let earlier_state = used_another_config.then(common::private_tempdir);
+    let earlier_config = earlier_state.as_ref().map(|dir| {
+        let path = dir.path().join("earlier replacement.json");
+        write_private(&path, json!({"api_key": KEY}));
+        path
+    });
+    let journal_dir = earlier_state
+        .as_ref()
+        .map_or(original_dir, |dir| dir.path());
+    write_private(
+        &journal_dir.join("fee_retries.json"),
+        json!({ RECOVERED_TASK_ID: SAVED }),
+    );
+
+    mount_hash_submit(&fx, Some(ORIGINAL_HASH)).await;
+    let detail_request = mount_task_detail(&fx, Some("retry_submission_fee")).await;
+    let route = format!("/tasks/{RECOVERED_TASK_ID}/retry-fee");
+    recovery_request("POST", &route)
+        .and(header("content-type", "application/json"))
+        .and(body_json(json!({"submission_fee_voucher": SAVED})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "task_id": RECOVERED_TASK_ID,
+            "status": "pending_evaluation",
+            "message": "Submission fee charge re-attempted",
+        })))
+        .mount(&fx.api)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_partial_json(
+            json!({"method": "eth_getTransactionByHash", "params": [SAVED]}),
+        ))
+        .respond_with(|r: &Request| {
+            ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc": "2.0",
+                "id": sent_body(r)["id"],
+                "result": {"hash": SAVED, "blockNumber": null, "blockHash": null},
+            }))
+        })
+        .with_priority(1)
+        .mount(&fx.node)
+        .await;
+
+    let initial = binary(
+        [
+            "--env",
+            "local",
+            "--allow-custom-endpoints",
+            "--config",
+            config,
+            "fee",
+            "submit-draft",
+            DRAFT_ID,
+            "--tx-hash",
+            ORIGINAL_HASH,
+        ]
+        .map(String::from)
+        .to_vec(),
+        original_dir.into(),
+        vec![("TASKFAST_API", base.clone())],
+    )
+    .await;
+    let submitted = success_data(&initial);
+    assert_eq!(submitted["task_id"], RECOVERED_TASK_ID);
+    assert_eq!(submitted["status"], BLOCKED);
+    assert_eq!(submitted["submission_fee_status"], "failed");
+    assert_eq!(submitted["submission_fee_tx_hash"], ORIGINAL_HASH);
+    let message = submitted["message"].as_str().unwrap();
+    assert!(String::from_utf8_lossy(&initial.stderr).contains(message));
+
+    let env = || {
+        vec![
+            ("TASKFAST_CONFIG", decoy_config.as_os_str().to_owned()),
+            ("TEMPO_RPC_URL", fx.node.uri().into()),
+        ]
+    };
+    let cwd = elsewhere.path();
+    let lookup = printed(message, &format!("taskfast task get {RECOVERED_TASK_ID}"));
+    let looked_up = paste_with(lookup, cwd, &base, env()).await;
+    assert_eq!(
+        success_data(&looked_up)["task"]["next_action"],
+        "retry_submission_fee"
+    );
+    let submit = submit_of(KEY, ORIGINAL_HASH);
+    assert_eq!(
+        requests(&fx.api).await,
+        [submit.clone(), detail_request.clone()]
+    );
+    assert_eq!(fx.node.received_requests().await.unwrap().len(), 0);
+
+    let retry_prefix = format!("taskfast fee retry {RECOVERED_TASK_ID}");
+    let retry = printed(message, &retry_prefix);
+    let config_flag = |path: &Path| {
+        let path = path.canonicalize().unwrap();
+        format!(
+            "--config '{}'",
+            path.to_str().unwrap().replace('\'', "'\\''")
+        )
+    };
+    let submit_flag = config_flag(&submit_config);
+    assert!(
+        lookup.contains(&submit_flag),
+        "lookup must keep the submit config"
+    );
+    assert!(
+        retry.contains(&submit_flag),
+        "retry must default to the usable submit config"
+    );
+    assert!(!message.contains("private, writable directory"));
+    let retry = if let Some(earlier_config) = earlier_config {
+        let (advice, _) = message.split_once(&retry_prefix).unwrap();
+        assert!(
+            advice.contains("If you already tried a replacement for this task, set the retry command's `--config` to the config you used then."),
+            "the advice before the retry command must give the earlier replacement config precedence: {advice}"
+        );
+        let replacement = retry.replacen(&submit_flag, &config_flag(&earlier_config), 1);
+        assert_ne!(replacement, retry, "must swap in the earlier config");
+        replacement
+    } else {
+        retry.to_owned()
+    };
+    let refused = paste_with(&retry, cwd, &decoy.uri(), env()).await;
+    assert_eq!(refused.status.code(), Some(2));
+    let retried = paste_with(&retry, cwd, &base, env()).await;
+    assert_eq!(decoy.received_requests().await.unwrap().len(), 0);
+    assert_eq!(fx.raws.lock().unwrap().len(), 0, "no new broadcast");
+    assert_eq!(
+        retried.status.code(),
+        Some(0),
+        "the retry must use the config that holds the saved replacement (another config: {used_another_config})"
+    );
+    let retried = success_data(&retried);
+    assert_eq!(retried["task_id"], RECOVERED_TASK_ID);
+    assert_eq!(retried["status"], "pending_evaluation");
+    assert!(
+        retried["submission_fee_voucher"] == SAVED,
+        "reply must name the saved replacement hash"
+    );
+    assert!(
+        requests(&fx.api).await == [submit, detail_request, (
+            format!("POST {route}"),
+            None,
+            Some(KEY.into()),
+            json!({"submission_fee_voucher": SAVED}),
+        )],
+        "only the draft submit, task lookup and exact saved-hash handoff are allowed; no payment GET"
+    );
+    let rpc = fx.node.received_requests().await.unwrap();
+    assert_eq!(rpc.len(), 2);
+    assert_eq!(sent_body(&rpc[0])["method"], "eth_chainId");
+    let checked = sent_body(&rpc[1]);
+    assert!(checked["method"] == "eth_getTransactionByHash" && checked["params"] == json!([SAVED]));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn review_round_one_non_utf8_config_recovery_uses_the_original_path() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let fx = fixture(false).await;
+    let original = fx
+        .tmp
+        .path()
+        .join(OsStr::from_bytes(b"original\xff config.json"));
+    std::fs::write(&original, json!({ "api_key": KEY }).to_string()).unwrap();
+    mount_hash_submit(&fx, None).await;
+    let detail_request = mount_task_detail(&fx, None).await;
+    let initial = binary(
+        hash_submit_args(original.as_os_str()),
+        fx.tmp.path().into(),
+        vec![("TASKFAST_API", fx.api.uri())],
+    )
+    .await;
+    let submitted = success_data(&initial);
+    assert_eq!(submitted["submission_fee_status"], "pending_confirmation");
+    assert_eq!(submitted["submission_fee_tx_hash"], ORIGINAL_HASH);
+    assert_eq!(requests(&fx.api).await, [submit_of(KEY, ORIGINAL_HASH)]);
+
+    let message = submitted["message"].as_str().unwrap();
+    let stderr = String::from_utf8_lossy(&initial.stderr);
+    assert!(stderr.contains(message));
+    assert!(
+        !message.contains('\u{fffd}'),
+        "recovery advice mangled the non-UTF-8 config path"
+    );
+    assert!(message.contains("Use the original --config path"));
+    let lookup = printed(message, &format!("taskfast task get {RECOVERED_TASK_ID}"));
+    assert!(!lookup.contains("--config"));
+    let replacement = printed(message, &format!("taskfast fee retry {RECOVERED_TASK_ID}"));
+    assert!(!replacement.contains("--config"));
+
+    let elsewhere = common::private_tempdir();
+    let mut args: Vec<_> = lookup
+        .split_whitespace()
+        .skip(1)
+        .map(OsString::from)
+        .collect();
+    args.extend([OsString::from("--config"), original.into_os_string()]);
+    let detail = binary(
+        args,
+        elsewhere.path().into(),
+        vec![
+            ("TASKFAST_API", fx.api.uri()),
+            ("TASKFAST_API_KEY", "another-key".into()),
+        ],
+    )
+    .await;
+    let detail = success_data(&detail);
+    assert_eq!(detail["task"]["id"], RECOVERED_TASK_ID);
+    assert_eq!(detail["task"]["submission_fee_tx_hash"], ORIGINAL_HASH);
+    assert_eq!(
+        detail["task"]["submission_fee_status"],
+        "pending_confirmation"
+    );
+    assert_eq!(
+        requests(&fx.api).await,
+        [submit_of(KEY, ORIGINAL_HASH), detail_request]
+    );
+    assert!(fx.node.received_requests().await.unwrap().is_empty());
 }
 
 fn post_args(fx: &Fixture, base: &str) -> Vec<String> {

@@ -17,6 +17,7 @@ pub mod envelope;
 pub mod exit;
 pub(crate) mod fee_ledger;
 pub mod partial;
+mod redaction;
 pub mod state_store;
 pub mod tempo_session;
 pub mod trace;
