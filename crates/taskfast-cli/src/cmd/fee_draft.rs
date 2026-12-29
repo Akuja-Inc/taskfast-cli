@@ -523,15 +523,15 @@ fn task_fee_lookup(ctx: &Ctx, task_id: Uuid) -> String {
     let retry_flags = context_flags_with_config(ctx, retry_config.as_deref());
     let setup = if retry_config.is_none() {
         " Set TASKFAST_CONFIG or add --config for a config file in a private, writable directory \
-         that persists. If you already used a config for a replacement of this task, use it again. \
-         Use the same config for every replacement retry."
+         that persists. Use the same config for every replacement retry."
     } else {
         ""
     };
     format!(
         "Check the fee with `taskfast task get {task_id} {flags}`. {} Pay again only if \
          `data.task.next_action` is `retry_submission_fee`.{setup} Reuse the original wallet \
-         address, keystore, password file and RPC URL. Then run \
+         address, keystore, password file and RPC URL. If you already tried a replacement for \
+         this task, set the retry command's `--config` to the config you used then. Then run \
          `taskfast fee retry {task_id} {retry_flags}`.",
         account_guidance(ctx)
     )
