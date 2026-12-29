@@ -1101,6 +1101,11 @@ async fn review_round_one_ephemeral_submit_prints_a_payable_replacement_command(
 
 #[tokio::test]
 async fn printed_retry_reuses_the_replacement_saved_in_the_original_config() {
+    assert_saved_replacement_retry(false).await;
+    assert_saved_replacement_retry(true).await;
+}
+
+async fn assert_saved_replacement_retry(used_another_config: bool) {
     use std::io::Write;
 
     const SAVED: &str = "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
@@ -1126,10 +1131,20 @@ async fn printed_retry_reuses_the_replacement_saved_in_the_original_config() {
             .write_all(data.to_string().as_bytes())
             .unwrap();
     };
-    write_private(&original_dir.join(config), json!({"api_key": KEY}));
+    let submit_config = original_dir.join(config);
+    write_private(&submit_config, json!({"api_key": KEY}));
     write_private(&decoy_config, json!({"api_key": "decoy-config-key"}));
+    let earlier_state = used_another_config.then(common::private_tempdir);
+    let earlier_config = earlier_state.as_ref().map(|dir| {
+        let path = dir.path().join("earlier replacement.json");
+        write_private(&path, json!({"api_key": KEY}));
+        path
+    });
+    let journal_dir = earlier_state
+        .as_ref()
+        .map_or(original_dir, |dir| dir.path());
     write_private(
-        &original_dir.join("fee_retries.json"),
+        &journal_dir.join("fee_retries.json"),
         json!({ RECOVERED_TASK_ID: SAVED }),
     );
 
@@ -1209,16 +1224,43 @@ async fn printed_retry_reuses_the_replacement_saved_in_the_original_config() {
     );
     assert_eq!(fx.node.received_requests().await.unwrap().len(), 0);
 
-    let retry = printed(message, &format!("taskfast fee retry {RECOVERED_TASK_ID}"));
-    let refused = paste_with(retry, cwd, &decoy.uri(), env()).await;
+    let retry_prefix = format!("taskfast fee retry {RECOVERED_TASK_ID}");
+    let retry = printed(message, &retry_prefix);
+    let config_flag = |path: &Path| {
+        format!(
+            "--config '{}'",
+            path.to_str().unwrap().replace('\'', "'\\''")
+        )
+    };
+    let submit_flag = config_flag(&submit_config);
+    assert!(
+        lookup.contains(&submit_flag),
+        "lookup must keep the submit config"
+    );
+    assert!(
+        retry.contains(&submit_flag),
+        "retry must default to the usable submit config"
+    );
+    assert!(!message.contains("private, writable directory"));
+    let retry = if let Some(earlier_config) = earlier_config {
+        let (advice, _) = message.split_once(&retry_prefix).unwrap();
+        assert!(
+            advice.contains("If you already tried a replacement for this task, set the retry command's `--config` to the config you used then."),
+            "the advice before the retry command must give the earlier replacement config precedence: {advice}"
+        );
+        retry.replacen(&submit_flag, &config_flag(&earlier_config), 1)
+    } else {
+        retry.to_owned()
+    };
+    let refused = paste_with(&retry, cwd, &decoy.uri(), env()).await;
     assert_eq!(refused.status.code(), Some(2));
-    let retried = paste_with(retry, cwd, &base, env()).await;
+    let retried = paste_with(&retry, cwd, &base, env()).await;
     assert_eq!(decoy.received_requests().await.unwrap().len(), 0);
     assert_eq!(fx.raws.lock().unwrap().len(), 0, "no new broadcast");
     assert_eq!(
         retried.status.code(),
         Some(0),
-        "the printed retry must use the original --config from another directory"
+        "the retry must use the config that holds the saved replacement (another config: {used_another_config})"
     );
     let retried = success_data(&retried);
     assert_eq!(retried["task_id"], RECOVERED_TASK_ID);
