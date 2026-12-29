@@ -15,6 +15,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ### Fixed
 
+- A refused `taskfast post` costs nothing. `post` signs the submission fee and sends no transaction: TaskFast gets the signed transfer with the draft and sends it only for a task it accepts. After a lost answer the error says that the CLI cannot tell if the fee was sent, and the printed `fee submit-draft` command of a saved transfer sends the same signed transfer again or nothing. When the transfer could not be saved, the printed command sends its hash. `post` refuses a config or keystore path that is not UTF-8. (#497)
 - The documented Docker commands use the published image name, pass the API key, save state for any host user and set the `VERSION` that a local build needs.
 - When completion checks refuse `task submit`, `error.completion` lists the failed checks with bounded evidence and error text. The exit code, error code, message, and command trace are unchanged.
 - Failed `task submit` traces include `task_id` when the request ID is a valid UUID. They include `reason: completion_criteria_not_met` only when the server's completion check refuses the delivery. Exit 8 still means the server accepted the delivery, but the CLI could not confirm that the review clock started.

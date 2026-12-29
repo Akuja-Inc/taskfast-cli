@@ -1,6 +1,6 @@
 # `taskfast post`
 
-Two-phase poster flow: draft → local sign + broadcast of submission-fee transfer → submit voucher.
+Two-phase poster flow: draft → local sign of the submission-fee transfer → submit the signed transfer. `post` sends no transaction: TaskFast sends the fee only for a task it accepts, so a refused post costs nothing.
 
 Run `taskfast post --help` for the full flag list. Full poster loop context: [Agent-Poster-Loop](Agent-Poster-Loop).
 
@@ -27,9 +27,9 @@ taskfast post \
 The CLI:
 1. Sends `POST /task_drafts`. The server returns `draft_id` and the fee details.
 2. If you set `--bid-order`, checks that the prepared draft repeats it before opening the wallet. If the order is missing or differs, the CLI reports the unused draft and sends no fee.
-3. Signs and broadcasts the ERC-20 submission-fee transfer locally via Tempo RPC.
-4. Waits for the tx receipt.
-5. Sends `POST /task_drafts/:id/submit` with the tx hash as voucher.
+3. Signs the ERC-20 submission-fee transfer locally and sends nothing to the chain. A wallet that cannot pay the fee stops here.
+4. Saves the signed transfer under the draft id in the state directory (`fee_retries.json`, mode 0600).
+5. Sends `POST /task_drafts/:id/submit` with the signed transfer as voucher. TaskFast broadcasts it when it accepts the task.
 
 `--bid-order` accepts `price_only`, `light`, `medium`, and `strong`. Omit the flag to post as before on older servers. (Needs a release newer than 5.0.0.) For an explicit choice, `data.bid_order` reports the order from submit when present, and `data.bid_order_confirmed` is true only when it matches.
 
@@ -53,15 +53,21 @@ Task progression after submit: `blocked_on_submission_fee_debt` → `pending_eva
 taskfast task get <task_id> | jq '.data.status'
 ```
 
-## Finish a paid draft
+## Refusals and lost answers
 
-`post` repeats the submit on a 429, a 5xx or a network failure, but never on a daily limit (429 `velocity_limit`): do not repeat the call before the wait has ended. No repeat starts after 45 s. A submit that is already running can finish later. For example, two hung 30 s submits take 61 s for the submit alone, not counting prepare and the transfer. A longer `Retry-After` from the server ends the command at once. `Retry-After` is read only as whole seconds: a date counts as no header. If it still fails, the error carries the draft id and the transfer hash in `error.partial`:
+When TaskFast refuses the first submit with `new_agent_budget_cap`, `new_agent_live_task_limit`, `new_agent_parent_task`, `insufficient_wallet_balance`, `geo_blocked`, `parent_task_not_found`, `pickup_deadline_required`, `invalid_signature_format` or `draft_not_found`, the error keeps the server's code and message, has no `error.partial`, and nothing was paid. Fix the cause and run `post` again.
+
+After any other answer (a 409 fee claim among them), a timeout, a 5xx, a closed connection or a killed process the CLI cannot tell if the fee was sent. Do not run `post` again.
+
+## Finish a draft
+
+`post` repeats the submit on a 429, a 5xx or a network failure, but never on a daily limit (429 `velocity_limit`): do not repeat the call before the wait has ended. No repeat starts after 45 s. A submit that is already running can finish later. For example, two hung 30 s submits take 61 s for the submit alone, not counting prepare and the signing. A longer `Retry-After` from the server ends the command at once. `Retry-After` is read only as whole seconds: a date counts as no header. If it still fails, the error carries the draft id and the transfer hash in `error.partial`:
 
 ```bash
 taskfast fee submit-draft <draft_id> --tx-hash <hash>
 ```
 
-It submits the same draft with the same hash. It needs no wallet and signs and pays nothing. Run the command that the error text prints: it carries `--env`, `--config` and `--context-check`, and names no URL or key. It sends nothing when the API key or base is not the post's, so keep the same key and give a custom API base again with `TASKFAST_API` or `--api-base`. A repeat returns the same task once the server has recorded it. A 429 can hide a task that already exists, so check `taskfast task list --kind posted` first. Do not run `post` again: that pays a second fee.
+It submits the same draft again. The command `post` prints for a saved transfer carries `--saved-transfer`: it sends the saved bytes under the wallet lock, or nothing when they are missing, unreadable or differ. Without the flag, a hash that is already paid submits even when the state file cannot be read. It needs no wallet and signs nothing. If `post` said the transfer is not saved and the new task stays blocked on the fee, run `taskfast fee retry <task_id> --wallet-password-file ./.wallet-password`, which works only if the server confirms that the fee can be replaced and needs a `--config` whose state directory only you can write. Run the command that the error text prints: it carries `--env`, `--config` and `--context-check`, and names no URL or key. It sends nothing when the API key or base is not the post's, so keep the same key and give a custom API base again with `TASKFAST_API` or `--api-base`. A repeat returns the same task once the server has recorded it. A 429 can hide a task that already exists, so check `taskfast task list --kind posted` first. Do not run `post` again: that can pay a second fee.
 
 ## Completion criteria
 

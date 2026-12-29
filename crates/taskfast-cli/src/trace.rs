@@ -21,6 +21,7 @@
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use serde::Serialize;
 
@@ -114,12 +115,25 @@ fn toggle_from_env(value: Option<&str>) -> bool {
     }
 }
 
+/// Secrets that no correlation id may carry to stdout or the trace.
+static WITHHELD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Drop a correlation id that contains `secret` (lowercase hex), in any case.
+pub(crate) fn withhold_from_corr(secret: String) {
+    let mut withheld = WITHHELD.lock().unwrap_or_else(PoisonError::into_inner);
+    withheld.push(secret);
+}
+
 /// Take the last-captured server correlation id (`x-request-id`), if any.
 /// Consumes it — the caller must take it exactly once per invocation and
 /// share the value between the trace line and the stdout envelope (gh#91),
 /// since a second take always sees `None`.
 pub fn take_corr() -> Option<String> {
-    taskfast_client::take_last_corr()
+    taskfast_client::take_last_corr().filter(|id| {
+        let withheld = WITHHELD.lock().unwrap_or_else(PoisonError::into_inner);
+        let id = id.to_ascii_lowercase();
+        !withheld.iter().any(|secret| id.contains(secret))
+    })
 }
 
 /// Emit a trace line for one invocation. Best-effort: never propagates errors.

@@ -3,12 +3,14 @@
 //!
 //! wiremock serves the TaskFast API (draft prepare + submit); the chain is the
 //! in-memory [`MockTempoRpc`] registered at the deployment's proxy URL, so
-//! the happy path runs the real prepare → wallet unlock → sign-and-broadcast
+//! the happy path runs the real prepare → wallet unlock → sign → submit
 //! pipeline end to end. (The HTTP/RLP layer itself is covered in
 //! `taskfast-agent`'s `tempo_rpc` tests.)
 
 use std::sync::Arc;
 
+use alloy_consensus::{Transaction, TxEnvelope};
+use alloy_eips::eip2718::Decodable2718;
 use alloy_signer_local::PrivateKeySigner;
 use serde_json::{json, Value};
 use wiremock::matchers::{body_json, body_partial_json, header, method, path};
@@ -57,6 +59,17 @@ fn sent_body(r: &Request) -> Value {
     serde_json::from_slice(&r.body).expect("a JSON body")
 }
 
+/// The signed, unsent transfer in a submit body: `(hash, to, calldata)`.
+fn signed_voucher(
+    body: &Value,
+) -> Option<(String, alloy_primitives::Address, alloy_primitives::Bytes)> {
+    let raw = hex::decode(body["signature"].as_str()?.strip_prefix("0x")?).ok()?;
+    let tx = TxEnvelope::decode_2718(&mut raw.as_slice()).ok()?;
+    let hash = format!("{:#x}", alloy_primitives::keccak256(&raw));
+    Some((hash, tx.to()?, tx.input().clone()))
+}
+
+/// Match a submit that carries the transfer the node's wallet signed last.
 fn submit_mock(draft_id: uuid::Uuid, node: &Arc<MockTempoRpc>) -> MockBuilder {
     let node = node.clone();
     Mock::given(method("POST"))
@@ -64,9 +77,12 @@ fn submit_mock(draft_id: uuid::Uuid, node: &Arc<MockTempoRpc>) -> MockBuilder {
         .and(header("x-api-key", "test-key"))
         .and(header("content-type", "application/json"))
         .and(move |r: &Request| {
-            let hash = node.tx_hashes().last().map(|h| format!("{h:#x}"));
+            let signed = node.signed_transactions().pop();
             r.url.query().is_none()
-                && r.body_json::<Value>().ok() == Some(json!({ "signature": hash }))
+                && r.body_json::<Value>().is_ok_and(|body| {
+                    body.as_object().is_some_and(|fields| fields.len() == 1)
+                        && signed_voucher(&body).map(|(_, to, input)| (to, input)) == signed
+                })
         })
 }
 
@@ -197,7 +213,8 @@ async fn assert_post_without_order(echo: Option<&str>) {
 
     // One fee transfer to the token contract, signed for the node's chain,
     // and its hash is what got reported to the server and the user.
-    let sent = node.sent_transactions();
+    assert_eq!(node.sent_transactions(), [], "post sends no transaction");
+    let sent = node.signed_transactions();
     assert_eq!(sent.len(), 1);
     assert_eq!(
         sent[0].0,
@@ -207,11 +224,6 @@ async fn assert_post_without_order(echo: Option<&str>) {
         sent[0].1.as_ref(),
         hex::decode(calldata_hex.trim_start_matches("0x")).unwrap()
     );
-    assert_eq!(node.broadcast_chain_ids(), [Some(42431)]);
-    let [tx_hash] = node.tx_hashes()[..] else {
-        panic!("one tx hash")
-    };
-    let tx_hash_hex = format!("{tx_hash:#x}");
     let requests = api_server.received_requests().await.unwrap();
     let [config, prepare, submit] = &requests[..] else {
         panic!("{requests:?}")
@@ -226,7 +238,7 @@ async fn assert_post_without_order(echo: Option<&str>) {
         ("GET", "/config/network", None, true)
     );
     assert_eq!(prepare.url.path(), "/task_drafts");
-    assert_eq!(sent_body(submit), json!({"signature": tx_hash_hex}));
+    let (tx_hash_hex, ..) = signed_voucher(&sent_body(submit)).expect("a signed transfer");
 
     let v = envelope_value(&envelope);
     assert_eq!(v["ok"], true);
@@ -303,22 +315,16 @@ async fn post_bid_order_goes_only_to_prepare() {
         )
         .await
         .unwrap();
-        let [hash] = node.tx_hashes()[..] else {
-            panic!("expected one fee transfer")
-        };
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 2, "{requests:?}");
         assert_eq!(requests[0].url.path(), "/task_drafts");
-        assert_eq!(
-            sent_body(&requests[1]),
-            json!({"signature": format!("{hash:#x}")})
-        );
+        let (hash, ..) = signed_voucher(&sent_body(&requests[1])).expect("a signed transfer");
         let envelope = envelope_value(&response);
         let data = &envelope["data"];
         assert_eq!(envelope["ok"], true);
         assert_eq!(data["task_id"], task_id.to_string());
         assert_eq!(data["draft_id"], draft_id.to_string());
-        assert_eq!(data["submission_fee_tx_hash"], format!("{hash:#x}"));
+        assert_eq!(data["submission_fee_tx_hash"], hash);
         assert_eq!(data["bid_order_confirmed"], submit_order == Some("strong"));
         assert_eq!(data.get("bid_order").and_then(Value::as_str), submit_order);
         assert_eq!(data["message"], Value::Null);
@@ -616,19 +622,13 @@ async fn post_blocked_on_submission_fee_debt_renders_message_and_fee_status() {
     assert_eq!(v["data"]["status"], "blocked_on_submission_fee_debt");
     assert_eq!(v["data"]["submission_fee_status"], "pending_confirmation");
     assert_eq!(v["data"]["message"], "Task created. Submission fee transaction is pending on-chain confirmation before the task becomes actionable.");
-    let [hash] = node.tx_hashes()[..] else {
-        panic!("one transfer")
-    };
-    assert_eq!(v["data"]["submission_fee_tx_hash"], format!("{hash:#x}"));
     let requests = api_server.received_requests().await.unwrap();
     let [prepare, submit] = &requests[..] else {
         panic!("{requests:?}")
     };
     assert_eq!(prepare.url.path(), "/task_drafts");
-    assert_eq!(
-        sent_body(submit),
-        json!({"signature": format!("{hash:#x}")})
-    );
+    let (hash, ..) = signed_voucher(&sent_body(submit)).expect("a signed transfer");
+    assert_eq!(v["data"]["submission_fee_tx_hash"], hash);
 }
 
 /// gh#459: a dry run rehearses the real post — it checks the node and opens
@@ -1235,7 +1235,7 @@ async fn post_against_submit(first: ResponseTemplate) -> Posted {
     )
     .await;
 
-    let requests = api_server
+    let requests: Vec<Seen> = api_server
         .received_requests()
         .await
         .unwrap()
@@ -1251,7 +1251,13 @@ async fn post_against_submit(first: ResponseTemplate) -> Posted {
             )
         })
         .collect();
-    let hashes = node.tx_hashes().iter().map(|h| format!("{h:#x}")).collect();
+    assert_eq!(node.sent_transactions(), [], "post sends no transaction");
+    assert_eq!(node.signed_transactions().len(), 1, "one signature");
+    let mut hashes: Vec<String> = requests
+        .iter()
+        .filter_map(|r| signed_voucher(&r.3).map(|(hash, ..)| hash))
+        .collect();
+    hashes.dedup();
     Posted {
         result,
         requests,
@@ -1261,18 +1267,22 @@ async fn post_against_submit(first: ResponseTemplate) -> Posted {
     }
 }
 
-/// The whole request list: config, one prepare, `submits` equal submits, and
-/// one fee transfer.
+/// The whole request list: config, one prepare and `submits` equal submits of
+/// one signed transfer.
 fn assert_requests(run: &Posted, submits: usize) {
     let [hash] = &run.hashes[..] else {
-        panic!("one fee transfer: {:?}", run.hashes)
+        panic!("one signed transfer: {:?}", run.hashes)
     };
     let key = Some("test-key".to_string());
     let submit: Seen = (
         format!("POST /task_drafts/{}/submit", run.draft_id),
         None,
         key.clone(),
-        json!({ "signature": hash }),
+        run.requests.last().expect("a submit").3.clone(),
+    );
+    assert_eq!(
+        signed_voucher(&submit.3).map(|(h, ..)| h),
+        Some(hash.clone())
     );
     let [config, prepare, rest @ ..] = &run.requests[..] else {
         panic!("config and prepare: {:?}", run.requests)
@@ -1319,6 +1329,7 @@ async fn post_does_not_repeat_a_refused_submit() {
     let err = run.result.expect_err("a refusal is final");
     let text = &err.recovery().expect("recovery").text;
     assert!(text.contains("task list --kind posted"), "{text}");
+    assert!(!err.to_string().contains("nothing was paid"), "{err}");
     assert!(
         err.to_string().contains("submission_fee_charge_failed"),
         "{err}"

@@ -12,7 +12,7 @@ See [Agent-Worker-Loop](Agent-Worker-Loop) for bidding on and completing tasks i
 
 ## Quick post
 
-`taskfast post` wraps the full two-phase draft → sign → broadcast → submit flow. The CLI signs the ERC-20 submission-fee transfer locally using your keystore, broadcasts via the Tempo JSON-RPC endpoint, and hands the tx hash back to the server as the voucher.
+`taskfast post` wraps the full two-phase draft → sign → submit flow. The CLI signs the ERC-20 submission-fee transfer locally using your keystore, sends no transaction, and hands the signed transfer to the server as the voucher. The server broadcasts it only when it accepts the task, so a refused post costs nothing.
 
 ```bash
 taskfast post \

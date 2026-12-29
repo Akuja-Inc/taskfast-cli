@@ -72,6 +72,11 @@ struct Cli {
     #[arg(long, global = true, value_name = "HEX")]
     context_check: Option<String>,
 
+    /// Set by the recovery command `post` prints for a saved fee transfer:
+    /// `fee submit-draft` sends those bytes or nothing.
+    #[arg(long, global = true, hide = true)]
+    saved_transfer: bool,
+
     /// Short-circuit mutations; reads pass through.
     #[arg(long, global = true)]
     dry_run: bool,
@@ -130,7 +135,7 @@ enum Command {
     /// Bid operations (list, create, cancel, accept, reject, escrow-quote).
     #[command(subcommand)]
     Bid(Bid),
-    /// Poster: create a task (two-phase draft + sign + submit).
+    /// Poster: create a task (two-phase draft + sign + submit). Sends no transaction: TaskFast sends the signed fee only for a task it accepts.
     #[command(
         after_help = "With --bid-order, no fee is sent unless the prepared draft repeats the requested order."
     )]
@@ -403,6 +408,7 @@ async fn main() -> std::process::ExitCode {
         Command::Cast(c) => cmd::cast::run(&ctx, c).await,
         Command::Escrow(c) => cmd::escrow::run(&ctx, c).await,
         Command::Escalate(c) => cmd::escalate::run(&ctx, c).await,
+        Command::Fee(c) if cli.saved_transfer => cmd::fee_draft::run_saved(&ctx, c).await,
         Command::Fee(c) => cmd::fee_draft::run(&ctx, c).await,
         Command::Events(c) => cmd::events::run(&ctx, c).await,
         Command::Webhook(c) => cmd::webhook::run(&ctx, c).await,

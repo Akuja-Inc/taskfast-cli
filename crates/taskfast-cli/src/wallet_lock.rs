@@ -60,6 +60,14 @@ pub fn acquire(keystore_path: &Path) -> Result<WalletGuard, CmdError> {
     Ok(WalletGuard(f))
 }
 
+/// [`acquire`] for a lock that is held across an await: the wait is on a
+/// blocking thread, so the holder on the same runtime can finish.
+pub(crate) async fn acquire_off_executor(keystore_path: PathBuf) -> Result<WalletGuard, CmdError> {
+    tokio::task::spawn_blocking(move || acquire(&keystore_path))
+        .await
+        .map_err(|e| CmdError::Keystore(format!("acquire wallet lock: {e}")))?
+}
+
 fn lock_path_for(keystore_path: &Path) -> PathBuf {
     let parent = keystore_path.parent().unwrap_or_else(|| Path::new("."));
     parent.join(".taskfast-wallet.lock")

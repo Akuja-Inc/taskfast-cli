@@ -82,10 +82,10 @@ _Avoid_: preview, simulate.
 _Avoid_: chain session, connection (a `ChainConnection` is only its first half).
 
 **Two-phase post**:
-The `taskfast post` flow: prepare draft (`POST /api/task_drafts`) → locally sign+broadcast the ERC-20 submission-fee transfer → submit the draft using the resulting tx hash as Voucher.
+The `taskfast post` flow: prepare draft (`POST /api/task_drafts`) → locally sign the ERC-20 submission-fee transfer → submit the draft with the signed transfer as Voucher. The CLI sends no transaction: TaskFast broadcasts it only for a task it accepts.
 
-**Voucher (tx-hash form)**:
-The `0x`-prefixed 64-hex transaction hash submitted to `POST /api/task_drafts/{id}/submit`; the server polls for confirmation. The alternate raw-RLP voucher form is accepted by the server but is not the path this CLI takes.
+**Voucher**:
+What `POST /api/task_drafts/{id}/submit` takes for the fee: the raw RLP signed transfer (what `post` sends; the server broadcasts it) or the `0x`-prefixed 64-hex hash of a transfer already sent (what `fee submit-draft` sends for an older CLI; the server polls for confirmation).
 _Avoid_: receipt, proof.
 
 **Headless agent creation**:
@@ -108,8 +108,8 @@ _Avoid_: doc, guide.
 > **Dev:** "Is there a `--network` flag to target mainnet from staging?"
 > **Domain expert:** "No — network is derived from **Environment**; no flag exists. To target mainnet pass `--env prod`."
 
-> **Dev:** "If a `post` 4xxs after I've already broadcast the fee transfer, did I lose the money?"
-> **Domain expert:** "Funds are in your wallet's outgoing tx — the **Voucher** is just the hash. Do not re-run `post`: it makes a new draft and pays a second fee. Run `taskfast fee submit-draft <draft_id> --tx-hash <hash>`, which submits the paid draft again; the server keys it on the draft."
+> **Dev:** "If TaskFast refuses a `post`, did I lose the fee?"
+> **Domain expert:** "No. `post` sends no transaction, and TaskFast refuses before it broadcasts. If the answer is lost, the CLI cannot tell: do not re-run `post`, check `taskfast task list --kind posted`, then run `taskfast fee submit-draft <draft_id> --tx-hash <hash>`, which sends the saved **Voucher** again."
 
 ## Flagged ambiguities
 

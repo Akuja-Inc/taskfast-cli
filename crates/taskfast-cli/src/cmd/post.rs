@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! `taskfast post` — two-phase task creation (prepare → sign+broadcast → submit).
+//! `taskfast post` — two-phase task creation (prepare → sign → submit).
 //!
 //! Supersedes the `scripts/post-task` shell flow whose defect chain is tracked
 //! under am-q1m. Server contract (`lib/task_fast/payments/tempo_provider.ex`
@@ -10,17 +10,13 @@
 //!   - any other hex → raw RLP-encoded signed tx; server broadcasts via
 //!     `eth_sendRawTransaction`.
 //!
-//! We take the **tx-hash voucher path**: the client signs + broadcasts the
-//! ERC-20 transfer locally, then hands the server just the hash. Rationale:
-//! failures on the broadcast side surface to the agent as a concrete RPC
-//! error before we pollute the server's draft state with a would-be-bad
-//! voucher.
+//! We take the **signed-transfer path**: the client signs the ERC-20 transfer
+//! and sends no transaction. TaskFast refuses a task before it broadcasts, so
+//! a refused post costs nothing (gh#497).
 //!
 //! `payload_to_sign` (despite its historical name) is **not** an ECDSA signing
 //! payload — it's the encoded ERC-20 `transfer` calldata. We wrap it in a
-//! replay-safe legacy tx and broadcast via
-//! [`TempoSession::send_fee_transfer`](crate::tempo_session::TempoSession::send_fee_transfer),
-//! behind the chain-session seam. The order is the one every signing command
+//! replay-safe legacy tx and sign it behind the chain-session seam. The order is the one every signing command
 //! keeps (gh#459): endpoint guards and the node's chain id, then the draft the
 //! server prepares, then the wallet. A `--dry-run` goes as far as the wallet
 //! and prepares no draft.
@@ -31,9 +27,11 @@ use alloy_primitives::{Address, Bytes};
 use clap::Parser;
 use serde_json::json;
 
-use super::wallet_args::decode_0x_bytes;
-use super::{fee_draft, CmdError, CmdResult, Ctx};
+use super::fee_draft::{self, Voucher};
+use super::wallet_args::{decode_0x_bytes, resolve_keystore_path};
+use super::{CmdError, CmdResult, Ctx};
 use crate::envelope::Envelope;
+use crate::fee_ledger;
 use crate::tempo_session::validate_override_rpc_url;
 use crate::tempo_session::{ChainConnection, ChainTarget, WalletOpts};
 
@@ -246,25 +244,37 @@ pub async fn run_with_bid_order(
         ));
     };
 
+    // Phase 2 — sign the fee and send nothing: TaskFast sends the transfer
+    // only if it accepts the task. The bytes are on disk before the first
+    // request, so a killed or unanswered submit repeats them and never signs
+    // again. `signed` holds the wallet lock until the submit has its answer.
     let draft_id = prep.draft_id.to_string();
-    let finish = fee_draft::finish_command(ctx, &draft_id, "<HASH>");
-    let context = fee_draft::account_guidance(ctx);
-    let recovery = format!(
-        "This transfer pays the fee for draft {draft_id}; no task exists yet. Wait while it is pending. If it succeeded, run `{finish}` with this transaction's hash in place of <HASH> \
-         ({context} If the draft is gone, escalate with the draft id and the hash) instead of running \
-         `taskfast post` again. If it reverted on chain and the draft was never submitted, a fresh `taskfast post` is safe"
-    );
-    let tx_hash = session
-        .send_fee_transfer_with_recovery(ctx, &prep.token_address, Bytes::from(calldata), &recovery)
+    let signed = session
+        .sign_fee_transfer(ctx, &prep.token_address, Bytes::from(calldata))
         .await
         .map_err(|e| e.with_draft_id(&draft_id))?;
+    let saved = fee_ledger::save_draft(
+        &ctx.state_store(),
+        prep.draft_id,
+        &signed.raw,
+        signed.keystore.as_deref(),
+    );
+    if let Err(why) = &saved {
+        eprintln!("taskfast: warning: the signed fee transfer is not saved: {why}");
+    }
 
-    // Phase 2 — submit the draft with the transfer's hash as the voucher.
+    // Phase 3 — submit the draft with the signed transfer as the voucher.
+    let voucher = Voucher::Signed {
+        raw: signed.raw.clone(),
+        hash: signed.hash,
+        saved: saved.is_ok(),
+        earlier_attempt: false,
+    };
     fee_draft::submit_draft(
         ctx,
         &client,
         prep.draft_id,
-        tx_hash,
+        voucher,
         started,
         requested_bid_order,
     )
@@ -318,6 +328,19 @@ fn preflight(ctx: &Ctx, args: &Args) -> Result<Preflight, CmdError> {
 
     if let Err(e) = ctx.enforce_budget_gate(args.budget.as_deref(), args.yes, "post a task") {
         problems.push(problem_text(&e));
+    }
+
+    // The recovery of a lost answer names both files as text.
+    let keystore = resolve_keystore_path(args.keystore.as_deref(), ctx.keystore_path.as_deref());
+    for (name, path) in [
+        ("config", Some(ctx.config_path.clone())),
+        ("keystore", keystore),
+    ] {
+        if path.is_some_and(|p| std::path::absolute(&p).unwrap_or(p).to_str().is_none()) {
+            problems.push(format!(
+                "the absolute {name} path is not UTF-8; use a UTF-8 path and working directory"
+            ));
+        }
     }
 
     let wallet_address = match args
