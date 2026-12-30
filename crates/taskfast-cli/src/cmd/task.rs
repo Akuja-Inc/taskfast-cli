@@ -556,8 +556,24 @@ async fn submit(ctx: &Ctx, args: SubmitArgs, mut kind: SubmitKind<'_>) -> CmdRes
                 .submit_completion_with_checks(&task_id, &body)
                 .await
                 .map_err(|(err, checks)| {
-                    trace.refused = checks.is_some();
-                    *details = checks.as_deref().map(completion_error_json);
+                    let checks = checks.as_deref();
+                    trace.failed_checks = checks.map(|checks| {
+                        [
+                            "json_schema",
+                            "regex",
+                            "count",
+                            "http_status",
+                            "file_exists",
+                        ]
+                        .into_iter()
+                        .filter(|name| {
+                            checks
+                                .iter()
+                                .any(|check| !check.passed && check.check_type == *name)
+                        })
+                        .collect()
+                    });
+                    *details = checks.map(completion_error_json);
                     err
                 })?;
             serde_json::to_value(v).map_err(|e| CmdError::Decode(e.to_string()))?

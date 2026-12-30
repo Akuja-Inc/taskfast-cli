@@ -140,7 +140,11 @@ control characters, including bidirectional controls and Unicode line and
 paragraph separators, with `�`. It caps each text field at 256 Unicode scalar
 values. `truncated_fields` names any shortened field, and `omitted_count`
 counts failed checks beyond the first 10. These details never enter the command
-trace. Other errors print as before. See the [submit example](wiki/Commands-Task.md#worker-flow).
+trace. Next to `reason: completion_criteria_not_met`, the trace can include a
+separate `failed_checks` array of distinct type names, in this order:
+`json_schema`, `regex`, `count`, `http_status`, `file_exists`. The trace uses the
+entire evaluation and omits the array when no failed type is known. Other errors
+print as before. See the [submit example](wiki/Commands-Task.md#worker-flow).
 
 ### Example commands
 

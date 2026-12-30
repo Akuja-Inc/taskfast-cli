@@ -11,9 +11,10 @@
 //! (never flag values), the server correlation id, response-derived ids, the
 //! exit class, and a stable error category. A failed `task submit` can record
 //! the parsed request UUID and the fixed `completion_criteria_not_met` reason
-//! when the completion check refuses the delivery. No message or evidence is
-//! recorded. Exit 8 means the delivery was accepted but the CLI could not
-//! confirm that the review clock started.
+//! when the completion checks refuse the delivery. Only then does `failed_checks`
+//! list distinct, fixed check names in schema order. The trace omits the array
+//! when no failed type is known. It never records check details. Exit 8 means
+//! the delivery was accepted but the CLI could not confirm the clock started.
 //!
 //! Writing is best-effort: any failure is logged at debug and swallowed so the
 //! trace can never change a command's outcome.
@@ -66,7 +67,7 @@ pub struct TraceRecord {
 #[doc = "Allowlisted facts from one task submit invocation."]
 pub struct SubmitTrace {
     pub(crate) task_id: Option<uuid::Uuid>,
-    pub(crate) refused: bool,
+    pub(crate) failed_checks: Option<Vec<&'static str>>,
 }
 
 impl SubmitTrace {
@@ -74,17 +75,19 @@ impl SubmitTrace {
     pub fn pending(task_id: Option<uuid::Uuid>) -> Self {
         Self {
             task_id,
-            refused: false,
+            failed_checks: None,
         }
     }
 }
 
 #[derive(Serialize)]
-struct TraceLine {
+struct TraceLine<'a> {
     #[serde(flatten)]
     record: TraceRecord,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failed_checks: Option<&'a [&'static str]>,
 }
 
 /// Walk clap's matched subcommand names into a space-joined path. This reads
@@ -197,13 +200,18 @@ fn try_emit(
         result,
     );
 
-    let mut reason = None;
-    if op == "task submit" && !record.ok {
+    let refusal = if op == "task submit" && !record.ok {
         record.task_id = submit.task_id.map(|id| id.to_string());
-        reason = submit.refused.then_some("completion_criteria_not_met");
-    }
-    let line = serde_json::to_string(&TraceLine { record, reason })
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        submit.failed_checks.as_deref()
+    } else {
+        None
+    };
+    let line = serde_json::to_string(&TraceLine {
+        record,
+        reason: refusal.map(|_| "completion_criteria_not_met"),
+        failed_checks: refusal.filter(|checks| !checks.is_empty()),
+    })
+    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
     let file_name = format!(
         "trace-{}-{}.jsonl",
