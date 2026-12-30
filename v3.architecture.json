@@ -1,0 +1,128 @@
+{
+ "schema_version": 1,
+ "diagram_type": "architecture",
+ "meta": {
+  "title": "One funding flow in escrow sign",
+  "locale": "en",
+  "output": "v3.html",
+  "quality_profile": "standard",
+  "feedback_links": false,
+  "repository": {
+   "url": "https://github.com/Akuja-Inc/taskfast-cli",
+   "revision": "9a819e3f7430302bea9d4e73fb3103044e789774"
+  },
+  "legend": {
+   "entries": {
+    "frontend": {
+     "label": "Caller"
+    },
+    "security": {
+     "label": "Friction today"
+    },
+    "backend": {
+     "label": "Proposed"
+    }
+   }
+  }
+ },
+ "layout": {
+  "mode": "grid"
+ },
+ "components": [
+  {
+   "id": "s",
+   "type": "frontend",
+   "label": "escrow sign",
+   "sublabel": "entry",
+   "row": 0,
+   "col": 0,
+   "sources": [
+    {
+     "path": "crates/taskfast-cli/src/cmd/escrow.rs",
+     "line": 220
+    }
+   ]
+  },
+  {
+   "id": "g",
+   "type": "security",
+   "label": "v4 check",
+   "sublabel": "fetch_params already ensures it",
+   "row": 0,
+   "col": 1,
+   "sources": [
+    {
+     "path": "crates/taskfast-cli/src/cmd/escrow.rs",
+     "line": 262
+    }
+   ]
+  },
+  {
+   "id": "dead",
+   "type": "security",
+   "label": "v3 path",
+   "sublabel": "about 270 unreachable lines",
+   "row": 0,
+   "col": 2,
+   "sources": [
+    {
+     "path": "crates/taskfast-cli/src/cmd/escrow.rs",
+     "line": 588
+    }
+   ]
+  },
+  {
+   "id": "s2",
+   "type": "frontend",
+   "label": "escrow sign",
+   "sublabel": "entry",
+   "row": 1,
+   "col": 0
+  },
+  {
+   "id": "v4",
+   "type": "backend",
+   "label": "v4 flow",
+   "sublabel": "the only implementation",
+   "row": 1,
+   "col": 1
+  }
+ ],
+ "boundaries": [
+  {
+   "kind": "region",
+   "label": "Today",
+   "wraps": [
+    "s",
+    "g",
+    "dead"
+   ]
+  },
+  {
+   "kind": "region",
+   "label": "Proposed",
+   "wraps": [
+    "s2",
+    "v4"
+   ]
+  }
+ ],
+ "connections": [
+  {
+   "from": "s",
+   "to": "g"
+  },
+  {
+   "from": "g",
+   "to": "dead",
+   "label": "never",
+   "variant": "dashed"
+  },
+  {
+   "from": "s2",
+   "to": "v4",
+   "label": "always",
+   "variant": "emphasis"
+  }
+ ]
+}

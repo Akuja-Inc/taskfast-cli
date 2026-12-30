@@ -1,0 +1,137 @@
+{
+ "schema_version": 1,
+ "diagram_type": "architecture",
+ "meta": {
+  "title": "One events-state module",
+  "locale": "en",
+  "output": "events.html",
+  "quality_profile": "standard",
+  "feedback_links": false,
+  "repository": {
+   "url": "https://github.com/Akuja-Inc/taskfast-cli",
+   "revision": "9a819e3f7430302bea9d4e73fb3103044e789774"
+  },
+  "legend": {
+   "entries": {
+    "frontend": {
+     "label": "Caller"
+    },
+    "security": {
+     "label": "Friction today"
+    },
+    "backend": {
+     "label": "Proposed"
+    },
+    "database": {
+     "label": "State or chain"
+    }
+   }
+  }
+ },
+ "layout": {
+  "mode": "grid"
+ },
+ "components": [
+  {
+   "id": "pi",
+   "type": "frontend",
+   "label": "poll and stream",
+   "sublabel": "EventIntake",
+   "row": 0,
+   "col": 0,
+   "sources": [
+    {
+     "path": "crates/taskfast-cli/src/cmd/events/intake.rs",
+     "line": 82
+    }
+   ]
+  },
+  {
+   "id": "br",
+   "type": "security",
+   "label": "Two access modes",
+   "sublabel": "by path or by handle",
+   "row": 0,
+   "col": 1,
+   "sources": [
+    {
+     "path": "crates/taskfast-cli/src/cmd/events/intake.rs",
+     "line": 185
+    }
+   ]
+  },
+  {
+   "id": "st",
+   "type": "database",
+   "label": "State files",
+   "sublabel": "cursor, seen, acked",
+   "row": 0,
+   "col": 2
+  },
+  {
+   "id": "pi2",
+   "type": "frontend",
+   "label": "poll and stream",
+   "sublabel": "one call",
+   "row": 1,
+   "col": 0
+  },
+  {
+   "id": "ev",
+   "type": "backend",
+   "label": "Event state",
+   "sublabel": "mode chosen at open",
+   "row": 1,
+   "col": 1
+  },
+  {
+   "id": "st2",
+   "type": "database",
+   "label": "Disk or memory",
+   "sublabel": "two adapters",
+   "row": 1,
+   "col": 2
+  }
+ ],
+ "boundaries": [
+  {
+   "kind": "region",
+   "label": "Today",
+   "wraps": [
+    "pi",
+    "br",
+    "st"
+   ]
+  },
+  {
+   "kind": "region",
+   "label": "Proposed",
+   "wraps": [
+    "pi2",
+    "ev",
+    "st2"
+   ]
+  }
+ ],
+ "connections": [
+  {
+   "from": "pi",
+   "to": "br",
+   "label": "branches"
+  },
+  {
+   "from": "br",
+   "to": "st"
+  },
+  {
+   "from": "pi2",
+   "to": "ev",
+   "variant": "emphasis"
+  },
+  {
+   "from": "ev",
+   "to": "st2",
+   "variant": "emphasis"
+  }
+ ]
+}

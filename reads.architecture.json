@@ -1,0 +1,138 @@
+{
+ "schema_version": 1,
+ "diagram_type": "architecture",
+ "meta": {
+  "title": "One module for chain reads",
+  "locale": "en",
+  "output": "reads.html",
+  "quality_profile": "standard",
+  "feedback_links": false,
+  "repository": {
+   "url": "https://github.com/Akuja-Inc/taskfast-cli",
+   "revision": "9a819e3f7430302bea9d4e73fb3103044e789774"
+  },
+  "legend": {
+   "entries": {
+    "frontend": {
+     "label": "Caller"
+    },
+    "security": {
+     "label": "Friction today"
+    },
+    "backend": {
+     "label": "Proposed"
+    },
+    "database": {
+     "label": "State or chain"
+    }
+   }
+  }
+ },
+ "layout": {
+  "mode": "grid"
+ },
+ "components": [
+  {
+   "id": "cmds",
+   "type": "frontend",
+   "label": "4 command files",
+   "sublabel": "escrow, escalate, bond",
+   "row": 0,
+   "col": 0,
+   "sources": [
+    {
+     "path": "crates/taskfast-cli/src/cmd/escrow.rs",
+     "line": 718
+    }
+   ]
+  },
+  {
+   "id": "hand",
+   "type": "security",
+   "label": "Hand-built reads",
+   "sublabel": "call, decode, label",
+   "row": 0,
+   "col": 1,
+   "sources": [
+    {
+     "path": "crates/taskfast-cli/src/cmd/escalate.rs",
+     "line": 365
+    }
+   ]
+  },
+  {
+   "id": "chain",
+   "type": "database",
+   "label": "Tempo chain",
+   "sublabel": "eth_call",
+   "row": 0,
+   "col": 2
+  },
+  {
+   "id": "cmds2",
+   "type": "frontend",
+   "label": "Commands",
+   "sublabel": "decide only",
+   "row": 1,
+   "col": 0
+  },
+  {
+   "id": "rd",
+   "type": "backend",
+   "label": "Escrow reads",
+   "sublabel": "absence rules once",
+   "row": 1,
+   "col": 1
+  },
+  {
+   "id": "chain2",
+   "type": "database",
+   "label": "Tempo chain",
+   "sublabel": "eth_call",
+   "row": 1,
+   "col": 2
+  }
+ ],
+ "boundaries": [
+  {
+   "kind": "region",
+   "label": "Today",
+   "wraps": [
+    "cmds",
+    "hand",
+    "chain"
+   ]
+  },
+  {
+   "kind": "region",
+   "label": "Proposed",
+   "wraps": [
+    "cmds2",
+    "rd",
+    "chain2"
+   ]
+  }
+ ],
+ "connections": [
+  {
+   "from": "cmds",
+   "to": "hand",
+   "label": "each repeats"
+  },
+  {
+   "from": "hand",
+   "to": "chain"
+  },
+  {
+   "from": "cmds2",
+   "to": "rd",
+   "label": "ask",
+   "variant": "emphasis"
+  },
+  {
+   "from": "rd",
+   "to": "chain2",
+   "variant": "emphasis"
+  }
+ ]
+}

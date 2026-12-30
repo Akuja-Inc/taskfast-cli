@@ -1,0 +1,137 @@
+{
+ "schema_version": 1,
+ "diagram_type": "architecture",
+ "meta": {
+  "title": "One request path for hand-written routes",
+  "locale": "en",
+  "output": "http.html",
+  "quality_profile": "standard",
+  "feedback_links": false,
+  "repository": {
+   "url": "https://github.com/Akuja-Inc/taskfast-cli",
+   "revision": "9a819e3f7430302bea9d4e73fb3103044e789774"
+  },
+  "legend": {
+   "entries": {
+    "frontend": {
+     "label": "Caller"
+    },
+    "security": {
+     "label": "Friction today"
+    },
+    "backend": {
+     "label": "Proposed"
+    },
+    "external": {
+     "label": "Unchanged"
+    }
+   }
+  }
+ },
+ "layout": {
+  "mode": "grid"
+ },
+ "components": [
+  {
+   "id": "r",
+   "type": "frontend",
+   "label": "11 send sites",
+   "sublabel": "hand-written routes",
+   "row": 0,
+   "col": 0,
+   "sources": [
+    {
+     "path": "crates/taskfast-client/src/client.rs",
+     "line": 720
+    }
+   ]
+  },
+  {
+   "id": "d",
+   "type": "security",
+   "label": "Own handling",
+   "sublabel": "status, headers, decode",
+   "row": 0,
+   "col": 1,
+   "sources": [
+    {
+     "path": "crates/taskfast-client/src/client.rs",
+     "line": 502
+    }
+   ]
+  },
+  {
+   "id": "srv",
+   "type": "external",
+   "label": "TaskFast API",
+   "sublabel": "server",
+   "row": 0,
+   "col": 2
+  },
+  {
+   "id": "r2",
+   "type": "frontend",
+   "label": "Routes",
+   "sublabel": "path and type only",
+   "row": 1,
+   "col": 0
+  },
+  {
+   "id": "p",
+   "type": "backend",
+   "label": "Request path",
+   "sublabel": "headers, limits, errors",
+   "row": 1,
+   "col": 1
+  },
+  {
+   "id": "srv2",
+   "type": "external",
+   "label": "TaskFast API",
+   "sublabel": "server",
+   "row": 1,
+   "col": 2
+  }
+ ],
+ "boundaries": [
+  {
+   "kind": "region",
+   "label": "Today",
+   "wraps": [
+    "r",
+    "d",
+    "srv"
+   ]
+  },
+  {
+   "kind": "region",
+   "label": "Proposed",
+   "wraps": [
+    "r2",
+    "p",
+    "srv2"
+   ]
+  }
+ ],
+ "connections": [
+  {
+   "from": "r",
+   "to": "d",
+   "label": "each repeats"
+  },
+  {
+   "from": "d",
+   "to": "srv"
+  },
+  {
+   "from": "r2",
+   "to": "p",
+   "variant": "emphasis"
+  },
+  {
+   "from": "p",
+   "to": "srv2",
+   "variant": "emphasis"
+  }
+ ]
+}

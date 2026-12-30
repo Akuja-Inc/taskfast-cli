@@ -1,0 +1,138 @@
+{
+ "schema_version": 1,
+ "diagram_type": "architecture",
+ "meta": {
+  "title": "Commands return a whole outcome",
+  "locale": "en",
+  "output": "outcome.html",
+  "quality_profile": "standard",
+  "feedback_links": false,
+  "repository": {
+   "url": "https://github.com/Akuja-Inc/taskfast-cli",
+   "revision": "9a819e3f7430302bea9d4e73fb3103044e789774"
+  },
+  "legend": {
+   "entries": {
+    "frontend": {
+     "label": "Caller"
+    },
+    "security": {
+     "label": "Friction today"
+    },
+    "backend": {
+     "label": "Proposed"
+    },
+    "external": {
+     "label": "Unchanged"
+    }
+   }
+  }
+ },
+ "layout": {
+  "mode": "grid"
+ },
+ "components": [
+  {
+   "id": "task",
+   "type": "frontend",
+   "label": "task commands",
+   "sublabel": "submit, edit",
+   "row": 0,
+   "col": 0,
+   "sources": [
+    {
+     "path": "crates/taskfast-cli/src/cmd/task.rs",
+     "line": 460
+    }
+   ]
+  },
+  {
+   "id": "main",
+   "type": "security",
+   "label": "main side channels",
+   "sublabel": "3 mutable facts",
+   "row": 0,
+   "col": 1,
+   "sources": [
+    {
+     "path": "crates/taskfast-cli/src/main.rs",
+     "line": 372
+    }
+   ]
+  },
+  {
+   "id": "io",
+   "type": "external",
+   "label": "Output",
+   "sublabel": "stdout, trace, exit",
+   "row": 0,
+   "col": 2
+  },
+  {
+   "id": "task2",
+   "type": "frontend",
+   "label": "Commands",
+   "sublabel": "own their facts",
+   "row": 1,
+   "col": 0
+  },
+  {
+   "id": "o",
+   "type": "backend",
+   "label": "Command outcome",
+   "sublabel": "one finisher writes it",
+   "row": 1,
+   "col": 1
+  },
+  {
+   "id": "io2",
+   "type": "external",
+   "label": "Output",
+   "sublabel": "stdout, trace, exit",
+   "row": 1,
+   "col": 2
+  }
+ ],
+ "boundaries": [
+  {
+   "kind": "region",
+   "label": "Today",
+   "wraps": [
+    "task",
+    "main",
+    "io"
+   ]
+  },
+  {
+   "kind": "region",
+   "label": "Proposed",
+   "wraps": [
+    "task2",
+    "o",
+    "io2"
+   ]
+  }
+ ],
+ "connections": [
+  {
+   "from": "task",
+   "to": "main",
+   "label": "extra facts"
+  },
+  {
+   "from": "main",
+   "to": "io"
+  },
+  {
+   "from": "task2",
+   "to": "o",
+   "label": "returns",
+   "variant": "emphasis"
+  },
+  {
+   "from": "o",
+   "to": "io2",
+   "variant": "emphasis"
+  }
+ ]
+}

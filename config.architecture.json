@@ -1,0 +1,162 @@
+{
+ "schema_version": 1,
+ "diagram_type": "architecture",
+ "meta": {
+  "title": "One owner for the config file",
+  "locale": "en",
+  "output": "config.html",
+  "quality_profile": "standard",
+  "feedback_links": false,
+  "repository": {
+   "url": "https://github.com/Akuja-Inc/taskfast-cli",
+   "revision": "9a819e3f7430302bea9d4e73fb3103044e789774"
+  },
+  "legend": {
+   "entries": {
+    "frontend": {
+     "label": "Caller"
+    },
+    "security": {
+     "label": "Friction today"
+    },
+    "backend": {
+     "label": "Proposed"
+    },
+    "external": {
+     "label": "Unchanged"
+    },
+    "database": {
+     "label": "State or chain"
+    }
+   }
+  }
+ },
+ "layout": {
+  "mode": "grid"
+ },
+ "components": [
+  {
+   "id": "set",
+   "type": "frontend",
+   "label": "set and init",
+   "sublabel": "typed round-trip",
+   "row": 0,
+   "col": 0,
+   "sources": [
+    {
+     "path": "crates/taskfast-cli/src/cmd/config.rs",
+     "line": 98
+    }
+   ]
+  },
+  {
+   "id": "typed",
+   "type": "security",
+   "label": "Config struct",
+   "sublabel": "drops unknown fields",
+   "row": 0,
+   "col": 1,
+   "sources": [
+    {
+     "path": "crates/taskfast-cli/src/config.rs",
+     "line": 146
+    }
+   ]
+  },
+  {
+   "id": "mig",
+   "type": "external",
+   "label": "migrate",
+   "sublabel": "edits raw JSON",
+   "row": 0,
+   "col": 2,
+   "sources": [
+    {
+     "path": "crates/taskfast-cli/src/cmd/config.rs",
+     "line": 220
+    }
+   ]
+  },
+  {
+   "id": "f",
+   "type": "database",
+   "label": "config.json",
+   "sublabel": "user file",
+   "row": 0,
+   "col": 3
+  },
+  {
+   "id": "all",
+   "type": "frontend",
+   "label": "set, init, migrate",
+   "sublabel": "field changes",
+   "row": 1,
+   "col": 0
+  },
+  {
+   "id": "doc",
+   "type": "backend",
+   "label": "Config document",
+   "sublabel": "schema and keep rules",
+   "row": 1,
+   "col": 1
+  },
+  {
+   "id": "f2",
+   "type": "database",
+   "label": "config.json",
+   "sublabel": "user file",
+   "row": 1,
+   "col": 2
+  }
+ ],
+ "boundaries": [
+  {
+   "kind": "region",
+   "label": "Today",
+   "wraps": [
+    "set",
+    "typed",
+    "mig",
+    "f"
+   ]
+  },
+  {
+   "kind": "region",
+   "label": "Proposed",
+   "wraps": [
+    "all",
+    "doc",
+    "f2"
+   ]
+  }
+ ],
+ "connections": [
+  {
+   "from": "set",
+   "to": "typed"
+  },
+  {
+   "from": "mig",
+   "to": "f",
+   "label": "keeps fields"
+  },
+  {
+   "from": "typed",
+   "to": "mig",
+   "label": "second rule",
+   "variant": "dashed"
+  },
+  {
+   "from": "all",
+   "to": "doc",
+   "variant": "emphasis"
+  },
+  {
+   "from": "doc",
+   "to": "f2",
+   "label": "keeps fields",
+   "variant": "emphasis"
+  }
+ ]
+}

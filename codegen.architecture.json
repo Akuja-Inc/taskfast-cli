@@ -1,0 +1,134 @@
+{
+ "schema_version": 1,
+ "diagram_type": "architecture",
+ "meta": {
+  "title": "One spec preparation pipeline",
+  "locale": "en",
+  "output": "codegen.html",
+  "quality_profile": "standard",
+  "feedback_links": false,
+  "repository": {
+   "url": "https://github.com/Akuja-Inc/taskfast-cli",
+   "revision": "9a819e3f7430302bea9d4e73fb3103044e789774"
+  },
+  "legend": {
+   "entries": {
+    "frontend": {
+     "label": "Caller"
+    },
+    "security": {
+     "label": "Friction today"
+    },
+    "backend": {
+     "label": "Proposed"
+    },
+    "external": {
+     "label": "Unchanged"
+    }
+   }
+  }
+ },
+ "layout": {
+  "mode": "grid"
+ },
+ "components": [
+  {
+   "id": "sync",
+   "type": "security",
+   "label": "sync-spec",
+   "sublabel": "stops after normalize",
+   "row": 0,
+   "col": 0,
+   "sources": [
+    {
+     "path": "xtask/src/main.rs",
+     "line": 167
+    }
+   ]
+  },
+  {
+   "id": "build",
+   "type": "frontend",
+   "label": "build.rs",
+   "sublabel": "normalize, then annotate",
+   "row": 0,
+   "col": 1,
+   "sources": [
+    {
+     "path": "crates/taskfast-client/build.rs",
+     "line": 168
+    }
+   ]
+  },
+  {
+   "id": "gen",
+   "type": "external",
+   "label": "progenitor",
+   "sublabel": "generator",
+   "row": 0,
+   "col": 2
+  },
+  {
+   "id": "both",
+   "type": "frontend",
+   "label": "build and xtask",
+   "sublabel": "two callers",
+   "row": 1,
+   "col": 0
+  },
+  {
+   "id": "prep",
+   "type": "backend",
+   "label": "Prepare spec",
+   "sublabel": "normalize, annotate",
+   "row": 1,
+   "col": 1
+  },
+  {
+   "id": "gen2",
+   "type": "external",
+   "label": "progenitor",
+   "sublabel": "generator",
+   "row": 1,
+   "col": 2
+  }
+ ],
+ "boundaries": [
+  {
+   "kind": "region",
+   "label": "Today",
+   "wraps": [
+    "sync",
+    "build",
+    "gen"
+   ]
+  },
+  {
+   "kind": "region",
+   "label": "Proposed",
+   "wraps": [
+    "both",
+    "prep",
+    "gen2"
+   ]
+  }
+ ],
+ "connections": [
+  {
+   "from": "build",
+   "to": "gen",
+   "label": "knows order"
+  },
+  {
+   "from": "both",
+   "to": "prep",
+   "variant": "emphasis"
+  },
+  {
+   "from": "prep",
+   "to": "gen2",
+   "label": "same output",
+   "variant": "emphasis"
+  }
+ ]
+}

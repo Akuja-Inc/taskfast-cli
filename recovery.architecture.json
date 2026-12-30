@@ -1,0 +1,140 @@
+{
+ "schema_version": 1,
+ "diagram_type": "architecture",
+ "meta": {
+  "title": "One recovery contract after server acceptance",
+  "locale": "en",
+  "output": "recovery.html",
+  "quality_profile": "standard",
+  "feedback_links": false,
+  "repository": {
+   "url": "https://github.com/Akuja-Inc/taskfast-cli",
+   "revision": "9a819e3f7430302bea9d4e73fb3103044e789774"
+  },
+  "legend": {
+   "entries": {
+    "frontend": {
+     "label": "Caller"
+    },
+    "security": {
+     "label": "Friction today"
+    },
+    "backend": {
+     "label": "Proposed"
+    },
+    "external": {
+     "label": "Unchanged"
+    }
+   }
+  }
+ },
+ "layout": {
+  "mode": "grid"
+ },
+ "components": [
+  {
+   "id": "fl",
+   "type": "frontend",
+   "label": "Follow-up steps",
+   "sublabel": "clock, payout, refund",
+   "row": 0,
+   "col": 0,
+   "sources": [
+    {
+     "path": "crates/taskfast-cli/src/cmd/escrow.rs",
+     "line": 859
+    }
+   ]
+  },
+  {
+   "id": "w",
+   "type": "security",
+   "label": "3 wrappers",
+   "sublabel": "exit 8, 9, 10 drift",
+   "row": 0,
+   "col": 1,
+   "sources": [
+    {
+     "path": "crates/taskfast-cli/src/cmd/escrow.rs",
+     "line": 1287
+    }
+   ]
+  },
+  {
+   "id": "out",
+   "type": "external",
+   "label": "Error envelope",
+   "sublabel": "recovery, delay",
+   "row": 0,
+   "col": 2
+  },
+  {
+   "id": "fl2",
+   "type": "frontend",
+   "label": "Follow-up steps",
+   "sublabel": "clock, payout, refund",
+   "row": 1,
+   "col": 0
+  },
+  {
+   "id": "ff",
+   "type": "backend",
+   "label": "Follow-up failure",
+   "sublabel": "wording and delay",
+   "row": 1,
+   "col": 1
+  },
+  {
+   "id": "out2",
+   "type": "external",
+   "label": "Error envelope",
+   "sublabel": "recovery, delay",
+   "row": 1,
+   "col": 2
+  }
+ ],
+ "boundaries": [
+  {
+   "kind": "region",
+   "label": "Today",
+   "wraps": [
+    "fl",
+    "w",
+    "out"
+   ]
+  },
+  {
+   "kind": "region",
+   "label": "Proposed",
+   "wraps": [
+    "fl2",
+    "ff",
+    "out2"
+   ]
+  }
+ ],
+ "connections": [
+  {
+   "from": "fl",
+   "to": "w",
+   "label": "each wraps"
+  },
+  {
+   "from": "w",
+   "to": "out",
+   "label": "delay lost",
+   "variant": "dashed"
+  },
+  {
+   "from": "fl2",
+   "to": "ff",
+   "variant": "emphasis"
+  },
+  {
+   "from": "ff",
+   "to": "out2",
+   "label": "keeps delay",
+   "variant": "emphasis"
+  }
+ ]
+}

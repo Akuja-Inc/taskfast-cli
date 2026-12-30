@@ -1,0 +1,140 @@
+{
+ "schema_version": 1,
+ "diagram_type": "architecture",
+ "meta": {
+  "title": "One state store implementation",
+  "locale": "en",
+  "output": "unix.html",
+  "quality_profile": "standard",
+  "feedback_links": false,
+  "repository": {
+   "url": "https://github.com/Akuja-Inc/taskfast-cli",
+   "revision": "9a819e3f7430302bea9d4e73fb3103044e789774"
+  },
+  "legend": {
+   "entries": {
+    "frontend": {
+     "label": "Caller"
+    },
+    "security": {
+     "label": "Friction today"
+    },
+    "backend": {
+     "label": "Proposed"
+    },
+    "external": {
+     "label": "Unchanged"
+    }
+   }
+  }
+ },
+ "layout": {
+  "mode": "grid"
+ },
+ "components": [
+  {
+   "id": "nu",
+   "type": "security",
+   "label": "Non-Unix twin",
+   "sublabel": "stubs that CI never builds",
+   "row": 0,
+   "col": 0,
+   "sources": [
+    {
+     "path": "crates/taskfast-cli/src/state_store.rs",
+     "line": 24
+    }
+   ]
+  },
+  {
+   "id": "op",
+   "type": "frontend",
+   "label": "State operation",
+   "sublabel": "cursor, key, journal",
+   "row": 0,
+   "col": 1,
+   "sources": [
+    {
+     "path": "crates/taskfast-cli/src/state_store.rs",
+     "line": 130
+    }
+   ]
+  },
+  {
+   "id": "ux",
+   "type": "external",
+   "label": "Unix code",
+   "sublabel": "shipped on 4 targets",
+   "row": 0,
+   "col": 2
+  },
+  {
+   "id": "op2",
+   "type": "frontend",
+   "label": "State operation",
+   "sublabel": "cursor, key, journal",
+   "row": 1,
+   "col": 0
+  },
+  {
+   "id": "ux2",
+   "type": "backend",
+   "label": "Unix store",
+   "sublabel": "one implementation",
+   "row": 1,
+   "col": 1
+  },
+  {
+   "id": "ce",
+   "type": "external",
+   "label": "compile error",
+   "sublabel": "any other target",
+   "row": 1,
+   "col": 2
+  }
+ ],
+ "boundaries": [
+  {
+   "kind": "region",
+   "label": "Today",
+   "wraps": [
+    "nu",
+    "op",
+    "ux"
+   ]
+  },
+  {
+   "kind": "region",
+   "label": "Proposed",
+   "wraps": [
+    "op2",
+    "ux2",
+    "ce"
+   ]
+  }
+ ],
+ "connections": [
+  {
+   "from": "op",
+   "to": "nu",
+   "label": "else",
+   "variant": "dashed"
+  },
+  {
+   "from": "op",
+   "to": "ux",
+   "label": "unix"
+  },
+  {
+   "from": "op2",
+   "to": "ux2",
+   "variant": "emphasis"
+  },
+  {
+   "from": "ux2",
+   "to": "ce",
+   "label": "else",
+   "variant": "dashed"
+  }
+ ]
+}

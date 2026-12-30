@@ -1,0 +1,137 @@
+{
+ "schema_version": 1,
+ "diagram_type": "architecture",
+ "meta": {
+  "title": "Already posted is one state",
+  "locale": "en",
+  "output": "bond.html",
+  "quality_profile": "standard",
+  "feedback_links": false,
+  "repository": {
+   "url": "https://github.com/Akuja-Inc/taskfast-cli",
+   "revision": "9a819e3f7430302bea9d4e73fb3103044e789774"
+  },
+  "legend": {
+   "entries": {
+    "frontend": {
+     "label": "Caller"
+    },
+    "security": {
+     "label": "Friction today"
+    },
+    "backend": {
+     "label": "Proposed"
+    },
+    "database": {
+     "label": "State or chain"
+    }
+   }
+  }
+ },
+ "layout": {
+  "mode": "grid"
+ },
+ "components": [
+  {
+   "id": "pv",
+   "type": "frontend",
+   "label": "post_v4",
+   "sublabel": "bond post",
+   "row": 0,
+   "col": 0,
+   "sources": [
+    {
+     "path": "crates/taskfast-cli/src/cmd/bond.rs",
+     "line": 415
+    }
+   ]
+  },
+  {
+   "id": "four",
+   "type": "security",
+   "label": "4 exit points",
+   "sublabel": "repeat already_posted",
+   "row": 0,
+   "col": 1,
+   "sources": [
+    {
+     "path": "crates/taskfast-cli/src/cmd/bond.rs",
+     "line": 689
+    }
+   ]
+  },
+  {
+   "id": "ch",
+   "type": "database",
+   "label": "Bond contract",
+   "sublabel": "getBond",
+   "row": 0,
+   "col": 2
+  },
+  {
+   "id": "pv2",
+   "type": "frontend",
+   "label": "bond post",
+   "sublabel": "resolved terms",
+   "row": 1,
+   "col": 0
+  },
+  {
+   "id": "pm",
+   "type": "backend",
+   "label": "Posting module",
+   "sublabel": "posted, already, failed",
+   "row": 1,
+   "col": 1
+  },
+  {
+   "id": "ch2",
+   "type": "database",
+   "label": "Bond contract",
+   "sublabel": "getBond",
+   "row": 1,
+   "col": 2
+  }
+ ],
+ "boundaries": [
+  {
+   "kind": "region",
+   "label": "Today",
+   "wraps": [
+    "pv",
+    "four",
+    "ch"
+   ]
+  },
+  {
+   "kind": "region",
+   "label": "Proposed",
+   "wraps": [
+    "pv2",
+    "pm",
+    "ch2"
+   ]
+  }
+ ],
+ "connections": [
+  {
+   "from": "pv",
+   "to": "four",
+   "label": "each rechecks"
+  },
+  {
+   "from": "four",
+   "to": "ch"
+  },
+  {
+   "from": "pv2",
+   "to": "pm",
+   "variant": "emphasis"
+  },
+  {
+   "from": "pm",
+   "to": "ch2",
+   "variant": "emphasis"
+  }
+ ]
+}
