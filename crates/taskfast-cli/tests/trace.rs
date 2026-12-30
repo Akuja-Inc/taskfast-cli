@@ -280,7 +280,7 @@ async fn submit_trace_preserves_success_and_opt_out() {
     assert_eq!(quiet.status.code(), Some(7));
     assert!(quiet.stdout.is_empty() && quiet.stderr.is_empty());
     assert_eq!(records.len(), 1);
-    assert_trace(&records[0], refusal_fields());
+    assert_trace(&records[0], refusal_fields(Some(&["file_exists"])));
 }
 
 fn criterion_results() -> Value {
@@ -311,16 +311,26 @@ fn one_failed_check() -> Value {
 
 #[tokio::test]
 async fn submit_trace_identifies_completion_refusal() {
-    for (message, results, completion) in [
+    let mut all_passed = criterion_results();
+    all_passed[0]["passed"] = json!(true);
+    for (message, results, completion, failed_checks) in [
         (
             "fixture",
             json!([]),
             json!({"failed_count": 0, "total_count": 0, "omitted_count": 0, "failed_checks": []}),
+            None,
+        ),
+        (
+            "all individual checks passed",
+            all_passed,
+            json!({"failed_count": 0, "total_count": 1, "omitted_count": 0, "failed_checks": []}),
+            None,
         ),
         (
             "different private wording",
             criterion_results(),
             one_failed_check(),
+            Some(&["file_exists"][..]),
         ),
     ] {
         let fixture = reply(422, completion_body(false, "in_progress", message, results));
@@ -337,8 +347,82 @@ async fn submit_trace_identifies_completion_refusal() {
         assert_same_output(&output, &untraced);
         assert_eq!(none.len(), 0, "{none:?}");
         assert_eq!(records.len(), 1);
-        assert_trace(&records[0], refusal_fields());
+        assert_trace(&records[0], refusal_fields(failed_checks));
         assert_eq!(envelope["correlation_id"], records[0]["corr"]);
+    }
+}
+
+#[tokio::test]
+async fn submit_trace_orders_distinct_failures_beyond_stdout_limit() {
+    let template = &criterion_results()[0];
+    let forward: Vec<_> = ["file_exists"; 10]
+        .into_iter()
+        .chain(["http_status", "count", "regex", "json_schema"])
+        .enumerate()
+        .map(|(i, check_type)| {
+            let mut result = template.clone();
+            result["criterion"]["check_type"] = json!(check_type);
+            result["criterion"]["description"] = json!(format!("private check {i}"));
+            result
+        })
+        .collect();
+    let reversed: Vec<_> = forward.iter().rev().cloned().collect();
+    for (results, visible_indices, visible_types) in [
+        (&forward, (0..10).collect::<Vec<_>>(), ["file_exists"; 10]),
+        (
+            &reversed,
+            (4..14).rev().collect(),
+            [
+                "json_schema",
+                "regex",
+                "count",
+                "http_status",
+                "file_exists",
+                "file_exists",
+                "file_exists",
+                "file_exists",
+                "file_exists",
+                "file_exists",
+            ],
+        ),
+    ] {
+        let (output, records) = submit_reply(
+            reply(
+                422,
+                completion_body(false, "in_progress", "fixture", json!(results)),
+            ),
+            &[],
+            None,
+        )
+        .await;
+        let checks: Vec<_> = visible_indices
+            .into_iter()
+            .zip(visible_types)
+            .map(|(i, check_type)| {
+                json!({
+                    "description": format!("private check {i}"), "check_type": check_type,
+                    "expected_value": "true", "evidence": "private criterion evidence",
+                    "error": null, "truncated_fields": []
+                })
+            })
+            .collect();
+        assert_eq!(
+            assert_output(&output, 7)["error"]["completion"],
+            json!({
+                "failed_count": 14, "total_count": 14, "omitted_count": 4, "failed_checks": checks
+            })
+        );
+        assert_eq!(records.len(), 1);
+        assert_trace(
+            &records[0],
+            refusal_fields(Some(&[
+                "json_schema",
+                "regex",
+                "count",
+                "http_status",
+                "file_exists",
+            ])),
+        );
     }
 }
 
@@ -346,11 +430,15 @@ fn refusal() -> Value {
     completion_body(false, "in_progress", "fixture", json!([]))
 }
 
-fn refusal_fields() -> Value {
-    json!({
+fn refusal_fields(failed_checks: Option<&[&str]>) -> Value {
+    let mut fields = json!({
         "op": "task submit", "task_id": TASK_ID, "corr": CORR, "exit": 7, "ok": false,
         "error": "validation", "reason": "completion_criteria_not_met"
-    })
+    });
+    if let Some(failed_checks) = failed_checks {
+        fields["failed_checks"] = json!(failed_checks);
+    }
+    fields
 }
 
 #[tokio::test]
@@ -372,7 +460,7 @@ async fn submit_trace_requires_a_confirmed_refusal() {
         assert_eq!(envelope["error"]["code"], "validation");
         assert_eq!(envelope["error"]["completion"], one_failed_check());
         assert_eq!(records.len(), 1);
-        assert_trace(&records[0], refusal_fields());
+        assert_trace(&records[0], refusal_fields(Some(&["file_exists"])));
     }
 
     let evaluation = &valid["evaluation"];
@@ -813,7 +901,7 @@ async fn remedy_trace_keeps_the_original_validation_record() {
     server.verify().await;
     let records = trace_records(root.path());
     assert_eq!(records.len(), 2);
-    assert_trace(&records[0], refusal_fields());
+    assert_trace(&records[0], refusal_fields(Some(&["file_exists"])));
     assert_trace(
         &records[1],
         json!({

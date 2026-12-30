@@ -13,6 +13,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Added
+
+- Confirmed `task submit` refusal traces list the distinct failed completion check types in `failed_checks`. Check details stay out of the trace, and stdout is unchanged.
+
 ## [6.1.1] - 2026-12-29
 
 ### Fixed

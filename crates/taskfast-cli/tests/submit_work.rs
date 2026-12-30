@@ -11,7 +11,7 @@ use std::sync::Arc;
 use alloy_primitives::{Address, B256, U256};
 use alloy_signer_local::PrivateKeySigner;
 use serde_json::{json, Value};
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{body_json, header, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use taskfast_agent::chain::get_escrow_calldata;
@@ -19,6 +19,8 @@ use taskfast_cli::cmd::{escrow, task, CmdError, Ctx};
 use taskfast_cli::exit::ExitCode;
 use taskfast_cli::tempo_session::{register_mock_rpc, MockTempoRpc};
 use taskfast_cli::{Envelope, Environment};
+
+mod common;
 
 const TASK_ID: &str = "00000000-0000-0000-0000-0000000000aa";
 const CONTRACT: &str = "0x0000000000000000000000000000000000000001";
@@ -397,6 +399,111 @@ async fn server_refusal_means_no_chain_call_at_all() {
         "{err:?}"
     );
     assert_eq!(node.request_count(), 0, "no chain call at all");
+}
+
+#[tokio::test]
+async fn refused_submit_traces_only_failed_http_status() {
+    let root = common::private_tempdir();
+    let server = MockServer::start().await;
+    let summary = "private submission summary";
+    Mock::given(method("POST"))
+        .and(path(format!("/tasks/{TASK_ID}/submit")))
+        .and(|request: &Request| request.url.query().is_none())
+        .and(header("x-api-key", "test-key"))
+        .and(header("content-type", "application/json"))
+        .and(header("api-version", "1.0.0"))
+        .and(body_json(json!({"summary": summary})))
+        .respond_with(
+            ResponseTemplate::new(422)
+                .insert_header("x-request-id", "req-website")
+                .set_body_json(json!({
+                    "success": false, "task_id": TASK_ID, "status": "in_progress",
+                    "message": "private refusal message",
+                    "evaluation": {
+                        "passed": false, "evaluated_at": "2026-12-28T00:00:00Z",
+                        "criteria_results": [
+                            {
+                                "criterion": {
+                                    "description": "private form check",
+                                    "check_type": "json_schema",
+                                    "check_expression": "{}",
+                                    "expected_value": "true"
+                                },
+                                "passed": true, "evidence": "private form evidence"
+                            },
+                            {
+                                "criterion": {
+                                    "description": "private website check",
+                                    "check_type": "http_status",
+                                    "check_expression": "https://example.invalid/private",
+                                    "expected_value": "200"
+                                },
+                                "passed": false, "evidence": "private website evidence",
+                                "error": "private website error"
+                            }
+                        ]
+                    }
+                })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let base = server.uri();
+    let cwd = root.path().to_path_buf();
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
+            .current_dir(&cwd)
+            .env_clear()
+            .env("HOME", &cwd)
+            .env("TASKFAST_AGENT", "worker")
+            .args(["--env", "local", "--allow-custom-endpoints"])
+            .args(["--config", "config.json", "--api-base", &base])
+            .args([
+                "--api-key",
+                "test-key",
+                "task",
+                "submit",
+                TASK_ID,
+                "--summary",
+                summary,
+            ])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    server.verify().await;
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error"]["code"], "validation");
+    assert_eq!(envelope["correlation_id"], "req-website");
+
+    let mut files = std::fs::read_dir(root.path().join("traces")).unwrap();
+    let raw = std::fs::read_to_string(files.next().unwrap().unwrap().path()).unwrap();
+    assert!(files.next().is_none());
+    assert!(raw.ends_with('\n'));
+    let record: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(record["reason"], "completion_criteria_not_met");
+    assert_eq!(record["failed_checks"], json!(["http_status"]));
+    assert!(record["at"]
+        .as_str()
+        .unwrap()
+        .parse::<jiff::Timestamp>()
+        .is_ok());
+    assert_eq!(
+        record,
+        json!({
+            "at": record["at"], "agent": "worker", "op": "task submit", "kind": "cli",
+            "corr": "req-website", "task_id": TASK_ID, "exit": 7, "ok": false,
+            "error": "validation", "reason": "completion_criteria_not_met",
+            "failed_checks": ["http_status"]
+        })
+    );
+    print!("{raw}");
 }
 
 #[tokio::test]
