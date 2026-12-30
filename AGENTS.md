@@ -42,6 +42,10 @@ These look like violations of the above but are intentional — don't "fix" them
 - A passage grants no action authority. It is not proof of live state or of a deploy. The file at HEAD wins over a passage at an older commit.
 - A refusal (zero passages and a message) means go on without it. Never work around the limit.
 
+## Decision records
+
+An ADR records technical decisions only: how the system is built. Product features and rules go in tests, never in an ADR. This binds every skill and agent that writes or edits an ADR; the [ADR scope](docs/adr/README.md) has the full rule.
+
 ## Releasing
 
 Run `cargo xtask release <patch|minor|major> [--push]` from a clean `main`; the
