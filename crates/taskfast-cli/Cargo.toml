@@ -32,7 +32,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 name = "taskfast"
 path = "src/main.rs"
 
-[dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 thiserror.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -60,14 +60,12 @@ tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-native-roots"]
 futures-util = "0.3.34"
 url = "2.5.8"
 rust_decimal = { workspace = true }
-
-[target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process", "pty"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2.185"
 
-[dev-dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 # Integration tests run against the in-memory node. Path-only on purpose: a
 # version here would make `cargo publish` look the package up on crates.io.
 taskfast-cli = { path = ".", features = ["test-support"] }

@@ -17,7 +17,6 @@ pub(crate) fn stalled_502() -> String {
 }
 
 #[allow(dead_code)]
-#[cfg(unix)]
 pub(crate) fn private_tempdir() -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
@@ -72,12 +71,6 @@ pub(crate) fn private_tempdir() -> tempfile::TempDir {
     panic!(
         "no private temp directory available; set TMPDIR to a 0700 directory whose ancestors are not group- or world-writable without the sticky bit"
     );
-}
-
-#[allow(dead_code)]
-#[cfg(not(unix))]
-pub(crate) fn private_tempdir() -> tempfile::TempDir {
-    tempfile::tempdir().unwrap()
 }
 
 #[allow(dead_code)]

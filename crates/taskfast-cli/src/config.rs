@@ -107,7 +107,6 @@ impl ConfigStage {
     }
 }
 
-#[cfg(unix)]
 fn read_config_text(path: &Path) -> std::io::Result<String> {
     use rustix::fs::{fcntl_getfl, fcntl_setfl, fstat, open, FileType, Mode, OFlags};
     use std::io::Read;
@@ -132,11 +131,6 @@ fn read_config_text(path: &Path) -> std::io::Result<String> {
     let mut text = String::new();
     std::fs::File::from(fd).read_to_string(&mut text)?;
     Ok(text)
-}
-
-#[cfg(not(unix))]
-fn read_config_text(path: &Path) -> std::io::Result<String> {
-    std::fs::read_to_string(path)
 }
 
 /// On-disk config. Every runtime field is `Option` so the file stays
@@ -361,13 +355,7 @@ impl Config {
                 baseline: None,
             });
         }
-        #[cfg(unix)]
         let staged = Some(crate::state_store::StateStore::stage_config(path).map_err(io)?);
-        #[cfg(not(unix))]
-        let staged = {
-            let _ = io;
-            None
-        };
         Ok(ConfigStage {
             path: path.to_path_buf(),
             staged,
@@ -414,19 +402,7 @@ impl Config {
             }
             .map(|()| true)
             .map_err(io),
-            None => {
-                #[cfg(not(unix))]
-                {
-                    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                        crate::state_store::StateStore::ensure_dir_path(parent).map_err(io)?;
-                    }
-                    crate::state_store::StateStore::atomic_write_file(&path, &body)
-                        .map(|()| true)
-                        .map_err(io)
-                }
-                #[cfg(unix)]
-                Ok(false)
-            }
+            None => Ok(false),
         }
     }
 
@@ -517,7 +493,6 @@ mod tests {
             CURRENT_SCHEMA_VERSION + 1
         );
         fs::write(&path, &src).unwrap();
-        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -593,7 +568,6 @@ mod tests {
         assert!(nested.exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn save_tightens_parent_directory_to_0700() {
         use std::os::unix::fs::PermissionsExt;
@@ -638,7 +612,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn save_nested_hardens_every_taskfast_ancestor() {
         use std::os::unix::fs::PermissionsExt;
@@ -655,7 +628,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn load_does_not_block_on_a_fifo() {
         let tmp = crate::state_store::private_tempdir();
@@ -672,7 +644,6 @@ mod tests {
         assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
     }
 
-    #[cfg(unix)]
     #[test]
     fn load_does_not_block_on_a_fifo_with_an_open_writer() {
         let tmp = crate::state_store::private_tempdir();
@@ -695,7 +666,6 @@ mod tests {
         assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_save_from_a_stale_baseline_is_refused_and_a_fresh_one_is_written() {
         use std::os::unix::fs::PermissionsExt;
@@ -728,7 +698,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_config_missing_at_load_that_appears_before_the_save_is_not_replaced() {
         use std::os::unix::fs::PermissionsExt;
@@ -751,7 +720,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_config_over_the_webhook_secret_limit_still_saves() {
         use std::os::unix::fs::PermissionsExt;
@@ -814,7 +782,6 @@ mod tests {
         let tmp = crate::state_store::private_tempdir();
         let cfg_dir = tmp.path().join(".taskfast");
         fs::create_dir_all(&cfg_dir).unwrap();
-        #[cfg(unix)]
         fs::set_permissions(
             &cfg_dir,
             std::os::unix::fs::PermissionsExt::from_mode(0o700),
@@ -942,7 +909,6 @@ mod tests {
         assert!(err.to_string().contains("moon"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn save_writes_mode_0600_on_unix() {
         use std::os::unix::fs::PermissionsExt;

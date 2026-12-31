@@ -17,6 +17,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 - Confirmed `task submit` refusal traces list the distinct failed completion check types in `failed_checks`. Check details stay out of the trace, and stdout is unchanged.
 
+### Changed
+
+- `taskfast-cli` supports macOS and Linux only. A build for another system, FreeBSD included, fails with `taskfast-cli supports macOS and Linux only`. The unused code for other systems is removed.
+
 ## [6.1.1] - 2026-12-29
 
 ### Fixed
