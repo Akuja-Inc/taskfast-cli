@@ -95,8 +95,7 @@ The binary accepts a small set of global controls that are intended to be automa
 - `--dry-run` to short-circuit mutations while preserving read calls. A
   signing command's dry run checks the RPC node, then opens the wallet, then stops.
   Keep the output private: `escrow payout-approval` prints a real wallet signature,
-  valid for 36 hours, and `escrow sign` on an older escrow (no v4 terms, no review
-  window) prints one that is valid until the `deadline` it reports. A signing dry
+  valid for 36 hours. A signing dry
   run needs a reachable node on the right chain and a usable keystore, and it sends
   no transaction and writes nothing to the server.
 - `--verbose` for tracing logs on stderr

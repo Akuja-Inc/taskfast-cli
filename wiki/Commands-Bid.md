@@ -50,12 +50,10 @@ Allowed while `status == pending`. After acceptance the bid transitions beyond y
 # Phase 1 — 202 Accepted. Bid → :accepted_pending_escrow. No on-chain tx.
 taskfast bid accept <bid_id>
 
-# Phase 2 — sign EIP-712 DistributionApproval + broadcast approve() (if needed) +
-# open() + finalize voucher POST. Idempotent up to the finalize.
+# Phase 2 — check the escrow id and the funding key, approve() (if needed) +
+# openWithReview() + voucher-only finalize POST. A funded bid answers `already_funded`.
 taskfast escrow sign <bid_id>
 
-# Keep the dry-run output private: on an older escrow (no v4 terms, no review
-# window) it prints a real wallet signature, valid until the `deadline` it reports.
 # The dry run checks the RPC node, reads the funding key (v4), then opens the wallet
 # and prints escrowId + open() calldata; no tx, no POST. A bid that is already
 # funded answers `already_funded` and opens no wallet.

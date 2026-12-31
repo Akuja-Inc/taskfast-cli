@@ -40,7 +40,7 @@ stateDiagram-v2
     accepted_pending_escrow --> rejected : poster aborts
 ```
 
-`:accepted_pending_escrow` is the intermediate state held while the poster runs `taskfast escrow sign <bid_id>` (signs EIP-712 `DistributionApproval` + broadcasts `TaskEscrow.open()`). Parent task parks in `payment_pending` during this window.
+`:accepted_pending_escrow` is the intermediate state held while the poster runs `taskfast escrow sign <bid_id>` (approves the token if needed, then broadcasts `TaskEscrow.openWithReview()`). Parent task parks in `payment_pending` during this window.
 
 ---
 
