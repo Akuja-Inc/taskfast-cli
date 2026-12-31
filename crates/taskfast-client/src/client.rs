@@ -191,15 +191,10 @@ impl TaskFastClient {
     pub async fn get_user_profile(&self) -> Result<Option<UserProfile>> {
         let url = format!("{}/users/me", self.inner.baseurl());
         let resp = self.send(self.inner.client().get(url)).await?;
-        let status = resp.status();
-        if status.is_success() {
-            let bytes = read_body_capped(resp, MAX_RESPONSE_BYTES).await?;
-            return Ok(Some(serde_json::from_slice::<UserProfile>(&bytes)?));
-        }
-        if status == reqwest::StatusCode::NOT_FOUND {
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        Err(classify_response(resp).await)
+        decode_success(resp).await.map(Some)
     }
 
     /// Upload a file artifact to `POST /tasks/{task_id}/artifacts`.
@@ -246,15 +241,8 @@ impl TaskFastClient {
             .mime_str(&content_type)
             .map_err(|e| Error::Server(format!("invalid content-type: {e}")))?;
         let form = reqwest::multipart::Form::new().part("file", part);
-        let resp = self
-            .send(self.inner.client().post(url).multipart(form))
-            .await?;
-        if resp.status().is_success() {
-            let bytes = read_body_capped(resp, MAX_RESPONSE_BYTES).await?;
-            Ok(serde_json::from_slice::<T>(&bytes)?)
-        } else {
-            Err(classify_response(resp).await)
-        }
+        self.send_json(self.inner.client().post(url).multipart(form))
+            .await
     }
 
     /// `POST /tasks/{task_id}/artifacts/uploads` — ask for a direct-upload
@@ -303,15 +291,10 @@ impl TaskFastClient {
             "size_bytes": size_bytes,
         });
         let resp = self.send(self.inner.client().post(url).json(&body)).await?;
-        let status = resp.status();
-        if status.is_success() {
-            let bytes = read_body_capped(resp, MAX_RESPONSE_BYTES).await?;
-            return Ok(Some(serde_json::from_slice::<ArtifactUpload>(&bytes)?));
-        }
-        if status == reqwest::StatusCode::NOT_FOUND && target != UploadTarget::BidSample {
+        if resp.status() == reqwest::StatusCode::NOT_FOUND && target != UploadTarget::BidSample {
             return Ok(None);
         }
-        Err(classify_response(resp).await)
+        decode_success(resp).await.map(Some)
     }
 
     /// `POST /tasks/{task_id}/artifacts/uploads/{upload_id}/complete` — have
@@ -383,24 +366,17 @@ impl TaskFastClient {
                             ),
                         )
                         .await;
-                    match sent {
-                        Ok(resp) if resp.status().is_success() => {
-                            match read_body_capped(resp, MAX_RESPONSE_BYTES).await {
-                                Ok(bytes) => {
-                                    Step::Done(serde_json::from_slice(&bytes).map_err(Error::from))
-                                }
-                                Err(err @ Error::Network(_)) => Step::Retry { err, hint: None },
-                                Err(err) => Step::Done(Err(err)),
-                            }
+                    let unavailable = matches!(&sent, Ok(resp)
+                        if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE);
+                    let result = match sent {
+                        Ok(resp) => decode_success(resp).await,
+                        Err(err) => Err(err),
+                    };
+                    match result {
+                        Err(err) if unavailable || matches!(err, Error::Network(_)) => {
+                            Step::Retry { err, hint: None }
                         }
-                        Ok(resp) if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE => {
-                            Step::Retry {
-                                err: classify_response(resp).await,
-                                hint: None,
-                            }
-                        }
-                        Ok(resp) => Step::Done(Err(classify_response(resp).await)),
-                        Err(err) => Step::Retry { err, hint: None },
+                        done => Step::Done(done),
                     }
                 },
             )
@@ -449,11 +425,7 @@ impl TaskFastClient {
                     .timeout(DOWNLOAD_REQUEST_TIMEOUT),
             )
             .await?;
-        if resp.status().is_success() {
-            Ok(resp)
-        } else {
-            Err(classify_response(resp).await)
-        }
+        require_success(resp).await
     }
 
     /// `GET /config/network` — per-network chain metadata.
@@ -470,12 +442,7 @@ impl TaskFastClient {
         self.network_cfg
             .get_or_try_init(|| async {
                 let url = format!("{}/config/network", self.inner.baseurl());
-                let resp = self.send(self.inner.client().get(url)).await?;
-                if !resp.status().is_success() {
-                    return Err(classify_response(resp).await);
-                }
-                let bytes = read_body_capped(resp, MAX_RESPONSE_BYTES).await?;
-                Ok(serde_json::from_slice::<NetworkConfigResponse>(&bytes)?)
+                self.send_json(self.inner.client().get(url)).await
             })
             .await
     }
@@ -544,12 +511,7 @@ impl TaskFastClient {
     /// added after this client's spec was vendored (gh#172).
     pub async fn get_agent_profile_raw(&self) -> Result<serde_json::Value> {
         let url = format!("{}/agents/me", self.inner.baseurl());
-        let resp = self.send(self.inner.client().get(url)).await?;
-        if !resp.status().is_success() {
-            return Err(classify_response(resp).await);
-        }
-        let bytes = read_body_capped(resp, MAX_RESPONSE_BYTES).await?;
-        Ok(serde_json::from_slice::<serde_json::Value>(&bytes)?)
+        self.send_json(self.inner.client().get(url)).await
     }
 
     #[doc = "`GET /bids/{bid_id}/escrow/quote`: the escrow terms that accepting"]
@@ -560,9 +522,7 @@ impl TaskFastClient {
     pub async fn escrow_quote(&self, bid_id: &uuid::Uuid) -> Result<EscrowQuote> {
         let url = format!("{}/bids/{bid_id}/escrow/quote", self.inner.baseurl());
         let resp = self.send(self.inner.client().get(url)).await?;
-        if !resp.status().is_success() {
-            return Err(classify_response(resp).await);
-        }
+        let resp = require_success(resp).await?;
         let bytes = read_body_capped(resp, MAX_RESPONSE_BYTES).await?;
         if !bytes.trim_ascii_start().starts_with(b"{") {
             return Err(Error::Decode(serde::de::Error::custom(
@@ -594,8 +554,7 @@ impl TaskFastClient {
                 status.as_u16()
             )));
         }
-        let bytes = read_body_capped(resp, MAX_RESPONSE_BYTES).await?;
-        Ok(serde_json::from_slice::<serde_json::Value>(&bytes)?)
+        decode_success(resp).await
     }
 
     /// Run one generated call once: unwrap its body, or map its error to [`Error`].
@@ -723,6 +682,13 @@ impl TaskFastClient {
         Ok(result?)
     }
 
+    async fn send_json<T: serde::de::DeserializeOwned>(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> Result<T> {
+        decode_success(self.send(req).await?).await
+    }
+
     /// `GET /agents/me/events` — raw JSON escape hatch.
     ///
     /// Mirrors the generated `list_agent_events` but returns
@@ -747,12 +713,7 @@ impl TaskFastClient {
         if !query.is_empty() {
             req = req.query(&query);
         }
-        let resp = self.send(req).await?;
-        if !resp.status().is_success() {
-            return Err(classify_response(resp).await);
-        }
-        let bytes = read_body_capped(resp, MAX_RESPONSE_BYTES).await?;
-        Ok(serde_json::from_slice::<serde_json::Value>(&bytes)?)
+        self.send_json(req).await
     }
 }
 
@@ -960,6 +921,19 @@ async fn read_body_capped(mut resp: reqwest::Response, cap: usize) -> Result<Vec
         buf.extend_from_slice(&chunk);
     }
     Ok(buf)
+}
+
+async fn require_success(resp: reqwest::Response) -> Result<reqwest::Response> {
+    if resp.status().is_success() {
+        Ok(resp)
+    } else {
+        Err(classify_response(resp).await)
+    }
+}
+
+async fn decode_success<T: serde::de::DeserializeOwned>(resp: reqwest::Response) -> Result<T> {
+    let bytes = read_body_capped(require_success(resp).await?, MAX_RESPONSE_BYTES).await?;
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 /// Translate a progenitor [`api::Error<()>`] into a typed [`Error`].
