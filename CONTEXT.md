@@ -45,7 +45,7 @@ The deterministic numeric process status mapped from `CmdError` and pinned in `c
 _Avoid_: status, return code.
 
 **Correlation id**:
-The server `x-request-id` of the last TaskFast API response, kept in one slot and shown as `correlation_id` on the Envelope and `corr` on the trace line. Every JSON-RPC request, through the deployment's `/rpc/{network}` proxy or a direct RPC URL, clears the slot and records nothing, so a chain failure has no id rather than the id of an earlier API call. The cost is that an API call followed by an RPC call loses the API call's id; a later API response sets a new one. No reviewed document says the proxy sends `x-request-id`. If the server team confirms it, a later change can record it, only for same-origin proxy URLs and never for a direct RPC host. Decided by the operator on #270 (D4, option 3).
+The server `x-request-id` of the last TaskFast API response, kept in one slot and shown as `correlation_id` on the Envelope and `corr` on the trace line. Every JSON-RPC request, through the deployment's `/rpc/{network}` proxy or a direct RPC URL, clears the slot and records nothing, so a chain failure has no id rather than the id of an earlier API call. See [ADR-0002](docs/adr/0002-rpc-calls-clear-the-trace-request-id.md) for the reason.
 _Avoid_: trace id, session id.
 
 ### Configuration
