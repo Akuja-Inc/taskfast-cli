@@ -44,6 +44,10 @@ _Avoid_: alert, notice.
 The deterministic numeric process status mapped from `CmdError` and pinned in `crates/taskfast-cli/src/exit.rs` — `0`/`2`/`3`/`4`/`5`/`6`/`7`/`8`/`9`/`10`/`11`/`70` are stable contract for orchestrators; changing one is breaking.
 _Avoid_: status, return code.
 
+**Correlation id**:
+The server `x-request-id` of the last TaskFast API response, kept in one slot and shown as `correlation_id` on the Envelope and `corr` on the trace line. Every JSON-RPC request, through the deployment's `/rpc/{network}` proxy or a direct RPC URL, clears the slot and records nothing, so a chain failure has no id rather than the id of an earlier API call. See [ADR-0002](docs/adr/0002-rpc-calls-clear-the-trace-request-id.md) for the reason.
+_Avoid_: trace id, session id.
+
 ### Configuration
 
 **Environment**:
