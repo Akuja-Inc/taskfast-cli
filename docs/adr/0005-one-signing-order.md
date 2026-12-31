@@ -4,7 +4,13 @@ Every command that signs with the poster's or worker's wallet checks the RPC nod
 
 ## Why
 
-With no fixed order, a wrong or dead node reads as a wallet fault, a password is asked for work that a read shows is already done, and a dry run can pass on a chain that the live run refuses.
+The order used to differ per command. `escrow sign`, `bond post`, `escalate sign`, `post`, `fee retry` and `cast send` unlocked the keystore first and checked the node after, and a dry run skipped the node check entirely. That cost a user three things.
+
+A wrong or dead node was reported as a wallet problem. An agent with no keystore on a node misrouted to another chain was told to fix its keystore, which is not the fault.
+
+A password was asked for work that was already done. A bid whose funding key already holds the escrow, an escrow that is not disputed — each read answers without a signature, but the prompt came first.
+
+A dry run proved less than it looked. It validated the keystore and built calldata, but it never asked the node, so `--dry-run` could pass on a chain the live run would refuse.
 
 ## The order
 
@@ -16,7 +22,9 @@ With no fixed order, a wrong or dead node reads as a wallet fault, a password is
 
 A server read that *names* the chain has to come first, because it is what the node is then checked against. `escrow sign` fetches the escrow params, `escalate sign` the dispute signing params, `escalate timeout-resolve` and `escrow submit-work`, `refund` and `payout-approval` the task, `bond post` the stake quote, `fee retry` the retry payment. All are reads; none commits anything the user would have to undo.
 
-`post` is the one command that makes a server *write* between the node check and the unlock. `POST /task_drafts` is what produces the fee calldata the wallet signs, so it cannot move after the unlock, and signing a draft the node would reject is the thing the order exists to prevent. The node check runs in front of it instead, so a bad node leaves no orphan draft. The draft is prepared on the live path only; a dry run stops at the unlock.
+Reading #459 as "the node check comes before every server read" would contradict that: the kept commands read the task to learn which chain to check at all.
+
+`post` is the one command that makes a server *write* between the node check and the unlock. `POST /task_drafts` is what produces the fee calldata the wallet signs, so it cannot move after the unlock, and signing a draft the node would reject is the thing the order exists to prevent. The node check moved in front of it instead, so a bad node leaves no orphan draft. The draft is prepared on the live path only; a dry run stops at the unlock.
 
 ## What stays after the dry-run stop
 
@@ -24,6 +32,6 @@ Anything that judges a deadline or needs the wallet address: `escrow sign`'s `MA
 
 ## Cost
 
-Every run of a signing command asks the node for `eth_chainId`, dry runs included. A dry run needs a reachable node and a usable keystore, and `post --dry-run` also needs an API key, because the node is reached through the deployment's proxy.
+One more `eth_chainId` request than before is made by the dry runs of `post`, `bond post`, `escrow sign`, `escalate sign`, `fee retry` and `cast send`, by `cast call`, and by a live `cast rpc`. The other live runs already made that one request. A dry run now needs a reachable node and a usable keystore. A `post --dry-run` additionally needs an API key, because the node is reached through the deployment's proxy.
 
 Decided on Akuja-Inc/taskfast-cli#459.
