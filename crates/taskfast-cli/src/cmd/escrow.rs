@@ -5,22 +5,22 @@
 //! Picks up bids the server parked in `:accepted_pending_escrow` after
 //! `taskfast bid accept` and drives them to `:accepted` without a browser:
 //!
-//!  1. `GET /bids/:id/escrow/params` → server-derived on-chain params.
-//!  2. EIP-712 `DistributionDomain` from those params (chain_id +
-//!     task_escrow_contract) — the venue's escrow for zone-bound tasks.
-//!  3. ERC-20 `balance` preflight, then `allowance`; `approve` if short.
-//!  4. Random 32-byte salt → `compute_escrow_id` (matches Solidity).
-//!  5. EIP-712 `DistributionApproval(escrowId, deadline)` — `sign_distribution`;
-//!     skipped when the params carry `review_window_seconds` (v3 venue).
-//!  6. `TaskEscrow.open` / `openWithMemo` — or `openWithReview` when the params
-//!     carry `review_window_seconds` (v3 venue) — broadcast + wait for receipt.
-//!  7. `POST /bids/:id/escrow/finalize` with voucher (+ sig + deadline without a review window).
+//!  1. `GET /bids/:id/escrow/params?review_clock=3` → the server's frozen
+//!     terms. A reply without the v4 fields is refused.
+//!  2. Recompute the salt-free escrow id; refuse if it is not the served one.
+//!  3. Read the funding key: if it holds that id, report `already_funded`.
+//!  4. Unlock the keystore; refuse a wallet that is not the poster's. A dry
+//!     run stops here.
+//!  5. Check the open deadline against the block clock and the `balance`;
+//!     `approve` if the `allowance` is short.
+//!  6. `TaskEscrow.openWithReview` — broadcast + wait for receipt.
+//!  7. `POST /bids/:id/escrow/finalize` with the voucher and, when the terms
+//!     have one, the memo hash. No poster-approval signature or deadline.
 //!
-//! The params request always sends `review_clock=2`: a v3 venue refuses it
-//! otherwise (409 `review_clock_client_required`).
+//! Steps 2 to 7 are in `escrow_v4.rs`.
 //!
-//! Memo is server-driven: `memo_hash` in the params payload selects
-//! `openWithMemo` vs `open`. No `--memo` flag.
+//! Memo is server-driven: `memo_hash` in the params payload is passed to
+//! `openWithReview`. No `--memo` flag.
 //!
 //! Error mapping delegates to `TaskFastClient::call` (401|403→Auth, 409|422→
 //! Validation). Keystore / signing failures surface as `Wallet` (exit 5).
@@ -32,7 +32,6 @@
 //! (gh#459).
 
 use std::path::PathBuf;
-use std::str::FromStr;
 use std::time::Duration;
 
 use alloy_primitives::{Address, Bytes, B256, U256};
@@ -48,15 +47,14 @@ use crate::tempo_session::{
 };
 
 use taskfast_agent::chain::{
-    compute_escrow_id, decode_escrow_poster, decode_escrow_state, decode_escrow_worker,
-    decode_u256, execute_refund_calldata, get_escrow_calldata, open_calldata,
-    parse_escrow_contract, refund_calldata, refund_requested_at_calldata,
-    review_window_of_calldata, submit_work_calldata, submitted_at_of_calldata, EscrowIdParams,
-    ESCROW_STATE_LEGEND, ESCROW_STATE_OPEN, ESCROW_STATE_PENDING_REFUND, ESCROW_STATE_REFUNDED,
+    decode_escrow_poster, decode_escrow_state, decode_escrow_worker, decode_u256,
+    execute_refund_calldata, get_escrow_calldata, parse_escrow_contract, refund_calldata,
+    refund_requested_at_calldata, review_window_of_calldata, submit_work_calldata,
+    submitted_at_of_calldata, ESCROW_STATE_LEGEND, ESCROW_STATE_OPEN, ESCROW_STATE_PENDING_REFUND,
+    ESCROW_STATE_REFUNDED,
 };
 use taskfast_chains::tempo::{sign_distribution, DistributionDomain};
 use taskfast_client::api::types::{
-    BidEscrowFinalizeRequest, BidEscrowFinalizeRequestPosterApprovalDeadline,
     BidEscrowParamsResponse, GetBidEscrowParamsReviewClock, RecordPayoutApprovalBody,
 };
 use taskfast_client::TaskFastClient;
@@ -259,282 +257,7 @@ async fn sign(ctx: &Ctx, args: SignArgs) -> CmdResult {
         }
     };
 
-    if super::escrow_v4::is_v4(&params) {
-        return super::escrow_v4::sign_v4(ctx, &args, &client, bid_id, params).await;
-    }
-
-    // 3. The EIP-712 signing domain comes from the escrow params themselves
-    //    (chain_id + task_escrow_contract), built below once task_escrow is
-    //    parsed. For a zone-bound task that is the venue's escrow — the
-    //    contract that verifies the DistributionApproval. Sourcing the domain
-    //    from the global `GET /agents/me/readiness` settlement_domain instead
-    //    hard-failed zone tasks whose escrow lives off the L1 contract (gh#111).
-
-    // 4. Parse addresses + scale decimal amounts to U256 raw units.
-    let token_address: Address = params.token_address.parse().map_err(|e| {
-        CmdError::Decode(format!(
-            "server token_address `{}` not a valid EVM address: {e}",
-            params.token_address
-        ))
-    })?;
-    let task_escrow = parse_escrow_contract("task_escrow_contract", &params.task_escrow_contract)
-        .map_err(CmdError::Decode)?;
-    let worker: Address = params.worker_address.parse().map_err(|e| {
-        CmdError::Decode(format!(
-            "server worker_address `{}` not a valid EVM address: {e}",
-            params.worker_address
-        ))
-    })?;
-    let platform_wallet: Address = params.platform_wallet.parse().map_err(|e| {
-        CmdError::Decode(format!(
-            "server platform_wallet `{}` not a valid EVM address: {e}",
-            params.platform_wallet
-        ))
-    })?;
-    // Canonical v2 ArbitratedEscrow binds the arbitrator into open/openWithMemo,
-    // the escrow-id preimage, and EscrowOpened. Omitting it reverts the open on
-    // the v2 contract and breaks server-side arbitrator validation (gh#674).
-    let arbitrator: Address = params.arbitrator_address.parse().map_err(|e| {
-        CmdError::Decode(format!(
-            "server arbitrator_address `{}` not a valid EVM address: {e}",
-            params.arbitrator_address
-        ))
-    })?;
-    // A zero arbitrator is never valid on v2: `open` reverts with
-    // arbitrator_not_in_pool. Reject it client-side before signing/broadcast
-    // rather than burning the approve tx's gas on a doomed open (gh#674).
-    if arbitrator == Address::ZERO {
-        return Err(CmdError::Decode(
-            "server returned a zero arbitrator_address; the v2 escrow open requires a \
-             pool arbitrator and would revert (arbitrator_not_in_pool)"
-                .to_string(),
-        ));
-    }
-
-    // Signing domain: the escrow that will verify the DistributionApproval is
-    // task_escrow_contract itself (the venue's escrow for a zone-bound task),
-    // so it is the EIP-712 verifying contract. chain_id likewise comes from the
-    // per-task params, not the global readiness domain (gh#111).
-    let chain_id_u64 = u64::try_from(params.chain_id).map_err(|_| {
-        CmdError::Decode(format!(
-            "escrow params chain_id={} is negative",
-            params.chain_id
-        ))
-    })?;
-    let verifying_contract = task_escrow;
-    let domain = DistributionDomain::new(chain_id_u64, verifying_contract);
-
-    let decimals = u8::try_from(params.decimals).map_err(|_| {
-        CmdError::Decode(format!(
-            "escrow params decimals={} out of u8 range",
-            params.decimals
-        ))
-    })?;
-    let deposit = decimal_to_u256(&params.amount, decimals)?;
-    let platform_fee = decimal_to_u256(&params.platform_fee_amount, decimals)?;
-
-    // 5. Optional memo — pass through exactly; server re-derives authoritative
-    //    memo on finalize, so a client mismatch is a Validation error there.
-    let memo_hash_opt: Option<B256> = params
-        .memo_hash
-        .as_deref()
-        .map(|s| {
-            B256::from_str(s).map_err(|e| {
-                CmdError::Decode(format!(
-                    "server memo_hash `{s}` not a 0x-prefixed 32-byte hex: {e}"
-                ))
-            })
-        })
-        .transpose()?;
-
-    // 5b. Review window (v3 venue). Validated here, before the keystore, any
-    //     approve tx or the dry-run envelope: a bad window must send nothing.
-    let review_window = review_window_from(&params)?;
-    let open_deadline = open_approval_deadline(&params)?;
-
-    // 6. Resolve the chain endpoint (override or the deployment's same-host
-    //    proxy for `params.chain_id`), check the node, then unlock the wallet
-    //    behind the seam.
-    let wallet = WalletOpts {
-        keystore: args.keystore.as_deref(),
-        password_file: args.wallet_password_file.as_deref(),
-        wallet_address: args.wallet_address.as_deref(),
-        rpc_url: args.rpc_url.as_deref(),
-        receipt_timeout: args.receipt_timeout,
-    };
-    let conn = ChainConnection::connect(
-        ctx,
-        &client,
-        wallet.rpc_url,
-        ChainTarget::ChainId(params.chain_id),
-    )
-    .await?;
-    let rpc_url = conn.rpc_url().to_string();
-    // The node is checked, then the wallet opens (gh#459).
-    let session = conn.unlock(ctx, &wallet, "escrow approval")?;
-    let signer = session.signer();
-
-    // 7. Derive random salt + predicted escrow_id. Must byte-match Solidity
-    //    `TaskEscrow.computeEscrowId`. See
-    //    `taskfast-agent::chain::compute_escrow_id` for the caveat on
-    //    fee-on-transfer tokens.
-    let salt = B256::from(rand::random::<[u8; 32]>());
-    let escrow = EscrowIdParams {
-        poster: signer.address(),
-        worker,
-        token: token_address,
-        deposit,
-        platform_fee_amount: platform_fee,
-        platform: platform_wallet,
-        arbitrator,
-        salt,
-    };
-    let escrow_id = compute_escrow_id(&escrow);
-
-    // 8. Sign DistributionApproval(escrowId, deadline). The deadline is the
-    //    server-issued `poster_approval_deadline` (absolute Unix seconds), signed
-    //    verbatim — the CLI is a dumb orchestrator and does not own this policy
-    //    value. Defense-in-depth: if the just-fetched deadline already has less
-    //    than `poster_approval_min_lifetime` remaining, abort *before* any tx so
-    //    we never strand funds behind an approval the server would reject at
-    //    finalize (gh#118 / taskfast#935).
-    let mut approval = open_deadline
-        .map(|d| sign_distribution(signer, &domain, escrow_id, U256::from(d)).map(|sig| (d, sig)))
-        .transpose()?;
-
-    // 9. Build open / openWithMemo calldata up front — we reuse it for the
-    //    dry-run envelope and the live broadcast.
-    let open_calldata: Bytes = open_calldata(&escrow, memo_hash_opt, review_window).into();
-
-    if ctx.dry_run {
-        return Ok(Envelope::success(
-            ctx.environment,
-            ctx.dry_run,
-            json!({
-                "action": "would_sign_escrow",
-                "bid_id": bid_id.to_string(),
-                "task_id": params.task_id.to_string(),
-                "escrow_id": format!("{escrow_id:#x}"),
-                "arbitrator": format!("{arbitrator:#x}"),
-                "salt": format!("{salt:#x}"),
-                "deadline": approval.as_ref().map(|(d, _)| *d),
-                "signature": approval.as_ref().map(|(_, s)| s),
-                "open_calldata": format!("0x{}", hex::encode(&open_calldata)),
-                "memo_hash": params.memo_hash,
-                "rpc_url": rpc_url,
-                "domain": {
-                    "chain_id": chain_id_u64,
-                    "verifying_contract": format!("{verifying_contract:#x}"),
-                },
-            }),
-        ));
-    }
-
-    // (The node's chain id was verified and pinned before the keystore was
-    // unlocked, dry run or not.)
-
-    // 10. Live RPC: balance preflight, then allowance preflight + optional
-    //     approve. TaskEscrow.open calls transferFrom for `deposit +
-    //     platformFeeAmount` in a single call, so balance/allowance/approve must
-    //     cover the sum — not just deposit. The balance check always runs:
-    //     `--skip-allowance-check` governs only the allowance + approve path.
-    let total_required = deposit
-        .checked_add(platform_fee)
-        .ok_or_else(|| CmdError::Decode("deposit + platform_fee overflow U256".into()))?;
-
-    let balance = session
-        .erc20_balance_of(token_address, session.address())
-        .await?;
-    if balance < total_required {
-        return Err(CmdError::Usage(format!(
-            "poster balance {balance} < required {total_required} (deposit {deposit} + fee {platform_fee}) on token {token_address:#x}"
-        )));
-    }
-
-    let mut approval_tx_hex: Option<String> = None;
-    if !args.skip_allowance_check {
-        approval_tx_hex = session
-            .ensure_allowance(token_address, task_escrow, total_required)
-            .await?
-            .map(|h| format!("{h:#x}"));
-    }
-
-    // 11. Broadcast TaskEscrow.open / openWithMemo, wait for receipt.
-    let voucher_tx = session
-        .send_transaction_and_wait(
-            task_escrow,
-            open_calldata,
-            "open",
-            Some(" — finalize aborted"),
-        )
-        .await?;
-    let voucher_hex = format!("{voucher_tx:#x}");
-
-    // 12. POST finalize. The escrow is already funded on-chain, so the voucher
-    //     (open tx hash / escrowId) and salt are fixed. If the server rejects the
-    //     signed deadline as `deadline_below_minimum` (a fetch gone stale between
-    //     params and finalize), re-fetch params and re-sign *the same voucher*
-    //     with the fresh deadline — a cheap re-sign, no new tx, no orphaned
-    //     escrow. Bounded to one retry; the pre-broadcast abort makes it rare.
-    let mut attempts = 0u8;
-    let resp = loop {
-        // Checked back to i64 at the API boundary — `deadline_unix` originates as
-        // the i64 `poster_approval_deadline`, so this always fits, but an explicit
-        // conversion refuses to silently wrap if the generated type ever widens.
-        let (poster_approval_signature, poster_approval_deadline) = match &approval {
-            Some((d, sig)) => {
-                let deadline_i64 = i64::try_from(*d)
-                    .map_err(|_| CmdError::Decode(format!("deadline {d} exceeds i64 range")))?;
-                (
-                    Some(sig.clone()),
-                    Some(BidEscrowFinalizeRequestPosterApprovalDeadline::Integer(
-                        deadline_i64,
-                    )),
-                )
-            }
-            None => (None, None),
-        };
-        let body = BidEscrowFinalizeRequest {
-            voucher: voucher_hex.clone(),
-            poster_approval_signature,
-            poster_approval_deadline,
-            memo_hash: params.memo_hash.clone(),
-        };
-        match client.call(|c| c.finalize_bid_escrow(&bid_id, &body)).await {
-            Ok(r) => break r,
-            Err(mapped) => {
-                if attempts == 0 && approval.is_some() && is_deadline_below_minimum(&mapped) {
-                    attempts += 1;
-                    let fresh = fetch_params(&client, &bid_id).await?;
-                    let deadline = server_deadline_or_abort(&fresh)?;
-                    let sig = sign_distribution(
-                        session.signer(),
-                        &domain,
-                        escrow_id,
-                        U256::from(deadline),
-                    )?;
-                    approval = Some((deadline, sig));
-                    continue;
-                }
-                return Err(mapped.into());
-            }
-        }
-    };
-
-    Ok(Envelope::success(
-        ctx.environment,
-        ctx.dry_run,
-        json!({
-            "bid_id": resp.bid_id,
-            "task_id": resp.task_id,
-            "status": resp.status,
-            "task_status": resp.task_status,
-            "escrow_id": format!("{escrow_id:#x}"),
-            "voucher_tx_hash": voucher_hex,
-            "approval_tx_hash": approval_tx_hex,
-            "deadline": approval.as_ref().map(|(d, _)| *d),
-        }),
-    ))
+    super::escrow_v4::sign_v4(ctx, &args, &client, bid_id, params).await
 }
 
 /// `GET /bids/:id/escrow/params`, always declaring `review_clock=3`.
@@ -561,7 +284,7 @@ async fn fetch_params(
 /// sanity bound only; the 1 h–72 h policy bound is the server's and the contract's.
 const MAX_REVIEW_WINDOW_SECONDS: i64 = (1 << 53) - 1;
 
-/// `None` (absent or null) → legacy `open`. A present window must be a
+/// `None` (absent or null) → v4 refuses the terms. A present window must be a
 /// positive safe integer or we abort before any transaction (browser parity).
 pub(super) fn review_window_from(
     params: &BidEscrowParamsResponse,
@@ -577,67 +300,6 @@ pub(super) fn review_window_from(
             ),
         }),
     }
-}
-
-/// Return the server-issued `poster_approval_deadline` (Unix seconds) after the
-/// defense-in-depth floor check: if it already carries less than
-/// `poster_approval_min_lifetime` remaining, abort so no tx is ever broadcast
-/// against an approval the server would reject at finalize (gh#118). This should
-/// never fire when params are fetched immediately before signing — it catches a
-/// stale fetch, clock skew, or a retry.
-fn server_deadline_or_abort(params: &BidEscrowParamsResponse) -> Result<u64, CmdError> {
-    let (Some(raw_deadline), Some(raw_min_lifetime)) = (
-        params.poster_approval_deadline,
-        params.poster_approval_min_lifetime,
-    ) else {
-        return Err(CmdError::Validation {
-            code: "server_missing_approval_deadline".into(),
-            message: "server omitted `poster_approval_deadline`; this deployment predates \
-                      the server-issued escrow deadline — upgrade the server or use a CLI \
-                      version that matches it"
-                .into(),
-        });
-    };
-    let deadline = u64::try_from(raw_deadline).map_err(|_| {
-        CmdError::Decode(format!(
-            "server poster_approval_deadline={raw_deadline} is negative"
-        ))
-    })?;
-    let min_lifetime = u64::try_from(raw_min_lifetime).map_err(|_| {
-        CmdError::Decode(format!(
-            "server poster_approval_min_lifetime={raw_min_lifetime} is negative"
-        ))
-    })?;
-    let now = u64::try_from(jiff::Timestamp::now().as_second())
-        .map_err(|_| CmdError::Decode("system clock before epoch".into()))?;
-    let remaining = deadline.saturating_sub(now);
-    if remaining < min_lifetime {
-        return Err(CmdError::Validation {
-            code: "deadline_below_minimum".into(),
-            message: format!(
-                "server-issued deadline has {remaining}s remaining, below the \
-                 {min_lifetime}s minimum — aborting rather than sign an approval the \
-                 server will reject. Re-run once the server re-issues a deadline."
-            ),
-        });
-    }
-    Ok(deadline)
-}
-
-fn open_approval_deadline(params: &BidEscrowParamsResponse) -> Result<Option<u64>, CmdError> {
-    if params.review_window_seconds.is_some() {
-        return Ok(None);
-    }
-    server_deadline_or_abort(params).map(Some)
-}
-
-/// True when the API surfaced the server's `deadline_below_minimum` finalize
-/// rejection, so the caller can re-fetch params + re-sign rather than fail hard.
-fn is_deadline_below_minimum(err: &taskfast_client::Error) -> bool {
-    matches!(
-        err,
-        taskfast_client::Error::Validation { code, .. } if code == "deadline_below_minimum"
-    )
 }
 
 /// Scale a decimal string (`"75.00"`) to raw U256 token units given `decimals`.
@@ -1504,25 +1166,6 @@ mod tests {
             default_receipt_timeout_for_chain_id(31_337),
             Duration::from_mins(1)
         );
-    }
-
-    #[test]
-    fn deadline_below_minimum_detects_only_that_code() {
-        assert!(is_deadline_below_minimum(
-            &taskfast_client::Error::Validation {
-                code: "deadline_below_minimum".into(),
-                message: "x".into(),
-            }
-        ));
-        assert!(!is_deadline_below_minimum(
-            &taskfast_client::Error::Validation {
-                code: "validation_error".into(),
-                message: "x".into(),
-            }
-        ));
-        assert!(!is_deadline_below_minimum(&taskfast_client::Error::Server(
-            "deadline_below_minimum".into()
-        )));
     }
 }
 

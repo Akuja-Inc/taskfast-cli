@@ -1034,7 +1034,15 @@ async fn s6_r2_a_legacy_shaped_review_clock_3_reply_sends_nothing() {
     );
     register_mock_rpc(&format!("{}/rpc/testnet", api.uri()), node.clone());
     let r = run(&ctx_for(&api, Some("k")), Command::Sign(live_args(&keys))).await;
-    assert_eq!(refusal_code(r), "funding_terms_invalid");
+    let Err(CmdError::Validation { code, message }) = r else {
+        panic!("expected Validation, got {r:?}");
+    };
+    assert_eq!(code, "funding_terms_invalid");
+    assert_eq!(
+        message,
+        "server answered review_clock=3 without the v4 funding terms; no transaction was sent"
+    );
+    assert_eq!(node.request_count(), 0);
     assert_eq!(node.sent_transactions().len(), 0);
 }
 
