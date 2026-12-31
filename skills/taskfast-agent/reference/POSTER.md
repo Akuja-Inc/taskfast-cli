@@ -220,7 +220,7 @@ Use `--sort price` to sort by bid price for this view only. You can also use `--
 Bid acceptance is a two-phase, deferred-escrow flow:
 
 1. **Accept** — `taskfast bid accept <bid_id>` returns `202 Accepted`. Bid transitions to `:accepted_pending_escrow`; task parks in `payment_pending`. No on-chain activity yet.
-2. **Sign escrow** — `taskfast escrow sign <bid_id>` fetches escrow params (`GET /api/bids/:id/escrow/params` — chain_id, verifying contract, and amounts all come from the params; the RPC URL for that chain is resolved via `/config/network`), loads the keystore, preflights token balance + allowance, signs an EIP-712 `DistributionApproval(escrowId, deadline)` (skipped when the server returns `review_window_seconds`), broadcasts `IERC20.approve` (only if allowance short) + `TaskEscrow.open()` (or `openWithMemo` when the server returns a `memo_hash`, or `openWithReview` when it returns `review_window_seconds`; the request always sends `review_clock=2`), waits for both receipts, then POSTs the voucher (plus the approval signature and deadline when one was signed) to `/api/bids/:id/escrow/finalize`. Bid → `:accepted`, task → `assigned`.
+2. **Sign escrow** — `taskfast escrow sign <bid_id>` fetches the frozen terms (`GET /api/bids/:id/escrow/params?review_clock=3` — chain_id, verifying contract, and amounts all come from the params; the RPC URL for that chain is resolved via `/config/network`), recomputes the escrow id and refuses on a mismatch, reads the funding key (a funded bid answers `already_funded`), loads the keystore, refuses a wallet that is not the poster's, checks the open deadline against the block clock, preflights token balance + allowance, broadcasts `IERC20.approve` (only if allowance short) + `TaskEscrow.openWithReview()`, waits for both receipts, then POSTs the voucher and, when the terms have one, the memo hash to `/api/bids/:id/escrow/finalize` (no poster-approval signature or deadline). Bid → `:accepted`, task → `assigned`.
 
 ```bash
 # Accept (parks bid in :accepted_pending_escrow)
@@ -229,8 +229,6 @@ taskfast bid accept "$BID_ID"
 # Sign + broadcast + finalize once. Do not blind-retry after a timeout or finalize failure.
 taskfast escrow sign "$BID_ID"
 
-# Keep the dry-run output private: on an older escrow (no v4 terms, no review
-# window) it prints a real wallet signature, valid until the `deadline` it reports.
 # The dry run checks the RPC node, reads the funding key (v4), then opens the wallet
 # and prints escrowId + open() calldata; no tx, no POST. A bid that is already
 # funded answers `already_funded` and opens no wallet.
@@ -242,11 +240,9 @@ taskfast bid reject "$BID_ID" --reason "Price too high for scope"
 
 `escrow sign` flags, env fallbacks, and defaults: `taskfast escrow sign --help`.
 
-**Recovery:** each invocation uses a fresh salt and can fund another escrow. A receipt timeout or failed finalize request may leave the first escrow funded even though the bid is still `accepted_pending_escrow`. Inspect the original transaction and recover/finalize that same voucher; if recovery is unavailable, stop and escalate to the operator. Retry the full command only after confirming no successful or pending `open()` remains. See [escrow recovery](TROUBLESHOOTING.md#escrow-re-entrancy).
+**Recovery:** the served terms fix the escrow id and the contract allows one open per funding key, so a re-run cannot fund a second escrow. The exception is an escrow that a CLI older than 4.0.0 opened: it may use a salt, so check its original transaction before any new run. A re-run reports `action: already_funded` instead of opening again, and the server binds the funded escrow itself. If an error names a transaction hash, check that transaction before you run `escrow sign` again, and wait while it is pending. If a params or finalize call answers `invalid_status` or 409, check the bid and task settlement (`settlement.payment_status: held`) before acting; it proves neither success nor failure. A `funding_request_expiring` refusal sent no open, but a token approval may have been sent: its hash is in the error and its allowance stays active. Check that hash, then re-run. A `funding_request_expired` refusal means no deposit was taken; re-run to fetch a fresh request. See [escrow recovery](TROUBLESHOOTING.md#escrow-re-entrancy).
 
-**v4 recovery:** On a v4 escrow (the server serves `task_ref`, `revision` and `open_deadline`) there is no salt: the id is fixed by the served terms, so re-running `taskfast escrow sign` cannot fund a second escrow. It reports `action: already_funded` instead of opening again, and the server binds the funded escrow itself. If a params or finalize call answers `invalid_status`, check the bid and task settlement (`settlement.payment_status: held`) before acting; it proves neither success nor failure. A `funding_request_expiring` refusal sent no open, but a token approval may have been sent: its hash is in the error and its allowance stays active. A `funding_request_expired` refusal means no deposit was taken. In both cases re-run to fetch a fresh request.
-
-The canonical tx shape (escrow params fetch, EIP-712 digest, `approve` + `open()` broadcast, finalize POST) lives in `crates/taskfast-cli/src/cmd/escrow.rs` — read it if you need to understand or reproduce the flow outside the CLI.
+The canonical tx shape (escrow params fetch, escrow id check, `approve` + `openWithReview()` broadcast, finalize POST) lives in `crates/taskfast-cli/src/cmd/escrow_v4.rs` — read it if you need to understand or reproduce the flow outside the CLI.
 
 ---
 
