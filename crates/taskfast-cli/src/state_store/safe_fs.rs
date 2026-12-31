@@ -13,7 +13,6 @@ use rustix::fs::{
     accessat, fchmod, fstat, mkdirat, openat, readlinkat, renameat, statat, unlinkat, Access,
     AtFlags, FileType, Mode, OFlags, RawMode, Stat,
 };
-#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 use rustix::fs::{renameat_with, RenameFlags};
 use rustix::io::Errno;
 
@@ -191,11 +190,6 @@ fn search_flags() -> OFlags {
 #[cfg(target_os = "macos")]
 fn search_flags() -> OFlags {
     OFlags::from_bits_retain(libc::O_SEARCH.cast_unsigned()) | OFlags::NOFOLLOW | OFlags::CLOEXEC
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn search_flags() -> OFlags {
-    dir_flags()
 }
 
 fn file_mode() -> Mode {
@@ -701,7 +695,6 @@ fn no_atomic_publish() -> io::Error {
     )
 }
 
-#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 fn rename_no_replace(dir: &OwnedFd, tmp: &str) -> io::Result<Published> {
     match renameat_with(dir, tmp, dir, ".gitignore", RenameFlags::NOREPLACE) {
         Ok(()) => Ok(Published::Done),
@@ -711,11 +704,6 @@ fn rename_no_replace(dir: &OwnedFd, tmp: &str) -> io::Result<Published> {
         }
         Err(e) => Err(e.into()),
     }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
-fn rename_no_replace(_dir: &OwnedFd, _tmp: &str) -> io::Result<Published> {
-    Err(no_atomic_publish())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1329,7 +1317,6 @@ mod tests {
         Err(no_atomic_publish())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     fn racing_writer(dir: &OwnedFd, tmp: &str) -> io::Result<Published> {
         let fd = openat(
             dir,
@@ -1367,7 +1354,6 @@ mod tests {
         assert_eq!(names(tmp.path()).len(), 0);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     #[test]
     fn gitignore_created_while_publishing_keeps_its_rules() {
         let (tmp, fd) = state_dir();
@@ -1390,7 +1376,6 @@ mod tests {
         );
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     fn inspecting(dir: &OwnedFd, tmp: &str) -> io::Result<Published> {
         assert_eq!(
             statat(dir, ".gitignore", AtFlags::SYMLINK_NOFOLLOW).unwrap_err(),
@@ -1403,7 +1388,6 @@ mod tests {
         rename_no_replace(dir, tmp)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     #[test]
     fn gitignore_is_complete_before_it_is_published() {
         let (tmp, fd) = state_dir();

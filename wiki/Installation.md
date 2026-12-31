@@ -19,7 +19,7 @@ taskfast --version
 
 ## Cargo
 
-Install from crates.io. Requires Rust `1.97+`.
+Install from crates.io. Requires Rust `1.97+` on macOS or Linux.
 
 ```bash
 cargo install taskfast-cli --locked

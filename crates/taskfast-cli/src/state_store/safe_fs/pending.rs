@@ -14,7 +14,6 @@ use rustix::fs::{
     fchmod, flock, fstat, mkdirat, openat, renameat, statat, unlinkat, AtFlags, Dir,
     FlockOperation, Mode, OFlags, Stat,
 };
-#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 use rustix::fs::{renameat_with, RenameFlags};
 use rustix::io::Errno;
 
@@ -658,27 +657,17 @@ fn claim_name(dir: &OwnedFd, from: &OsStr, to: &OsStr) -> io::Result<()> {
 }
 
 fn rename_new(dir: &OwnedFd, from: &OsStr, to: &OsStr) -> io::Result<()> {
-    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-    {
-        match renameat_with(dir, from, dir, to, RenameFlags::NOREPLACE) {
-            Ok(()) => Ok(()),
-            Err(Errno::EXIST) => Err(io::Error::other(
-                "a file appeared there while the command ran",
-            )),
-            Err(e) if [Errno::INVAL, Errno::NOSYS, Errno::OPNOTSUPP, Errno::NOTSUP].contains(&e) => {
-                Err(io::Error::other(
-                    "this directory cannot do a no-replace rename, so a new secret file cannot be created here safely",
-                ))
-            }
-            Err(e) => Err(e.into()),
+    match renameat_with(dir, from, dir, to, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(()),
+        Err(Errno::EXIST) => Err(io::Error::other(
+            "a file appeared there while the command ran",
+        )),
+        Err(e) if [Errno::INVAL, Errno::NOSYS, Errno::OPNOTSUPP, Errno::NOTSUP].contains(&e) => {
+            Err(io::Error::other(
+                "this directory cannot do a no-replace rename, so a new secret file cannot be created here safely",
+            ))
         }
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
-    {
-        let _ = (dir, from, to);
-        Err(io::Error::other(
-            "this platform has no atomic no-replace rename",
-        ))
+        Err(e) => Err(e.into()),
     }
 }
 
