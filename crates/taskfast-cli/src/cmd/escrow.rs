@@ -14,7 +14,8 @@
 //!  5. Check the open deadline against the block clock and the `balance`;
 //!     `approve` if the `allowance` is short.
 //!  6. `TaskEscrow.openWithReview` — broadcast + wait for receipt.
-//!  7. `POST /bids/:id/escrow/finalize` with the voucher only.
+//!  7. `POST /bids/:id/escrow/finalize` with the voucher and, when the terms
+//!     have one, the memo hash. No poster-approval signature or deadline.
 //!
 //! Steps 2 to 7 are in `escrow_v4.rs`.
 //!

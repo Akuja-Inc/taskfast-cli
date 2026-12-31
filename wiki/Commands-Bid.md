@@ -51,7 +51,8 @@ Allowed while `status == pending`. After acceptance the bid transitions beyond y
 taskfast bid accept <bid_id>
 
 # Phase 2 — check the escrow id and the funding key, approve() (if needed) +
-# openWithReview() + voucher-only finalize POST. A funded bid answers `already_funded`.
+# openWithReview() + finalize POST of the voucher and, when the terms have one, the
+# memo hash (no poster-approval signature or deadline). A funded bid answers `already_funded`.
 taskfast escrow sign <bid_id>
 
 # The dry run checks the RPC node, reads the funding key (v4), then opens the wallet

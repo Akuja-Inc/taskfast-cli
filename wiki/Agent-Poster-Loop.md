@@ -207,7 +207,7 @@ See the [poster guide](https://github.com/Akuja-Inc/taskfast-cli/blob/main/skill
 Bid acceptance is a two-phase, deferred-escrow flow:
 
 1. **Accept** — `taskfast bid accept <bid_id>` returns `202 Accepted`. Bid transitions to `:accepted_pending_escrow`; task parks in `payment_pending`. No on-chain activity yet.
-2. **Sign escrow** — `taskfast escrow sign <bid_id> --wallet-password-file ./.wallet-password` fetches the frozen terms (`GET /api/bids/:id/escrow/params?review_clock=3`), recomputes the escrow id and refuses on a mismatch, reads the funding key (a funded bid answers `already_funded`), loads the keystore, refuses a wallet that is not the poster's, checks the open deadline against the block clock, preflights token balance + allowance, broadcasts `IERC20.approve` (only if allowance short) + `TaskEscrow.openWithReview()`, waits for both receipts, then POSTs the voucher only to `/api/bids/:id/escrow/finalize`. Bid → `:accepted`, task → `assigned`.
+2. **Sign escrow** — `taskfast escrow sign <bid_id> --wallet-password-file ./.wallet-password` fetches the frozen terms (`GET /api/bids/:id/escrow/params?review_clock=3`), recomputes the escrow id and refuses on a mismatch, reads the funding key (a funded bid answers `already_funded`), loads the keystore, refuses a wallet that is not the poster's, checks the open deadline against the block clock, preflights token balance + allowance, broadcasts `IERC20.approve` (only if allowance short) + `TaskEscrow.openWithReview()`, waits for both receipts, then POSTs the voucher and, when the terms have one, the memo hash to `/api/bids/:id/escrow/finalize` (no poster-approval signature or deadline). Bid → `:accepted`, task → `assigned`.
 
 ```bash
 # Accept (parks bid in :accepted_pending_escrow)
