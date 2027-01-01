@@ -34,6 +34,7 @@ pub mod bid;
 pub mod bid_samples;
 pub mod bond;
 pub mod cast;
+mod chain_reads;
 pub mod config;
 pub mod discover;
 pub mod dispute;
