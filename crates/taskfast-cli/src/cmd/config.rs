@@ -469,7 +469,10 @@ mod tests {
         assert!(apply_set(&mut cfg, "environment", Some("local")).is_ok());
         assert_eq!(cfg.environment, Some(Environment::Local));
         let err = apply_set(&mut cfg, "environment", Some("moon")).unwrap_err();
-        assert!(matches!(err, CmdError::Usage(_)));
+        assert!(matches!(
+            err,
+            CmdError::Usage(msg) if msg == "unknown environment `moon`; expected prod | staging | local"
+        ));
     }
 
     #[test]

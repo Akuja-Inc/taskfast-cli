@@ -551,13 +551,15 @@ mod tests {
             matches!(&err, ConfigError::Io { source, .. } if source.kind() == std::io::ErrorKind::InvalidInput),
             "{err}"
         );
-        let msg = err.to_string();
-        assert!(msg.contains(&path.display().to_string()), "{msg}");
-        assert!(
-            msg.contains(&(CURRENT_SCHEMA_VERSION + 1).to_string()),
-            "{msg}"
+        let p = path.display();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "I/O on {p}: config {p} has schema_version 3, newer than this CLI's 2; refusing \
+                 to save because it would drop fields this CLI does not know. Upgrade \
+                 taskfast-cli and re-run."
+            )
         );
-        assert!(msg.contains("Upgrade"), "{msg}");
         assert_eq!(fs::read_to_string(&path).unwrap(), src);
     }
 
@@ -951,9 +953,11 @@ mod tests {
 
     #[test]
     fn environment_rejects_unknown() {
-        let body = r#"{ "environment": "moon" }"#;
-        let err = serde_json::from_str::<Config>(body).unwrap_err();
-        assert!(err.to_string().contains("moon"));
+        let err = serde_json::from_value::<Environment>("moon".into()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            r#"unknown environment "moon"; expected prod | staging | local"#
+        );
     }
 
     #[test]

@@ -194,7 +194,14 @@ fn config_migrate_refuses_a_config_from_a_newer_schema_and_leaves_it_alone() {
 
     let out = taskfast(tmp.path(), &["config", "migrate"]);
     assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("schema_version 3"));
+    let env: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        env["error"]["message"],
+        format!(
+            "usage: config {} has schema_version 3 but this CLI supports up to 2; upgrade taskfast instead of migrating",
+            path.display()
+        )
+    );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
 }
 
@@ -741,6 +748,11 @@ fn config_migrate_changes_only_the_version_and_removed_keys() {
     );
 
     let out = taskfast(tmp.path(), &["config", "migrate"]);
+    let env: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        env["data"]["removed"],
+        serde_json::json!(["api_base", "network"])
+    );
     assert_eq!(
         assert_saved(&out, &path),
         r#"{
