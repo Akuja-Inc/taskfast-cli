@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use std::str::FromStr;
 
@@ -14,7 +14,8 @@ use zeroize::Zeroizing;
 
 use super::{KeyIntent, MintIntent, MintKind, MintedAgent, Unclaimed};
 use crate::cmd::{CmdError, Ctx};
-use crate::config::Config;
+use crate::config::{Config, ConfigBaseline, ConfigError, ConfigStage};
+use crate::state_store::{AttemptGuard, FoundKey, KeyAttempt, KeyFields, StateStore};
 
 /// Why `POST /new` refused to create an agent. The three cases the server
 /// documents are expected outcomes rather than faults, so each maps to
@@ -103,19 +104,116 @@ pub(crate) fn new_agent_refused(outcome: NewAgentOutcome) -> CmdError {
     refusal.cmd_error()
 }
 
-pub(crate) fn reserve_key_attempt(
-    cfg_path: &Path,
-    staged: &mut Option<crate::config::ConfigStage>,
-    found: Option<crate::state_store::FoundKey>,
-) -> Result<crate::state_store::KeyAttempt, CmdError> {
-    let (disk, baseline) = staged.take().map_or((None, None), |s| s.into_parts());
-    let attempt = crate::state_store::StateStore::from_config_path(cfg_path)
-        .reserve_key(disk, baseline, found)
-        .map_err(|e| CmdError::Usage(e.to_string()))?;
-    for note in attempt.notes() {
-        let _ = writeln!(std::io::stderr(), "{note}");
+pub(crate) struct CredentialSave {
+    path: PathBuf,
+    guard: Option<AttemptGuard>,
+    baseline: ConfigBaseline,
+    slot: Slot,
+}
+
+#[derive(Default)]
+enum Slot {
+    #[default]
+    Empty,
+    Staged(Box<ConfigStage>),
+    Reserved(KeyAttempt),
+}
+
+impl CredentialSave {
+    pub(crate) fn begin(path: &Path, dry_run: bool) -> Result<Self, CmdError> {
+        let guard = if dry_run {
+            None
+        } else {
+            StateStore::from_config_path(path)
+                .attempt_guard(path)
+                .map_err(|e| CmdError::Usage(e.to_string()))?
+        };
+        Ok(Self {
+            path: path.to_path_buf(),
+            guard,
+            baseline: None,
+            slot: Slot::Empty,
+        })
     }
-    Ok(attempt)
+
+    pub(crate) fn load(&mut self) -> Result<Config, ConfigError> {
+        let (cfg, baseline) = Config::load_baselined(&self.path)?;
+        self.baseline = baseline;
+        Ok(cfg)
+    }
+
+    pub(crate) fn stage(&mut self) -> Result<(), ConfigError> {
+        let stage = Config::stage(&self.path)?.with_baseline(self.baseline.clone());
+        self.slot = Slot::Staged(Box::new(stage));
+        Ok(())
+    }
+
+    pub(crate) fn reserve(&mut self, found: Option<FoundKey>) -> Result<(), CmdError> {
+        if let Slot::Staged(stage) = std::mem::take(&mut self.slot) {
+            let attempt = stage
+                .reserve_key(found)
+                .map_err(|e| CmdError::Usage(e.to_string()))?;
+            for note in attempt.notes() {
+                let _ = writeln!(std::io::stderr(), "{note}");
+            }
+            self.slot = Slot::Reserved(attempt);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn mint_failed(&mut self, base_url: &str, mint: &str, f: MintError) -> CmdError {
+        let attempt = match std::mem::take(&mut self.slot) {
+            Slot::Reserved(attempt) => Some(attempt),
+            _ => None,
+        };
+        super::uncertain::settle(attempt, base_url, &self.path, mint, f)
+    }
+
+    pub(crate) fn store(&mut self, key: KeyFields) -> Result<(), ConfigError> {
+        match &mut self.slot {
+            Slot::Reserved(attempt) => attempt.store(key).map_err(|source| ConfigError::Io {
+                path: self.path.clone(),
+                source,
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn publish(
+        &mut self,
+        cfg: &Config,
+        cleared: &[String],
+    ) -> Result<bool, ConfigError> {
+        let body = cfg.body(&self.path, self.baseline.as_deref(), cleared)?;
+        match std::mem::take(&mut self.slot) {
+            Slot::Empty => Ok(false),
+            Slot::Staged(stage) => Config::commit_body(*stage, &body),
+            Slot::Reserved(attempt) => {
+                let (written, warnings) =
+                    attempt.activate(&body).map_err(|source| ConfigError::Io {
+                        path: self.path.clone(),
+                        source,
+                    })?;
+                for warning in warnings {
+                    let _ = writeln!(std::io::stderr(), "{warning}");
+                }
+                Ok(written)
+            }
+        }
+    }
+
+    pub(crate) fn kept(self) -> Option<String> {
+        let Self { guard, slot, .. } = self;
+        let attempt = match slot {
+            Slot::Reserved(attempt) => Some(attempt),
+            unreserved => {
+                drop(unreserved);
+                None
+            }
+        };
+        drop(guard);
+        attempt.and_then(|attempt| attempt.location())
+    }
 }
 
 pub(crate) fn pending_key(
