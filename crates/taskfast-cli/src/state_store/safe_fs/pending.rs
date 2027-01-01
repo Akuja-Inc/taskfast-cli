@@ -1188,6 +1188,163 @@ mod tests {
         assert!(fs::read_to_string(&kept[0]).unwrap().contains("minted-key"));
     }
 
+    const LOST: &str =
+        "the pending directory's ignore file could not be synced (injected sync failure)";
+
+    fn each_failed_store(
+        run: impl Fn(&Path) -> (String, Option<String>),
+    ) -> [(String, Option<String>, PathBuf, usize); 3] {
+        let _reset = Reset;
+        [Some(Point::IgnoreFile), None, Some(Point::PendingDirs)].map(|point| {
+            let tmp = private();
+            let root = root_in(&tmp.path().canonicalize().unwrap(), "root");
+            fail_next(point);
+            CHECK_ERR_AT.with(|c| c.set(point.is_none().then_some(0)));
+            CHECK_ERRS.with(|c| c.set(usize::MAX));
+            let (said, location) = run(&root);
+            let mut left = secret_files(&root);
+            left.extend(key_files(&root));
+            let count = left.len();
+            (said, location, left.pop().unwrap_or_default(), count)
+        })
+    }
+
+    fn unsure_at(file: &Path) -> String {
+        format!(
+            "{} (its location could not be verified; last known directory {})",
+            file.file_name().unwrap().to_str().unwrap(),
+            file.parent().unwrap().display()
+        )
+    }
+
+    #[test]
+    fn each_failed_secret_save_says_its_full_sentence() {
+        for dest in [None, Some("hook.secret")] {
+            let [lost, unsure, unsynced] = each_failed_store(|root| {
+                let dest = dest.map(|name| root.join(name));
+                let attempt = reserve(root, dest.as_deref()).unwrap();
+                (attempt.save("whsec_minted").unwrap_err().to_string(), None)
+            });
+            let advice = |file: &Path| {
+                let use_it = dest.map_or_else(
+                    || "the value is its `secret` field".to_string(),
+                    |name| {
+                        let into = file.ancestors().nth(2).unwrap().join(name);
+                        format!("put its `secret` field into {}", into.display())
+                    },
+                );
+                format!("; {use_it}, or run `taskfast webhook delete` and register again")
+            };
+
+            assert_eq!(
+                lost.0,
+                format!("the webhook secret was lost and could not be saved: {LOST}; run `taskfast webhook delete`, then register again to get a new secret")
+            );
+            assert_eq!(
+                unsure.0,
+                format!(
+                    "the webhook secret may still be at {}: it could not be verified (Input/output error (os error 5)){}",
+                    unsure_at(&unsure.2),
+                    advice(&unsure.2)
+                )
+            );
+            assert_eq!(
+                unsynced.0,
+                format!(
+                    "the webhook secret is kept at {}: it was written but not synced (injected sync failure){}",
+                    unsynced.2.display(),
+                    advice(&unsynced.2)
+                )
+            );
+            assert_eq!([lost.3, unsure.3, unsynced.3], [0, 1, 1]);
+        }
+    }
+
+    #[test]
+    fn each_failed_key_save_says_its_full_sentence() {
+        let [lost, unsure, unsynced] = each_failed_store(|root| {
+            let mut attempt = key_attempt(root, "config.json");
+            let said = attempt.store(fields("minted-key")).unwrap_err();
+            (said.to_string(), attempt.location())
+        });
+
+        assert_eq!(
+            lost.0,
+            format!("the new agent's key was lost and could not be saved: {LOST}")
+        );
+        assert_eq!(
+            unsure.0,
+            format!(
+                "the new agent's key may still be at {}: it could not be verified (Input/output error (os error 5))",
+                unsure_at(&unsure.2)
+            )
+        );
+        assert_eq!(
+            unsynced.0,
+            format!(
+                "the new agent's key is kept at {}: it was written but not synced (injected sync failure)",
+                unsynced.2.display()
+            )
+        );
+        assert_eq!(
+            [lost.1, unsure.1, unsynced.1],
+            [None, None, Some(unsynced.2.display().to_string())]
+        );
+        assert_eq!([lost.3, unsure.3, unsynced.3], [0, 1, 1]);
+    }
+
+    #[test]
+    fn each_failed_uncertain_mark_says_its_full_sentence() {
+        let [lost, unsure, unsynced] = each_failed_store(|root| {
+            let said = key_attempt(root, "config.json")
+                .mark_uncertain("https://api.invalid".into(), "pat".into())
+                .unwrap_err();
+            (said.to_string(), None)
+        });
+
+        assert_eq!(
+            lost.0,
+            format!("the uncertain record could not be saved: {LOST}")
+        );
+        assert_eq!(
+            unsure.0,
+            format!(
+                "the uncertain record may still be at {} but could not be verified (Input/output error (os error 5))",
+                unsure_at(&unsure.2)
+            )
+        );
+        assert_eq!(
+            unsynced.0,
+            format!(
+                "the uncertain record is kept at {} but was not synced (injected sync failure)",
+                unsynced.2.display()
+            )
+        );
+        assert_eq!([lost.3, unsure.3, unsynced.3], [0, 1, 1]);
+    }
+
+    #[test]
+    fn a_secret_moved_but_not_durable_says_its_full_sentence() {
+        let _reset = Reset;
+        let tmp = private();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = root_in(&base, "root");
+        let dest = base.join("hook.secret");
+        let attempt = reserve(&root, Some(&dest)).unwrap();
+        fail_next(Some(Point::DestinationDirs));
+
+        let said = attempt.save("whsec_minted").unwrap_err().to_string();
+
+        assert_eq!(
+            said,
+            format!(
+                "the webhook secret is kept at {}: it was moved into place but may not be durable (injected sync failure); put its `secret` field into {}, or run `taskfast webhook delete` and register again",
+                secret_files(&root)[0].display(),
+                dest.display()
+            )
+        );
+    }
+
     #[test]
     fn two_state_roots_writing_one_secret_file_never_overwrite_each_other() {
         let tmp = private();
