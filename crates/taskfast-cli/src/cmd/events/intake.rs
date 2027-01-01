@@ -7,7 +7,12 @@
 //! - Coordinated cursor progression and seen-id commitment after successful batch processing (integrating with [`StateStore`]).
 //! - A clean seam accepting incoming event batches from both HTTP polling and WebSocket streaming transports.
 //!
-//! Poll and stream differ in two documented ways. Stream never reads
+//! This is the one module that poll and stream use for event state. Each opener
+//! picks how the [`StateStore`] reaches the directory, once: ephemeral when
+//! saving is off, a held handle for poll, the path for stream and for library
+//! callers (gh#296).
+//!
+//! Poll and stream differ in two more documented ways. Stream never reads
 //! `events.cursor`. And an event whose payload fails typed decoding but carries
 //! an `event_id` is printed by stream as a normal event and remembered, while
 //! poll lists it under `unparseable` and does not remember it.
@@ -20,7 +25,7 @@ use taskfast_client::api::types::{AgentEvent, PaginatedMeta};
 
 use super::seen::SeenIds;
 use crate::cmd::{CmdError, Ctx};
-use crate::state_store::{PinnedDir, StagedWrite, StateAsset, StateStore};
+use crate::state_store::{StagedWrite, StateAsset, StateStore};
 
 /// Sentinel passed via `--cursor -` to bypass the file completely.
 pub const DISABLE_SENTINEL: &str = "-";
@@ -51,15 +56,13 @@ pub(super) enum StreamClass {
     AwaitingAck,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-enum PendingCursor {
-    #[default]
-    None,
-    Update(Option<String>),
-}
-
-fn persists(store: &StateStore, cursor_arg: Option<&str>, env_disabled: bool) -> bool {
-    !env_disabled && cursor_arg != Some(DISABLE_SENTINEL) && !store.is_ephemeral()
+/// The store intake works on: ephemeral when saving is switched off.
+fn state_for(store: StateStore, cursor_arg: Option<&str>, env_disabled: bool) -> StateStore {
+    if env_disabled || cursor_arg == Some(DISABLE_SENTINEL) {
+        StateStore::ephemeral()
+    } else {
+        store
+    }
 }
 
 fn unusable(e: &str) -> CmdError {
@@ -78,18 +81,15 @@ fn env_disabled() -> bool {
 }
 
 /// Unified event intake orchestrator.
-#[allow(clippy::struct_excessive_bools)]
 pub struct EventIntake {
     store: StateStore,
     seen: SeenIds,
     request_cursor: Option<String>,
-    persistence_enabled: bool,
     replay_mode: bool,
     state_error: Option<String>,
     pending_seen: Vec<String>,
-    pending_cursor: PendingCursor,
+    pending_cursor: Option<String>,
     staged_cursor: Option<StagedWrite>,
-    pinned: Option<PinnedDir>,
     awaiting_ack: Option<String>,
     acked: Option<SeenIds>,
     quiet: bool,
@@ -127,40 +127,19 @@ impl EventIntake {
     }
 
     pub(super) fn for_poll(ctx: &Ctx, cursor_arg: Option<&str>) -> Result<Self, CmdError> {
-        let store = ctx.state_store();
         let env_disabled = env_disabled();
-        let pinned = if persists(&store, cursor_arg, env_disabled) {
-            store.pin().map_err(|e| unusable(&e.to_string()))?
-        } else {
-            None
-        };
-        Ok(Self::build_with(
+        // Decide on "off" first: opening the handle creates the directory.
+        let store = state_for(ctx.state_store(), cursor_arg, env_disabled)
+            .pinned()
+            .map_err(|e| unusable(&e.to_string()))?;
+        Ok(Self::build(
             store,
             cursor_arg,
             ctx.quiet,
             env_disabled,
             None,
             String::new(),
-            pinned,
         ))
-    }
-
-    #[cfg(all(test, unix))]
-    fn pinned_before_setup(store: StateStore, pinned: Option<PinnedDir>) -> Self {
-        Self::build_with(store, None, true, false, None, String::new(), pinned)
-    }
-
-    #[cfg(all(test, unix))]
-    fn pinned_for_test(store: StateStore, cursor_arg: Option<&str>) -> Self {
-        Self::build_with(
-            store.clone(),
-            cursor_arg,
-            true,
-            false,
-            None,
-            String::new(),
-            store.pin().unwrap(),
-        )
     }
 
     fn build(
@@ -171,80 +150,41 @@ impl EventIntake {
         stream_defer_acks: Option<bool>,
         ack_file: String,
     ) -> Self {
-        Self::build_with(
-            store,
-            cursor_arg,
-            quiet,
-            env_disabled,
-            stream_defer_acks,
-            ack_file,
-            None,
-        )
-    }
-
-    fn build_with(
-        store: StateStore,
-        cursor_arg: Option<&str>,
-        quiet: bool,
-        env_disabled: bool,
-        stream_defer_acks: Option<bool>,
-        ack_file: String,
-        pinned: Option<PinnedDir>,
-    ) -> Self {
-        let persistence_enabled = persists(&store, cursor_arg, env_disabled);
+        let store = state_for(store, cursor_arg, env_disabled);
 
         let replay_mode = cursor_arg.is_some();
 
         let mut state_error = None;
-        let readable = persistence_enabled;
         let request_cursor = match cursor_arg {
             Some(s) if s == DISABLE_SENTINEL => None,
             Some(s) => {
-                if readable {
-                    state_error = match &pinned {
-                        Some(pinned) => pinned.verify_leaf(StateAsset::EventsCursor),
-                        None => store.verify_leaf(StateAsset::EventsCursor),
-                    }
-                    .err();
-                }
+                state_error = store.verify_leaf(StateAsset::EventsCursor).err();
                 Some(s.to_string())
             }
-            None if readable && stream_defer_acks.is_none() => {
-                match match &pinned {
-                    Some(pinned) => pinned.read_cursor_strict(),
-                    None => store.read_cursor_strict(),
-                } {
-                    Ok(cursor) => cursor,
-                    Err(e) => {
-                        state_error = Some(e);
-                        None
-                    }
+            None if stream_defer_acks.is_none() => match store.read_cursor_strict() {
+                Ok(cursor) => cursor,
+                Err(e) => {
+                    state_error = Some(e);
+                    None
                 }
-            }
+            },
             None => None,
         };
 
-        let seen_store = if persistence_enabled {
-            store.clone()
-        } else {
-            StateStore::ephemeral()
-        };
         let acked = stream_defer_acks
             .unwrap_or(false)
-            .then(|| SeenIds::acked(seen_store.clone(), quiet, ack_file));
-        let seen = SeenIds::with_pinned(seen_store, pinned.clone().filter(|_| readable), quiet);
+            .then(|| SeenIds::acked(store.clone(), quiet, ack_file));
+        let seen = SeenIds::new(store.clone(), quiet);
 
         Self {
             store,
             seen,
             request_cursor,
-            persistence_enabled,
             replay_mode,
             state_error: state_error.map(|e| e.to_string()),
             pending_seen: Vec::new(),
-            pending_cursor: PendingCursor::None,
+            pending_cursor: None,
             staged_cursor: None,
-            pinned,
             awaiting_ack: None,
             acked,
             quiet,
@@ -254,14 +194,9 @@ impl EventIntake {
 
     /// Refuse an unusable state directory before any request is sent.
     pub fn verify_state_dir(&self) -> Result<(), CmdError> {
-        if !self.persistence_enabled {
-            return Ok(());
-        }
-        match &self.pinned {
-            Some(pinned) => pinned.recheck(),
-            None => self.store.verify_dir(),
-        }
-        .map_err(|e| unusable(&e.to_string()))?;
+        self.store
+            .verify_dir()
+            .map_err(|e| unusable(&e.to_string()))?;
         match &self.state_error {
             Some(e) => Err(unusable(e)),
             None => Ok(()),
@@ -270,16 +205,10 @@ impl EventIntake {
 
     pub(super) fn reserve_state(&mut self) -> Result<(), CmdError> {
         self.verify_state_dir()?;
-        if self.persistence_enabled {
-            let unusable = |e: std::io::Error| unusable(&e.to_string());
-            if let Some(pinned) = &self.pinned {
-                self.staged_cursor = Some(
-                    pinned
-                        .stage_asset(StateAsset::EventsCursor)
-                        .map_err(unusable)?,
-                );
-            }
-        }
+        self.staged_cursor = self
+            .store
+            .reserve_cursor()
+            .map_err(|e| unusable(&e.to_string()))?;
         Ok(())
     }
 
@@ -290,7 +219,7 @@ impl EventIntake {
 
     /// Whether cursor and seen persistence are active.
     pub fn persistence_enabled(&self) -> bool {
-        self.persistence_enabled
+        !self.store.is_ephemeral()
     }
 
     /// Whether intake is operating in replay mode (explicit cursor passed).
@@ -331,7 +260,7 @@ impl EventIntake {
             }
         }
 
-        self.pending_cursor = PendingCursor::Update(meta.next_cursor.clone());
+        self.pending_cursor.clone_from(&meta.next_cursor);
 
         IngestBatchOutcome {
             accepted_events: accepted,
@@ -397,7 +326,7 @@ impl EventIntake {
         if self.acked.is_some() {
             self.awaiting_ack = Some(event_id.to_string());
         } else {
-            self.persist_seen(&[event_id.to_string()]);
+            self.seen.commit_ids(&[event_id.to_string()]);
         }
     }
 
@@ -406,14 +335,10 @@ impl EventIntake {
             return;
         }
         self.awaiting_ack = None;
-        self.persist_seen(&[event_id.to_string()]);
         let ids = [event_id.to_string()];
+        self.seen.commit_ids(&ids);
         if let Some(acked) = &mut self.acked {
-            if self.persistence_enabled {
-                acked.commit_ids(&ids);
-            } else {
-                acked.remember(event_id);
-            }
+            acked.commit_ids(&ids);
         }
     }
 
@@ -421,44 +346,13 @@ impl EventIntake {
         self.awaiting_ack.as_deref()
     }
 
-    fn persist_seen(&mut self, ids: &[String]) {
-        if self.persistence_enabled {
-            self.seen.commit_ids(ids);
-        } else {
-            for id in ids {
-                self.seen.remember(id);
-            }
-        }
-    }
-
     /// Commit cursor progression and seen-id deduplication state to StateStore.
     pub fn commit(&mut self) -> io::Result<()> {
-        if self.persistence_enabled {
-            if let Some(pinned) = &self.pinned {
-                pinned.recheck()?;
-            }
-            if let PendingCursor::Update(ref cursor_opt) = self.pending_cursor {
-                match (cursor_opt, self.staged_cursor.take()) {
-                    (Some(cursor), Some(staged)) => staged.commit(cursor.as_bytes())?,
-                    (Some(_), None) if self.pinned.is_some() => {
-                        return Err(io::Error::other(
-                            "events cursor was not reserved before the request",
-                        ));
-                    }
-                    (cursor, _) => self.store.write_cursor(cursor.as_deref())?,
-                }
-            }
-            self.pending_cursor = PendingCursor::None;
-            if !self.pending_seen.is_empty() {
-                self.seen.commit_ids(&self.pending_seen);
-                self.pending_seen.clear();
-            }
-        } else {
-            for id in self.pending_seen.drain(..) {
-                self.seen.remember(&id);
-            }
-            self.pending_cursor = PendingCursor::None;
-        }
+        self.store
+            .commit_cursor(self.pending_cursor.as_deref(), self.staged_cursor.take())?;
+        self.pending_cursor = None;
+        self.seen.commit_ids(&self.pending_seen);
+        self.pending_seen.clear();
         Ok(())
     }
 
@@ -485,6 +379,18 @@ mod tests {
             "data": {},
         }))
         .unwrap()
+    }
+
+    /// Poll's intake over a store that already holds its directory.
+    #[cfg(unix)]
+    fn held(store: StateStore) -> EventIntake {
+        EventIntake::build(store, None, true, false, None, String::new())
+    }
+
+    /// Poll's intake, opening the directory of `store` now.
+    #[cfg(unix)]
+    fn held_open(store: StateStore) -> EventIntake {
+        held(store.pinned().unwrap())
     }
 
     #[cfg(unix)]
@@ -528,11 +434,12 @@ mod tests {
         let alias = tmp.path().join("alias");
         std::os::unix::fs::symlink(&first, &alias).unwrap();
 
-        let store = StateStore::from_config_path(&alias.join("config.json"));
-        let pinned = store.pin().unwrap();
+        let store = StateStore::from_config_path(&alias.join("config.json"))
+            .pinned()
+            .unwrap();
         std::fs::remove_file(&alias).unwrap();
         std::os::unix::fs::symlink(&second, &alias).unwrap();
-        let mut intake = EventIntake::pinned_before_setup(store, pinned);
+        let mut intake = held(store);
         intake.reserve_state().unwrap();
         assert_eq!(intake.effective_cursor(), Some("from-first"));
         assert!(intake.seen.contains("seen-first"));
@@ -559,7 +466,7 @@ mod tests {
         let state = mid.join("state");
         private_dir(&state);
         let store = StateStore::from_config_path(&state.join("config.json"));
-        let mut intake = EventIntake::pinned_for_test(store, None);
+        let mut intake = held_open(store);
         intake.reserve_state().unwrap();
         std::fs::set_permissions(&mid, std::os::unix::fs::PermissionsExt::from_mode(0o770))
             .unwrap();
@@ -577,7 +484,7 @@ mod tests {
         let tmp = crate::state_store::private_tempdir();
         let team = tmp.path().join(".taskfast/team");
         let store = StateStore::from_config_path(&team.join("state/config.json"));
-        let mut intake = EventIntake::pinned_for_test(store, None);
+        let mut intake = held_open(store);
         intake.reserve_state().unwrap();
         std::fs::set_permissions(&team, std::os::unix::fs::PermissionsExt::from_mode(0o1770))
             .unwrap();
@@ -603,7 +510,7 @@ mod tests {
             )
             .unwrap();
             let store = StateStore::from_config_path(&state.join("config.json"));
-            let mut intake = EventIntake::pinned_for_test(store, None);
+            let mut intake = held_open(store);
             intake.reserve_state().unwrap();
             let staged = std::fs::read_dir(&state)
                 .unwrap()
@@ -636,7 +543,7 @@ mod tests {
         private_dir(&b);
         let state = a.join("state");
         let store = StateStore::from_config_path(&state.join("config.json"));
-        let mut intake = EventIntake::pinned_for_test(store, None);
+        let mut intake = held_open(store);
         intake.reserve_state().unwrap();
         std::fs::rename(&state, b.join("state")).unwrap();
         intake.ingest_poll_page(page_with_next("next"));
@@ -657,7 +564,7 @@ mod tests {
         )
         .unwrap();
         let store = StateStore::from_config_path(&state.join("config.json"));
-        let mut intake = EventIntake::pinned_for_test(store, None);
+        let mut intake = held_open(store);
         intake.reserve_state().unwrap();
         let staged = std::fs::read_dir(&state)
             .unwrap()
@@ -685,7 +592,7 @@ mod tests {
         let state = tmp.path().join("state");
         private_dir(&state);
         let store = StateStore::from_config_path(&state.join("config.json"));
-        let mut intake = EventIntake::pinned_for_test(store, None);
+        let mut intake = held_open(store);
         intake.reserve_state().unwrap();
         std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o770))
             .unwrap();
@@ -707,7 +614,7 @@ mod tests {
         let tmp = crate::state_store::private_tempdir();
         let state = tmp.path().join("state");
         let store = StateStore::from_config_path(&state.join("config.json"));
-        let mut intake = EventIntake::pinned_for_test(store, None);
+        let mut intake = held_open(store);
         assert!(state.is_dir());
         let moved = tmp.path().join("moved");
         std::fs::rename(&state, &moved).unwrap();
@@ -732,7 +639,7 @@ mod tests {
         let alias = tmp.path().join("alias");
         std::os::unix::fs::symlink(&first, &alias).unwrap();
         let store = StateStore::from_config_path(&alias.join("config.json"));
-        let mut intake = EventIntake::pinned_for_test(store, None);
+        let mut intake = held_open(store);
         std::fs::remove_file(&alias).unwrap();
         std::os::unix::fs::symlink(&second, &alias).unwrap();
         let ev = sample_event("00000000-0000-0000-0000-000000000001", "task_assigned");
@@ -762,10 +669,10 @@ mod tests {
             quiet: true,
             ..Default::default()
         };
-        let mut intake = EventIntake::for_stream(&ctx, true, "ws://127.0.0.1:1/socket");
+        let mut intake = EventIntake::for_stream(&ctx, false, "ws://127.0.0.1:1/socket");
         std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o770))
             .unwrap();
-        intake.persist_seen(&["00000000-0000-0000-0000-000000000001".to_string()]);
+        intake.stream_emitted("00000000-0000-0000-0000-000000000001");
         std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .unwrap();
         assert!(!state.join("events.seen").exists());
@@ -1048,12 +955,29 @@ mod tests {
 
         assert!(intake.commit().is_err());
         assert_eq!(intake.pending_seen.len(), 1);
-        assert!(matches!(intake.pending_cursor, PendingCursor::Update(_)));
+        assert_eq!(intake.pending_cursor.as_deref(), Some("c_fail"));
     }
 
     const ACK_FILE: &str = "events.acked.test";
     const ID_A: &str = "00000000-0000-0000-0000-0000000000a1";
     const ID_B: &str = "00000000-0000-0000-0000-0000000000b2";
+
+    /// The lines of the ack file, as bytes on disk.
+    fn ack_lines(store: &StateStore) -> Vec<String> {
+        std::fs::read_to_string(store.root_dir().unwrap().join(ACK_FILE))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn write_ack_file(store: &StateStore, body: &str) {
+        let path = store.root_dir().unwrap().join(ACK_FILE);
+        std::fs::write(&path, body).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+    }
 
     fn stream_payload(id: &str) -> Value {
         json!({
@@ -1087,7 +1011,7 @@ mod tests {
         let tmp = crate::state_store::private_tempdir();
         let store = StateStore::from_config_path(&tmp.path().join("config.json"));
         store.append_seen_line(ID_A).unwrap();
-        store.append_ack_line(ACK_FILE, ID_A).unwrap();
+        write_ack_file(&store, &format!("{ID_A}\n"));
         let before = tree(tmp.path());
 
         for defer in [false, true] {
@@ -1159,10 +1083,7 @@ mod tests {
 
         intake.stream_acked(ID_A);
         assert_eq!(store.load_seen_lines().unwrap(), vec![ID_A.to_string()]);
-        assert_eq!(
-            store.load_ack_lines(ACK_FILE).unwrap(),
-            vec![ID_A.to_string()]
-        );
+        assert_eq!(ack_lines(&store), vec![ID_A.to_string()]);
         assert!(matches!(
             intake.classify_stream_payload(&p),
             StreamClass::Item(StreamItemOutcome::Duplicate { .. })
@@ -1292,24 +1213,24 @@ mod tests {
         let odd = "not-a-uuid";
         intake.ingest_stream_payload(&stream_payload(odd));
         intake.stream_acked(odd);
-        assert_eq!(
-            store.load_ack_lines(ACK_FILE).unwrap(),
-            Vec::<String>::new()
-        );
+        assert_eq!(ack_lines(&store), Vec::<String>::new());
         assert!(matches!(
             intake.classify_stream_payload(&stream_payload(odd)),
             StreamClass::Item(StreamItemOutcome::Duplicate { .. })
         ));
 
-        let path = store.root_dir().unwrap().join(ACK_FILE);
-        std::fs::write(&path, format!("{odd}\n{ID_B}\n")).unwrap();
-        #[cfg(unix)]
-        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
-            .unwrap();
-        assert_eq!(
-            store.load_ack_lines(ACK_FILE).unwrap(),
-            vec![ID_B.to_string()]
-        );
+        // A reopened intake drops a line that is not an id and keeps the rest.
+        write_ack_file(&store, &format!("{odd}\n{ID_B}\n"));
+        let mut reopened =
+            EventIntake::build(store, None, true, false, Some(true), ACK_FILE.to_string());
+        assert!(matches!(
+            reopened.classify_stream_payload(&stream_payload(odd)),
+            StreamClass::Item(StreamItemOutcome::Accepted { .. })
+        ));
+        assert!(matches!(
+            reopened.classify_stream_payload(&stream_payload(ID_B)),
+            StreamClass::Item(StreamItemOutcome::Duplicate { .. })
+        ));
     }
 
     #[test]
@@ -1329,27 +1250,10 @@ mod tests {
 
         assert_eq!(intake.awaiting_ack(), Some(ID_B));
         intake.stream_acked(ID_A);
-        assert_eq!(
-            store.load_ack_lines(ACK_FILE).unwrap(),
-            Vec::<String>::new()
-        );
+        assert_eq!(ack_lines(&store), Vec::<String>::new());
         assert!(matches!(
             intake.classify_stream_payload(&stream_payload(ID_A)),
             StreamClass::Item(StreamItemOutcome::Accepted { .. })
         ));
-    }
-
-    #[test]
-    fn compaction_writes_only_valid_ids_to_the_ack_file() {
-        let tmp = crate::state_store::private_tempdir();
-        let store = StateStore::from_config_path(&tmp.path().join("config.json"));
-        let rows: std::collections::VecDeque<String> = ["odd".to_string(), ID_A.to_string()].into();
-        store.rewrite_ack_lines(ACK_FILE, &rows).unwrap();
-        assert_eq!(
-            store.load_ack_lines(ACK_FILE).unwrap(),
-            vec![ID_A.to_string()]
-        );
-        let raw = std::fs::read_to_string(store.root_dir().unwrap().join(ACK_FILE)).unwrap();
-        assert!(!raw.contains("odd"));
     }
 }

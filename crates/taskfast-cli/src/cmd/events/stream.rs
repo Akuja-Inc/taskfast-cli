@@ -2679,7 +2679,11 @@ mod tests {
         let mut backoff = Backoff::new();
         backoff.next_wait();
         let mut ever_joined = false;
-        let intake = std::sync::Mutex::new(super::super::intake::EventIntake::from_ctx(&ctx, None));
+        let intake = std::sync::Mutex::new(super::super::intake::EventIntake::for_stream(
+            &ctx,
+            false,
+            &request.uri().to_string(),
+        ));
 
         let outcome = tokio::time::timeout(
             Duration::from_secs(5),
