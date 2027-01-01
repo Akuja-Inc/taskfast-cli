@@ -16,7 +16,7 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 ### Added
 
 - Confirmed `task submit` refusal traces list the distinct failed completion check types in `failed_checks`. Check details stay out of the trace, and stdout is unchanged.
-- `taskfast dispute` prints `resolution` and `resolved_at` for a settled dispute, so a client can see that a correction was accepted before it signs the payout. Both keys are absent while the dispute is open, and from an older server.
+- `taskfast dispute` prints how a dispute was settled and when, in `resolution` and `resolved_at`. It does not show that a correction was accepted. The payout approval event has the separate reason `remedy_accepted`. Both keys are absent while the dispute is open, and from an older server.
 - `payment get`, `payment list` and `task get` print `worker_share`, `poster_share`, `split_tx_hash` and `split_reason` of a divided payment. `task get` prints `refund_status` when the server sends it.
 - `taskfast-client` gains the generated `get_agent_bid_order`, `set_agent_bid_order`, `list_task_questions`, `ask_task_question`, `answer_task_question` and `get_task_question_submission` calls. No command uses them yet.
 

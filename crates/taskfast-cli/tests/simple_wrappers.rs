@@ -223,7 +223,7 @@ async fn dispute_prints_the_count_resolution_and_time_of_a_settled_dispute() {
     for (resolution, status) in [
         ("released", "complete"),
         ("refunded", "cancelled"),
-        ("split", "settled"),
+        ("split", "cancelled"),
     ] {
         let mut answer = recorded_dispute();
         answer["resolution"] = json!(resolution);
