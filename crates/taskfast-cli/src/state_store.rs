@@ -291,9 +291,19 @@ enum Access {
 }
 
 /// Unified state store for `.taskfast/` local files.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StateStore {
     access: Access,
+}
+
+// By hand: `{:?}` is public output and shows the root directory, not how the
+// store reaches it.
+impl std::fmt::Debug for StateStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StateStore")
+            .field("root_dir", &self.root_dir())
+            .finish()
+    }
 }
 
 impl StateStore {
@@ -707,6 +717,20 @@ pub(crate) fn private_tempdir() -> tempfile::TempDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `StateStore` is public, so its `{:?}` output is part of what a caller sees.
+    #[test]
+    fn debug_output_shows_the_root_dir() {
+        let disk = StateStore::from_config_path(Path::new(".taskfast/config.json"));
+        assert_eq!(
+            format!("{disk:?}"),
+            r#"StateStore { root_dir: Some(".taskfast") }"#
+        );
+        assert_eq!(
+            format!("{:?}", StateStore::ephemeral()),
+            "StateStore { root_dir: None }"
+        );
+    }
 
     fn key() -> KeyFields {
         KeyFields {

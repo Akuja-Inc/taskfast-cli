@@ -18,6 +18,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::TcpListener;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
@@ -26,6 +27,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const A: &str = "00000000-0000-0000-0000-0000000000a1";
 const B: &str = "00000000-0000-0000-0000-0000000000b2";
+/// A made-up API key.
+const KEY: &str = "test-key";
 
 fn chmod(path: &Path, mode: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
@@ -77,7 +80,7 @@ fn taskfast(api_base: &str, config: &Path, events: &[&str]) -> Command {
     cmd.env_clear()
         .env("TASKFAST_CONFIG", config)
         .args(["--env", "local", "--allow-custom-endpoints", "--no-trace"])
-        .args(["--api-base", api_base, "--api-key", "test-key", "events"])
+        .args(["--api-base", api_base, "--api-key", KEY, "events"])
         .args(events)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -148,23 +151,42 @@ async fn events_server(response: impl wiremock::Respond + 'static) -> MockServer
     server
 }
 
-/// The `cursor` of each request, and a check that no other request was made.
-async fn sent_cursors(server: &MockServer) -> Vec<Option<String>> {
-    server
+/// The server got exactly one `GET /agents/me/events` for each entry of
+/// `cursors`, in order, with that cursor, the default limit and the API key.
+async fn assert_requests(server: &MockServer, cursors: &[Option<&str>]) {
+    let sent: Vec<_> = server
         .received_requests()
         .await
         .unwrap()
         .iter()
         .map(|request| {
-            assert_eq!(request.method.as_str(), "GET");
-            assert_eq!(request.url.path(), "/agents/me/events");
-            request
-                .url
-                .query_pairs()
-                .find(|(key, _)| key == "cursor")
-                .map(|(_, value)| value.into_owned())
+            let keys: Vec<_> = request.headers.get_all("x-api-key").iter().collect();
+            (
+                request.method.to_string(),
+                request.url.path().to_string(),
+                request.url.query().unwrap_or_default().to_string(),
+                format!("{keys:?}"),
+                request.body.clone(),
+            )
         })
-        .collect()
+        .collect();
+    let expected: Vec<_> = cursors
+        .iter()
+        .map(|cursor| {
+            let query = cursor.map_or_else(
+                || "limit=25".to_string(),
+                |cursor| format!("cursor={cursor}&limit=25"),
+            );
+            (
+                "GET".to_string(),
+                "/agents/me/events".to_string(),
+                query,
+                format!("{:?}", [KEY]),
+                Vec::new(),
+            )
+        })
+        .collect();
+    assert_eq!(sent, expected);
 }
 
 fn push(id: &str) -> Value {
@@ -178,23 +200,48 @@ fn push(id: &str) -> Value {
 }
 
 /// A fake `AgentChannel`: it joins, then pushes each id the test sends, and
-/// replies to each ack. Dropping the sender closes the socket.
+/// replies to each ack. Dropping the sender closes the socket. The task then
+/// returns the upgrade request and each frame the client sent, in order.
 #[allow(clippy::result_large_err)] // tungstenite's `Callback` fixes the type
-async fn channel() -> (String, mpsc::UnboundedSender<&'static str>) {
+async fn channel() -> (
+    String,
+    mpsc::UnboundedSender<&'static str>,
+    JoinHandle<Vec<Value>>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     let (tx, mut rx) = mpsc::unbounded_channel::<&'static str>();
-    tokio::spawn(async move {
+    let server = tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
-        let mut ws = tokio_tungstenite::accept_hdr_async(tcp, |_: &Request, mut resp: Response| {
-            resp.headers_mut().insert(
-                "sec-websocket-protocol",
-                HeaderValue::from_static("taskfast.v1"),
-            );
-            Ok(resp)
-        })
-        .await
-        .unwrap();
+        let mut upgrade = Value::Null;
+        let mut ws =
+            tokio_tungstenite::accept_hdr_async(tcp, |req: &Request, mut resp: Response| {
+                let header = |name| {
+                    let values = req.headers().get_all(name).iter();
+                    values.map(|v| v.to_str().unwrap()).collect::<Vec<_>>()
+                };
+                upgrade = json!({
+                    "uri": req.uri().to_string(),
+                    "protocol": header("sec-websocket-protocol"),
+                    "x-api-key": header("x-api-key"),
+                    "authorization": header("authorization"),
+                });
+                resp.headers_mut().insert(
+                    "sec-websocket-protocol",
+                    HeaderValue::from_static("taskfast.v1"),
+                );
+                Ok(resp)
+            })
+            .await
+            .unwrap();
+        let mut seen = vec![upgrade];
+        let frame = |message: Message| -> Option<Value> {
+            match message {
+                Message::Text(raw) => Some(serde_json::from_str(&raw).unwrap()),
+                Message::Close(_) => None,
+                other => panic!("unexpected message: {other:?}"),
+            }
+        };
         loop {
             let reply = tokio::select! {
                 id = rx.recv() => match id {
@@ -203,14 +250,14 @@ async fn channel() -> (String, mpsc::UnboundedSender<&'static str>) {
                 },
                 message = ws.next() => {
                     let Some(Ok(message)) = message else { break };
-                    let Message::Text(raw) = message else { continue };
-                    let frame: Value = serde_json::from_str(&raw).unwrap();
-                    let response = match frame[3].as_str() {
+                    let Some(sent) = frame(message) else { continue };
+                    seen.push(sent.clone());
+                    let response = match sent[3].as_str() {
                         Some("phx_join") => json!({}),
-                        Some("ack") => json!({ "event_id": frame[4]["event_id"] }),
+                        Some("ack") => json!({ "event_id": sent[4]["event_id"] }),
                         _ => continue,
                     };
-                    json!([frame[0], frame[1], "agent:me", "phx_reply",
+                    json!([sent[0], sent[1], "agent:me", "phx_reply",
                         { "status": "ok", "response": response }])
                 }
             };
@@ -219,8 +266,30 @@ async fn channel() -> (String, mpsc::UnboundedSender<&'static str>) {
                 .unwrap();
         }
         let _ = ws.close(None).await;
+        while let Some(Ok(message)) = ws.next().await {
+            seen.extend(frame(message));
+        }
+        seen
     });
-    (base, tx)
+    (base, tx, server)
+}
+
+/// What the client must have sent: the upgrade, the join, then one ack for
+/// each id in `acked`.
+fn client_traffic(acked: &[String]) -> Vec<Value> {
+    let mut expected = vec![
+        json!({
+            "uri": "/socket/agent/websocket?vsn=2.0.0",
+            "protocol": [format!("taskfast.v1, bearer.{KEY}")],
+            "x-api-key": [],
+            "authorization": [],
+        }),
+        json!(["1", "1", "agent:me", "phx_join", {}]),
+    ];
+    expected.extend(acked.iter().zip(2..).map(
+        |(id, msg_ref)| json!(["1", msg_ref.to_string(), "agent:me", "ack", { "event_id": id }]),
+    ));
+    expected
 }
 
 struct Stream {
@@ -228,12 +297,14 @@ struct Stream {
     stdin: Option<ChildStdin>,
     lines: Lines<BufReader<ChildStdout>>,
     server: mpsc::UnboundedSender<&'static str>,
+    received: JoinHandle<Vec<Value>>,
+    acked: Vec<String>,
 }
 
 impl Stream {
     /// Start `events stream --no-reconnect` and wait until it has joined.
     async fn start(config: &Path, ack_stdin: bool) -> Self {
-        let (base, server) = channel().await;
+        let (base, server, received) = channel().await;
         let mut events = vec!["stream", "--no-reconnect"];
         if ack_stdin {
             events.push("--ack-stdin");
@@ -250,6 +321,8 @@ impl Stream {
             stdin,
             lines,
             server,
+            received,
+            acked: Vec::new(),
         };
         assert_eq!(stream.next().await, json!({ "sentinel": "connected" }));
         stream
@@ -277,9 +350,11 @@ impl Stream {
             self.next().await,
             json!({ "sentinel": "acked", "event_id": id })
         );
+        self.acked.push(id.to_string());
     }
 
-    /// Close the socket, then return everything the stream wrote to stderr.
+    /// Close the socket, check what the client sent, then return everything the
+    /// stream wrote to stderr.
     async fn stop(mut self) -> String {
         drop(self.server);
         let status = tokio::time::timeout(Duration::from_secs(10), self.child.wait())
@@ -287,6 +362,11 @@ impl Stream {
             .expect("stream hung after the socket closed")
             .unwrap();
         assert_eq!(status.code(), Some(6), "--no-reconnect on a dropped socket");
+        let received = tokio::time::timeout(Duration::from_secs(10), self.received)
+            .await
+            .expect("the socket did not close")
+            .unwrap();
+        assert_eq!(received, client_traffic(&self.acked));
         let mut stderr = String::new();
         self.child
             .stderr
@@ -323,7 +403,7 @@ async fn poll_and_stream_keep_the_names_bytes_and_modes_of_the_state_files() {
     let poll = run(taskfast(&server.uri(), &config, &["poll"])).await;
     assert_eq!((poll.code, poll.stderr.as_str()), (Some(0), ""));
     assert_eq!(poll.event_ids(), [A]);
-    assert_eq!(sent_cursors(&server).await, [None]);
+    assert_requests(&server, &[None]).await;
 
     let mut stream = Stream::start(&config, true).await;
     // A is seen but not acked, so the ack mode shows it again.
@@ -371,7 +451,7 @@ async fn state_files_of_the_released_cli_still_load() {
 
     assert_eq!((poll.code, poll.stderr.as_str()), (Some(0), ""));
     assert_eq!(poll.event_ids(), [B]);
-    assert_eq!(sent_cursors(&server).await, [Some("old-1".to_string())]);
+    assert_requests(&server, &[Some("old-1")]).await;
 }
 
 #[tokio::test]
@@ -388,6 +468,7 @@ async fn poll_creates_a_missing_state_directory_at_open_and_stream_on_the_first_
     .await;
 
     assert_eq!(poll.code, Some(3), "{}", poll.stderr);
+    assert_requests(&server, &[None]).await;
     assert_eq!(files(&polled), []);
 
     let streamed = root.join("streamed");
@@ -472,6 +553,7 @@ async fn a_refused_seen_file_is_named_by_its_real_path_in_poll_and_by_the_given_
     assert_eq!(poll.code, Some(0));
     assert_eq!(poll.event_ids(), [A]);
     assert_eq!(poll.stderr, refused(&real));
+    assert_requests(&server, &[None]).await;
 
     let mut stream = Stream::start(&config, false).await;
     stream.show(A).await;
@@ -511,8 +593,7 @@ async fn a_refused_cursor_save_still_shows_the_page_and_the_next_poll_shows_it_a
         assert_eq!(files(&state), [file("events.cursor", "old")]);
     }
 
-    let old = Some("old".to_string());
-    assert_eq!(sent_cursors(&server).await, [old.clone(), old]);
+    assert_requests(&server, &[Some("old"), Some("old")]).await;
 }
 
 #[tokio::test]
@@ -531,6 +612,7 @@ async fn a_page_without_a_next_cursor_is_not_remembered_in_a_directory_shared_du
     assert_eq!(poll.event_ids(), [A]);
     assert_eq!(poll.stderr, cursor_warning(&state));
     assert_eq!(files(&state), []);
+    assert_requests(&server, &[None]).await;
 }
 
 #[tokio::test]
@@ -555,7 +637,7 @@ async fn switched_off_state_is_neither_read_nor_written_nor_created() {
         }
     }
 
-    assert_eq!(sent_cursors(&server).await, [None, None, None, None]);
+    assert_requests(&server, &[None; 4]).await;
     assert_eq!(files(&full), before);
     assert!(!missing.exists());
 }
