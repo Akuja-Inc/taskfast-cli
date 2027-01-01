@@ -2676,3 +2676,46 @@ async fn init_ignores_secret_path_when_webhook_url_is_blank() {
     let v = init_with_webhook_ok(args, cfg).await;
     assert_eq!(v["data"]["webhook"]["status"], "skipped");
 }
+
+/// A mint saves through the key activation, not the staged write (gh#512).
+#[tokio::test]
+async fn human_api_key_mint_removes_the_null_claim_fields() {
+    use std::os::unix::fs::PermissionsExt;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/agents"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": MINTED_AGENT_ID,
+            "api_key": MINTED_KEY,
+            "name": "taskfast-agent",
+            "status": "active",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    mount_profile_active(&server).await;
+    mount_readiness(&server, "complete", true).await;
+
+    let tmp = private_tempdir();
+    let cfg_path = config_path_in(tmp.path());
+    let dir = cfg_path.parent().unwrap();
+    fs::create_dir_all(dir).unwrap();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        &cfg_path,
+        r#"{"schema_version":2,"claim_url":null,"claim_expires_at":null,"worker_label":"nightly"}"#,
+    )
+    .unwrap();
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut args = base_args();
+    args.human_api_key = Some("tf_user_test".into());
+
+    run(&ctx_for(&server, None, cfg_path.clone(), false), args)
+        .await
+        .expect("mint path should succeed");
+
+    let text = fs::read_to_string(&cfg_path).unwrap();
+    assert!(text.contains(MINTED_KEY), "{text}");
+    assert!(!text.contains("claim_"), "{text}");
+    assert!(text.contains(r#""worker_label": "nightly""#), "{text}");
+}

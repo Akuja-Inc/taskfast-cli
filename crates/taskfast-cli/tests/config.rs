@@ -898,3 +898,22 @@ async fn init_mint_preserves_unknown_fields() {
     assert!(!text.contains(r#""old""#), "{text}");
     assert_keeps_unknown(&text);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn init_removes_the_null_claim_fields_of_a_replaced_key() {
+    let config = format!(
+        r#"{{"schema_version":2,"environment":"local","api_key":"tk_test_old","claim_url":null,"claim_expires_at":null,"webhook_url":null,{UNKNOWN}}}"#
+    );
+
+    let text = init_over(&config, &["--api-key", "tk_test_new"], "tk_test_new", 0).await;
+    assert!(text.contains(r#""api_key": "tk_test_new""#), "{text}");
+    assert!(!text.contains("claim_"), "{text}");
+    assert!(text.contains(r#""webhook_url": null"#), "{text}");
+    assert_keeps_unknown(&text);
+
+    // The same key: `init` does not change the claim fields, so they stay.
+    let text = init_over(&config, &["--api-key", "tk_test_old"], "tk_test_old", 0).await;
+    assert!(text.contains(r#""claim_url": null"#), "{text}");
+    assert!(text.contains(r#""claim_expires_at": null"#), "{text}");
+}
