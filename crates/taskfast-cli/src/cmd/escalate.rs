@@ -50,16 +50,14 @@ use clap::Parser;
 use serde_json::json;
 use uuid::Uuid;
 
+use super::chain_reads::ChainReads;
 use super::{parse_duration, CmdError, CmdResult, Ctx};
 use crate::envelope::{Envelope, SecurityWarning};
-use crate::tempo_session::{
-    chain_read_err, chain_target, rpc_failure, ChainConnection, ChainTarget, WalletOpts,
-};
+use crate::tempo_session::{chain_target, ChainConnection, ChainTarget, WalletOpts};
 
 use taskfast_agent::chain::{
-    decode_escrow_state, decode_u256, dispute_calldata, dispute_timeout_calldata,
-    disputed_at_calldata, get_escrow_calldata, parse_escrow_contract, parse_escrow_id,
-    timeout_resolve_calldata, ESCROW_STATE_DISPUTED, ESCROW_STATE_LEGEND,
+    dispute_calldata, parse_escrow_contract, parse_escrow_id, timeout_resolve_calldata,
+    ESCROW_STATE_DISPUTED, ESCROW_STATE_LEGEND,
 };
 
 #[derive(Debug, clap::Subcommand)]
@@ -362,16 +360,8 @@ async fn timeout_resolve(ctx: &Ctx, args: TimeoutResolveArgs) -> CmdResult {
     let conn =
         ChainConnection::connect(ctx, &client, wallet.rpc_url, ChainTarget::ChainId(chain_id))
             .await?;
-    let read = |what: &'static str, data: Vec<u8>| {
-        let rpc = &conn;
-        async move {
-            rpc.eth_call(contract, &data.into())
-                .await
-                .map_err(|e| chain_read_err(what, rpc_failure(&e)))
-        }
-    };
-    let state = decode_escrow_state(&read("getEscrow", get_escrow_calldata(escrow_id)).await?)
-        .map_err(|e| chain_read_err("getEscrow", e))?;
+    let reads = ChainReads(&conn, contract);
+    let state = reads.escrow(escrow_id).await?.state;
     if state != ESCROW_STATE_DISPUTED {
         return Err(CmdError::Validation {
             code: "escrow_not_disputed".into(),
@@ -381,16 +371,7 @@ async fn timeout_resolve(ctx: &Ctx, args: TimeoutResolveArgs) -> CmdResult {
             ),
         });
     }
-    let disputed_at = decode_u256(&read("disputedAt", disputed_at_calldata(escrow_id)).await?)
-        .map_err(|e| chain_read_err("disputedAt", e))?;
-    let timeout = decode_u256(&read("DISPUTE_TIMEOUT", dispute_timeout_calldata()).await?)
-        .map_err(|e| chain_read_err("DISPUTE_TIMEOUT", e))?;
-    if disputed_at.is_zero() {
-        return Err(CmdError::Decode(
-            "escrow is Disputed but disputedAt is 0; refusing to send".into(),
-        ));
-    }
-    let eligible_at = disputed_at.saturating_add(timeout);
+    let (disputed_at, eligible_at) = reads.dispute_clock(escrow_id).await?;
     // The contract compares block.timestamp, so we compare the latest block's.
     let now = conn.latest_block_timestamp().await?;
     if now < eligible_at {

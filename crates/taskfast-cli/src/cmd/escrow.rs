@@ -34,24 +34,19 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use alloy_primitives::{Address, Bytes, B256, U256};
+use alloy_primitives::{Bytes, B256, U256};
 use clap::Parser;
 use serde_json::json;
 use uuid::Uuid;
 
+use super::chain_reads::{ChainReads, Escrow};
 use super::{parse_duration, CmdError, CmdResult, Ctx};
 use crate::envelope::Envelope;
-use crate::tempo_session::{
-    chain_read_err, chain_target, rpc_failure, ChainConnection, ChainTarget, Guarded, TempoSession,
-    WalletOpts,
-};
+use crate::tempo_session::{chain_target, ChainConnection, ChainTarget, Guarded, WalletOpts};
 
 use taskfast_agent::chain::{
-    decode_escrow_poster, decode_escrow_state, decode_escrow_worker, decode_u256,
-    execute_refund_calldata, get_escrow_calldata, parse_escrow_contract, refund_calldata,
-    refund_requested_at_calldata, review_window_of_calldata, submit_work_calldata,
-    submitted_at_of_calldata, ESCROW_STATE_LEGEND, ESCROW_STATE_OPEN, ESCROW_STATE_PENDING_REFUND,
-    ESCROW_STATE_REFUNDED,
+    execute_refund_calldata, parse_escrow_contract, refund_calldata, submit_work_calldata,
+    ESCROW_STATE_LEGEND, ESCROW_STATE_OPEN, ESCROW_STATE_PENDING_REFUND, ESCROW_STATE_REFUNDED,
 };
 use taskfast_chains::tempo::{sign_distribution, DistributionDomain};
 use taskfast_client::api::types::{
@@ -348,29 +343,6 @@ fn already_recorded(submitted_at: U256, window: U256, review_deadline: U256) -> 
     !submitted_at.is_zero() && submitted_at.saturating_add(window) >= review_deadline
 }
 
-/// A contract from before the review clock has no `reviewWindowOf`: the call
-/// reverts (JSON-RPC execution error) or returns nothing. That is a legacy
-/// escrow, not a failure; transport and decode errors still are.
-async fn review_window(
-    conn: &ChainConnection,
-    contract: Address,
-    escrow_id: B256,
-) -> Result<U256, CmdError> {
-    match conn
-        .eth_call(contract, &review_window_of_calldata(escrow_id).into())
-        .await
-    {
-        Ok(b) if b.is_empty() => Ok(U256::ZERO),
-        Ok(b) => decode_u256(&b).map_err(|e| chain_read_err("reviewWindowOf", e)),
-        Err(taskfast_agent::tempo_rpc::RpcError::Rpc { code, message })
-            if code == 3 || message.to_lowercase().contains("revert") =>
-        {
-            Ok(U256::ZERO)
-        }
-        Err(e) => Err(chain_read_err("reviewWindowOf", rpc_failure(&e))),
-    }
-}
-
 /// Send `submitWork` for the task's current hand-in. Returns the envelope data.
 ///
 /// Order: window read (legacy escrow, window 0, returns before any wallet is
@@ -400,16 +372,9 @@ pub(super) async fn submit_work(
         ChainTarget::ChainId(target.chain_id),
     )
     .await?;
-    let read = |what: &'static str, data: Bytes| {
-        let rpc = &conn;
-        async move {
-            rpc.eth_call(contract, &data)
-                .await
-                .map_err(|e| chain_read_err(what, rpc_failure(&e)))
-        }
-    };
+    let reads = ChainReads(&conn, contract);
 
-    let window = review_window(&conn, contract, escrow_id).await?;
+    let window = reads.review_window(escrow_id).await?;
     if window.is_zero() {
         return Ok(json!({
             "action": "no_review_clock",
@@ -441,8 +406,7 @@ pub(super) async fn submit_work(
                 .into(),
         })?;
 
-    let state_raw = read("getEscrow", get_escrow_calldata(escrow_id).into()).await?;
-    let state = decode_escrow_state(&state_raw).map_err(|e| chain_read_err("getEscrow", e))?;
+    let Escrow { state, worker, .. } = reads.escrow(escrow_id).await?;
     if state != ESCROW_STATE_OPEN {
         return Err(CmdError::Validation {
             code: "escrow_not_open".into(),
@@ -452,15 +416,11 @@ pub(super) async fn submit_work(
             ),
         });
     }
-    let worker = decode_escrow_worker(&state_raw).map_err(|e| chain_read_err("getEscrow", e))?;
-
-    let submitted_at =
-        decode_u256(&read("submittedAtOf", submitted_at_of_calldata(escrow_id).into()).await?)
-            .map_err(|e| chain_read_err("submittedAtOf", e))?;
+    let submitted_at = reads.submitted_at(escrow_id).await?;
 
     // Wallet unlock + address preflight, behind the same seam. The node was
     // checked by `connect` above; this only opens the wallet (gh#459).
-    let session = conn.unlock(ctx, opts, "escrow submit-work")?;
+    let session = conn.clone().unlock(ctx, opts, "escrow submit-work")?;
     let signer_address = session.address();
 
     if worker != signer_address {
@@ -561,18 +521,6 @@ fn clock_unconfirmed(task_id: &Uuid, e: CmdError) -> CmdError {
 
 // ─── poster `refund` / `executeRefund` (taskfast#3218, ADR 0030) ──────────
 
-async fn refund_requested_at(
-    conn: &ChainConnection,
-    contract: Address,
-    escrow_id: B256,
-) -> Result<U256, CmdError> {
-    let raw = conn
-        .eth_call(contract, &refund_requested_at_calldata(escrow_id).into())
-        .await
-        .map_err(|e| chain_read_err("refundRequestedAt", rpc_failure(&e)))?;
-    decode_u256(&raw).map_err(|e| chain_read_err("refundRequestedAt", e))
-}
-
 fn refund_plan_field<T>(field: &str, value: Option<T>) -> Result<T, CmdError> {
     value.ok_or_else(|| CmdError::Validation {
         code: "refund_plan_incomplete".into(),
@@ -636,12 +584,8 @@ pub(super) async fn refund(
 
     let conn = ChainConnection::connect(ctx, &client, opts.rpc_url, ChainTarget::ChainId(chain_id))
         .await?;
-    let state_raw = conn
-        .eth_call(contract, &get_escrow_calldata(escrow_id).into())
-        .await
-        .map_err(|e| chain_read_err("getEscrow", rpc_failure(&e)))?;
-    let state = decode_escrow_state(&state_raw).map_err(|e| chain_read_err("getEscrow", e))?;
-    let poster = decode_escrow_poster(&state_raw).map_err(|e| chain_read_err("getEscrow", e))?;
+    let reads = ChainReads(&conn, contract);
+    let Escrow { state, poster, .. } = reads.escrow(escrow_id).await?;
 
     let common = |action: &str| {
         json!({
@@ -664,7 +608,7 @@ pub(super) async fn refund(
         ),
         ESCROW_STATE_PENDING_REFUND => {
             if request_only {
-                let requested_at = refund_requested_at(&conn, contract, escrow_id).await.ok();
+                let requested_at = reads.refund_time_to_report(escrow_id).await;
                 let now = conn.latest_block_timestamp().await.ok();
                 return Ok(already_requested(
                     common("refund_already_requested"),
@@ -673,7 +617,7 @@ pub(super) async fn refund(
                     delay,
                 ));
             }
-            let requested_at = refund_requested_at(&conn, contract, escrow_id).await?;
+            let requested_at = reads.refund_requested_at(escrow_id).await?;
             planned_requested_at = Some(requested_at);
             let executable_at = requested_at.saturating_add(delay);
             let now = conn.latest_block_timestamp().await?;
@@ -700,7 +644,7 @@ pub(super) async fn refund(
         }
     };
 
-    let session = conn.unlock(ctx, opts, "escrow refund")?;
+    let session = conn.clone().unlock(ctx, opts, "escrow refund")?;
     let signer_address = session.address();
     if request && poster != signer_address {
         return Err(CmdError::Validation {
@@ -719,7 +663,6 @@ pub(super) async fn refund(
 
     let mut changed_to: Option<u8> = None;
     let seen = &mut changed_to;
-    let checker = &session;
     let sent = session
         .send_transaction_and_wait_guarded(
             contract,
@@ -729,11 +672,7 @@ pub(super) async fn refund(
                 " (InvalidState: escrow not Open/PendingRefund; Unauthorized: not the poster wallet; RefundNotReady: the delay has not passed)",
             ),
             move || async move {
-                let raw = checker
-                    .eth_call(contract, &get_escrow_calldata(escrow_id).into())
-                    .await
-                    .map_err(|e| chain_read_err("getEscrow", rpc_failure(&e)))?;
-                let now = decode_escrow_state(&raw).map_err(|e| chain_read_err("getEscrow", e))?;
+                let now = reads.escrow(escrow_id).await?.state;
                 if now != state {
                     *seen = Some(now);
                     return Err(CmdError::Validation {
@@ -747,12 +686,7 @@ pub(super) async fn refund(
                 let Some(planned) = planned_requested_at else {
                     return Ok(());
                 };
-                let raw = checker
-                    .eth_call(contract, &refund_requested_at_calldata(escrow_id).into())
-                    .await
-                    .map_err(|e| chain_read_err("refundRequestedAt", rpc_failure(&e)))?;
-                let current =
-                    decode_u256(&raw).map_err(|e| chain_read_err("refundRequestedAt", e))?;
+                let current = reads.refund_requested_at(escrow_id).await?;
                 if current == planned {
                     return Ok(());
                 }
@@ -772,11 +706,7 @@ pub(super) async fn refund(
             return Ok(common("already_refunded"));
         }
         Err(Guarded::Refused(_)) if request && changed_to == Some(ESCROW_STATE_PENDING_REFUND) => {
-            let requested_at = session
-                .eth_call(contract, &refund_requested_at_calldata(escrow_id).into())
-                .await
-                .ok()
-                .and_then(|raw| decode_u256(&raw).ok());
+            let requested_at = reads.refund_time_to_report(escrow_id).await;
             let now = session.latest_block_timestamp().await.ok();
             return Ok(already_requested(
                 common("refund_already_requested"),
@@ -789,7 +719,8 @@ pub(super) async fn refund(
     };
     data["tx_hash"] = json!(format!("{tx:#x}"));
     if request {
-        match requested_executable_at(&session, contract, escrow_id, delay).await {
+        let requested_at = reads.refund_time_to_report(escrow_id).await;
+        match requested_at.and_then(|t| u64::try_from(t.saturating_add(delay)).ok()) {
             Some(executable_at) => {
                 data["executable_at"] = json!(executable_at);
                 data["note"] = json!(
@@ -807,20 +738,6 @@ pub(super) async fn refund(
     Ok(data)
 }
 
-async fn requested_executable_at(
-    session: &TempoSession,
-    contract: Address,
-    escrow_id: B256,
-    delay: U256,
-) -> Option<u64> {
-    let raw = session
-        .eth_call(contract, &refund_requested_at_calldata(escrow_id).into())
-        .await
-        .ok()?;
-    let requested_at = decode_u256(&raw).ok().filter(|t| !t.is_zero())?;
-    u64::try_from(requested_at.saturating_add(delay)).ok()
-}
-
 /// `data` for a refund request that is already on chain. The times are best
 /// effort: a failed or zero read leaves `executable_at` null with a warning.
 fn already_requested(
@@ -829,9 +746,7 @@ fn already_requested(
     now: Option<U256>,
     delay: U256,
 ) -> serde_json::Value {
-    let executable_at = requested_at
-        .filter(|t| !t.is_zero())
-        .map(|t| t.saturating_add(delay));
+    let executable_at = requested_at.map(|t| t.saturating_add(delay));
     data["executable_at"] = json!(executable_at.and_then(|t| u64::try_from(t).ok()));
     match (executable_at, now) {
         (Some(executable_at), Some(now)) => {
@@ -1000,10 +915,8 @@ async fn record_payout_approval(
         ChainTarget::ChainId(target.chain_id),
     )
     .await?;
-    if review_window(&conn, target.contract, target.escrow_id)
-        .await?
-        .is_zero()
-    {
+    let reads = ChainReads(&conn, target.contract);
+    if reads.review_window(target.escrow_id).await?.is_zero() {
         return Ok(json!({
             "action": "no_review_clock",
             "task_id": task_id.to_string(),
