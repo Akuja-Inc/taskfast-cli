@@ -28,6 +28,8 @@
 //! Unknown fields are tolerated (default serde behaviour). A file with a
 //! newer `schema_version` logs a warning and loads what it recognises —
 //! it does not fail, so an older CLI doesn't brick a newer config dir.
+//! A save over an existing JSON object keeps the fields this CLI does not
+//! know, with their exact value text.
 //!
 //! # Secrets
 //!
@@ -38,9 +40,11 @@
 //! and the containing `.taskfast/` directory is intended to be git-ignored.
 //! `taskfast config show` masks both unless `--reveal` is passed.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use thiserror::Error;
 
 use crate::Environment;
@@ -89,6 +93,10 @@ pub(crate) type ConfigBaseline = Option<Vec<u8>>;
 
 /// A config file as parsed JSON plus the exact bytes it was read from.
 pub type RawConfig = (serde_json::Value, Vec<u8>);
+
+/// A JSON object whose values keep their source text, so a number too large
+/// for `u64` is written back digit for digit.
+type RawObject = BTreeMap<String, Box<RawValue>>;
 
 pub(crate) struct ConfigStage {
     path: PathBuf,
@@ -331,16 +339,51 @@ impl Config {
         Ok(())
     }
 
-    pub(crate) fn body(&self, path: &Path) -> Result<Vec<u8>, ConfigError> {
+    /// The text to write: this config merged into the JSON object in
+    /// `baseline`, the bytes it was loaded from. A key is rewritten only when
+    /// its value changed, dropped when it was removed at this schema or cleared
+    /// here, and otherwise kept as it was. Without an object to merge into (no
+    /// file, or an array) the typed config is the whole file.
+    pub(crate) fn body(
+        &self,
+        path: &Path,
+        baseline: Option<&[u8]>,
+    ) -> Result<Vec<u8>, ConfigError> {
         self.ensure_writable(path)?;
         let mut to_write = self.clone();
         if to_write.schema_version == 0 {
             to_write.schema_version = CURRENT_SCHEMA_VERSION;
         }
-        serde_json::to_vec_pretty(&to_write).map_err(|source| ConfigError::Parse {
+        let parse = |source| ConfigError::Parse {
             path: path.to_path_buf(),
             source,
-        })
+        };
+        let Some((src, mut fields)) =
+            baseline.and_then(|src| Some((src, serde_json::from_slice::<RawObject>(src).ok()?)))
+        else {
+            return serde_json::to_vec_pretty(&to_write).map_err(parse);
+        };
+        // Through `Value`, as `load_raw` reads it: a repeated key keeps the last one.
+        let loaded: Self = serde_json::from_slice(src)
+            .and_then(serde_json::from_value)
+            .map_err(parse)?;
+        let before = loaded.known_fields().map_err(parse)?;
+        let after = to_write.known_fields().map_err(parse)?;
+        fields.retain(|key, _| {
+            !LEGACY_REMOVED_KEYS.contains(&key.as_str())
+                && (after.contains_key(key) || !before.contains_key(key))
+        });
+        for (key, value) in after {
+            if before.get(&key).map(|old| old.get()) != Some(value.get()) {
+                fields.insert(key, value);
+            }
+        }
+        serde_json::to_vec_pretty(&fields).map_err(parse)
+    }
+
+    /// The fields this CLI knows and has a value for, as `save` would write them.
+    fn known_fields(&self) -> serde_json::Result<RawObject> {
+        serde_json::from_slice(&serde_json::to_vec(self)?)
     }
 
     pub(crate) fn stage(path: &Path) -> Result<ConfigStage, ConfigError> {
@@ -364,11 +407,10 @@ impl Config {
     }
 
     pub(crate) fn commit_staged(&self, stage: ConfigStage) -> Result<bool, ConfigError> {
-        self.commit_with(stage)
-    }
-
-    fn commit_with(&self, stage: ConfigStage) -> Result<bool, ConfigError> {
-        let body = self.body(&stage.path)?;
+        let body = self.body(
+            &stage.path,
+            stage.baseline.as_ref().and_then(Option::as_deref),
+        )?;
         Self::commit_body(stage, &body)
     }
 

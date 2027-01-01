@@ -397,7 +397,7 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
         false
     } else {
         let body = cfg
-            .body(&cfg_path)
+            .body(&cfg_path, baseline.as_deref())
             .map_err(|e| wallet_outcome.report_on(e))?;
         let saved = match resume.attempt.take() {
             Some(attempt) => Ok(()).and_then(|()| {
