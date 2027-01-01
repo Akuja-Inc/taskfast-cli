@@ -16,9 +16,9 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use taskfast_agent::chain::{
     compute_bond_id_v4, compute_escrow_id_v4, dispute_timeout_calldata, disputed_at_calldata,
-    get_bond_calldata, get_escrow_calldata, obligation_escrow_calldata,
-    refund_requested_at_calldata, review_window_of_calldata, submitted_at_of_calldata,
-    EscrowIdV4Params,
+    execute_refund_calldata, get_bond_calldata, get_escrow_calldata, obligation_escrow_calldata,
+    open_calldata_v4, refund_calldata, refund_requested_at_calldata, review_window_of_calldata,
+    submitted_at_of_calldata, EscrowIdV4Params,
 };
 use taskfast_cli::cmd::bond::{self, BondStakeSource, PostArgs};
 use taskfast_cli::cmd::task::{CancelArgs, Command as TaskCommand};
@@ -72,9 +72,7 @@ enum Reply {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Seen {
     call: String,
-    to: String,
-    data: String,
-    tag: String,
+    params: Value,
     locked: bool,
 }
 
@@ -107,7 +105,6 @@ impl wiremock::Respond for Node {
         let body: Value = serde_json::from_slice(&req.body).unwrap();
         let method = body["method"].as_str().unwrap().to_string();
         let params = &body["params"];
-        let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
         let ok = |r: Value| {
             ResponseTemplate::new(200)
                 .set_body_json(json!({"jsonrpc": "2.0", "id": 1, "result": r}))
@@ -124,16 +121,11 @@ impl wiremock::Respond for Node {
         let mut s = self.script.lock().unwrap();
         let mut seen = Seen {
             call: method.clone(),
-            to: String::new(),
-            data: String::new(),
-            tag: String::new(),
+            params: params.clone(),
             locked,
         };
         if method == "eth_call" {
-            seen.to = text(&params[0]["to"]);
-            seen.data = text(&params[0]["data"]);
-            seen.tag = text(&params[1]);
-            let selector = seen.data[..10].to_string();
+            let selector = params[0]["data"].as_str().unwrap()[..10].to_string();
             seen.call = name_of(&selector).to_string();
             s.log.push(seen);
             let queue = s
@@ -162,9 +154,9 @@ impl wiremock::Respond for Node {
             "eth_sendRawTransaction" => {
                 s.sent += 1;
                 let raw = params[0].as_str().unwrap().trim_start_matches("0x");
-                ok(json!(hex0x(
-                    keccak256(hex::decode(raw).unwrap()).as_slice()
-                )))
+                let hash = json!(hex0x(keccak256(hex::decode(raw).unwrap()).as_slice()));
+                s.log.last_mut().unwrap().params = json!([hash]);
+                ok(hash)
             }
             "eth_getTransactionReceipt" => {
                 ok(json!({"transactionHash": params[0], "status": "0x1"}))
@@ -345,6 +337,37 @@ impl Rig {
             .into_iter()
             .filter(|(c, _)| !c.starts_with("eth_") && c != "balanceOf" && c != "allowance")
             .collect()
+    }
+
+    fn token_read(&self, call: &str, parties: &[Address]) -> Seen {
+        let signature = SIGNATURES.iter().find(|s| s.starts_with(call)).unwrap();
+        let args: String = parties.iter().map(|a| hex::encode(a.into_word())).collect();
+        let data = format!("{}{args}", selector_of(signature));
+        let from = format!("{:#x}", self.address);
+        let params = json!([{"from": from, "to": TOKEN, "data": data}, "latest"]);
+        node_call_with(call, params)
+    }
+
+    fn prepared(&self, calldata: &[u8]) -> Vec<Seen> {
+        let from = format!("{:#x}", self.address);
+        vec![
+            node_call_with("eth_getTransactionCount", json!([from, "pending"])),
+            node_call("eth_gasPrice"),
+            node_call_with(
+                "eth_estimateGas",
+                json!([{"from": from, "to": CONTRACT, "data": hex0x(calldata)}]),
+            ),
+        ]
+    }
+
+    fn sent_as(&self, calldata: &[u8], tx_hash: &Value) -> Vec<Seen> {
+        let mut calls = self.prepared(calldata);
+        calls.push(node_call_with("eth_sendRawTransaction", json!([tx_hash])));
+        calls.push(node_call_with(
+            "eth_getTransactionReceipt",
+            json!([tx_hash]),
+        ));
+        calls
     }
 
     fn sent(&self) -> usize {
@@ -605,21 +628,42 @@ fn validation(result: Result<Envelope, CmdError>) -> (String, String) {
 fn eth_call(call: &str, to: &str, calldata: Vec<u8>) -> Seen {
     Seen {
         call: call.into(),
-        to: to.into(),
-        data: hex0x(&calldata),
-        tag: "latest".into(),
+        params: json!([{"to": to, "data": hex0x(&calldata)}, "latest"]),
         locked: false,
     }
 }
 
 fn node_call(call: &str) -> Seen {
+    let params = match call {
+        "eth_getBlockByNumber" => json!(["latest", false]),
+        _ => json!([]),
+    };
+    node_call_with(call, params)
+}
+
+fn node_call_with(call: &str, params: Value) -> Seen {
     Seen {
         call: call.into(),
-        to: String::new(),
-        data: String::new(),
-        tag: String::new(),
+        params,
         locked: false,
     }
+}
+
+fn in_lock(calls: &[Seen]) -> Vec<Seen> {
+    let lock = |s: &Seen| Seen {
+        locked: true,
+        ..s.clone()
+    };
+    calls.iter().map(lock).collect()
+}
+
+fn escrow_read() -> Seen {
+    eth_call("getEscrow", CONTRACT, get_escrow_calldata(id()))
+}
+
+fn refund_time_read() -> Seen {
+    let calldata = refund_requested_at_calldata(id());
+    eth_call("refundRequestedAt", CONTRACT, calldata)
 }
 
 fn free(calls: &[&str]) -> Vec<(String, bool)> {
@@ -722,12 +766,8 @@ async fn escrow_refund_sends_the_same_calls_before_the_unlock_and_inside_the_loc
     let due = NOW - DELAY;
     let before = [
         node_call("eth_chainId"),
-        eth_call("getEscrow", CONTRACT, get_escrow_calldata(id())),
-        eth_call(
-            "refundRequestedAt",
-            CONTRACT,
-            refund_requested_at_calldata(id()),
-        ),
+        escrow_read(),
+        refund_time_read(),
         node_call("eth_getBlockByNumber"),
     ];
 
@@ -736,47 +776,19 @@ async fn escrow_refund_sends_the_same_calls_before_the_unlock_and_inside_the_loc
     assert_eq!(rig.log(), before);
 
     let rig = refund_rig(&[PENDING_REFUND], [uint(due)]).await;
-    assert_eq!(
-        data(rig.refund(true).await)["action"],
-        "execute_refund_submitted"
-    );
-    let log = rig.log();
-    assert_eq!(log[..4], before);
-    let guard: Vec<Seen> = before[1..3]
-        .iter()
-        .map(|s| Seen {
-            locked: true,
-            ..s.clone()
-        })
-        .collect();
-    assert_eq!(log[4..6], guard);
-    assert_eq!(log[6].call, "eth_getTransactionCount");
-    assert_eq!(
-        rig.reads(),
-        pairs(&[
-            ("getEscrow", false),
-            ("refundRequestedAt", false),
-            ("getEscrow", true),
-            ("refundRequestedAt", true),
-        ])
-    );
+    let executed = data(rig.refund(true).await);
+    assert_eq!(executed["action"], "execute_refund_submitted");
+    let sent = rig.sent_as(&execute_refund_calldata(id()), &executed["tx_hash"]);
+    let in_send = in_lock(&[before[1..3].to_vec(), sent].concat());
+    assert_eq!(rig.log(), [before.to_vec(), in_send].concat());
 
     let rig = refund_rig(&[OPEN], [uint(NOW)]).await;
-    assert_eq!(data(rig.refund(true).await)["action"], "refund_submitted");
-    assert_eq!(
-        rig.reads(),
-        pairs(&[
-            ("getEscrow", false),
-            ("getEscrow", true),
-            ("refundRequestedAt", false),
-        ])
-    );
-    let calls = rig.calls();
-    let receipt = calls
-        .iter()
-        .position(|(c, _)| c == "eth_getTransactionReceipt")
-        .unwrap();
-    assert_eq!(calls[receipt + 1], ("refundRequestedAt".to_string(), false));
+    let requested = data(rig.refund(true).await);
+    assert_eq!(requested["action"], "refund_submitted");
+    let sent = rig.sent_as(&refund_calldata(id()), &requested["tx_hash"]);
+    let in_send = in_lock(&[vec![escrow_read()], sent].concat());
+    let after = vec![refund_time_read()];
+    assert_eq!(rig.log(), [before[..2].to_vec(), in_send, after].concat());
 }
 
 #[tokio::test]
@@ -822,10 +834,29 @@ async fn escrow_sign_reads_the_funding_key_before_the_unlock_and_after_a_failed_
         let err = error(result).to_string();
         assert!(err.contains("open broadcast failed"), "{err}");
     };
-    for second in [zero_key(), Reply::Status(504)] {
+    let until_reread = |rig: &Rig| {
+        let terms = rig.terms();
+        let key = obligation_escrow_calldata(terms.poster, terms.task_ref);
+        let read = eth_call("obligationEscrow", CONTRACT, key);
+        let block = node_call("eth_getBlockByNumber");
+        let open = open_calldata_v4(&terms, NOW + 900, None);
+        let before = vec![
+            node_call("eth_chainId"),
+            read.clone(),
+            block.clone(),
+            rig.token_read("balanceOf", &[rig.address]),
+            rig.token_read("allowance", &[rig.address, terms.contract]),
+        ];
+        let in_send = in_lock(&[vec![block], rig.prepared(&open)].concat());
+        [before, in_send, vec![read]].concat()
+    };
+    for (second, after) in [
+        (zero_key(), vec![node_call("eth_getBlockByNumber")]),
+        (Reply::Status(504), vec![]),
+    ] {
         let rig = sign_rig([zero_key(), second]).await;
         open_error(rig.sign(true).await);
-        assert_eq!(rig.reads(), free(&["obligationEscrow", "obligationEscrow"]));
+        assert_eq!(rig.log(), [until_reread(&rig), after].concat());
         assert_eq!(rig.sent(), 0);
     }
 
@@ -836,7 +867,7 @@ async fn escrow_sign_reads_the_funding_key_before_the_unlock_and_after_a_failed_
         [zero_key(), Reply::Bytes(expected.to_vec())],
     );
     assert_eq!(data(rig.sign(true).await)["action"], "already_funded");
-    assert_eq!(rig.reads(), free(&["obligationEscrow", "obligationEscrow"]));
+    assert_eq!(rig.log(), until_reread(&rig));
     assert_eq!(rig.sent(), 0);
 }
 
@@ -1003,6 +1034,9 @@ fn assert_unknown_time(data: &Value, warning: &str) {
 
 #[tokio::test]
 async fn a_zero_or_unreadable_refund_time_keeps_its_rule_at_each_use() {
+    let opened = vec![node_call("eth_chainId"), escrow_read()];
+    let timed = vec![refund_time_read(), node_call("eth_getBlockByNumber")];
+    let guard = in_lock(&[escrow_read()]);
     for reply in [
         uint(0),
         reverted(),
@@ -1015,20 +1049,15 @@ async fn a_zero_or_unreadable_refund_time_keeps_its_rule_at_each_use() {
         let report = &cancelled["refund"];
         assert_eq!(report["action"], "refund_already_requested", "{cancelled}");
         assert_unknown_time(report, UNKNOWN_TIME);
+        assert_eq!(rig.log(), [opened.clone(), timed.clone()].concat());
         assert_eq!(rig.sent(), 0);
 
         let rig = refund_rig(&[OPEN, PENDING_REFUND], [reply.clone()]).await;
         let lost = data(rig.refund(true).await);
         assert_eq!(lost["action"], "refund_already_requested");
         assert_unknown_time(&lost, UNKNOWN_TIME);
-        assert_eq!(
-            rig.reads(),
-            pairs(&[
-                ("getEscrow", false),
-                ("getEscrow", true),
-                ("refundRequestedAt", false),
-            ])
-        );
+        let log = [opened.clone(), guard.clone(), timed.clone()].concat();
+        assert_eq!(rig.log(), log);
         assert_eq!(rig.sent(), 0);
 
         let rig = refund_rig(&[OPEN], [reply]).await;
@@ -1036,18 +1065,25 @@ async fn a_zero_or_unreadable_refund_time_keeps_its_rule_at_each_use() {
         assert_eq!(confirmed["action"], "refund_submitted");
         assert!(confirmed["tx_hash"].is_string());
         assert_unknown_time(&confirmed, UNREAD_AFTER_SEND);
+        let sent = in_lock(&rig.sent_as(&refund_calldata(id()), &confirmed["tx_hash"]));
+        let after = vec![refund_time_read()];
+        let log = [opened.clone(), guard.clone(), sent, after].concat();
+        assert_eq!(rig.log(), log);
         assert_eq!(rig.sent(), 1);
     }
 
     let rig = refund_rig(&[PENDING_REFUND], [uint(0)]).await;
-    assert_eq!(
-        data(rig.refund(true).await)["action"],
-        "execute_refund_submitted"
-    );
+    let executed = data(rig.refund(true).await);
+    assert_eq!(executed["action"], "execute_refund_submitted");
+    let execute = execute_refund_calldata(id());
+    let sent = rig.sent_as(&execute, &executed["tx_hash"]);
+    let in_send = in_lock(&[vec![escrow_read(), refund_time_read()], sent].concat());
+    assert_eq!(rig.log(), [opened.clone(), timed.clone(), in_send].concat());
     assert_eq!(rig.sent(), 1);
 
     let rig = refund_rig(&[PENDING_REFUND, REFUNDED], [uint(0)]).await;
     assert_eq!(data(rig.refund(true).await)["action"], "already_refunded");
+    assert_eq!(rig.log(), [opened, timed, guard].concat());
     assert_eq!(rig.sent(), 0);
 }
 
