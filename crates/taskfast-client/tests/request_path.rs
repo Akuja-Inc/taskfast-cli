@@ -9,7 +9,7 @@ use taskfast_client::{take_last_corr, Error, Result, TaskFastClient, UploadTarge
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::instrument::WithSubscriber as _;
-use wiremock::matchers::any;
+use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const ID: &str = "11111111-1111-1111-1111-111111111111";
@@ -276,7 +276,10 @@ async fn every_route_sends_one_request_and_maps_every_reply() {
             let at = format!("{route} / {reply}");
             let want = expected(route, reply, status, &body, shared);
             server.reset().await;
-            Mock::given(any())
+            let (line, _) = request_of(route);
+            let (verb, target) = line.split_once(' ').unwrap();
+            Mock::given(method(verb))
+                .and(path(target.split('?').next().unwrap()))
                 .respond_with(
                     ResponseTemplate::new(status)
                         .insert_header("x-request-id", at.as_str())
@@ -355,7 +358,11 @@ async fn every_route_reports_a_refused_connection_and_clears_the_correlation_id(
     let _turn = TURN.lock().await;
     let server = MockServer::start().await;
     let ok = ResponseTemplate::new(200).insert_header("x-request-id", "earlier");
-    Mock::given(any()).respond_with(ok).mount(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me"))
+        .respond_with(ok)
+        .mount(&server)
+        .await;
     let reserved = tokio::net::TcpSocket::new_v4().unwrap();
     reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let dead = format!("http://{}", reserved.local_addr().unwrap());
@@ -407,14 +414,21 @@ async fn replies_that_need_no_body_return_before_it_arrives() {
     assert_eq!(got.expect("waited for the file").unwrap().status(), 200);
 }
 
+fn hold_clock() -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let task = tokio::task::spawn_blocking(move || {
+        let _ = held.recv();
+    });
+    (release, task)
+}
+
 #[tokio::test(start_paused = true)]
 async fn every_route_keeps_its_own_timeout() {
     let _turn = TURN.lock().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     for route in all_routes() {
-        let (release, held) = std::sync::mpsc::channel::<()>();
-        let clock = tokio::task::spawn_blocking(move || held.recv());
+        let (release, clock) = hold_clock();
         let peer = async {
             let (mut stream, _) = listener.accept().await.unwrap();
             read_head(&mut stream).await;
