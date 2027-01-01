@@ -119,8 +119,15 @@ pub(crate) struct ConfigStage {
 }
 
 impl ConfigStage {
-    pub(crate) fn into_parts(self) -> (Option<crate::state_store::StagedWrite>, ConfigBaseline) {
-        (self.staged, self.baseline.flatten())
+    pub(crate) fn reserve_key(
+        self,
+        found: Option<crate::state_store::FoundKey>,
+    ) -> std::io::Result<crate::state_store::KeyAttempt> {
+        crate::state_store::StateStore::from_config_path(&self.path).reserve_key(
+            self.staged,
+            self.baseline.flatten(),
+            found,
+        )
     }
 
     pub(crate) fn with_baseline(mut self, baseline: ConfigBaseline) -> Self {
@@ -435,7 +442,7 @@ impl Config {
         Self::commit_body(stage, &body)
     }
 
-    fn commit_body(stage: ConfigStage, body: &[u8]) -> Result<bool, ConfigError> {
+    pub(crate) fn commit_body(stage: ConfigStage, body: &[u8]) -> Result<bool, ConfigError> {
         let ConfigStage {
             path,
             staged,

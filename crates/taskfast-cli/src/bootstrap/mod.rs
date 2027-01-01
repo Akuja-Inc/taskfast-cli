@@ -11,7 +11,7 @@ pub(crate) use funding::build_funding_warning;
 pub(crate) use funding::{maybe_request_faucet, warn_if_unfunded, FaucetOutcome};
 pub(crate) use identity::{
     build_dry_run_mint_envelope, build_dry_run_resume_envelope, create_unclaimed, mint_agent,
-    pending_key, reserve_key_attempt, resolve_api_key, resolve_pat, resumed_agent, MintError,
+    pending_key, resolve_api_key, resolve_pat, resumed_agent, CredentialSave, MintError,
 };
 pub(crate) use run::run_inner;
 #[cfg(test)]

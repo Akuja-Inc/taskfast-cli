@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::json;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{body_json, header, method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use taskfast_cli::cmd::config::{self, Command as ConfigCommand, SetArgs};
@@ -742,6 +742,12 @@ const PAT_KEY: &str = "am_live_pat_minted_0123456789abcdef";
 async fn serve_pat_mint(server: &MockServer) {
     Mock::given(method("POST"))
         .and(path("/agents"))
+        .and(header("x-api-key", "tf_user_pat"))
+        .and(body_json(json!({
+            "name": "taskfast-agent",
+            "description": "d",
+            "capabilities": ["general"],
+        })))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "id": "22222222-2222-2222-2222-222222222222",
             "api_key": PAT_KEY,
@@ -761,6 +767,11 @@ fn pat_init_requests() -> Vec<(String, String)> {
     ]
     .map(|(m, p)| (m.to_string(), p.to_string()))
     .to_vec()
+}
+
+fn with_final_readiness(mut sent: Vec<(String, String)>) -> Vec<(String, String)> {
+    sent.push(("GET".into(), "/agents/me/readiness".into()));
+    sent
 }
 
 fn pat_args() -> Args {
@@ -1008,11 +1019,17 @@ async fn a_resume_needs_no_new_file_in_the_pending_directory() {
     assert!(record.exists());
 }
 
-async fn serve_pat_init(fx: &Fixture, act: impl Fn() + Send + Sync + 'static) {
+async fn serve_pat_init(fx: &Fixture, key: &str, act: impl Fn() + Send + Sync + 'static) {
     serve_pat_mint(&fx.server).await;
-    serve_readiness(&fx.server).await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me/readiness"))
+        .and(header("x-api-key", key))
+        .respond_with(ResponseTemplate::new(200).set_body_json(readiness()))
+        .mount(&fx.server)
+        .await;
     Mock::given(method("GET"))
         .and(path("/agents/me"))
+        .and(header("x-api-key", key))
         .respond_with(Act {
             act: Box::new(act),
             body: json!({
@@ -1037,7 +1054,7 @@ async fn a_config_link_switched_before_the_publish_fails_and_keeps_the_record() 
     let link = fx.tmp_path().join("current");
     std::os::unix::fs::symlink(&fx.root, &link).unwrap();
     let (switch, target) = (link.clone(), other.clone());
-    serve_pat_init(&fx, move || {
+    serve_pat_init(&fx, PAT_KEY, move || {
         fs::remove_file(&switch).unwrap();
         std::os::unix::fs::symlink(&target, &switch).unwrap();
     })
@@ -1065,7 +1082,7 @@ async fn a_state_dir_renamed_before_the_publish_fails_and_keeps_the_record() {
     let fx = Fixture::new().await;
     let (root, moved) = (fx.root.clone(), fx.tmp_path().join("state.old"));
     let to = moved.clone();
-    serve_pat_init(&fx, move || fs::rename(&root, &to).unwrap()).await;
+    serve_pat_init(&fx, PAT_KEY, move || fs::rename(&root, &to).unwrap()).await;
 
     let err = init::run(&fx.ctx("config.json"), pat_args())
         .await
@@ -1085,7 +1102,7 @@ async fn a_relative_config_in_a_renamed_working_dir_fails_and_keeps_the_record()
     let fx = Fixture::new().await;
     let (root, moved) = (fx.root.clone(), fx.tmp_path().join("state.old"));
     let to = moved.clone();
-    serve_pat_init(&fx, move || fs::rename(&root, &to).unwrap()).await;
+    serve_pat_init(&fx, PAT_KEY, move || fs::rename(&root, &to).unwrap()).await;
     let (cwd, api_base) = (fx.root.clone(), fx.server.uri());
 
     let out = tokio::task::spawn_blocking(move || {
@@ -1097,6 +1114,7 @@ async fn a_relative_config_in_a_renamed_working_dir_fails_and_keeps_the_record()
             .args(["--allow-custom-endpoints", "--api-base", &api_base])
             .args(["--config", "config.json"])
             .args(["init", "--skip-wallet", "--no-interactive"])
+            .args(["--agent-description", "d"])
             .output()
             .unwrap()
     })
@@ -1459,4 +1477,315 @@ async fn a_malformed_api_base_leaves_no_record_and_the_corrected_one_mints_once(
 
     assert_eq!(mints(&fx.server).await, 1);
     assert_eq!(stored_key(&config).as_deref(), Some(MINTED_KEY));
+}
+
+async fn init_binary(
+    config: PathBuf,
+    api_base: String,
+) -> (Option<i32>, serde_json::Value, String) {
+    let out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
+            .env_clear()
+            .env("TASKFAST_HUMAN_API_KEY", "tf_user_pat")
+            .args(["--no-trace", "--env", "local"])
+            .args(["--allow-custom-endpoints", "--api-base", &api_base])
+            .arg("--config")
+            .arg(&config)
+            .args(["init", "--skip-wallet", "--no-interactive"])
+            .args(["--agent-description", "d"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    (
+        out.status.code(),
+        serde_json::from_slice(&out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    )
+}
+
+fn read_only_pending(fx: &Fixture) -> PathBuf {
+    let pending = fx.root.join(".taskfast-pending");
+    private_dir(&pending);
+    private_dir(&pending.join("attempts"));
+    fs::write(pending.join(".gitignore"), "*\n").unwrap();
+    fs::set_permissions(
+        pending.join(".gitignore"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    fs::set_permissions(&pending, fs::Permissions::from_mode(0o500)).unwrap();
+    pending
+}
+
+#[tokio::test]
+async fn a_reserved_key_over_a_changed_config_says_its_full_sentence_once() {
+    for before in [None, Some("{\"schema_version\":2}\n")] {
+        let fx = Fixture::new().await;
+        let config = fs::canonicalize(&fx.root).unwrap().join("config.json");
+        if let Some(text) = before {
+            fs::write(&config, text).unwrap();
+            fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let written = config.clone();
+        serve_pat_init(&fx, PAT_KEY, move || {
+            fs::write(&written, "{\"agent_id\":\"other\"}").unwrap();
+            fs::set_permissions(&written, fs::Permissions::from_mode(0o600)).unwrap();
+        })
+        .await;
+
+        let err = init::run(&ctx_for(&fx.server, config.clone(), false), pat_args())
+            .await
+            .unwrap_err();
+
+        let kept = fx.pending("key-");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(err.code(), "config");
+        assert_eq!(requests(&fx.server).await, pat_init_requests());
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "I/O on {0}: the new agent's key is kept at {1}: it could not be published ({0} changed while the command ran)",
+                config.display(),
+                shown(&kept[0]),
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(&config).unwrap(),
+            "{\"agent_id\":\"other\"}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_known_key_over_a_changed_config_says_its_full_sentence() {
+    for before in [None, Some("{\"schema_version\":2}\n")] {
+        let fx = Fixture::new().await;
+        let config = fs::canonicalize(&fx.root).unwrap().join("config.json");
+        if let Some(text) = before {
+            fs::write(&config, text).unwrap();
+            fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let written = config.clone();
+        serve_pat_init(&fx, KEY, move || {
+            fs::write(&written, "{\"agent_id\":\"other\"}").unwrap();
+            fs::set_permissions(&written, fs::Permissions::from_mode(0o600)).unwrap();
+        })
+        .await;
+        let ctx = Ctx {
+            api_key: Some(KEY.into()),
+            ..ctx_for(&fx.server, config.clone(), false)
+        };
+
+        let err = init::run(&ctx, keyless_args()).await.unwrap_err();
+
+        assert_eq!(err.code(), "config");
+        assert_eq!(requests(&fx.server).await, pat_init_requests()[1..]);
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "I/O on {0}: {0} changed while the command ran",
+                config.display()
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(&config).unwrap(),
+            "{\"agent_id\":\"other\"}"
+        );
+        assert_eq!(fx.pending("key-"), Vec::<PathBuf>::new());
+        let temps = fs::read_dir(&fx.root)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".tmp.")
+            })
+            .count();
+        assert_eq!(temps, 0);
+    }
+}
+
+#[tokio::test]
+async fn a_pending_copy_that_cannot_be_removed_is_a_warning_after_the_save() {
+    let fx = Fixture::new().await;
+    let pending = fx.root.join(".taskfast-pending");
+    let locked = pending.clone();
+    serve_pat_init(&fx, PAT_KEY, move || {
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+    })
+    .await;
+    let config = fx.config("config.json");
+
+    let (code, said, stderr) = init_binary(config.clone(), fx.server.uri()).await;
+    fs::set_permissions(&pending, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let kept = fx.pending("key-");
+    assert_eq!(code, Some(0), "{said}");
+    assert_eq!(
+        requests(&fx.server).await,
+        with_final_readiness(pat_init_requests())
+    );
+    assert_eq!(said["data"]["config_file"]["written"], true, "{said}");
+    assert_eq!(stored_key(&config).as_deref(), Some(PAT_KEY));
+    assert_eq!(kept.len(), 1);
+    let start = format!(
+        "the key is saved, but the pending copy at {} could not be removed (",
+        shown(&kept[0])
+    );
+    let line = stderr.lines().find(|l| l.starts_with(&start));
+    assert!(
+        line.is_some_and(|l| l.ends_with("); delete it by hand")),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn a_mint_prints_where_another_configs_key_record_is_kept() {
+    let fx = Fixture::new().await;
+    serve_pat_init(&fx, PAT_KEY, || {}).await;
+    let other = fx.seed("01", "other.json", &fx.server, KEY);
+
+    let (code, said, stderr) = init_binary(fx.config("config.json"), fx.server.uri()).await;
+
+    assert_eq!(code, Some(0), "{said}");
+    assert_eq!(
+        requests(&fx.server).await,
+        with_final_readiness(pat_init_requests())
+    );
+    let note = format!(
+        "a new agent's key from an earlier run is kept at {}",
+        shown(&other)
+    );
+    assert_eq!(stderr.lines().filter(|l| *l == note).count(), 1, "{stderr}");
+}
+
+#[tokio::test]
+async fn a_record_that_cannot_be_reserved_is_a_usage_error_with_no_mint() {
+    let fx = Fixture::new().await;
+    serve_pat_init(&fx, PAT_KEY, || {}).await;
+    let pending = read_only_pending(&fx);
+
+    let ran = init::run(&fx.ctx("config.json"), pat_args()).await;
+    fs::set_permissions(&pending, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let err = ran.unwrap_err();
+    assert!(matches!(err, CmdError::Usage(_)), "{err}");
+    assert!(!err.to_string().contains("is kept"), "{err}");
+    assert_eq!(requests(&fx.server).await, Vec::new());
+    assert!(!fx.config("config.json").exists());
+}
+
+#[tokio::test]
+async fn a_mint_with_a_stream_config_reports_that_nothing_was_written() {
+    use std::os::fd::AsRawFd;
+    let fx = Fixture::new().await;
+    serve_pat_init(&fx, PAT_KEY, || {}).await;
+    let source = fx.tmp_path().join("source.json");
+    fs::write(&source, "{}").unwrap();
+    let open = fs::File::open(&source).unwrap();
+    let alias = PathBuf::from(format!("/dev/fd/{}", open.as_raw_fd()));
+
+    let done = init::run(&ctx_for(&fx.server, alias, false), pat_args())
+        .await
+        .unwrap();
+
+    let said = serde_json::to_value(&done).unwrap();
+    assert_eq!(said["data"]["config_file"]["written"], false, "{said}");
+    assert_eq!(fs::read_to_string(&source).unwrap(), "{}");
+    assert_eq!(
+        requests(&fx.server).await,
+        with_final_readiness(pat_init_requests())
+    );
+}
+
+#[cfg(target_os = "linux")]
+async fn cleanup_after_a_drop(fx: &Fixture, ctx: Ctx, args: Args, paused_at: &str) -> Vec<String> {
+    use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
+    Mock::given(path(paused_at))
+        .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_mins(1)))
+        .with_priority(1)
+        .mount(&fx.server)
+        .await;
+    let mut run = Box::pin(init::run(&ctx, args));
+    let paused = async {
+        while !requests(&fx.server).await.iter().any(|r| r.1 == paused_at) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        done = &mut run => panic!("init ended before the drop: {done:?}"),
+        () = paused => {}
+    }
+
+    let events = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).unwrap();
+    let pending = fx.root.join(".taskfast-pending");
+    let root = inotify::add_watch(&events, &fx.root, WatchFlags::DELETE).unwrap();
+    let records = inotify::add_watch(&events, &pending, WatchFlags::DELETE).unwrap();
+    let closed = WatchFlags::CLOSE_WRITE | WatchFlags::CLOSE_NOWRITE;
+    let locks = inotify::add_watch(&events, pending.join("attempts"), closed).unwrap();
+    drop(run);
+
+    let mut buf = [std::mem::MaybeUninit::uninit(); 4096];
+    let mut reader = inotify::Reader::new(&events, &mut buf);
+    let mut seen = Vec::new();
+    while let Ok(event) = reader.next() {
+        let name = event.file_name().map_or("", |n| n.to_str().unwrap());
+        let deleted = event.events().contains(ReadFlags::DELETE);
+        if deleted && event.wd() == root && name.starts_with(".tmp.") {
+            seen.push("remove the staged file".to_string());
+        } else if deleted && event.wd() == records && name.starts_with("key-") {
+            seen.push("remove the empty record".to_string());
+        } else if event.wd() == locks && name == "config.json" {
+            seen.push("release the attempt lock".to_string());
+        }
+    }
+    seen
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_dropped_run_removes_its_staged_file_before_it_releases_the_attempt_lock() {
+    let fx = Fixture::new().await;
+    let ctx = Ctx {
+        api_key: Some(KEY.into()),
+        ..fx.ctx("config.json")
+    };
+
+    let seen = cleanup_after_a_drop(&fx, ctx, keyless_args(), "/agents/me").await;
+
+    assert_eq!(seen, ["remove the staged file", "release the attempt lock"]);
+    assert_eq!(requests(&fx.server).await, pat_init_requests()[1..2]);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_dropped_run_releases_the_attempt_lock_before_it_discards_its_record() {
+    let cases: [(&str, &[&str], usize); 2] = [
+        (
+            "/agents",
+            &[
+                "release the attempt lock",
+                "remove the empty record",
+                "remove the staged file",
+            ],
+            1,
+        ),
+        (
+            "/agents/me",
+            &["release the attempt lock", "remove the staged file"],
+            2,
+        ),
+    ];
+    for (paused_at, order, sent) in cases {
+        let fx = Fixture::new().await;
+        serve_pat_mint(&fx.server).await;
+
+        let seen = cleanup_after_a_drop(&fx, fx.ctx("config.json"), pat_args(), paused_at).await;
+
+        assert_eq!(seen, order, "{paused_at}");
+        assert_eq!(requests(&fx.server).await, pat_init_requests()[..sent]);
+    }
 }
