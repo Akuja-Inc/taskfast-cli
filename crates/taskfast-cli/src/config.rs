@@ -66,7 +66,19 @@ pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 /// Keys removed at schema v2. Loading a file that still carries any of
 /// these triggers [`ConfigError::LegacyFields`] so a stale config never
 /// silently misroutes traffic post-migration.
-const LEGACY_REMOVED_KEYS: &[&str] = &["api_base", "network"];
+pub(crate) const LEGACY_REMOVED_KEYS: &[&str] = &["api_base", "network"];
+
+/// Takes the removed keys out of a parsed config and names the ones it had.
+pub(crate) fn take_removed_keys(raw: &mut serde_json::Value) -> Vec<String> {
+    let Some(obj) = raw.as_object_mut() else {
+        return Vec::new();
+    };
+    LEGACY_REMOVED_KEYS
+        .iter()
+        .filter(|k| obj.remove(**k).is_some())
+        .map(|k| (*k).to_string())
+        .collect()
+}
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -237,27 +249,21 @@ impl Config {
     }
 
     pub(crate) fn load_baselined(path: &Path) -> Result<(Self, ConfigBaseline), ConfigError> {
-        let Some((raw, src)) = Self::load_raw(path)? else {
+        let Some((mut raw, src)) = Self::load_raw(path)? else {
             return Ok((Self::default(), None));
         };
-        if let Some(obj) = raw.as_object() {
-            let legacy: Vec<String> = LEGACY_REMOVED_KEYS
-                .iter()
-                .filter(|k| obj.contains_key(**k))
-                .map(|k| (*k).to_string())
-                .collect();
-            if !legacy.is_empty() {
-                return Err(ConfigError::LegacyFields {
-                    path: path.to_path_buf(),
-                    fields: legacy,
-                });
-            }
+        let legacy = take_removed_keys(&mut raw);
+        if !legacy.is_empty() {
+            return Err(ConfigError::LegacyFields {
+                path: path.to_path_buf(),
+                fields: legacy,
+            });
         }
         let cfg: Config = serde_json::from_value(raw).map_err(|source| ConfigError::Parse {
             path: path.to_path_buf(),
             source,
         })?;
-        if cfg.schema_version > CURRENT_SCHEMA_VERSION {
+        if cfg.is_newer_schema() {
             tracing::warn!(
                 file = %path.display(),
                 file_version = cfg.schema_version,
@@ -297,11 +303,7 @@ impl Config {
             return Ok((Self::default(), None));
         };
         let mut stripped = raw.clone();
-        if let Some(obj) = stripped.as_object_mut() {
-            for k in LEGACY_REMOVED_KEYS {
-                obj.remove(*k);
-            }
-        }
+        take_removed_keys(&mut stripped);
         let cfg = serde_json::from_value(stripped).map_err(|source| ConfigError::Parse {
             path: path.to_path_buf(),
             source,
@@ -328,8 +330,13 @@ impl Config {
         self.commit_staged(Self::stage(path)?.with_baseline(baseline))
     }
 
+    /// Written by a newer CLI: it loads, and nothing here rewrites it.
+    pub(crate) fn is_newer_schema(&self) -> bool {
+        self.schema_version > CURRENT_SCHEMA_VERSION
+    }
+
     pub(crate) fn ensure_writable(&self, path: &Path) -> Result<(), ConfigError> {
-        if self.schema_version > CURRENT_SCHEMA_VERSION {
+        if self.is_newer_schema() {
             return Err(ConfigError::Io {
                 path: path.to_path_buf(),
                 source: std::io::Error::new(
@@ -475,17 +482,24 @@ impl Serialize for Environment {
     }
 }
 
+/// The environment a config value or `config set` argument names.
+pub(crate) fn environment_named(name: &str) -> Option<Environment> {
+    match name {
+        "prod" | "production" => Some(Environment::Prod),
+        "staging" => Some(Environment::Staging),
+        "local" => Some(Environment::Local),
+        _ => None,
+    }
+}
+
 impl<'de> Deserialize<'de> for Environment {
     fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
         let s = String::deserialize(de)?;
-        match s.as_str() {
-            "prod" | "production" => Ok(Self::Prod),
-            "staging" => Ok(Self::Staging),
-            "local" => Ok(Self::Local),
-            other => Err(serde::de::Error::custom(format!(
-                "unknown environment {other:?}; expected prod | staging | local"
-            ))),
-        }
+        environment_named(&s).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "unknown environment {s:?}; expected prod | staging | local"
+            ))
+        })
     }
 }
 

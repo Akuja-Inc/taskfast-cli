@@ -242,17 +242,10 @@ pub fn migrate_with(ctx: &Ctx, input: Option<crate::config::RawConfig>) -> CmdRe
             }),
         ));
     };
-    let mut removed: Vec<String> = Vec::new();
-    if let Some(obj) = raw.as_object_mut() {
-        for k in ["api_base", "network"] {
-            if obj.remove(k).is_some() {
-                removed.push(k.to_string());
-            }
-        }
-    }
+    let removed = crate::config::take_removed_keys(&mut raw);
     let mut cfg: Config = serde_json::from_value(raw)
         .map_err(|e| CmdError::Usage(format!("re-parse migrated config: {e}")))?;
-    if cfg.schema_version > crate::config::CURRENT_SCHEMA_VERSION {
+    if cfg.is_newer_schema() {
         return Err(CmdError::Usage(format!(
             "config {} has schema_version {} but this CLI supports up to {}; upgrade taskfast instead of migrating",
             path.display(),
@@ -331,14 +324,11 @@ fn apply_set(cfg: &mut Config, key: &str, value: Option<&str>) -> Result<(), Cmd
 }
 
 fn parse_environment(s: &str) -> Result<Environment, CmdError> {
-    match s {
-        "prod" | "production" => Ok(Environment::Prod),
-        "staging" => Ok(Environment::Staging),
-        "local" => Ok(Environment::Local),
-        other => Err(CmdError::Usage(format!(
-            "unknown environment `{other}`; expected prod | staging | local"
-        ))),
-    }
+    crate::config::environment_named(s).ok_or_else(|| {
+        CmdError::Usage(format!(
+            "unknown environment `{s}`; expected prod | staging | local"
+        ))
+    })
 }
 
 /// JSON projection of a single field — used by `set` to surface the
@@ -488,7 +478,7 @@ mod tests {
     #[test]
     fn apply_set_rejects_removed_keys_with_migration_hint() {
         let mut cfg = Config::default();
-        for key in ["api_base", "network"] {
+        for &key in crate::config::LEGACY_REMOVED_KEYS {
             let err = apply_set(&mut cfg, key, Some("x")).unwrap_err();
             match err {
                 CmdError::Usage(msg) => {
