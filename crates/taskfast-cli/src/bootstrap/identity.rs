@@ -106,7 +106,7 @@ pub(crate) fn new_agent_refused(outcome: NewAgentOutcome) -> CmdError {
 
 pub(crate) struct CredentialSave {
     path: PathBuf,
-    guard: Option<AttemptGuard>,
+    _guard: Option<AttemptGuard>,
     baseline: ConfigBaseline,
     slot: Slot,
 }
@@ -130,7 +130,7 @@ impl CredentialSave {
         };
         Ok(Self {
             path: path.to_path_buf(),
-            guard,
+            _guard: guard,
             baseline: None,
             slot: Slot::Empty,
         })
@@ -162,10 +162,7 @@ impl CredentialSave {
     }
 
     pub(crate) fn mint_failed(&mut self, base_url: &str, mint: &str, f: MintError) -> CmdError {
-        let attempt = match std::mem::take(&mut self.slot) {
-            Slot::Reserved(attempt) => Some(attempt),
-            _ => None,
-        };
+        let attempt = self.take_record();
         super::uncertain::settle(attempt, base_url, &self.path, mint, f)
     }
 
@@ -202,17 +199,28 @@ impl CredentialSave {
         }
     }
 
-    pub(crate) fn kept(self) -> Option<String> {
-        let Self { guard, slot, .. } = self;
-        let attempt = match slot {
+    fn take_record(&mut self) -> Option<KeyAttempt> {
+        match std::mem::take(&mut self.slot) {
             Slot::Reserved(attempt) => Some(attempt),
-            unreserved => {
-                drop(unreserved);
+            other => {
+                self.slot = other;
                 None
             }
-        };
-        drop(guard);
+        }
+    }
+
+    pub(crate) fn kept(mut self) -> Option<String> {
+        let attempt = self.take_record();
+        drop(self);
         attempt.and_then(|attempt| attempt.location())
+    }
+}
+
+impl Drop for CredentialSave {
+    fn drop(&mut self) {
+        if matches!(self.slot, Slot::Staged(_)) {
+            self.slot = Slot::Empty;
+        }
     }
 }
 
