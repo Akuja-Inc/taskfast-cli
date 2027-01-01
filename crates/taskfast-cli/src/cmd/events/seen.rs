@@ -220,11 +220,13 @@ mod tests {
         let uuids: Vec<String> = (0..2 * CAP)
             .map(|i| uuid::Uuid::from_u128(i as u128).to_string())
             .collect();
-        let mut ids = vec!["odd".to_string()];
-        ids.extend(uuids.iter().cloned());
+        // The newest id is not an event id: it holds a place among the newest
+        // `CAP` in memory and stays out of the file.
+        let mut ids = uuids.clone();
+        ids.push("odd".to_string());
         s.commit_ids(&ids);
         let raw = std::fs::read_to_string(dir.path().join("events.acked.t")).unwrap();
-        assert_eq!(raw, uuids[CAP..].join("\n") + "\n");
+        assert_eq!(raw, uuids[CAP + 1..].join("\n") + "\n");
     }
 
     #[cfg(unix)]
