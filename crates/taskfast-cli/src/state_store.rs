@@ -184,6 +184,14 @@ pub(crate) struct PinnedDir {
     origin: PathBuf,
 }
 
+// Not derived: `Debug` on `VerifiedDir` makes clippy refuse `.err().expect()`
+// in the `safe_fs` tests.
+impl std::fmt::Debug for PinnedDir {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PinnedDir").field(&self.origin).finish()
+    }
+}
+
 impl PinnedDir {
     pub(crate) fn stage_asset(&self, asset: StateAsset) -> io::Result<StagedWrite> {
         self.stage_named(asset.filename())
@@ -195,38 +203,8 @@ impl PinnedDir {
         })
     }
 
-    pub(crate) fn append_line(&self, name: &str, line: &str) -> io::Result<()> {
-        safe_fs::append_line_in(&self.dir, name, line)
-    }
-
-    pub(crate) fn rewrite_lines(&self, name: &str, ids: &VecDeque<String>) -> io::Result<()> {
-        self.stage_named(name)?.commit(lines_body(ids).as_bytes())
-    }
-
-    pub(crate) fn verify_leaf(&self, asset: StateAsset) -> io::Result<()> {
-        safe_fs::check_leaf_in(&self.dir, asset.filename())
-    }
-
-    pub(crate) fn recheck(&self) -> io::Result<()> {
-        safe_fs::recheck_dir(&self.dir)
-    }
-
     pub(crate) fn path_of(&self, name: &str) -> PathBuf {
         safe_fs::shown_in(&self.dir).join(name)
-    }
-
-    pub(crate) fn read_cursor_strict(&self) -> io::Result<Option<String>> {
-        parse_cursor(safe_fs::read_regular_in(
-            &self.dir,
-            StateAsset::EventsCursor.filename(),
-        )?)
-    }
-
-    pub(crate) fn load_seen_lines(&self) -> io::Result<Vec<String>> {
-        parse_seen(safe_fs::read_regular_in(
-            &self.dir,
-            StateAsset::EventsSeen.filename(),
-        )?)
     }
 
     pub(crate) fn lock(&self, name: &str, wait: bool) -> io::Result<LockGuard> {
@@ -264,7 +242,7 @@ fn parse_cursor(raw: Option<Vec<u8>>) -> io::Result<Option<String>> {
     Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
 }
 
-fn parse_seen(raw: Option<Vec<u8>>) -> io::Result<Vec<String>> {
+fn parse_lines(raw: Option<Vec<u8>>) -> io::Result<Vec<String>> {
     let Some(raw) = raw else {
         return Ok(Vec::new());
     };
@@ -301,10 +279,31 @@ impl StateAsset {
     }
 }
 
-/// Unified state store for `.taskfast/` local files.
+/// How a store reaches its directory, chosen when the store is made.
 #[derive(Debug, Clone)]
+enum Access {
+    /// No directory: reads find nothing and writes do nothing.
+    Ephemeral,
+    /// The path is walked and checked again on each operation.
+    Path(PathBuf),
+    /// One handle, opened once. A moved or swapped path is not followed.
+    Pinned(PinnedDir),
+}
+
+/// Unified state store for `.taskfast/` local files.
+#[derive(Clone)]
 pub struct StateStore {
-    root_dir: Option<PathBuf>,
+    access: Access,
+}
+
+// By hand: `{:?}` is public output and shows the root directory, not how the
+// store reaches it.
+impl std::fmt::Debug for StateStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StateStore")
+            .field("root_dir", &self.root_dir())
+            .finish()
+    }
 }
 
 impl StateStore {
@@ -325,33 +324,39 @@ impl StateStore {
             .to_path_buf();
 
         Self {
-            root_dir: Some(root_dir),
+            access: Access::Path(root_dir),
         }
     }
 
     /// Construct an ephemeral store with no on-disk persistence.
     pub fn ephemeral() -> Self {
-        Self { root_dir: None }
+        Self {
+            access: Access::Ephemeral,
+        }
     }
 
     /// Return true if this store is ephemeral (no on-disk persistence).
     pub fn is_ephemeral(&self) -> bool {
-        self.root_dir.is_none()
+        matches!(self.access, Access::Ephemeral)
     }
 
     /// Return the root directory if disk-backed.
     pub fn root_dir(&self) -> Option<&Path> {
-        self.root_dir.as_deref()
+        match &self.access {
+            Access::Ephemeral => None,
+            Access::Path(dir) => Some(dir),
+            Access::Pinned(pinned) => Some(&pinned.origin),
+        }
     }
 
     /// Return the resolved path on disk for a state asset, or None if ephemeral.
     pub fn path_for(&self, asset: StateAsset) -> Option<PathBuf> {
-        self.root_dir.as_ref().map(|dir| dir.join(asset.filename()))
+        self.root_dir().map(|dir| dir.join(asset.filename()))
     }
 
     /// Ensure the root directory exists with 0700 permissions and automatic `.gitignore`.
     pub fn ensure_dir(&self) -> io::Result<()> {
-        let Some(dir) = &self.root_dir else {
+        let Some(dir) = self.root_dir() else {
             return Ok(());
         };
         safe_fs::open_dir_creating(dir)?;
@@ -431,6 +436,16 @@ impl StateStore {
         }
     }
 
+    /// Open the directory once and keep the handle for each later operation.
+    pub(crate) fn pinned(self) -> io::Result<Self> {
+        Ok(match self.pin()? {
+            Some(dir) => Self {
+                access: Access::Pinned(dir),
+            },
+            None => self,
+        })
+    }
+
     /// Stage a write to the path of `asset`; ephemeral stores stage nothing.
     #[cfg(test)]
     pub(crate) fn stage_asset(&self, asset: StateAsset) -> io::Result<Option<StagedWrite>> {
@@ -505,22 +520,24 @@ impl StateStore {
         self.rewrite_named(asset.filename(), contents)
     }
 
-    fn rewrite_lines(&self, name: &str, ids: &VecDeque<String>) -> io::Result<()> {
+    pub(crate) fn rewrite_lines(&self, name: &str, ids: &VecDeque<String>) -> io::Result<()> {
         self.rewrite_named(name, lines_body(ids).as_bytes())
     }
 
     fn rewrite_named(&self, name: &str, contents: &[u8]) -> io::Result<()> {
-        let Some(dir) = self.root_dir() else {
-            return Ok(());
-        };
-        Self::stage_path(&dir.join(name))?.commit(contents)
+        match &self.access {
+            Access::Ephemeral => Ok(()),
+            Access::Path(dir) => Self::stage_path(&dir.join(name))?.commit(contents),
+            Access::Pinned(pinned) => pinned.stage_named(name)?.commit(contents),
+        }
     }
 
     pub(crate) fn verify_leaf(&self, asset: StateAsset) -> io::Result<()> {
-        if let Some(dir) = self.root_dir() {
-            safe_fs::check_leaf(dir, asset.filename())?;
+        match &self.access {
+            Access::Ephemeral => Ok(()),
+            Access::Path(dir) => safe_fs::check_leaf(dir, asset.filename()),
+            Access::Pinned(pinned) => safe_fs::check_leaf_in(&pinned.dir, asset.filename()),
         }
-        Ok(())
     }
 
     pub(crate) fn read_regular_optional(&self, asset: StateAsset) -> io::Result<Option<Vec<u8>>> {
@@ -528,21 +545,23 @@ impl StateStore {
     }
 
     fn read_named(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
-        let Some(dir) = self.root_dir() else {
-            return Ok(None);
-        };
-        safe_fs::read_regular(dir, name)
+        match &self.access {
+            Access::Ephemeral => Ok(None),
+            Access::Path(dir) => safe_fs::read_regular(dir, name),
+            Access::Pinned(pinned) => safe_fs::read_regular_in(&pinned.dir, name),
+        }
     }
 
     pub(crate) fn append_private_line(&self, asset: StateAsset, line: &str) -> io::Result<()> {
         self.append_named(asset.filename(), line)
     }
 
-    fn append_named(&self, name: &str, line: &str) -> io::Result<()> {
-        let Some(dir) = self.root_dir() else {
-            return Ok(());
-        };
-        safe_fs::append_line(dir, name, line)
+    pub(crate) fn append_named(&self, name: &str, line: &str) -> io::Result<()> {
+        match &self.access {
+            Access::Ephemeral => Ok(()),
+            Access::Path(dir) => safe_fs::append_line(dir, name, line),
+            Access::Pinned(pinned) => safe_fs::append_line_in(&pinned.dir, name, line),
+        }
     }
 
     pub(crate) fn pin_existing(&self) -> io::Result<Option<PinnedDir>> {
@@ -565,10 +584,47 @@ impl StateStore {
     }
 
     pub(crate) fn verify_dir(&self) -> io::Result<()> {
-        if let Some(dir) = self.root_dir() {
-            safe_fs::open_dir_creating(dir)?;
+        match &self.access {
+            Access::Ephemeral => Ok(()),
+            Access::Path(dir) => safe_fs::open_dir_creating(dir).map(drop),
+            Access::Pinned(pinned) => safe_fs::recheck_dir(&pinned.dir),
         }
-        Ok(())
+    }
+
+    /// The path of `name` as messages show it: real for a held directory, as
+    /// given otherwise.
+    pub(crate) fn shown_path(&self, name: &str) -> Option<PathBuf> {
+        match &self.access {
+            Access::Pinned(pinned) => Some(pinned.path_of(name)),
+            Access::Ephemeral | Access::Path(_) => self.root_dir().map(|dir| dir.join(name)),
+        }
+    }
+
+    /// Reserve the cursor before the request. Only a held directory does.
+    pub(crate) fn reserve_cursor(&self) -> io::Result<Option<StagedWrite>> {
+        match &self.access {
+            Access::Pinned(pinned) => pinned.stage_asset(StateAsset::EventsCursor).map(Some),
+            Access::Ephemeral | Access::Path(_) => Ok(None),
+        }
+    }
+
+    /// Save the cursor of a page. A held directory is checked first, also when
+    /// the page has no cursor, and takes a cursor only into its reservation.
+    pub(crate) fn commit_cursor(
+        &self,
+        next: Option<&str>,
+        reserved: Option<StagedWrite>,
+    ) -> io::Result<()> {
+        let Access::Pinned(pinned) = &self.access else {
+            return self.write_cursor(next);
+        };
+        safe_fs::recheck_dir(&pinned.dir)?;
+        let Some(cursor) = next else {
+            return Ok(());
+        };
+        reserved
+            .ok_or_else(|| io::Error::other("events cursor was not reserved before the request"))?
+            .commit(cursor.as_bytes())
     }
 
     /// Read the pagination cursor if present and non-empty.
@@ -597,7 +653,12 @@ impl StateStore {
 
     /// Load seen event IDs from `events.seen`.
     pub fn load_seen_lines(&self) -> io::Result<Vec<String>> {
-        parse_seen(self.read_regular_optional(StateAsset::EventsSeen)?)
+        self.load_lines(StateAsset::EventsSeen.filename())
+    }
+
+    /// The non-empty lines of an id file.
+    pub(crate) fn load_lines(&self, name: &str) -> io::Result<Vec<String>> {
+        parse_lines(self.read_named(name)?)
     }
 
     /// Append a single seen ID to `events.seen`.
@@ -608,39 +669,6 @@ impl StateStore {
     /// Rewrite `events.seen` with the given IDs, separated by newlines.
     pub fn rewrite_seen_lines(&self, ids: &VecDeque<String>) -> io::Result<()> {
         self.rewrite_lines(StateAsset::EventsSeen.filename(), ids)
-    }
-
-    pub(crate) fn load_ack_lines(&self, name: &str) -> io::Result<Vec<String>> {
-        let Some(raw) = self.read_named(name)? else {
-            return Ok(Vec::new());
-        };
-        let raw =
-            String::from_utf8(raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        Ok(raw
-            .lines()
-            .filter(|l| uuid::Uuid::parse_str(l).is_ok())
-            .map(str::to_string)
-            .collect())
-    }
-
-    pub(crate) fn append_ack_line(&self, name: &str, id: &str) -> io::Result<()> {
-        if uuid::Uuid::parse_str(id).is_err() {
-            return Ok(());
-        }
-        self.append_named(name, id)
-    }
-
-    pub(crate) fn rewrite_ack_lines(&self, name: &str, ids: &VecDeque<String>) -> io::Result<()> {
-        let valid: VecDeque<String> = ids
-            .iter()
-            .filter(|id| uuid::Uuid::parse_str(id).is_ok())
-            .cloned()
-            .collect();
-        self.rewrite_lines(name, &valid)
-    }
-
-    pub(crate) fn ack_path(&self, name: &str) -> Option<PathBuf> {
-        self.root_dir().map(|dir| dir.join(name))
     }
 
     /// Read any pending fee retry transaction hash for `task_id`.
@@ -689,6 +717,20 @@ pub(crate) fn private_tempdir() -> tempfile::TempDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `StateStore` is public, so its `{:?}` output is part of what a caller sees.
+    #[test]
+    fn debug_output_shows_the_root_dir() {
+        let disk = StateStore::from_config_path(Path::new(".taskfast/config.json"));
+        assert_eq!(
+            format!("{disk:?}"),
+            r#"StateStore { root_dir: Some(".taskfast") }"#
+        );
+        assert_eq!(
+            format!("{:?}", StateStore::ephemeral()),
+            "StateStore { root_dir: None }"
+        );
+    }
 
     fn key() -> KeyFields {
         KeyFields {
