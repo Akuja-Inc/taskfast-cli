@@ -390,13 +390,23 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
             replaced
         }
     };
-    // A claim field set to `None` above must also leave a file that has it as `null`.
-    let cleared: Vec<String> = claim_replaced
-        .then_some(["claim_url", "claim_expires_at"])
-        .into_iter()
-        .flatten()
-        .map(String::from)
-        .collect();
+    // Every field assigned from an `Option` above. One that ended up `None` must
+    // also leave a file that has it as `null`; one with a value is not affected.
+    let cleared: Vec<String> = [
+        (
+            "agent_id",
+            matches!(
+                agent_outcome,
+                AgentOutcome::Minted(MintedAgent::Live { .. })
+            ),
+        ),
+        ("claim_url", claim_replaced),
+        ("claim_expires_at", claim_replaced),
+    ]
+    .into_iter()
+    .filter(|(_, assigned)| *assigned)
+    .map(|(key, _)| key.to_string())
+    .collect();
     if let Some(url) = args.webhook_url.as_deref().filter(|s| !s.trim().is_empty()) {
         cfg.webhook_url = Some(url.to_string());
     }

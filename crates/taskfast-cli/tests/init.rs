@@ -2684,17 +2684,50 @@ async fn human_api_key_mint_removes_the_null_claim_fields() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/agents"))
+        .and(header("x-api-key", "tf_user_test"))
+        .and(header("content-type", "application/json"))
+        .and(wiremock::matchers::body_json(json!({
+            "name": "taskfast-agent",
+            "description": "Headless agent registered via taskfast init",
+            "capabilities": ["general"],
+        })))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "id": MINTED_AGENT_ID,
             "api_key": MINTED_KEY,
             "name": "taskfast-agent",
             "status": "active",
         })))
-        .expect(1)
         .mount(&server)
         .await;
-    mount_profile_active(&server).await;
-    mount_readiness(&server, "complete", true).await;
+    for (route, reply) in [
+        (
+            "/agents/me",
+            json!({"id": MINTED_AGENT_ID, "name": "alice", "status": "active", "capabilities": []}),
+        ),
+        (
+            "/agents/me/readiness",
+            json!({
+                "ready_to_work": true,
+                "checks": {
+                    "api_key": {"status": "complete"},
+                    "wallet": {"status": "complete"},
+                    "funded": {"status": "complete"},
+                    "webhook": {"status": "not_configured", "required": false},
+                },
+                "settlement_domain": {
+                    "chain_id": 42431,
+                    "verifying_contract": "0x0000000000000000000000000000000000000000",
+                },
+            }),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .and(header("x-api-key", MINTED_KEY))
+            .respond_with(ResponseTemplate::new(200).set_body_json(reply))
+            .mount(&server)
+            .await;
+    }
 
     let tmp = private_tempdir();
     let cfg_path = config_path_in(tmp.path());
@@ -2718,4 +2751,33 @@ async fn human_api_key_mint_removes_the_null_claim_fields() {
     assert!(text.contains(MINTED_KEY), "{text}");
     assert!(!text.contains("claim_"), "{text}");
     assert!(text.contains(r#""worker_label": "nightly""#), "{text}");
+
+    let sent: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let query = r.url.query().map_or(String::new(), |q| format!("?{q}"));
+            let header = |name| r.headers.get(name).map(|v| v.to_str().unwrap().to_string());
+            format!(
+                "{} {}{query} key={:?} authorization={:?}",
+                r.method,
+                r.url.path(),
+                header("x-api-key"),
+                header("authorization"),
+            )
+        })
+        .collect();
+    let call = |line: &str, key: &str| format!("{line} key={:?} authorization=None", Some(key));
+    // Readiness is read before the wallet step and again for the report.
+    assert_eq!(
+        sent,
+        [
+            call("POST /agents", "tf_user_test"),
+            call("GET /agents/me", MINTED_KEY),
+            call("GET /agents/me/readiness", MINTED_KEY),
+            call("GET /agents/me/readiness", MINTED_KEY),
+        ]
+    );
 }
