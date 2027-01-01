@@ -39,18 +39,12 @@ use clap::{Parser, ValueEnum};
 use serde_json::json;
 use uuid::Uuid;
 
+use super::chain_reads::ChainReads;
 use super::{parse_duration, CmdError, CmdResult, Ctx};
 use crate::envelope::Envelope;
-use crate::tempo_session::{
-    chain_read_err, rpc_failure, ChainConnection, ChainTarget, Guarded, TempoSession, WaitFailure,
-    WalletOpts,
-};
+use crate::tempo_session::{ChainConnection, ChainTarget, Guarded, WaitFailure, WalletOpts};
 
-use taskfast_agent::chain::{
-    compute_bond_id_v4, compute_task_ref, decode_bond_v4, get_bond_calldata, is_bond_not_found,
-    post_calldata_v4, TaskBond,
-};
-use taskfast_agent::tempo_rpc::CallOutcome;
+use taskfast_agent::chain::{compute_bond_id_v4, compute_task_ref, post_calldata_v4, TaskBond};
 use taskfast_client::api::types::{
     GetStakeQuoteStakeSource, ReportStakePostTxBody, ReportStakePostTxBodyStakeSource,
 };
@@ -481,7 +475,7 @@ async fn post_v4(
     // One order for every signing command (gh#459): `resolve_network` checked
     // the node, the operator check follows the unlock, and the dry run stops
     // after that.
-    let session = conn.unlock(ctx, &wallet, "bond post")?;
+    let session = conn.clone().unlock(ctx, &wallet, "bond post")?;
 
     let operator = session.address();
     let accepted = quote.operator_wallets.as_deref().is_some_and(|ws| {
@@ -518,7 +512,7 @@ async fn post_v4(
     }
 
     let bond_id = compute_bond_id_v4(quote_chain, task_bond, operator, task_ref);
-    let on_chain = bond_on_chain(&session, task_bond, bond_id, token, amount).await?;
+    let on_chain = bond_on_chain(&conn, task_bond, bond_id, token, amount).await?;
     if on_chain {
         return Ok(already_posted(
             ctx,
@@ -535,7 +529,7 @@ async fn post_v4(
     let balance = session.erc20_balance_of(token, operator).await?;
     let appeared = std::sync::atomic::AtomicBool::new(false);
     let recheck = || async {
-        if bond_on_chain(&session, task_bond, bond_id, token, amount).await? {
+        if bond_on_chain(&conn, task_bond, bond_id, token, amount).await? {
             appeared.store(true, std::sync::atomic::Ordering::SeqCst);
             return Err(CmdError::Usage("the bond is already posted".into()));
         }
@@ -646,44 +640,27 @@ async fn post_v4(
 }
 
 async fn bond_on_chain(
-    session: &TempoSession,
+    conn: &ChainConnection,
     task_bond: Address,
     bond_id: B256,
     token: Address,
     amount: U256,
 ) -> Result<bool, CmdError> {
-    match session
-        .eth_call_checked(task_bond, &get_bond_calldata(bond_id).into())
-        .await
-    {
-        Ok(CallOutcome::Returned(raw)) => {
-            let bond = decode_bond_v4(&raw).map_err(|e| chain_read_err("getBond", e))?;
-            if bond.state == 0 {
-                return Err(chain_read_err(
-                    "getBond",
-                    "returned a bond with no state; its absence is not proven",
-                ));
-            }
-            if bond.token != token || bond.amount < amount {
-                return Err(CmdError::Validation {
-                    code: "bond_deposit_unverifiable".into(),
-                    message: format!(
-                        "bond id {bond_id:#x} is already taken by a deposit that cannot verify: \
-                         stored token {:#x} amount {}, expected token {token:#x} amount at least \
-                         {amount}; nothing was sent",
-                        bond.token, bond.amount
-                    ),
-                });
-            }
-            Ok(true)
-        }
-        Ok(CallOutcome::Reverted(data)) if is_bond_not_found(&data) => Ok(false),
-        Ok(CallOutcome::Reverted(_)) => Err(chain_read_err(
-            "getBond",
-            "reverted with something other than BondNotFound",
-        )),
-        Err(e) => Err(chain_read_err("getBond", rpc_failure(&e))),
+    let Some(bond) = ChainReads(conn, task_bond).bond(bond_id).await? else {
+        return Ok(false);
+    };
+    if bond.token != token || bond.amount < amount {
+        return Err(CmdError::Validation {
+            code: "bond_deposit_unverifiable".into(),
+            message: format!(
+                "bond id {bond_id:#x} is already taken by a deposit that cannot verify: \
+                 stored token {:#x} amount {}, expected token {token:#x} amount at least \
+                 {amount}; nothing was sent",
+                bond.token, bond.amount
+            ),
+        });
     }
+    Ok(true)
 }
 
 async fn already_posted(

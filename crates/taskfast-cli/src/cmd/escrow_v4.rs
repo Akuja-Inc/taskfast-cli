@@ -16,17 +16,16 @@ use alloy_primitives::{Address, Bytes, B256};
 use serde_json::json;
 use uuid::Uuid;
 
+use super::chain_reads::ChainReads;
 use super::escrow::{decimal_to_u256, review_window_from, SignArgs};
 use super::{CmdError, CmdResult, Ctx};
 use crate::envelope::Envelope;
-use crate::tempo_session::{
-    chain_read_err, rpc_failure, ChainConnection, ChainTarget, Guarded, WalletOpts,
-};
+use crate::tempo_session::{ChainConnection, ChainTarget, Guarded, WalletOpts};
 use std::str::FromStr;
 
 use taskfast_agent::chain::{
-    compute_escrow_id_v4, decode_b256, obligation_escrow_calldata, open_calldata_v4,
-    parse_escrow_contract, parse_escrow_id, EscrowIdV4Params,
+    compute_escrow_id_v4, open_calldata_v4, parse_escrow_contract, parse_escrow_id,
+    EscrowIdV4Params,
 };
 use taskfast_client::api::types::{BidEscrowFinalizeRequest, BidEscrowParamsResponse};
 use taskfast_client::TaskFastClient;
@@ -137,14 +136,8 @@ pub(super) fn already_funded(ctx: &Ctx, escrow_id: Option<B256>) -> Envelope {
 /// Reads the funding key through the connection, not the session: whether a
 /// bid is already funded is decided before any wallet is opened (gh#459).
 async fn holds_expected(conn: &ChainConnection, t: &Terms) -> Result<bool, CmdError> {
-    let raw = conn
-        .eth_call(
-            t.id.contract,
-            &obligation_escrow_calldata(t.id.poster, t.id.task_ref).into(),
-        )
-        .await
-        .map_err(|e| chain_read_err("obligationEscrow", rpc_failure(&e)))?;
-    let key = decode_b256(&raw).map_err(|e| chain_read_err("obligationEscrow", e))?;
+    let reads = ChainReads(conn, t.id.contract);
+    let key = reads.obligation_escrow(t.id.poster, t.id.task_ref).await?;
     Ok(key == t.expected)
 }
 

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 use alloy_primitives::{Address, B256, U256};
 use taskfast_agent::chain::{
-    decode_escrow_poster, decode_escrow_state, decode_escrow_worker, decode_u256,
-    dispute_timeout_calldata, disputed_at_calldata, get_escrow_calldata,
-    refund_requested_at_calldata, review_window_of_calldata, submitted_at_of_calldata,
+    decode_b256, decode_bond_v4, decode_escrow_poster, decode_escrow_state, decode_escrow_worker,
+    decode_u256, dispute_timeout_calldata, disputed_at_calldata, get_bond_calldata,
+    get_escrow_calldata, is_bond_not_found, obligation_escrow_calldata,
+    refund_requested_at_calldata, review_window_of_calldata, submitted_at_of_calldata, BondV4,
 };
-use taskfast_agent::tempo_rpc::RpcError;
+use taskfast_agent::tempo_rpc::{CallOutcome, RpcError};
 
 use super::CmdError;
 use crate::tempo_session::{chain_read_err, rpc_failure, ChainConnection};
@@ -87,5 +88,39 @@ impl ChainReads<'_> {
             ));
         }
         Ok((disputed_at, disputed_at.saturating_add(timeout)))
+    }
+
+    pub(super) async fn obligation_escrow(
+        &self,
+        poster: Address,
+        task_ref: B256,
+    ) -> Result<B256, CmdError> {
+        let calldata = obligation_escrow_calldata(poster, task_ref);
+        self.read("obligationEscrow", calldata, decode_b256).await
+    }
+
+    pub(super) async fn bond(&self, id: B256) -> Result<Option<BondV4>, CmdError> {
+        match self
+            .0
+            .eth_call_checked(self.1, &get_bond_calldata(id).into())
+            .await
+        {
+            Ok(CallOutcome::Returned(raw)) => {
+                let bond = decode_bond_v4(&raw).map_err(|e| chain_read_err("getBond", e))?;
+                if bond.state == 0 {
+                    return Err(chain_read_err(
+                        "getBond",
+                        "returned a bond with no state; its absence is not proven",
+                    ));
+                }
+                Ok(Some(bond))
+            }
+            Ok(CallOutcome::Reverted(data)) if is_bond_not_found(&data) => Ok(None),
+            Ok(CallOutcome::Reverted(_)) => Err(chain_read_err(
+                "getBond",
+                "reverted with something other than BondNotFound",
+            )),
+            Err(e) => Err(chain_read_err("getBond", rpc_failure(&e))),
+        }
     }
 }
