@@ -15,7 +15,7 @@ use super::{
     create_pending, is_reservation_name, listed, located, named, open_dir, open_pending,
     open_pending_existing, os_err, publish, recheck_origin, refusal, remove_own, rename_new,
     same_entry, scan, store, sync_dirs, sync_plan, trusted_leaf, unverified, wait_for_lock,
-    Destination, Pending, Point, Staged, Stored, SyncDirs, VerifiedDir, ATTEMPTS_DIR, CONFIG_LOCK,
+    Destination, Pending, Point, Staged, SyncDirs, VerifiedDir, ATTEMPTS_DIR, CONFIG_LOCK,
     KEY_PREFIX,
 };
 use crate::state_store::KeyFields;
@@ -282,56 +282,47 @@ impl KeyAttempt {
                 mint,
             },
         )?;
-        match store(&mut self.pending, &self.pending_sync, &body) {
-            Ok(()) => match located(
-                &self.pending.dir,
-                &self.pending.name,
-                Some(&self.pending.ident),
-            ) {
-                Ok(Some(at)) => Ok(at),
-                Ok(None) => Err(io::Error::other(format!(
-                    "the uncertain record was saved at {}, which is not where the next run looks",
-                    unverified(&self.pending.dir, &self.pending.name)
-                ))),
-                Err(e) => Err(io::Error::other(format!(
-                    "the uncertain record is kept at {} but its location could not be checked ({e})",
-                    unverified(&self.pending.dir, &self.pending.name)
-                ))),
+        store(
+            &mut self.pending,
+            &self.pending_sync,
+            &body,
+            |e| format!("the uncertain record could not be saved: {e}"),
+            |at, e| {
+                format!("the uncertain record may still be at {at} but could not be verified ({e})")
             },
-            Err(Stored::Lost(reason)) => Err(io::Error::other(format!(
-                "the uncertain record could not be saved: {reason}"
-            ))),
-            Err(Stored::Unverified(reason)) => Err(io::Error::other(format!(
-                "the uncertain record may still be at {} but could not be verified ({reason})",
+            |at, e| format!("the uncertain record is kept at {at} but was not synced ({e})"),
+        )?;
+        match located(
+            &self.pending.dir,
+            &self.pending.name,
+            Some(&self.pending.ident),
+        ) {
+            Ok(Some(at)) => Ok(at),
+            Ok(None) => Err(io::Error::other(format!(
+                "the uncertain record was saved at {}, which is not where the next run looks",
                 unverified(&self.pending.dir, &self.pending.name)
             ))),
-            Err(Stored::Unsynced(reason)) => Err(io::Error::other(format!(
-                "the uncertain record is kept at {} but was not synced ({reason})",
-                named(
-                    &self.pending.dir,
-                    &self.pending.name,
-                    Some(&self.pending.ident)
-                )
+            Err(e) => Err(io::Error::other(format!(
+                "the uncertain record is kept at {} but its location could not be checked ({e})",
+                unverified(&self.pending.dir, &self.pending.name)
             ))),
         }
     }
 
     pub(in crate::state_store) fn store(&mut self, key: KeyFields) -> io::Result<()> {
         let body = self.record("key", key)?;
-        match store(&mut self.pending, &self.pending_sync, &body) {
-            Ok(()) => Ok(()),
-            Err(Stored::Lost(reason)) => Err(io::Error::other(format!(
-                "the new agent's key was lost and could not be saved: {reason}"
-            ))),
-            Err(Stored::Unverified(reason)) => Err(io::Error::other(format!(
-                "the new agent's key may still be at {}: it could not be verified ({reason})",
-                unverified(&self.pending.dir, &self.pending.name)
-            ))),
-            Err(Stored::Unsynced(reason)) => Err(kept(
-                &self.pending,
-                &format!("it was written but not synced ({reason})"),
-            )),
-        }
+        store(
+            &mut self.pending,
+            &self.pending_sync,
+            &body,
+            |e| format!("the new agent's key was lost and could not be saved: {e}"),
+            |at, e| {
+                format!("the new agent's key may still be at {at}: it could not be verified ({e})")
+            },
+            |at, e| {
+                format!("the new agent's key is kept at {at}: it was written but not synced ({e})")
+            },
+        )
     }
 
     pub(in crate::state_store) fn activate(self, body: &[u8]) -> io::Result<(bool, Vec<String>)> {

@@ -731,10 +731,24 @@ enum Stored {
     Unsynced(String),
 }
 
-fn store(pending: &mut Pending, plan: &SyncDirs, body: &[u8]) -> Result<(), Stored> {
+fn store(
+    pending: &mut Pending,
+    plan: &SyncDirs,
+    body: &[u8],
+    lost: impl Fn(String) -> String,
+    unsure: impl Fn(String, String) -> String,
+    unsynced: impl Fn(String, String) -> String,
+) -> io::Result<()> {
     let stored = write_copies(pending, plan, body);
     pending.lost = matches!(stored, Err(Stored::Lost(_) | Stored::Unverified(_)));
-    stored
+    let (dir, name) = (&pending.dir, &pending.name);
+    stored.map_err(|stored| {
+        io::Error::other(match stored {
+            Stored::Lost(e) => lost(e),
+            Stored::Unverified(e) => unsure(unverified(dir, name), e),
+            Stored::Unsynced(e) => unsynced(named(dir, name, Some(&pending.ident)), e),
+        })
+    })
 }
 
 /// Lookups of the pending name; the last one decides, so a lookup error on it is reported as unverified.
@@ -827,12 +841,6 @@ fn still_private_and_empty(file: &File) -> bool {
     })
 }
 
-fn lost(reason: &str) -> io::Error {
-    io::Error::other(format!(
-        "the webhook secret was lost and could not be saved: {reason}; run `taskfast webhook delete`, then register again to get a new secret"
-    ))
-}
-
 impl SecretAttempt {
     pub(in crate::state_store) fn notes(&self) -> &[String] {
         &self.notes
@@ -855,28 +863,27 @@ impl SecretAttempt {
             || "the value is its `secret` field".to_string(),
             |d| format!("put its `secret` field into {}", d.display()),
         );
+        let advice = format!("; {use_it}, or run `taskfast webhook delete` and register again");
         let kept = |pending: &Pending, reason: String| {
             let at = named(&pending.dir, &pending.name, Some(&pending.ident));
             io::Error::other(format!(
-                "the webhook secret is kept at {at}: {reason}; {use_it}, or run `taskfast webhook delete` and register again"
+                "the webhook secret is kept at {at}: {reason}{advice}"
             ))
         };
-        match store(&mut self.pending, &self.pending_sync, &body) {
-            Ok(()) => {}
-            Err(Stored::Lost(reason)) => return Err(lost(&reason)),
-            Err(Stored::Unverified(reason)) => {
-                return Err(io::Error::other(format!(
-                    "the webhook secret may still be at {}: it could not be verified ({reason}); {use_it}, or run `taskfast webhook delete` and register again",
-                    unverified(&self.pending.dir, &self.pending.name)
-                )))
-            }
-            Err(Stored::Unsynced(reason)) => {
-                return Err(kept(
-                    &self.pending,
-                    format!("it was written but not synced ({reason})"),
-                ))
-            }
-        }
+        store(
+            &mut self.pending,
+            &self.pending_sync,
+            &body,
+            |e| {
+                format!("the webhook secret was lost and could not be saved: {e}; run `taskfast webhook delete`, then register again to get a new secret")
+            },
+            |at, e| {
+                format!("the webhook secret may still be at {at}: it could not be verified ({e}){advice}")
+            },
+            |at, e| {
+                format!("the webhook secret is kept at {at}: it was written but not synced ({e}){advice}")
+            },
+        )?;
         let Some(destination) = self.destination.take() else {
             return Ok(Saved {
                 persisted: false,
