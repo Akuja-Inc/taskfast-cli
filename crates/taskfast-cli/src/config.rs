@@ -28,8 +28,9 @@
 //! Unknown fields are tolerated (default serde behaviour). A file with a
 //! newer `schema_version` logs a warning and loads what it recognises —
 //! it does not fail, so an older CLI doesn't brick a newer config dir.
-//! A save over an existing JSON object keeps the fields this CLI does not
-//! know, with their exact value text.
+//! `init`, `config set` and `config migrate` keep the fields this CLI does not
+//! know, with their exact value text, when they save over a JSON object.
+//! [`Config::save`] has no loaded bytes and writes the typed fields only.
 //!
 //! # Secrets
 //!
@@ -102,6 +103,7 @@ pub(crate) struct ConfigStage {
     path: PathBuf,
     staged: Option<crate::state_store::StagedWrite>,
     baseline: Option<ConfigBaseline>,
+    cleared: Option<String>,
 }
 
 impl ConfigStage {
@@ -111,6 +113,13 @@ impl ConfigStage {
 
     pub(crate) fn with_baseline(mut self, baseline: ConfigBaseline) -> Self {
         self.baseline = Some(baseline);
+        self
+    }
+
+    /// A key the command unsets. It leaves the file even where the file has it
+    /// as `null`, which the typed config cannot tell from absent.
+    pub(crate) fn clearing(mut self, key: Option<&str>) -> Self {
+        self.cleared = key.map(str::to_string);
         self
     }
 }
@@ -341,13 +350,14 @@ impl Config {
 
     /// The text to write: this config merged into the JSON object in
     /// `baseline`, the bytes it was loaded from. A key is rewritten only when
-    /// its value changed, dropped when it was removed at this schema or cleared
-    /// here, and otherwise kept as it was. Without an object to merge into (no
+    /// its value changed, dropped when it was removed at this schema, cleared
+    /// here or named by `cleared`, and otherwise kept as it was. Without an object to merge into (no
     /// file, or an array) the typed config is the whole file.
     pub(crate) fn body(
         &self,
         path: &Path,
         baseline: Option<&[u8]>,
+        cleared: Option<&str>,
     ) -> Result<Vec<u8>, ConfigError> {
         self.ensure_writable(path)?;
         let mut to_write = self.clone();
@@ -371,6 +381,7 @@ impl Config {
         let after = to_write.known_fields().map_err(parse)?;
         fields.retain(|key, _| {
             !LEGACY_REMOVED_KEYS.contains(&key.as_str())
+                && cleared != Some(key.as_str())
                 && (after.contains_key(key) || !before.contains_key(key))
         });
         for (key, value) in after {
@@ -396,6 +407,7 @@ impl Config {
                 path: path.to_path_buf(),
                 staged: None,
                 baseline: None,
+                cleared: None,
             });
         }
         let staged = Some(crate::state_store::StateStore::stage_config(path).map_err(io)?);
@@ -403,6 +415,7 @@ impl Config {
             path: path.to_path_buf(),
             staged,
             baseline: None,
+            cleared: None,
         })
     }
 
@@ -410,6 +423,7 @@ impl Config {
         let body = self.body(
             &stage.path,
             stage.baseline.as_ref().and_then(Option::as_deref),
+            stage.cleared.as_deref(),
         )?;
         Self::commit_body(stage, &body)
     }
@@ -419,6 +433,7 @@ impl Config {
             path,
             staged,
             baseline,
+            ..
         } = stage;
         if crate::state_store::StateStore::from_config_path(&path).is_ephemeral() {
             return Ok(false);

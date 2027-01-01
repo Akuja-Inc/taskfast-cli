@@ -760,14 +760,18 @@ fn config_migrate_changes_only_the_version_and_removed_keys() {
 /// only the profile, readiness and (when `mints` is 1) `POST /new` routes.
 /// Returns the saved config text.
 #[cfg(unix)]
-async fn init_over(config: &str, extra: &[&str], mints: usize) -> String {
-    use wiremock::matchers::{method, path};
+async fn init_over(config: &str, extra: &[&str], key: &str, mints: usize) -> String {
+    use wiremock::matchers::{body_partial_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
     let tmp = private_tempdir();
     let cfg_path = write_config(tmp.path(), config);
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/new"))
+        .and(body_partial_json(serde_json::json!({
+            "name": "taskfast-agent",
+            "description": "Headless agent registered via taskfast init",
+        })))
         .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
             "agent_id": "11111111-1111-1111-1111-111111111111",
             "api_key": "tk_test_minted",
@@ -790,6 +794,7 @@ async fn init_over(config: &str, extra: &[&str], mints: usize) -> String {
         .await;
     Mock::given(method("GET"))
         .and(path("/agents/me"))
+        .and(header("x-api-key", key))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "id": "11111111-1111-1111-1111-111111111111",
             "name": "alice",
@@ -800,6 +805,7 @@ async fn init_over(config: &str, extra: &[&str], mints: usize) -> String {
         .await;
     Mock::given(method("GET"))
         .and(path("/agents/me/readiness"))
+        .and(header("x-api-key", key))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "ready_to_work": false,
             "checks": {
@@ -829,21 +835,22 @@ async fn init_over(config: &str, extra: &[&str], mints: usize) -> String {
     .unwrap();
     let text = assert_saved(&out, &cfg_path);
 
-    let requests = server.received_requests().await.unwrap();
-    let posts: Vec<_> = requests
-        .iter()
-        .filter(|r| r.method != wiremock::http::Method::GET)
-        .map(|r| r.url.path().to_string())
-        .collect();
-    assert_eq!(posts, vec!["/new".to_string(); mints]);
-    assert!(
-        requests
-            .iter()
-            .all(|r| r.method != wiremock::http::Method::GET
-                || r.url.path() == "/agents/me"
-                || r.url.path() == "/agents/me/readiness"),
-        "unexpected request"
-    );
+    let mut sent = Vec::new();
+    for r in server.received_requests().await.unwrap() {
+        let query = r.url.query().map_or(String::new(), |q| format!("?{q}"));
+        sent.push(format!("{} {}{query}", r.method, r.url.path()));
+        let auth = ["x-api-key", "authorization"].map(|h| r.headers.contains_key(h));
+        // `POST /new` takes no credential; the other calls carry the agent key.
+        assert_eq!(auth, [r.url.path() != "/new", false], "{sent:?}");
+    }
+    let mut expected = vec!["POST /new"; mints];
+    // Readiness is read before the wallet step and again for the report.
+    expected.extend([
+        "GET /agents/me",
+        "GET /agents/me/readiness",
+        "GET /agents/me/readiness",
+    ]);
+    assert_eq!(sent, expected);
     text
 }
 
@@ -855,6 +862,7 @@ async fn init_preserves_unknown_fields() {
             r#"{{"schema_version":2,"environment":"local","api_key":"tk_test_old","claim_url":"https://staging.taskfast.app/new/claim?claim_token=tk_test_claim","claim_expires_at":"2026-12-03T00:00:00Z",{UNKNOWN}}}"#
         ),
         &["--api-key", "tk_test_new"],
+        "tk_test_new",
         0,
     )
     .await;
@@ -870,6 +878,7 @@ async fn init_mint_preserves_unknown_fields() {
     let text = init_over(
         &format!(r#"{{"schema_version":2,"agent_id":"old",{UNKNOWN}}}"#),
         &[],
+        "tk_test_minted",
         1,
     )
     .await;

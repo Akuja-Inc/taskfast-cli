@@ -150,7 +150,10 @@ fn set(ctx: &Ctx, args: SetArgs) -> CmdResult {
         Vec::new()
     };
     let paths: Vec<String> = retired.iter().map(|r| r.path().to_string()).collect();
-    let written = match cfg.save_reporting(&ctx.config_path, baseline) {
+    let cleared = value.is_none().then_some(args.key.as_str());
+    let saved = Config::stage(&ctx.config_path)
+        .and_then(|stage| cfg.commit_staged(stage.with_baseline(baseline).clearing(cleared)));
+    let written = match saved {
         Ok(written) => written,
         Err(e) => {
             let left = restore_key_records(retired);
