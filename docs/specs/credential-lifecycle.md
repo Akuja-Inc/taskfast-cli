@@ -143,7 +143,7 @@ Each one can be checked from outside: requests seen by the mock server, bytes on
   verified". This excludes limit L1. (T8–T11, T14, T17, T18, T21, T28–T31)
 - **I4. Printed paths are verified.** A path printed as holding a credential is reopened from `/` at print
   time and names the file written. Otherwise the message says the location could not be verified, and names
-  the file. On Linux and macOS the full path is checked; on other Unix the file name only. (T9, T14, T18)
+  the file. The full path is checked. (T9, T14, T18)
 - **I5. Validate before activate.** A key reaches `config.json` only after the profile is active and the
   network check passes for E. When `--allow-custom-endpoints` skips the check, that skip is recorded with the
   binding in I6. A failed check leaves `config.json` byte-identical. (T13, T14, T16)
@@ -386,8 +386,8 @@ row per prefix). I13: T14, T24, T26. I14: T27 and T36 (T27: generated, `POST /ne
 the key, the secret and the mock URL. I16: T20. I17: T19, T31 (fault hook on the directory `fsync`).
 
 **CI.** Both layers run in the existing `cargo test --workspace --locked` job on `ubuntu-22.04` and
-`macos-15`. No new job or feature flag. Full-path checks in I4 run on Linux and macOS (`cfg(any(linux, macos))`);
-other Unix targets check the file name only. Group-writable and no-replace rows run on all Unix.
+`macos-15`. No new job or feature flag. Full-path checks in I4 run on Linux and macOS (`cfg(any(linux, macos))`).
+Group-writable and no-replace rows run on both.
 
 ```rust
 // crates/taskfast-cli/tests/credential_lifecycle.rs (skeleton, not built yet)
@@ -501,6 +501,6 @@ The webhook rows (T16–T20, T24, T29 for the secret) use the same `Row` with `r
 - Activating a pending webhook secret on the next run. It is reported (T24), and the operator moves it or
   runs `taskfast webhook delete` and registers again.
 - A command to list or discard pending files. The operator deletes them by hand.
-- Non-cooperating writers (L2), macOS ACLs (ADR 0004), and non-Unix builds.
+- Non-cooperating writers (L2) and macOS ACLs (ADR 0004).
 - Moving wallet code into `Bootstrap` (#272). This spec owns only the T27 and T36 behaviour.
 - Other one-time values (for example `post.rs`), and fee or trace state.

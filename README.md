@@ -17,7 +17,7 @@
 curl -LsSf https://github.com/Akuja-Inc/taskfast-cli/releases/latest/download/taskfast-cli-installer.sh | sh
 ```
 
-**Cargo:**
+**Cargo (macOS / Linux):**
 
 ```bash
 cargo install taskfast-cli --locked

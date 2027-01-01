@@ -12,19 +12,13 @@ use std::path::{Path, PathBuf};
 
 use crate::config::DEFAULT_CONFIG_PATH;
 
-#[cfg(unix)]
 mod safe_fs;
 
 /// A destination file reserved before the action that produces its contents.
-#[cfg(unix)]
 pub(crate) struct StagedWrite {
     disk: safe_fs::Staged,
 }
 
-#[cfg(not(unix))]
-pub(crate) enum StagedWrite {}
-
-#[cfg(unix)]
 impl StagedWrite {
     pub(crate) fn commit(self, contents: &[u8]) -> io::Result<()> {
         self.disk.commit(contents)
@@ -39,41 +33,11 @@ impl StagedWrite {
     }
 }
 
-#[cfg(not(unix))]
-impl StagedWrite {
-    pub(crate) fn commit(self, _contents: &[u8]) -> io::Result<()> {
-        match self {}
-    }
-
-    pub(crate) fn commit_guarded(
-        self,
-        _contents: &[u8],
-        _baseline: Option<Vec<u8>>,
-    ) -> io::Result<()> {
-        match self {}
-    }
-}
-
-#[cfg(unix)]
 pub(crate) struct AttemptGuard {
     _guard: safe_fs::AttemptGuard,
 }
 
-#[cfg(not(unix))]
-pub(crate) struct AttemptGuard;
-
-#[cfg(unix)]
 pub(crate) type SecretWrite = StagedWrite;
-
-#[cfg(not(unix))]
-pub(crate) struct SecretWrite(PathBuf);
-
-#[cfg(not(unix))]
-impl SecretWrite {
-    pub(crate) fn commit(self, contents: &[u8]) -> io::Result<()> {
-        StateStore::atomic_write_file(&self.0, contents)
-    }
-}
 
 /// What a minted agent's key record holds beyond the config identity.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -93,45 +57,15 @@ pub(crate) fn endpoint_binding(base_url: &str) -> String {
     ))
 }
 
-#[cfg(all(unix, test))]
+#[cfg(test)]
 pub(crate) use safe_fs::inject;
-#[cfg(unix)]
 pub(crate) use safe_fs::{FoundKey, Retired};
 
-#[cfg(not(unix))]
-pub(crate) struct FoundKey {
-    pub(crate) key: KeyFields,
-    pub(crate) path: String,
-    pub(crate) uncertain: bool,
-}
-
-#[cfg(not(unix))]
-pub(crate) struct Retired(String);
-
-#[cfg(not(unix))]
-impl Retired {
-    pub(crate) fn path(&self) -> &str {
-        &self.0
-    }
-
-    pub(crate) fn restore(self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-#[cfg(not(unix))]
-impl FoundKey {
-    pub(crate) fn retire(self) -> io::Result<Retired> {
-        Ok(Retired(self.path))
-    }
-}
-
 /// A key record reserved before the mint; without a pending dir it does nothing.
-pub(crate) struct KeyAttempt(#[cfg(unix)] Option<Box<safe_fs::KeyAttempt>>);
+pub(crate) struct KeyAttempt(Option<Box<safe_fs::KeyAttempt>>);
 
 impl KeyAttempt {
     pub(crate) fn notes(&self) -> &[String] {
-        #[cfg(unix)]
         if let Some(attempt) = &self.0 {
             return attempt.notes();
         }
@@ -139,7 +73,6 @@ impl KeyAttempt {
     }
 
     pub(crate) fn location(&self) -> Option<String> {
-        #[cfg(unix)]
         if let Some(attempt) = &self.0 {
             return attempt.location();
         }
@@ -153,7 +86,6 @@ impl KeyAttempt {
         endpoint: String,
         mint: String,
     ) -> io::Result<Option<String>> {
-        #[cfg(unix)]
         if let Some(attempt) = self.0 {
             return attempt.mark_uncertain(endpoint, mint).map(Some);
         }
@@ -162,7 +94,6 @@ impl KeyAttempt {
     }
 
     pub(crate) fn store(&mut self, key: KeyFields) -> io::Result<()> {
-        #[cfg(unix)]
         if let Some(attempt) = &mut self.0 {
             return attempt.store(key);
         }
@@ -172,7 +103,6 @@ impl KeyAttempt {
 
     /// Publishes `body` to the config; `false` means nothing was written here.
     pub(crate) fn activate(self, body: &[u8]) -> io::Result<(bool, Vec<String>)> {
-        #[cfg(unix)]
         if let Some(attempt) = self.0 {
             return attempt.activate(body);
         }
@@ -184,7 +114,6 @@ impl KeyAttempt {
 pub(crate) struct SecretAttempt(AttemptKind);
 
 enum AttemptKind {
-    #[cfg(unix)]
     Pending(Box<safe_fs::SecretAttempt>),
     Plain {
         write: Option<Box<SecretWrite>>,
@@ -201,7 +130,6 @@ pub(crate) struct SecretSaved {
 impl SecretAttempt {
     pub(crate) fn notes(&self) -> &[String] {
         match &self.0 {
-            #[cfg(unix)]
             AttemptKind::Pending(attempt) => attempt.notes(),
             AttemptKind::Plain { .. } => &[],
         }
@@ -209,7 +137,6 @@ impl SecretAttempt {
 
     pub(crate) fn save(self, secret: &str) -> io::Result<SecretSaved> {
         match self.0 {
-            #[cfg(unix)]
             AttemptKind::Pending(attempt) => attempt.save(secret).map(|saved| SecretSaved {
                 persisted: saved.persisted,
                 pending: saved.pending,
@@ -249,75 +176,14 @@ pub(crate) fn is_stream_alias(path: &Path) -> bool {
     path == Path::new("/dev/stdin") || numbered("/dev/fd") || numbered("/proc/self/fd")
 }
 
-#[cfg(unix)]
 pub(crate) struct LockGuard(#[allow(dead_code)] rustix::fd::OwnedFd);
 
-#[cfg(not(unix))]
-pub(crate) enum LockGuard {}
-
-#[cfg(unix)]
 #[derive(Clone)]
 pub(crate) struct PinnedDir {
     dir: std::sync::Arc<safe_fs::VerifiedDir>,
     origin: PathBuf,
 }
 
-#[cfg(not(unix))]
-#[derive(Clone)]
-pub(crate) enum PinnedDir {}
-
-#[cfg(not(unix))]
-impl PinnedDir {
-    pub(crate) fn stage_asset(&self, _asset: StateAsset) -> io::Result<StagedWrite> {
-        match *self {}
-    }
-
-    pub(crate) fn append_line(&self, _name: &str, _line: &str) -> io::Result<()> {
-        match *self {}
-    }
-
-    pub(crate) fn rewrite_lines(&self, _name: &str, _ids: &VecDeque<String>) -> io::Result<()> {
-        match *self {}
-    }
-
-    pub(crate) fn verify_leaf(&self, _asset: StateAsset) -> io::Result<()> {
-        match *self {}
-    }
-
-    pub(crate) fn recheck(&self) -> io::Result<()> {
-        match *self {}
-    }
-
-    pub(crate) fn path_of(&self, _name: &str) -> PathBuf {
-        match *self {}
-    }
-
-    pub(crate) fn read_cursor_strict(&self) -> io::Result<Option<String>> {
-        match *self {}
-    }
-
-    pub(crate) fn load_seen_lines(&self) -> io::Result<Vec<String>> {
-        match *self {}
-    }
-
-    pub(crate) fn lock(&self, _name: &str, _wait: bool) -> io::Result<LockGuard> {
-        match *self {}
-    }
-
-    pub(crate) fn read_asset(&self, _asset: StateAsset) -> io::Result<Option<Vec<u8>>> {
-        match *self {}
-    }
-
-    pub(crate) fn sync(&self) -> io::Result<()> {
-        match *self {}
-    }
-
-    pub(crate) fn still_named(&self) -> io::Result<()> {
-        match *self {}
-    }
-}
-
-#[cfg(unix)]
 impl PinnedDir {
     pub(crate) fn stage_asset(&self, asset: StateAsset) -> io::Result<StagedWrite> {
         self.stage_named(asset.filename())
@@ -488,13 +354,8 @@ impl StateStore {
         let Some(dir) = &self.root_dir else {
             return Ok(());
         };
-        #[cfg(unix)]
-        {
-            safe_fs::open_dir_creating(dir)?;
-            Ok(())
-        }
-        #[cfg(not(unix))]
-        Self::ensure_dir_path(dir)
+        safe_fs::open_dir_creating(dir)?;
+        Ok(())
     }
 
     /// Ensure a directory exists. When the directory is named `.taskfast`, tightens
@@ -511,11 +372,8 @@ impl StateStore {
             .is_some_and(|expected| dir.file_name() == Some(expected));
 
         if is_taskfast_dir {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-            }
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
             ensure_dir_gitignore(dir);
         }
         Ok(())
@@ -539,7 +397,6 @@ impl StateStore {
         let tmp = path.with_file_name(tmp_name);
 
         let write_res = (|| -> io::Result<()> {
-            #[cfg(unix)]
             let create = {
                 use std::os::unix::fs::OpenOptionsExt;
                 fs::OpenOptions::new()
@@ -549,8 +406,6 @@ impl StateStore {
                     .mode(0o600)
                     .open(&tmp)
             };
-            #[cfg(not(unix))]
-            let create = fs::File::create(&tmp);
 
             let mut f = create?;
             f.write_all(contents)?;
@@ -567,20 +422,17 @@ impl StateStore {
     }
 
     pub(crate) fn pin(&self) -> io::Result<Option<PinnedDir>> {
-        #[cfg(unix)]
-        return match self.root_dir() {
+        match self.root_dir() {
             Some(dir) => Ok(Some(PinnedDir {
                 dir: std::sync::Arc::new(safe_fs::open_dir_pinned(dir)?),
                 origin: dir.to_path_buf(),
             })),
             None => Ok(None),
-        };
-        #[cfg(not(unix))]
-        Ok(None)
+        }
     }
 
     /// Stage a write to the path of `asset`; ephemeral stores stage nothing.
-    #[cfg(all(unix, test))]
+    #[cfg(test)]
     pub(crate) fn stage_asset(&self, asset: StateAsset) -> io::Result<Option<StagedWrite>> {
         self.path_for(asset)
             .map(|path| Self::stage_path(&path))
@@ -588,7 +440,6 @@ impl StateStore {
     }
 
     pub(crate) fn attempt_guard(&self, config_path: &Path) -> io::Result<Option<AttemptGuard>> {
-        #[cfg(unix)]
         if let (Some(root), Some(leaf)) = (self.root_dir(), config_path.file_name()) {
             return safe_fs::attempt_guard(root, leaf).map(|g| Some(AttemptGuard { _guard: g }));
         }
@@ -597,7 +448,6 @@ impl StateStore {
     }
 
     pub(crate) fn find_key_records(&self, config_path: &Path) -> io::Result<Vec<FoundKey>> {
-        #[cfg(unix)]
         if let (Some(root), Some(leaf)) = (self.root_dir(), config_path.file_name()) {
             return safe_fs::find_key_records(root, leaf);
         }
@@ -606,7 +456,6 @@ impl StateStore {
     }
 
     pub(crate) fn reserve_secret(&self, dest: Option<&Path>) -> io::Result<SecretAttempt> {
-        #[cfg(unix)]
         if let Some(root) = self.root_dir() {
             return safe_fs::reserve_secret(root, dest)
                 .map(|a| SecretAttempt(AttemptKind::Pending(Box::new(a))));
@@ -625,7 +474,6 @@ impl StateStore {
         baseline: Option<Vec<u8>>,
         found: Option<FoundKey>,
     ) -> io::Result<KeyAttempt> {
-        #[cfg(unix)]
         if let (Some(root), Some(staged)) = (self.root_dir(), staged) {
             let attempt = match found {
                 Some(found) => safe_fs::resume_key(root, staged.disk, baseline, found),
@@ -633,31 +481,20 @@ impl StateStore {
             };
             return attempt.map(|a| KeyAttempt(Some(Box::new(a))));
         }
-        #[cfg(unix)]
-        return Ok(KeyAttempt(None));
-        #[cfg(not(unix))]
-        {
-            let _ = (staged, baseline, found);
-            Ok(KeyAttempt)
-        }
+        Ok(KeyAttempt(None))
     }
 
     fn stage_secret(path: &Path) -> io::Result<SecretWrite> {
-        #[cfg(unix)]
-        return Self::stage_path(path);
-        #[cfg(not(unix))]
-        Ok(SecretWrite(path.to_path_buf()))
+        Self::stage_path(path)
     }
 
     /// Reserve `path` for a later atomic write, always on disk.
-    #[cfg(unix)]
     pub(crate) fn stage_config(path: &Path) -> io::Result<StagedWrite> {
         Ok(StagedWrite {
             disk: safe_fs::stage_config(path)?,
         })
     }
 
-    #[cfg(unix)]
     pub(crate) fn stage_path(path: &Path) -> io::Result<StagedWrite> {
         Ok(StagedWrite {
             disk: safe_fs::stage(path)?,
@@ -676,19 +513,13 @@ impl StateStore {
         let Some(dir) = self.root_dir() else {
             return Ok(());
         };
-        #[cfg(unix)]
-        return Self::stage_path(&dir.join(name))?.commit(contents);
-        #[cfg(not(unix))]
-        Self::atomic_write_file(&dir.join(name), contents)
+        Self::stage_path(&dir.join(name))?.commit(contents)
     }
 
     pub(crate) fn verify_leaf(&self, asset: StateAsset) -> io::Result<()> {
-        #[cfg(unix)]
         if let Some(dir) = self.root_dir() {
             safe_fs::check_leaf(dir, asset.filename())?;
         }
-        #[cfg(not(unix))]
-        let _ = asset;
         Ok(())
     }
 
@@ -700,14 +531,7 @@ impl StateStore {
         let Some(dir) = self.root_dir() else {
             return Ok(None);
         };
-        #[cfg(unix)]
-        return safe_fs::read_regular(dir, name);
-        #[cfg(not(unix))]
-        match fs::read(dir.join(name)) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
+        safe_fs::read_regular(dir, name)
     }
 
     pub(crate) fn append_private_line(&self, asset: StateAsset, line: &str) -> io::Result<()> {
@@ -718,31 +542,11 @@ impl StateStore {
         let Some(dir) = self.root_dir() else {
             return Ok(());
         };
-        #[cfg(unix)]
-        return safe_fs::append_line(dir, name, line);
-        #[cfg(not(unix))]
-        {
-            let open = || {
-                fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(dir.join(name))
-            };
-            let mut f = match open() {
-                Ok(f) => f,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    self.ensure_dir()?;
-                    open()?
-                }
-                Err(e) => return Err(e),
-            };
-            writeln!(f, "{line}")
-        }
+        safe_fs::append_line(dir, name, line)
     }
 
     pub(crate) fn pin_existing(&self) -> io::Result<Option<PinnedDir>> {
-        #[cfg(unix)]
-        return match self.root_dir() {
+        match self.root_dir() {
             Some(root) => Ok(
                 safe_fs::open_dir_pinned_existing(root)?.map(|dir| PinnedDir {
                     dir: std::sync::Arc::new(dir),
@@ -750,24 +554,17 @@ impl StateStore {
                 }),
             ),
             None => Ok(None),
-        };
-        #[cfg(not(unix))]
-        Ok(None)
+        }
     }
 
     pub(crate) fn existing_root_is_writable(&self) -> bool {
-        #[cfg(unix)]
-        return self
-            .pin_existing()
+        self.pin_existing()
             .ok()
             .flatten()
-            .is_some_and(|dir| safe_fs::is_writable(&dir.dir));
-        #[cfg(not(unix))]
-        false
+            .is_some_and(|dir| safe_fs::is_writable(&dir.dir))
     }
 
     pub(crate) fn verify_dir(&self) -> io::Result<()> {
-        #[cfg(unix)]
         if let Some(dir) = self.root_dir() {
             safe_fs::open_dir_creating(dir)?;
         }
@@ -787,18 +584,7 @@ impl StateStore {
         let Some(dir) = self.root_dir() else {
             return Ok(());
         };
-        #[cfg(unix)]
-        return safe_fs::append_trace(dir, file_name, line);
-        #[cfg(not(unix))]
-        {
-            let traces = dir.join("traces");
-            fs::create_dir_all(&traces)?;
-            let mut f = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(traces.join(file_name))?;
-            writeln!(f, "{line}")
-        }
+        safe_fs::append_trace(dir, file_name, line)
     }
 
     /// Write pagination cursor. A `None` cursor leaves the existing cursor untouched.
@@ -859,63 +645,17 @@ impl StateStore {
 
     /// Read any pending fee retry transaction hash for `task_id`.
     pub fn get_pending_fee_retry(&self, task_id: &uuid::Uuid) -> Option<String> {
-        #[cfg(unix)]
-        return crate::fee_ledger::peek(self, task_id);
-        #[cfg(not(unix))]
-        {
-            let path = self.path_for(StateAsset::FeeRetries)?;
-            let raw = fs::read_to_string(path).ok()?;
-            let map: std::collections::HashMap<String, String> = serde_json::from_str(&raw).ok()?;
-            map.get(&task_id.to_string()).cloned()
-        }
+        crate::fee_ledger::peek(self, task_id)
     }
 
     /// Record a pending fee retry transaction hash for `task_id`.
     pub fn record_pending_fee_retry(&self, task_id: &uuid::Uuid, tx_hash: &str) -> io::Result<()> {
-        #[cfg(unix)]
-        return crate::fee_ledger::record_raw(self, task_id, tx_hash);
-        #[cfg(not(unix))]
-        {
-            let Some(path) = self.path_for(StateAsset::FeeRetries) else {
-                return Ok(());
-            };
-            let mut map: std::collections::HashMap<String, String> = if path.exists() {
-                fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|raw| serde_json::from_str(&raw).ok())
-                    .unwrap_or_default()
-            } else {
-                std::collections::HashMap::new()
-            };
-            map.insert(task_id.to_string(), tx_hash.to_string());
-            let body = serde_json::to_vec_pretty(&map)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            Self::atomic_write_file(&path, &body)
-        }
+        crate::fee_ledger::record_raw(self, task_id, tx_hash)
     }
 
     /// Clear any pending fee retry transaction hash for `task_id`.
     pub fn clear_pending_fee_retry(&self, task_id: &uuid::Uuid) -> io::Result<()> {
-        #[cfg(unix)]
-        return crate::fee_ledger::clear_raw(self, task_id);
-        #[cfg(not(unix))]
-        {
-            let Some(path) = self.path_for(StateAsset::FeeRetries) else {
-                return Ok(());
-            };
-            if !path.exists() {
-                return Ok(());
-            }
-            let raw = fs::read_to_string(&path)?;
-            let mut map: std::collections::HashMap<String, String> =
-                serde_json::from_str(&raw).unwrap_or_default();
-            if map.remove(&task_id.to_string()).is_some() {
-                let body = serde_json::to_vec_pretty(&map)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                Self::atomic_write_file(&path, &body)?;
-            }
-            Ok(())
-        }
+        crate::fee_ledger::clear_raw(self, task_id)
     }
 }
 
@@ -923,11 +663,8 @@ fn ensure_dir_gitignore(dir: &Path) {
     let gitignore = dir.join(".gitignore");
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
+    use std::os::unix::fs::OpenOptionsExt;
+    options.mode(0o600);
     match options.open(&gitignore) {
         Ok(mut f) => {
             if let Err(e) = f.write_all(b"*\n") {
@@ -944,11 +681,8 @@ fn ensure_dir_gitignore(dir: &Path) {
 #[cfg(test)]
 pub(crate) fn private_tempdir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     dir
 }
 
@@ -976,7 +710,6 @@ mod tests {
         assert_eq!(none.activate(b"{}").unwrap(), (false, Vec::new()));
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_key_attempt_through_the_store_writes_and_publishes() {
         let tmp = private_tempdir();
@@ -1043,7 +776,6 @@ mod tests {
         let root = store.root_dir().unwrap();
         assert!(root.exists());
 
-        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(root).unwrap().permissions().mode() & 0o777;
@@ -1067,7 +799,6 @@ mod tests {
         StateStore::atomic_write_file(&target, b"secret-data").unwrap();
 
         assert_eq!(fs::read(&target).unwrap(), b"secret-data");
-        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let file_mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
@@ -1153,7 +884,6 @@ mod tests {
         assert_send::<StagedWrite>();
     }
 
-    #[cfg(unix)]
     mod hardening {
         use super::*;
         use std::os::unix::fs::{symlink, PermissionsExt};

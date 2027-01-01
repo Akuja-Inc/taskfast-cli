@@ -9,6 +9,12 @@
 // TODO: tighten doc coverage on public items + remove this allow.
 // Tracked under the rust-best-practices follow-up.
 #![allow(missing_docs)]
+// The cfg_attr reports the error, and the cfg makes it the only one.
+#![cfg_attr(
+    not(any(target_os = "linux", target_os = "macos")),
+    doc = compile_error!("taskfast-cli supports macOS and Linux only")
+)]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 pub(crate) mod bootstrap;
 pub mod cmd;

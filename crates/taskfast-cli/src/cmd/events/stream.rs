@@ -858,25 +858,18 @@ fn install_shutdown_signal() -> ShutdownToken {
     let token = ShutdownToken::new();
     let tclone = token.clone();
     tokio::spawn(async move {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{signal, SignalKind};
-            let mut term = match signal(SignalKind::terminate()) {
-                Ok(s) => s,
-                Err(_) => {
-                    let _ = tokio::signal::ctrl_c().await;
-                    tclone.trigger();
-                    return;
-                }
-            };
-            tokio::select! {
-                _ = term.recv() => {}
-                _ = tokio::signal::ctrl_c() => {}
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = match signal(SignalKind::terminate()) {
+            Ok(s) => s,
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+                tclone.trigger();
+                return;
             }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = tokio::signal::ctrl_c().await;
+        };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
         }
         tclone.trigger();
     });
@@ -1466,7 +1459,6 @@ mod tests {
         assert!(!printed(&first), "{first:?}");
         assert!(first.iter().any(|l| l["sentinel"] == "acked"), "{first:?}");
 
-        #[cfg(unix)]
         {
             std::fs::set_permissions(
                 ack_cache(cfg.path(), port),
@@ -1896,7 +1888,6 @@ mod tests {
         let cfg = crate::state_store::private_tempdir();
         let seen = cfg.path().join("events.seen");
         std::fs::write(&seen, format!("{EVENT_A}\n")).unwrap();
-        #[cfg(unix)]
         std::fs::set_permissions(&seen, std::os::unix::fs::PermissionsExt::from_mode(0o600))
             .unwrap();
         let (_, lines) = stream_until_printed(cfg.path(), EVENT_A).await;
