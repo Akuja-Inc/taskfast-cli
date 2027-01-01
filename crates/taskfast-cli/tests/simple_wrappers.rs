@@ -95,6 +95,37 @@ async fn payment_list_happy_path() {
     assert_eq!(env_value(&envelope)["ok"], true);
 }
 
+#[tokio::test]
+async fn payment_get_prints_the_shares_of_a_finalized_split() {
+    let server = MockServer::start().await;
+    let answer = json!({
+        "task_id": TASK,
+        "amount": "3.500001",
+        "completion_fee": "0.0000",
+        "status": "split",
+        "worker_share": "1.7500",
+        "poster_share": "1.750001",
+        "split_tx_hash": format!("0x{}", "ab".repeat(32)),
+        "split_reason": "No ruling came within 30 days, so each side got half."
+    });
+    Mock::given(method("GET"))
+        .and(path(format!("/tasks/{TASK}/payment")))
+        .and(header("x-api-key", "k"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&answer))
+        .mount(&server)
+        .await;
+    let envelope = payment_cmd::run(
+        &ctx_for(&server),
+        PaymentCommand::Get(PaymentGetArgs {
+            task_id: TASK.into(),
+        }),
+    )
+    .await
+    .expect("payment get ok");
+    assert_eq!(env_value(&envelope)["data"]["payment"], answer);
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
 // ───────────── dispute ─────────────
 
 #[tokio::test]

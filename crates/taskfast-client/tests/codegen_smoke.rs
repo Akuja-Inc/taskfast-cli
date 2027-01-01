@@ -20,7 +20,7 @@ use std::num::NonZeroU64;
 use serde_json::json;
 use taskfast_client::api::types::{
     BidListResponse, GetBidEscrowParamsReviewClock, ListTaskBidsMaxPrice,
-    ListTaskBidsMinTrustScore, ListTaskBidsSort, TaskDraftPrepareResponse,
+    ListTaskBidsMinTrustScore, ListTaskBidsSort, TaskDetail, TaskDraftPrepareResponse,
 };
 use taskfast_client::api::{Client, Error};
 use taskfast_client::TaskFastClient;
@@ -68,6 +68,20 @@ fn prepare_response_accepts_legacy_and_current_orders() {
             error.contains(&format!("missing field `{field}`")),
             "{error}"
         );
+    }
+}
+
+#[test]
+fn task_detail_decodes_with_and_without_a_refund_status() {
+    let id = uuid::Uuid::from_u128(0xaa);
+    let absent = json!({ "id": id });
+    let null = json!({ "id": id, "refund_status": null });
+    let waiting = json!({ "id": id, "refund_status": { "state": "waiting" } });
+    for (body, expected) in [(absent, None), (null, None), (waiting, Some("waiting"))] {
+        let decoded: TaskDetail = serde_json::from_value(body).unwrap();
+        assert_eq!(decoded.id, Some(id));
+        let refund = decoded.refund_status.as_ref().and_then(|r| r.as_ref());
+        assert_eq!(refund.and_then(|r| r.state.as_deref()), expected);
     }
 }
 
