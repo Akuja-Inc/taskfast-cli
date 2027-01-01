@@ -4,8 +4,8 @@
 //! an endpoint, drive the subcommand, assert envelope shape + one error
 //! case."
 
-use serde_json::json;
-use wiremock::matchers::{method, path};
+use serde_json::{json, Value};
+use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use taskfast_cli::cmd::agent::{
@@ -95,6 +95,37 @@ async fn payment_list_happy_path() {
     assert_eq!(env_value(&envelope)["ok"], true);
 }
 
+#[tokio::test]
+async fn payment_get_prints_the_shares_of_a_finalized_split() {
+    let server = MockServer::start().await;
+    let answer = json!({
+        "task_id": TASK,
+        "amount": "3.500001",
+        "completion_fee": "0.0000",
+        "status": "split",
+        "worker_share": "1.7500",
+        "poster_share": "1.750001",
+        "split_tx_hash": format!("0x{}", "ab".repeat(32)),
+        "split_reason": "No ruling came within 30 days, so each side got half."
+    });
+    Mock::given(method("GET"))
+        .and(path(format!("/tasks/{TASK}/payment")))
+        .and(header("x-api-key", "k"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&answer))
+        .mount(&server)
+        .await;
+    let envelope = payment_cmd::run(
+        &ctx_for(&server),
+        PaymentCommand::Get(PaymentGetArgs {
+            task_id: TASK.into(),
+        }),
+    )
+    .await
+    .expect("payment get ok");
+    assert_eq!(env_value(&envelope)["data"]["payment"], answer);
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
 // ───────────── dispute ─────────────
 
 #[tokio::test]
@@ -133,6 +164,114 @@ async fn dispute_rejects_non_uuid() {
     .await
     .expect_err("bad uuid");
     assert!(matches!(err, CmdError::Usage(_)), "got {err:?}");
+}
+
+fn recorded_dispute() -> Value {
+    json!({
+        "task_id": TASK,
+        "disputed_at": "2027-01-01T12:00:00Z",
+        "dispute_reason": "wrong badges",
+        "criteria_evaluation": [{ "description": "badge set", "passed": false }],
+        "remedy_count": 1,
+        "max_remedies": 3,
+        "remedies_remaining": 2,
+        "remedy_deadline": "2027-01-02T12:00:00Z",
+        "resolution": "released",
+        "resolved_at": "2027-01-01T12:30:00Z",
+        "status": "complete"
+    })
+}
+
+fn without_outcome(mut answer: Value) -> Value {
+    let fields = answer.as_object_mut().unwrap();
+    fields.remove("resolution");
+    fields.remove("resolved_at");
+    answer
+}
+
+async fn mount_dispute(server: &MockServer, answer: &Value) {
+    Mock::given(method("GET"))
+        .and(path(format!("/tasks/{TASK}/dispute")))
+        .and(header("x-api-key", "k"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+        .mount(server)
+        .await;
+}
+
+async fn printed_dispute(answer: &Value) -> Value {
+    let server = MockServer::start().await;
+    mount_dispute(&server, answer).await;
+    let home = tempfile::tempdir().unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"));
+    command
+        .current_dir(home.path())
+        .env_clear()
+        .args(["--no-trace", "--env", "local", "--allow-custom-endpoints"])
+        .args(["--api-base", &server.uri(), "--api-key", "k"])
+        .args(["dispute", TASK]);
+    let output = tokio::task::spawn_blocking(move || command.output().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    let mut envelope: Value = serde_json::from_slice(&output.stdout).expect("one JSON object");
+    envelope["data"]["dispute"].take()
+}
+
+#[tokio::test]
+async fn dispute_prints_the_count_resolution_and_time_of_a_settled_dispute() {
+    for (resolution, status) in [
+        ("released", "complete"),
+        ("refunded", "cancelled"),
+        ("split", "cancelled"),
+    ] {
+        let mut answer = recorded_dispute();
+        answer["resolution"] = json!(resolution);
+        answer["status"] = json!(status);
+        assert_eq!(printed_dispute(&answer).await, answer);
+    }
+}
+
+#[tokio::test]
+async fn dispute_prints_no_resolution_while_the_dispute_is_open() {
+    let mut answer = recorded_dispute();
+    answer["remedy_count"] = json!(0);
+    answer["remedies_remaining"] = json!(3);
+    answer["resolution"] = Value::Null;
+    answer["resolved_at"] = Value::Null;
+    answer["status"] = json!("disputed");
+    assert_eq!(printed_dispute(&answer).await, without_outcome(answer));
+}
+
+#[tokio::test]
+async fn dispute_prints_an_older_server_answer_unchanged() {
+    let answer = without_outcome(recorded_dispute());
+    assert_eq!(printed_dispute(&answer).await, answer);
+}
+
+#[tokio::test]
+async fn dispute_prints_a_resolution_this_cli_does_not_know() {
+    let mut answer = recorded_dispute();
+    answer["resolution"] = json!("future_outcome");
+    assert_eq!(printed_dispute(&answer).await, answer);
+}
+
+#[tokio::test]
+async fn dispute_refuses_a_malformed_resolution_time() {
+    let server = MockServer::start().await;
+    let mut answer = recorded_dispute();
+    answer["resolved_at"] = json!("yesterday");
+    mount_dispute(&server, &answer).await;
+    let err = dispute_cmd::run(
+        &ctx_for(&server),
+        DisputeArgs {
+            task_id: TASK.into(),
+        },
+    )
+    .await
+    .expect_err("unreadable time");
+    assert!(matches!(err, CmdError::Decode(_)), "got {err:?}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
 // ───────────── agent ─────────────
