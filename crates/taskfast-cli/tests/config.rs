@@ -700,6 +700,23 @@ fn config_set_unset_removes_only_the_named_field() {
 
 #[cfg(unix)]
 #[test]
+fn config_set_unset_removes_a_null_field() {
+    let tmp = private_tempdir();
+    let path = write_config(
+        tmp.path(),
+        &format!(r#"{{"schema_version":2,"api_key":null,"claim_url":null,{UNKNOWN}}}"#),
+    );
+
+    let out = taskfast(tmp.path(), &["config", "set", "api_key", "--unset"]);
+    let text = assert_saved(&out, &path);
+    assert!(!text.contains("api_key"), "{text}");
+    // A null the command did not name stays.
+    assert!(text.contains(r#""claim_url": null"#), "{text}");
+    assert_keeps_unknown(&text);
+}
+
+#[cfg(unix)]
+#[test]
 fn config_set_writes_an_array_config_as_an_object() {
     let tmp = private_tempdir();
     let path = write_config(tmp.path(), "[2]");
