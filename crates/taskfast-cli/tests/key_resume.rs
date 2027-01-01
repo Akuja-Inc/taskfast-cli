@@ -921,40 +921,73 @@ async fn a_trailing_slash_on_the_api_base_does_not_block_the_retry() {
     assert_eq!(pending_files(&fx.root, "key-"), Vec::<PathBuf>::new());
 }
 
+/// A mint, direct or resumed, that brings back no agent id clears `agent_id`,
+/// and the claim fields it brings back nothing for, also where the file holds
+/// them as `null` (gh#512). A `null` it does not assign stays.
 #[tokio::test]
 async fn a_mint_with_no_agent_id_resumes_without_a_blank_id() {
-    let fx = Fixture::new().await;
-    Mock::given(method("POST"))
-        .and(path("/agents"))
-        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
-            "api_key": PAT_KEY,
-            "name": "taskfast-agent",
-            "status": "active",
-            "capabilities": ["general"],
-        })))
-        .mount(&fx.server)
-        .await;
-    serve_profile_failing_once(&fx.server).await;
-    let config = fx.config("config.json");
-    fs::write(
-        &config,
-        "{\"schema_version\":2,\"agent_id\":\"old-agent\"}\n",
-    )
-    .unwrap();
-    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut kept = Vec::new();
+    for (route, args) in [
+        ("/agents", pat_args as fn() -> Args),
+        ("/new", keyless_args),
+    ] {
+        for resumed in [false, true] {
+            for old in [r#""old-value""#, "null"] {
+                let case = format!("{route} resumed={resumed} old={old}");
+                let fx = Fixture::new().await;
+                // No `agent_id`, `id`, `claim_url` or `expires_at` in the reply.
+                Mock::given(method("POST"))
+                    .and(path(route))
+                    .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                        "api_key": PAT_KEY,
+                        "name": "taskfast-agent",
+                        "status": "active",
+                        "capabilities": ["general"],
+                    })))
+                    .mount(&fx.server)
+                    .await;
+                if resumed {
+                    serve_profile_failing_once(&fx.server).await;
+                } else {
+                    fx.serve_agent().await;
+                }
+                let config = fx.config("config.json");
+                fs::write(
+                    &config,
+                    format!(
+                        r#"{{"schema_version":2,"agent_id":{old},"claim_url":{old},"claim_expires_at":{old},"webhook_url":null,"future_id":18446744073709551617}}"#
+                    ),
+                )
+                .unwrap();
+                fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
 
-    init::run(&fx.ctx("config.json"), pat_args())
-        .await
-        .unwrap_err();
-    let env = init::run(&fx.ctx("config.json"), keyless_args())
-        .await
-        .unwrap();
+                let mut ran = init::run(&fx.ctx("config.json"), args()).await;
+                if resumed {
+                    ran.unwrap_err();
+                    ran = init::run(&fx.ctx("config.json"), keyless_args()).await;
+                }
+                let env = ran.unwrap_or_else(|e| panic!("{case}: {e}"));
 
-    let saved: serde_json::Value =
-        serde_json::from_slice(&fs::read(fx.config("config.json")).unwrap()).unwrap();
-    assert_eq!(saved.get("agent_id"), None);
-    let shown = serde_json::to_value(&env).unwrap();
-    assert!(!shown.to_string().contains("\"id\":\"\""), "{shown}");
+                assert_eq!(mints(&fx.server).await, 1, "{case}");
+                assert_eq!(stored_key(&config).as_deref(), Some(PAT_KEY), "{case}");
+                let text = fs::read_to_string(&config).unwrap();
+                kept.extend(
+                    ["agent_id", "claim_url", "claim_expires_at"]
+                        .into_iter()
+                        .filter(|key| text.contains(key))
+                        .map(|key| format!("{case}: {key}")),
+                );
+                assert!(text.contains(r#""webhook_url": null"#), "{case}: {text}");
+                assert!(
+                    text.contains(r#""future_id": 18446744073709551617"#),
+                    "{case}: {text}"
+                );
+                let shown = serde_json::to_value(&env).unwrap();
+                assert!(!shown.to_string().contains("\"id\":\"\""), "{shown}");
+            }
+        }
+    }
+    assert_eq!(kept, Vec::<String>::new());
 }
 
 #[tokio::test]

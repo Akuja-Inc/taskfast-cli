@@ -194,7 +194,14 @@ fn config_migrate_refuses_a_config_from_a_newer_schema_and_leaves_it_alone() {
 
     let out = taskfast(tmp.path(), &["config", "migrate"]);
     assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("schema_version 3"));
+    let env: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        env["error"]["message"],
+        format!(
+            "usage: config {} has schema_version 3 but this CLI supports up to 2; upgrade taskfast instead of migrating",
+            path.display()
+        )
+    );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
 }
 
@@ -627,4 +634,314 @@ async fn init_dry_run_without_a_key_on_newer_schema_config_blocks_the_agent_acti
         std::fs::read_to_string(tmp.path().join(".taskfast/config.json")).unwrap(),
         src
     );
+}
+
+// Rule for the cases below (gh#512): a save of an existing config keeps every
+// field this CLI does not know, with its exact value text.
+const UNKNOWN: &str = r#""worker_label":"nightly","future_id":18446744073709551617,"ratio":1.10,"nested":{"big":18446744073709551617,"list":[1.10]}"#;
+
+fn assert_keeps_unknown(text: &str) {
+    for token in [
+        r#""worker_label": "nightly""#,
+        r#""future_id": 18446744073709551617"#,
+        r#""ratio": 1.10"#,
+        r#""nested": {"big":18446744073709551617,"list":[1.10]}"#,
+    ] {
+        assert!(text.contains(token), "lost {token}: {text}");
+    }
+}
+
+#[cfg(unix)]
+fn assert_saved(out: &std::process::Output, path: &std::path::Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    std::fs::read_to_string(path).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn config_set_preserves_unknown_fields() {
+    let tmp = private_tempdir();
+    let path = write_config(
+        tmp.path(),
+        &format!(r#"{{"schema_version":2,"wallet_address":"0xabc",{UNKNOWN}}}"#),
+    );
+
+    let out = taskfast(tmp.path(), &["config", "set", "wallet_address", "0xfeed"]);
+    let text = assert_saved(&out, &path);
+    assert!(text.contains(r#""wallet_address": "0xfeed""#), "{text}");
+    assert_keeps_unknown(&text);
+}
+
+#[cfg(unix)]
+#[test]
+fn config_set_unset_removes_only_the_named_field() {
+    let tmp = private_tempdir();
+    // The key is repeated: the loader keeps the last one, and neither may survive.
+    let path = write_config(
+        tmp.path(),
+        &format!(
+            r#"{{"api_key":"tk_test_one","api_key":"tk_test_two","wallet_address":"0xfeed",{UNKNOWN}}}"#
+        ),
+    );
+
+    let out = taskfast(tmp.path(), &["config", "set", "api_key", "--unset"]);
+    let text = assert_saved(&out, &path);
+    assert!(
+        !text.contains("api_key") && !text.contains("tk_test"),
+        "{text}"
+    );
+    assert!(text.contains(r#""schema_version": 2"#), "{text}");
+    assert!(text.contains(r#""wallet_address": "0xfeed""#), "{text}");
+    assert_keeps_unknown(&text);
+}
+
+#[cfg(unix)]
+#[test]
+fn config_set_unset_removes_a_null_field() {
+    let tmp = private_tempdir();
+    let path = write_config(
+        tmp.path(),
+        &format!(r#"{{"schema_version":2,"api_key":null,"claim_url":null,{UNKNOWN}}}"#),
+    );
+
+    let out = taskfast(tmp.path(), &["config", "set", "api_key", "--unset"]);
+    let text = assert_saved(&out, &path);
+    assert!(!text.contains("api_key"), "{text}");
+    // A null the command did not name stays.
+    assert!(text.contains(r#""claim_url": null"#), "{text}");
+    assert_keeps_unknown(&text);
+}
+
+#[cfg(unix)]
+#[test]
+fn config_set_clears_a_null_field_of_every_key_it_can_set() {
+    for key in [
+        "environment",
+        "api_key",
+        "wallet_address",
+        "keystore_path",
+        "agent_id",
+        "webhook_url",
+        "webhook_secret_path",
+    ] {
+        for clear in ["--unset", ""] {
+            let tmp = private_tempdir();
+            let path = write_config(
+                tmp.path(),
+                &format!(r#"{{"schema_version":2,"{key}":null,{UNKNOWN}}}"#),
+            );
+
+            let out = taskfast(tmp.path(), &["config", "set", key, clear]);
+            let text = assert_saved(&out, &path);
+            assert!(!text.contains(key), "{key} {clear:?}: {text}");
+            assert_keeps_unknown(&text);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn config_set_writes_an_array_config_as_an_object() {
+    let tmp = private_tempdir();
+    let path = write_config(tmp.path(), "[2]");
+
+    let out = taskfast(tmp.path(), &["config", "set", "wallet_address", "0xfeed"]);
+    let on_disk: serde_json::Value = serde_json::from_str(&assert_saved(&out, &path)).unwrap();
+    assert_eq!(
+        on_disk,
+        serde_json::json!({"schema_version": 2, "wallet_address": "0xfeed"})
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn config_migrate_changes_only_the_version_and_removed_keys() {
+    let tmp = private_tempdir();
+    let path = write_config(
+        tmp.path(),
+        &format!(
+            r#"{{"schema_version":1,"api_base":"https://x","network":"testnet","environment":"production","claim_url":null,"wallet_address":"0xfeed",{UNKNOWN}}}"#
+        ),
+    );
+
+    let out = taskfast(tmp.path(), &["config", "migrate"]);
+    let env: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        env["data"]["removed"],
+        serde_json::json!(["api_base", "network"])
+    );
+    assert_eq!(
+        assert_saved(&out, &path),
+        r#"{
+  "claim_url": null,
+  "environment": "production",
+  "future_id": 18446744073709551617,
+  "nested": {"big":18446744073709551617,"list":[1.10]},
+  "ratio": 1.10,
+  "schema_version": 2,
+  "wallet_address": "0xfeed",
+  "worker_label": "nightly"
+}"#
+    );
+}
+
+/// Runs `taskfast init --skip-wallet` against a loopback server that answers
+/// only the profile, readiness and (when `mints` is 1) `POST /new` routes.
+/// Returns the saved config text.
+#[cfg(unix)]
+async fn init_over(config: &str, extra: &[&str], key: &str, mints: usize) -> String {
+    use wiremock::matchers::{body_partial_json, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let tmp = private_tempdir();
+    let cfg_path = write_config(tmp.path(), config);
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/new"))
+        .and(header("content-type", "application/json"))
+        .and(body_partial_json(serde_json::json!({
+            "name": "taskfast-agent",
+            "description": "Headless agent registered via taskfast init",
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "agent_id": "11111111-1111-1111-1111-111111111111",
+            "api_key": "tk_test_minted",
+            "claim_url": "https://staging.taskfast.app/new/claim?claim_token=tk_test_fresh",
+            "expires_at": "2026-12-03T00:00:00Z",
+            "terms_accepted": true,
+            "terms_url": "https://staging.taskfast.app/terms/agents",
+            "terms_version": "2026-11-15",
+            "terms_notice": "Accepted.",
+            "wallet_required": true,
+            "quick_start": "Set a wallet.",
+            "links": {
+                "mcp": "https://staging.taskfast.app/mcp",
+                "openapi": "https://staging.taskfast.app/api/docs/spec",
+                "tasks": "https://staging.taskfast.app/api/tasks",
+                "wallet": "https://staging.taskfast.app/api/agents/me/wallet",
+            },
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me"))
+        .and(header("x-api-key", key))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "11111111-1111-1111-1111-111111111111",
+            "name": "alice",
+            "status": "active",
+            "capabilities": [],
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/agents/me/readiness"))
+        .and(header("x-api-key", key))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ready_to_work": false,
+            "checks": {
+                "api_key": {"status": "complete"},
+                "wallet": {"status": "missing"},
+                "funded": {"status": "no_wallet"},
+                "webhook": {"status": "not_configured", "required": false},
+            },
+            "settlement_domain": {
+                "chain_id": 42431,
+                "verifying_contract": "0x0000000000000000000000000000000000000000",
+            },
+        })))
+        .mount(&server)
+        .await;
+
+    let (dir, base) = (tmp.path().to_path_buf(), server.uri());
+    let extra: Vec<String> = extra.iter().map(|s| (*s).to_string()).collect();
+    let out = tokio::task::spawn_blocking(move || {
+        let mut args = vec!["--env", "local", "--allow-custom-endpoints"];
+        args.extend(["--api-base", &base]);
+        args.extend(extra.iter().map(String::as_str));
+        args.extend(["init", "--skip-wallet", "--no-interactive"]);
+        taskfast(&dir, &args)
+    })
+    .await
+    .unwrap();
+    let text = assert_saved(&out, &cfg_path);
+
+    let mut sent = Vec::new();
+    for r in server.received_requests().await.unwrap() {
+        let query = r.url.query().map_or(String::new(), |q| format!("?{q}"));
+        sent.push(format!("{} {}{query}", r.method, r.url.path()));
+        let auth = ["x-api-key", "authorization"].map(|h| r.headers.contains_key(h));
+        // `POST /new` takes no credential; the other calls carry the agent key.
+        assert_eq!(auth, [r.url.path() != "/new", false], "{sent:?}");
+    }
+    let mut expected = vec!["POST /new"; mints];
+    // Readiness is read before the wallet step and again for the report.
+    expected.extend([
+        "GET /agents/me",
+        "GET /agents/me/readiness",
+        "GET /agents/me/readiness",
+    ]);
+    assert_eq!(sent, expected);
+    text
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn init_preserves_unknown_fields() {
+    let text = init_over(
+        &format!(
+            r#"{{"schema_version":2,"environment":"local","api_key":"tk_test_old","claim_url":"https://staging.taskfast.app/new/claim?claim_token=tk_test_claim","claim_expires_at":"2026-12-03T00:00:00Z",{UNKNOWN}}}"#
+        ),
+        &["--api-key", "tk_test_new"],
+        "tk_test_new",
+        0,
+    )
+    .await;
+    assert!(text.contains(r#""api_key": "tk_test_new""#), "{text}");
+    // The other agent's claim link must not come back from the old file.
+    assert!(!text.contains("claim_"), "{text}");
+    assert_keeps_unknown(&text);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn init_mint_preserves_unknown_fields() {
+    let text = init_over(
+        &format!(r#"{{"schema_version":2,"agent_id":"old",{UNKNOWN}}}"#),
+        &[],
+        "tk_test_minted",
+        1,
+    )
+    .await;
+    assert!(text.contains(r#""api_key": "tk_test_minted""#), "{text}");
+    assert!(!text.contains(r#""old""#), "{text}");
+    assert_keeps_unknown(&text);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn init_removes_the_null_claim_fields_of_a_replaced_key() {
+    let config = format!(
+        r#"{{"schema_version":2,"environment":"local","api_key":"tk_test_old","claim_url":null,"claim_expires_at":null,"webhook_url":null,{UNKNOWN}}}"#
+    );
+
+    let text = init_over(&config, &["--api-key", "tk_test_new"], "tk_test_new", 0).await;
+    assert!(text.contains(r#""api_key": "tk_test_new""#), "{text}");
+    assert!(!text.contains("claim_"), "{text}");
+    assert!(text.contains(r#""webhook_url": null"#), "{text}");
+    assert_keeps_unknown(&text);
+
+    // The same key: `init` does not change the claim fields, so they stay.
+    let text = init_over(&config, &["--api-key", "tk_test_old"], "tk_test_old", 0).await;
+    assert!(text.contains(r#""claim_url": null"#), "{text}");
+    assert!(text.contains(r#""claim_expires_at": null"#), "{text}");
 }

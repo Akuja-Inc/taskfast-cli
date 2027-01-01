@@ -150,7 +150,10 @@ fn set(ctx: &Ctx, args: SetArgs) -> CmdResult {
         Vec::new()
     };
     let paths: Vec<String> = retired.iter().map(|r| r.path().to_string()).collect();
-    let written = match cfg.save_reporting(&ctx.config_path, baseline) {
+    let cleared = Vec::from_iter(value.is_none().then(|| args.key.clone()));
+    let saved = Config::stage(&ctx.config_path)
+        .and_then(|stage| cfg.commit_staged(stage.with_baseline(baseline).clearing(&cleared)));
+    let written = match saved {
         Ok(written) => written,
         Err(e) => {
             let left = restore_key_records(retired);
@@ -239,18 +242,10 @@ pub fn migrate_with(ctx: &Ctx, input: Option<crate::config::RawConfig>) -> CmdRe
             }),
         ));
     };
-    let baseline = Some(bytes.clone());
-    let mut removed: Vec<String> = Vec::new();
-    if let Some(obj) = raw.as_object_mut() {
-        for k in ["api_base", "network"] {
-            if obj.remove(k).is_some() {
-                removed.push(k.to_string());
-            }
-        }
-    }
+    let removed = crate::config::take_removed_keys(&mut raw);
     let mut cfg: Config = serde_json::from_value(raw)
         .map_err(|e| CmdError::Usage(format!("re-parse migrated config: {e}")))?;
-    if cfg.schema_version > crate::config::CURRENT_SCHEMA_VERSION {
+    if cfg.is_newer_schema() {
         return Err(CmdError::Usage(format!(
             "config {} has schema_version {} but this CLI supports up to {}; upgrade taskfast instead of migrating",
             path.display(),
@@ -260,25 +255,9 @@ pub fn migrate_with(ctx: &Ctx, input: Option<crate::config::RawConfig>) -> CmdRe
     }
     let written = if ctx.dry_run {
         false
-    } else if let Ok(mut fields) = serde_json::from_slice::<
-        std::collections::BTreeMap<String, Box<serde_json::value::RawValue>>,
-    >(&bytes)
-    {
-        fields.remove("api_base");
-        fields.remove("network");
-        fields.insert(
-            "schema_version".to_string(),
-            serde_json::value::RawValue::from_string(
-                crate::config::CURRENT_SCHEMA_VERSION.to_string(),
-            )
-            .map_err(|e| CmdError::Usage(format!("migrated config: {e}")))?,
-        );
-        let body = serde_json::to_vec_pretty(&fields)
-            .map_err(|e| CmdError::Usage(format!("migrated config: {e}")))?;
-        Config::save_body_reporting(&body, path, baseline)?
     } else {
         cfg.schema_version = crate::config::CURRENT_SCHEMA_VERSION;
-        cfg.save_reporting(path, baseline)?
+        cfg.save_reporting(path, Some(bytes))?
     };
     Ok(Envelope::success(
         ctx.environment,
@@ -345,14 +324,11 @@ fn apply_set(cfg: &mut Config, key: &str, value: Option<&str>) -> Result<(), Cmd
 }
 
 fn parse_environment(s: &str) -> Result<Environment, CmdError> {
-    match s {
-        "prod" | "production" => Ok(Environment::Prod),
-        "staging" => Ok(Environment::Staging),
-        "local" => Ok(Environment::Local),
-        other => Err(CmdError::Usage(format!(
-            "unknown environment `{other}`; expected prod | staging | local"
-        ))),
-    }
+    crate::config::environment_named(s).ok_or_else(|| {
+        CmdError::Usage(format!(
+            "unknown environment `{s}`; expected prod | staging | local"
+        ))
+    })
 }
 
 /// JSON projection of a single field — used by `set` to surface the
@@ -483,7 +459,10 @@ mod tests {
         assert!(apply_set(&mut cfg, "environment", Some("local")).is_ok());
         assert_eq!(cfg.environment, Some(Environment::Local));
         let err = apply_set(&mut cfg, "environment", Some("moon")).unwrap_err();
-        assert!(matches!(err, CmdError::Usage(_)));
+        assert!(matches!(
+            err,
+            CmdError::Usage(msg) if msg == "unknown environment `moon`; expected prod | staging | local"
+        ));
     }
 
     #[test]
@@ -499,7 +478,7 @@ mod tests {
     #[test]
     fn apply_set_rejects_removed_keys_with_migration_hint() {
         let mut cfg = Config::default();
-        for key in ["api_base", "network"] {
+        for &key in crate::config::LEGACY_REMOVED_KEYS {
             let err = apply_set(&mut cfg, key, Some("x")).unwrap_err();
             match err {
                 CmdError::Usage(msg) => {

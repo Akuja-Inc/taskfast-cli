@@ -2676,3 +2676,108 @@ async fn init_ignores_secret_path_when_webhook_url_is_blank() {
     let v = init_with_webhook_ok(args, cfg).await;
     assert_eq!(v["data"]["webhook"]["status"], "skipped");
 }
+
+/// A mint saves through the key activation, not the staged write (gh#512).
+#[tokio::test]
+async fn human_api_key_mint_removes_the_null_claim_fields() {
+    use std::os::unix::fs::PermissionsExt;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/agents"))
+        .and(header("x-api-key", "tf_user_test"))
+        .and(header("content-type", "application/json"))
+        .and(wiremock::matchers::body_json(json!({
+            "name": "taskfast-agent",
+            "description": "Headless agent registered via taskfast init",
+            "capabilities": ["general"],
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": MINTED_AGENT_ID,
+            "api_key": MINTED_KEY,
+            "name": "taskfast-agent",
+            "status": "active",
+        })))
+        .mount(&server)
+        .await;
+    for (route, reply) in [
+        (
+            "/agents/me",
+            json!({"id": MINTED_AGENT_ID, "name": "alice", "status": "active", "capabilities": []}),
+        ),
+        (
+            "/agents/me/readiness",
+            json!({
+                "ready_to_work": true,
+                "checks": {
+                    "api_key": {"status": "complete"},
+                    "wallet": {"status": "complete"},
+                    "funded": {"status": "complete"},
+                    "webhook": {"status": "not_configured", "required": false},
+                },
+                "settlement_domain": {
+                    "chain_id": 42431,
+                    "verifying_contract": "0x0000000000000000000000000000000000000000",
+                },
+            }),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .and(header("x-api-key", MINTED_KEY))
+            .respond_with(ResponseTemplate::new(200).set_body_json(reply))
+            .mount(&server)
+            .await;
+    }
+
+    let tmp = private_tempdir();
+    let cfg_path = config_path_in(tmp.path());
+    let dir = cfg_path.parent().unwrap();
+    fs::create_dir_all(dir).unwrap();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        &cfg_path,
+        r#"{"schema_version":2,"claim_url":null,"claim_expires_at":null,"worker_label":"nightly"}"#,
+    )
+    .unwrap();
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut args = base_args();
+    args.human_api_key = Some("tf_user_test".into());
+
+    run(&ctx_for(&server, None, cfg_path.clone(), false), args)
+        .await
+        .expect("mint path should succeed");
+
+    let text = fs::read_to_string(&cfg_path).unwrap();
+    assert!(text.contains(MINTED_KEY), "{text}");
+    assert!(!text.contains("claim_"), "{text}");
+    assert!(text.contains(r#""worker_label": "nightly""#), "{text}");
+
+    let sent: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let query = r.url.query().map_or(String::new(), |q| format!("?{q}"));
+            let header = |name| r.headers.get(name).map(|v| v.to_str().unwrap().to_string());
+            format!(
+                "{} {}{query} key={:?} authorization={:?}",
+                r.method,
+                r.url.path(),
+                header("x-api-key"),
+                header("authorization"),
+            )
+        })
+        .collect();
+    let call = |line: &str, key: &str| format!("{line} key={:?} authorization=None", Some(key));
+    // Readiness is read before the wallet step and again for the report.
+    assert_eq!(
+        sent,
+        [
+            call("POST /agents", "tf_user_test"),
+            call("GET /agents/me", MINTED_KEY),
+            call("GET /agents/me/readiness", MINTED_KEY),
+            call("GET /agents/me/readiness", MINTED_KEY),
+        ]
+    );
+}

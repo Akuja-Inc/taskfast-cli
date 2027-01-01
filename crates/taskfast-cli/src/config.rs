@@ -28,6 +28,9 @@
 //! Unknown fields are tolerated (default serde behaviour). A file with a
 //! newer `schema_version` logs a warning and loads what it recognises —
 //! it does not fail, so an older CLI doesn't brick a newer config dir.
+//! `init`, `config set` and `config migrate` keep the fields this CLI does not
+//! know, with their exact value text, when they save over a JSON object.
+//! [`Config::save`] has no loaded bytes and writes the typed fields only.
 //!
 //! # Secrets
 //!
@@ -38,9 +41,11 @@
 //! and the containing `.taskfast/` directory is intended to be git-ignored.
 //! `taskfast config show` masks both unless `--reveal` is passed.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use thiserror::Error;
 
 use crate::Environment;
@@ -61,7 +66,19 @@ pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 /// Keys removed at schema v2. Loading a file that still carries any of
 /// these triggers [`ConfigError::LegacyFields`] so a stale config never
 /// silently misroutes traffic post-migration.
-const LEGACY_REMOVED_KEYS: &[&str] = &["api_base", "network"];
+pub(crate) const LEGACY_REMOVED_KEYS: &[&str] = &["api_base", "network"];
+
+/// Takes the removed keys out of a parsed config and names the ones it had.
+pub(crate) fn take_removed_keys(raw: &mut serde_json::Value) -> Vec<String> {
+    let Some(obj) = raw.as_object_mut() else {
+        return Vec::new();
+    };
+    LEGACY_REMOVED_KEYS
+        .iter()
+        .filter(|k| obj.remove(**k).is_some())
+        .map(|k| (*k).to_string())
+        .collect()
+}
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -90,10 +107,15 @@ pub(crate) type ConfigBaseline = Option<Vec<u8>>;
 /// A config file as parsed JSON plus the exact bytes it was read from.
 pub type RawConfig = (serde_json::Value, Vec<u8>);
 
+/// A JSON object whose values keep their source text, so a number too large
+/// for `u64` is written back digit for digit.
+type RawObject = BTreeMap<String, Box<RawValue>>;
+
 pub(crate) struct ConfigStage {
     path: PathBuf,
     staged: Option<crate::state_store::StagedWrite>,
     baseline: Option<ConfigBaseline>,
+    cleared: Vec<String>,
 }
 
 impl ConfigStage {
@@ -103,6 +125,13 @@ impl ConfigStage {
 
     pub(crate) fn with_baseline(mut self, baseline: ConfigBaseline) -> Self {
         self.baseline = Some(baseline);
+        self
+    }
+
+    /// Keys the command unsets. Each leaves the file even where the file has it
+    /// as `null`, which the typed config cannot tell from absent.
+    pub(crate) fn clearing(mut self, keys: &[String]) -> Self {
+        self.cleared = keys.to_vec();
         self
     }
 }
@@ -220,27 +249,21 @@ impl Config {
     }
 
     pub(crate) fn load_baselined(path: &Path) -> Result<(Self, ConfigBaseline), ConfigError> {
-        let Some((raw, src)) = Self::load_raw(path)? else {
+        let Some((mut raw, src)) = Self::load_raw(path)? else {
             return Ok((Self::default(), None));
         };
-        if let Some(obj) = raw.as_object() {
-            let legacy: Vec<String> = LEGACY_REMOVED_KEYS
-                .iter()
-                .filter(|k| obj.contains_key(**k))
-                .map(|k| (*k).to_string())
-                .collect();
-            if !legacy.is_empty() {
-                return Err(ConfigError::LegacyFields {
-                    path: path.to_path_buf(),
-                    fields: legacy,
-                });
-            }
+        let legacy = take_removed_keys(&mut raw);
+        if !legacy.is_empty() {
+            return Err(ConfigError::LegacyFields {
+                path: path.to_path_buf(),
+                fields: legacy,
+            });
         }
         let cfg: Config = serde_json::from_value(raw).map_err(|source| ConfigError::Parse {
             path: path.to_path_buf(),
             source,
         })?;
-        if cfg.schema_version > CURRENT_SCHEMA_VERSION {
+        if cfg.is_newer_schema() {
             tracing::warn!(
                 file = %path.display(),
                 file_version = cfg.schema_version,
@@ -280,11 +303,7 @@ impl Config {
             return Ok((Self::default(), None));
         };
         let mut stripped = raw.clone();
-        if let Some(obj) = stripped.as_object_mut() {
-            for k in LEGACY_REMOVED_KEYS {
-                obj.remove(*k);
-            }
-        }
+        take_removed_keys(&mut stripped);
         let cfg = serde_json::from_value(stripped).map_err(|source| ConfigError::Parse {
             path: path.to_path_buf(),
             source,
@@ -311,8 +330,13 @@ impl Config {
         self.commit_staged(Self::stage(path)?.with_baseline(baseline))
     }
 
+    /// Written by a newer CLI: it loads, and nothing here rewrites it.
+    pub(crate) fn is_newer_schema(&self) -> bool {
+        self.schema_version > CURRENT_SCHEMA_VERSION
+    }
+
     pub(crate) fn ensure_writable(&self, path: &Path) -> Result<(), ConfigError> {
-        if self.schema_version > CURRENT_SCHEMA_VERSION {
+        if self.is_newer_schema() {
             return Err(ConfigError::Io {
                 path: path.to_path_buf(),
                 source: std::io::Error::new(
@@ -331,16 +355,53 @@ impl Config {
         Ok(())
     }
 
-    pub(crate) fn body(&self, path: &Path) -> Result<Vec<u8>, ConfigError> {
+    /// The text to write: this config merged into the JSON object in
+    /// `baseline`, the bytes it was loaded from. A key is rewritten only when
+    /// its value changed, dropped when it was removed at this schema or has no
+    /// value and either had one or is named by `cleared`, and otherwise kept as
+    /// it was. Without an object to merge into (no
+    /// file, or an array) the typed config is the whole file.
+    pub(crate) fn body(
+        &self,
+        path: &Path,
+        baseline: Option<&[u8]>,
+        cleared: &[String],
+    ) -> Result<Vec<u8>, ConfigError> {
         self.ensure_writable(path)?;
         let mut to_write = self.clone();
         if to_write.schema_version == 0 {
             to_write.schema_version = CURRENT_SCHEMA_VERSION;
         }
-        serde_json::to_vec_pretty(&to_write).map_err(|source| ConfigError::Parse {
+        let parse = |source| ConfigError::Parse {
             path: path.to_path_buf(),
             source,
-        })
+        };
+        let Some((src, mut fields)) =
+            baseline.and_then(|src| Some((src, serde_json::from_slice::<RawObject>(src).ok()?)))
+        else {
+            return serde_json::to_vec_pretty(&to_write).map_err(parse);
+        };
+        // Through `Value`, as `load_raw` reads it: a repeated key keeps the last one.
+        let loaded: Self = serde_json::from_slice(src)
+            .and_then(serde_json::from_value)
+            .map_err(parse)?;
+        let before = loaded.known_fields().map_err(parse)?;
+        let after = to_write.known_fields().map_err(parse)?;
+        fields.retain(|key, _| {
+            !LEGACY_REMOVED_KEYS.contains(&key.as_str())
+                && (after.contains_key(key) || !(before.contains_key(key) || cleared.contains(key)))
+        });
+        for (key, value) in after {
+            if before.get(&key).map(|old| old.get()) != Some(value.get()) {
+                fields.insert(key, value);
+            }
+        }
+        serde_json::to_vec_pretty(&fields).map_err(parse)
+    }
+
+    /// The fields this CLI knows and has a value for, as `save` would write them.
+    fn known_fields(&self) -> serde_json::Result<RawObject> {
+        serde_json::from_slice(&serde_json::to_vec(self)?)
     }
 
     pub(crate) fn stage(path: &Path) -> Result<ConfigStage, ConfigError> {
@@ -353,6 +414,7 @@ impl Config {
                 path: path.to_path_buf(),
                 staged: None,
                 baseline: None,
+                cleared: Vec::new(),
             });
         }
         let staged = Some(crate::state_store::StateStore::stage_config(path).map_err(io)?);
@@ -360,26 +422,17 @@ impl Config {
             path: path.to_path_buf(),
             staged,
             baseline: None,
+            cleared: Vec::new(),
         })
     }
 
     pub(crate) fn commit_staged(&self, stage: ConfigStage) -> Result<bool, ConfigError> {
-        self.commit_with(stage)
-    }
-
-    fn commit_with(&self, stage: ConfigStage) -> Result<bool, ConfigError> {
-        let body = self.body(&stage.path)?;
+        let body = self.body(
+            &stage.path,
+            stage.baseline.as_ref().and_then(Option::as_deref),
+            &stage.cleared,
+        )?;
         Self::commit_body(stage, &body)
-    }
-
-    /// Save `body` as the file's exact JSON text through the same guarded
-    /// write as [`Self::save_reporting`].
-    pub(crate) fn save_body_reporting(
-        body: &[u8],
-        path: &Path,
-        baseline: ConfigBaseline,
-    ) -> Result<bool, ConfigError> {
-        Self::commit_body(Self::stage(path)?.with_baseline(baseline), body)
     }
 
     fn commit_body(stage: ConfigStage, body: &[u8]) -> Result<bool, ConfigError> {
@@ -387,6 +440,7 @@ impl Config {
             path,
             staged,
             baseline,
+            ..
         } = stage;
         if crate::state_store::StateStore::from_config_path(&path).is_ephemeral() {
             return Ok(false);
@@ -428,17 +482,24 @@ impl Serialize for Environment {
     }
 }
 
+/// The environment a config value or `config set` argument names.
+pub(crate) fn environment_named(name: &str) -> Option<Environment> {
+    match name {
+        "prod" | "production" => Some(Environment::Prod),
+        "staging" => Some(Environment::Staging),
+        "local" => Some(Environment::Local),
+        _ => None,
+    }
+}
+
 impl<'de> Deserialize<'de> for Environment {
     fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
         let s = String::deserialize(de)?;
-        match s.as_str() {
-            "prod" | "production" => Ok(Self::Prod),
-            "staging" => Ok(Self::Staging),
-            "local" => Ok(Self::Local),
-            other => Err(serde::de::Error::custom(format!(
-                "unknown environment {other:?}; expected prod | staging | local"
-            ))),
-        }
+        environment_named(&s).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "unknown environment {s:?}; expected prod | staging | local"
+            ))
+        })
     }
 }
 
@@ -504,13 +565,15 @@ mod tests {
             matches!(&err, ConfigError::Io { source, .. } if source.kind() == std::io::ErrorKind::InvalidInput),
             "{err}"
         );
-        let msg = err.to_string();
-        assert!(msg.contains(&path.display().to_string()), "{msg}");
-        assert!(
-            msg.contains(&(CURRENT_SCHEMA_VERSION + 1).to_string()),
-            "{msg}"
+        let p = path.display();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "I/O on {p}: config {p} has schema_version 3, newer than this CLI's 2; refusing \
+                 to save because it would drop fields this CLI does not know. Upgrade \
+                 taskfast-cli and re-run."
+            )
         );
-        assert!(msg.contains("Upgrade"), "{msg}");
         assert_eq!(fs::read_to_string(&path).unwrap(), src);
     }
 
@@ -904,9 +967,11 @@ mod tests {
 
     #[test]
     fn environment_rejects_unknown() {
-        let body = r#"{ "environment": "moon" }"#;
-        let err = serde_json::from_str::<Config>(body).unwrap_err();
-        assert!(err.to_string().contains("moon"));
+        let err = serde_json::from_value::<Environment>("moon".into()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            r#"unknown environment "moon"; expected prod | staging | local"#
+        );
     }
 
     #[test]
