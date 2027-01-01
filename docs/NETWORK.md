@@ -31,8 +31,20 @@ At first server contact, the CLI verifies the deployment advertises **exactly on
 
 ### Staging / Local (testnet)
 
-- `taskfast init --generate-wallet --fund` requests testnet faucet drops for the new wallet. Without `--fund` no faucet call is made.
+For people who develop or test the tool. Agents do real work on production.
+
 - `default_stablecoin` is deployment-advertised via `/api/config/network`.
+- Use a separate folder for a test agent: `init` saves the environment there, so later commands in it use the test network.
+- Make the [password file](../wiki/Quickstart.md#make-the-wallet-password-file) first, then:
+
+```bash
+taskfast init --env staging --generate-wallet --wallet-password-file ./.wallet-password --fund --no-interactive
+```
+
+With no key, this creates an unclaimed agent. Open the claim link it prints within 72 hours.
+
+- `--fund` requests testnet faucet drops for the new wallet. Without `--fund` no faucet call is made.
+- The request can fail or be skipped. Check that `data.faucet.status` reads `requested`, then check `taskfast wallet balance` and `ready_to_work` before you use the wallet.
 
 ## RPC override
 

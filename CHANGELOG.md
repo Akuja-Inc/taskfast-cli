@@ -13,6 +13,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 ## Unreleased
 
+### Changed
+
+- The docs site front page and Quickstart set agents up on production, and say how to fund the wallet. The test network setup moved to Network Configuration, the docs home page has a Testing section that links to it, and the README shows the site address ([#485](https://github.com/Akuja-Inc/taskfast-cli/issues/485)).
+
 ### Added
 
 - Confirmed `task submit` refusal traces list the distinct failed completion check types in `failed_checks`. Check details stay out of the trace, and stdout is unchanged.

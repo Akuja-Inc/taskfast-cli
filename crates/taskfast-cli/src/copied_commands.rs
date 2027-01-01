@@ -14,6 +14,8 @@ const DOCS: &[&str] = &[
     "wiki/Commands-and-Exit-Codes.md",
     "wiki/Commands-Webhook.md",
     "wiki/Agent-Poster-Loop.md",
+    "wiki/Network-Configuration.md",
+    "docs/NETWORK.md",
     "site/index.html",
     "scripts/build-wiki-site.mjs",
     "site/prompts/_rules.txt",
@@ -333,6 +335,43 @@ fn bid_reads_in_the_reference_pages_parse() {
         assert!(checked > 0, "{path}: no bid read found");
         assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     }
+}
+
+/// What a new user or agent reads to get set up. `scripts/build-wiki-site.mjs`
+/// writes llms.txt.
+const SETUP_PAGES: &[&str] = &[
+    "site/index.html",
+    "wiki/Home.md",
+    "wiki/Quickstart.md",
+    "scripts/build-wiki-site.mjs",
+    "site/prompts/_rules.txt",
+    "site/prompts/_hire.txt",
+    "site/prompts/_work.txt",
+    "site/prompts/hire.txt",
+    "site/prompts/work.txt",
+    "site/prompts/both.txt",
+];
+
+/// Rule (Akuja-Inc/taskfast-cli#485): agents work on production, so setup
+/// pages never send a new user to the test network.
+#[test]
+fn setup_pages_do_not_name_the_test_network_setup() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut wrong = Vec::new();
+    for path in SETUP_PAGES {
+        let text = std::fs::read_to_string(root.join(path)).unwrap();
+        for word in [
+            "--env staging",
+            "--env=staging",
+            "TASKFAST_ENV=staging",
+            "--fund",
+        ] {
+            if text.contains(word) {
+                wrong.push(format!("{path}: {word}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
 /// Each way a command can be written is read, so a bad one there fails.
