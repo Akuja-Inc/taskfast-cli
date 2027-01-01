@@ -4,8 +4,8 @@
 //!
 //! The two commands reach the directory differently on purpose (gh#296): poll
 //! opens it once and keeps it, stream checks its path on each operation.
-//! README.md, "Event state": the cursor and the seen ids live next to the
-//! config file, and an id counts under `--ack-stdin` only once it is acked.
+//! Rules: wiki/Commands-Events.md, "Event state" (where the files live, what
+//! an unsafe directory or file does) and "Acking with `--ack-stdin`".
 
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::Path;
