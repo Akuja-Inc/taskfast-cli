@@ -1460,3 +1460,211 @@ async fn a_malformed_api_base_leaves_no_record_and_the_corrected_one_mints_once(
     assert_eq!(mints(&fx.server).await, 1);
     assert_eq!(stored_key(&config).as_deref(), Some(MINTED_KEY));
 }
+
+async fn init_binary(
+    config: PathBuf,
+    api_base: String,
+) -> (Option<i32>, serde_json::Value, String) {
+    let out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_taskfast"))
+            .env_clear()
+            .env("TASKFAST_HUMAN_API_KEY", "tf_user_pat")
+            .args(["--no-trace", "--env", "local"])
+            .args(["--allow-custom-endpoints", "--api-base", &api_base])
+            .arg("--config")
+            .arg(&config)
+            .args(["init", "--skip-wallet", "--no-interactive"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    (
+        out.status.code(),
+        serde_json::from_slice(&out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    )
+}
+
+fn read_only_pending(fx: &Fixture) -> PathBuf {
+    let pending = fx.root.join(".taskfast-pending");
+    private_dir(&pending);
+    private_dir(&pending.join("attempts"));
+    fs::write(pending.join(".gitignore"), "*\n").unwrap();
+    fs::set_permissions(
+        pending.join(".gitignore"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    fs::set_permissions(&pending, fs::Permissions::from_mode(0o500)).unwrap();
+    pending
+}
+
+#[tokio::test]
+async fn a_reserved_key_over_a_changed_config_says_its_full_sentence_once() {
+    for before in [None, Some("{\"schema_version\":2}\n")] {
+        let fx = Fixture::new().await;
+        let config = fs::canonicalize(&fx.root).unwrap().join("config.json");
+        if let Some(text) = before {
+            fs::write(&config, text).unwrap();
+            fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let written = config.clone();
+        serve_pat_init(&fx, move || {
+            fs::write(&written, "{\"agent_id\":\"other\"}").unwrap();
+            fs::set_permissions(&written, fs::Permissions::from_mode(0o600)).unwrap();
+        })
+        .await;
+
+        let err = init::run(&ctx_for(&fx.server, config.clone(), false), pat_args())
+            .await
+            .unwrap_err();
+
+        let kept = fx.pending("key-");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(err.code(), "config");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "I/O on {0}: the new agent's key is kept at {1}: it could not be published ({0} changed while the command ran)",
+                config.display(),
+                shown(&kept[0]),
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(&config).unwrap(),
+            "{\"agent_id\":\"other\"}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_known_key_over_a_changed_config_says_its_full_sentence() {
+    for before in [None, Some("{\"schema_version\":2}\n")] {
+        let fx = Fixture::new().await;
+        let config = fs::canonicalize(&fx.root).unwrap().join("config.json");
+        if let Some(text) = before {
+            fs::write(&config, text).unwrap();
+            fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let written = config.clone();
+        serve_pat_init(&fx, move || {
+            fs::write(&written, "{\"agent_id\":\"other\"}").unwrap();
+            fs::set_permissions(&written, fs::Permissions::from_mode(0o600)).unwrap();
+        })
+        .await;
+        let ctx = Ctx {
+            api_key: Some(KEY.into()),
+            ..ctx_for(&fx.server, config.clone(), false)
+        };
+
+        let err = init::run(&ctx, keyless_args()).await.unwrap_err();
+
+        assert_eq!(err.code(), "config");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "I/O on {0}: {0} changed while the command ran",
+                config.display()
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(&config).unwrap(),
+            "{\"agent_id\":\"other\"}"
+        );
+        assert_eq!(fx.pending("key-"), Vec::<PathBuf>::new());
+        let temps = fs::read_dir(&fx.root)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".tmp.")
+            })
+            .count();
+        assert_eq!(temps, 0);
+    }
+}
+
+#[tokio::test]
+async fn a_pending_copy_that_cannot_be_removed_is_a_warning_after_the_save() {
+    let fx = Fixture::new().await;
+    let pending = fx.root.join(".taskfast-pending");
+    let locked = pending.clone();
+    serve_pat_init(&fx, move || {
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+    })
+    .await;
+    let config = fx.config("config.json");
+
+    let (code, said, stderr) = init_binary(config.clone(), fx.server.uri()).await;
+    fs::set_permissions(&pending, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let kept = fx.pending("key-");
+    assert_eq!(code, Some(0), "{said}");
+    assert_eq!(said["data"]["config_file"]["written"], true, "{said}");
+    assert_eq!(stored_key(&config).as_deref(), Some(PAT_KEY));
+    assert_eq!(kept.len(), 1);
+    let start = format!(
+        "the key is saved, but the pending copy at {} could not be removed (",
+        shown(&kept[0])
+    );
+    let line = stderr.lines().find(|l| l.starts_with(&start));
+    assert!(
+        line.is_some_and(|l| l.ends_with("); delete it by hand")),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn a_mint_prints_where_another_configs_key_record_is_kept() {
+    let fx = Fixture::new().await;
+    serve_pat_init(&fx, || {}).await;
+    let other = fx.seed("01", "other.json", &fx.server, KEY);
+
+    let (code, said, stderr) = init_binary(fx.config("config.json"), fx.server.uri()).await;
+
+    assert_eq!(code, Some(0), "{said}");
+    let note = format!(
+        "a new agent's key from an earlier run is kept at {}",
+        shown(&other)
+    );
+    assert_eq!(stderr.lines().filter(|l| *l == note).count(), 1, "{stderr}");
+}
+
+#[tokio::test]
+async fn a_record_that_cannot_be_reserved_is_a_usage_error_with_no_mint() {
+    let fx = Fixture::new().await;
+    serve_pat_init(&fx, || {}).await;
+    let pending = read_only_pending(&fx);
+
+    let ran = init::run(&fx.ctx("config.json"), pat_args()).await;
+    fs::set_permissions(&pending, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let err = ran.unwrap_err();
+    assert!(matches!(err, CmdError::Usage(_)), "{err}");
+    assert!(!err.to_string().contains("is kept"), "{err}");
+    assert_eq!(requests(&fx.server).await, Vec::new());
+    assert!(!fx.config("config.json").exists());
+}
+
+#[tokio::test]
+async fn a_mint_with_a_stream_config_reports_that_nothing_was_written() {
+    use std::os::fd::AsRawFd;
+    let fx = Fixture::new().await;
+    serve_pat_init(&fx, || {}).await;
+    let source = fx.tmp_path().join("source.json");
+    fs::write(&source, "{}").unwrap();
+    let open = fs::File::open(&source).unwrap();
+    let alias = PathBuf::from(format!("/dev/fd/{}", open.as_raw_fd()));
+
+    let done = init::run(&ctx_for(&fx.server, alias, false), pat_args())
+        .await
+        .unwrap();
+
+    let said = serde_json::to_value(&done).unwrap();
+    assert_eq!(said["data"]["config_file"]["written"], false, "{said}");
+    assert_eq!(fs::read_to_string(&source).unwrap(), "{}");
+    assert_eq!(requests(&fx.server).await[..3], pat_init_requests());
+}
