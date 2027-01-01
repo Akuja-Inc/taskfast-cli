@@ -724,6 +724,33 @@ fn config_set_unset_removes_a_null_field() {
 
 #[cfg(unix)]
 #[test]
+fn config_set_clears_a_null_field_of_every_key_it_can_set() {
+    for key in [
+        "environment",
+        "api_key",
+        "wallet_address",
+        "keystore_path",
+        "agent_id",
+        "webhook_url",
+        "webhook_secret_path",
+    ] {
+        for clear in ["--unset", ""] {
+            let tmp = private_tempdir();
+            let path = write_config(
+                tmp.path(),
+                &format!(r#"{{"schema_version":2,"{key}":null,{UNKNOWN}}}"#),
+            );
+
+            let out = taskfast(tmp.path(), &["config", "set", key, clear]);
+            let text = assert_saved(&out, &path);
+            assert!(!text.contains(key), "{key} {clear:?}: {text}");
+            assert_keeps_unknown(&text);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn config_set_writes_an_array_config_as_an_object() {
     let tmp = private_tempdir();
     let path = write_config(tmp.path(), "[2]");
