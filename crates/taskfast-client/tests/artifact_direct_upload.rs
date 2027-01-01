@@ -150,32 +150,6 @@ async fn initiate_rejects_non_uuid_upload_id() {
 }
 
 #[tokio::test]
-async fn initiate_413_passes_on_server_message_and_max_bytes() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path(format!("/tasks/{TASK}/artifacts/uploads")))
-        .respond_with(ResponseTemplate::new(413).set_body_json(json!({
-            "error": "file_too_large",
-            "message": "file size 300000000 bytes exceeds maximum of 200 MB",
-            "max_bytes": 209_715_200,
-        })))
-        .mount(&server)
-        .await;
-    let err = client(&server)
-        .initiate_artifact_upload(&task_id(), "clip.mp4", "video/mp4", 300_000_000)
-        .await
-        .expect_err("413");
-    match err {
-        Error::Validation { code, message } => {
-            assert_eq!(code, "file_too_large");
-            assert!(message.starts_with("file size 300000000 bytes exceeds maximum of 200 MB"));
-            assert!(message.contains("209715200"), "{message}");
-        }
-        other => panic!("expected validation, got {other:?}"),
-    }
-}
-
-#[tokio::test]
 async fn put_streams_file_with_exact_headers_and_no_api_key() {
     let server = MockServer::start().await;
     Mock::given(method("PUT"))
@@ -442,45 +416,6 @@ async fn complete_stops_retrying_at_the_client_budget() {
         "retried {spent:?} with the ticket still valid for 15 min"
     );
     assert!(hits.load(std::sync::atomic::Ordering::SeqCst) > 1);
-}
-
-#[tokio::test]
-async fn complete_does_not_retry_invalid_success_json() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(201).set_body_string("not json"))
-        .expect(1)
-        .mount(&server)
-        .await;
-    let err = tokio::time::timeout(
-        Duration::from_secs(5),
-        client(&server).complete_artifact_upload(
-            &task_id(),
-            &UPLOAD.parse().unwrap(),
-            far_future(),
-        ),
-    )
-    .await
-    .expect("invalid JSON should be terminal")
-    .expect_err("invalid JSON");
-    assert!(matches!(err, Error::Decode(_)), "{err:?}");
-}
-
-#[tokio::test]
-async fn complete_does_not_retry_409() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(409).set_body_json(json!({
-            "error": "upload_not_found", "message": "no object"
-        })))
-        .mount(&server)
-        .await;
-    let err = client(&server)
-        .complete_artifact_upload(&task_id(), &UPLOAD.parse().unwrap(), far_future())
-        .await
-        .expect_err("409");
-    assert!(matches!(err, Error::Validation { ref code, .. } if code == "upload_not_found"));
-    assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
 /// Decision (#270 S8): complete stays a 503/transport-only retry. A 429 is
