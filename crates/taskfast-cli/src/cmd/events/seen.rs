@@ -249,6 +249,21 @@ mod tests {
         assert!(!dir.path().join("events.acked.t").exists());
     }
 
+    #[test]
+    fn compaction_keeps_the_newest_valid_ids_in_the_ack_file() {
+        let dir = crate::state_store::private_tempdir();
+        let mut s = SeenIds::acked(store_in(dir.path()), true, "events.acked.t".to_string());
+        let uuids: Vec<String> = (0..2 * CAP)
+            .map(|i| uuid::Uuid::from_u128(i as u128).to_string())
+            .collect();
+        let mut ids = vec!["odd".to_string()];
+        ids.extend(uuids.iter().cloned());
+        s.commit_ids(&ids);
+        let raw = std::fs::read_to_string(dir.path().join("events.acked.t")).unwrap();
+        let newest: String = uuids[CAP..].iter().map(|id| format!("{id}\n")).collect();
+        assert_eq!(raw, newest);
+    }
+
     #[cfg(unix)]
     #[test]
     fn unsafe_directory_warns_once_and_writes_nothing() {

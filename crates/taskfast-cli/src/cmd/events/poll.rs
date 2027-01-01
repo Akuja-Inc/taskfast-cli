@@ -81,18 +81,29 @@ mod tests {
         }
     }
 
+    /// Open and reserve state the way [`run`] does.
+    fn open(ctx: &Ctx, cursor: Option<&str>) -> EventIntake {
+        let mut intake = EventIntake::for_poll(ctx, cursor).unwrap();
+        intake.reserve_state().unwrap();
+        intake
+    }
+
     #[test]
     fn dash_sentinel_disables_both_request_and_persistence() {
-        let ctx = ctx_with_config(PathBuf::from("/tmp/x/.taskfast/config.json"));
-        let intake = EventIntake::from_ctx(&ctx, Some("-"));
+        let dir = crate::state_store::private_tempdir();
+        let state = dir.path().join(".taskfast");
+        let ctx = ctx_with_config(state.join("config.json"));
+        let intake = open(&ctx, Some("-"));
         assert!(!intake.persistence_enabled());
         assert_eq!(intake.effective_cursor(), None);
+        assert!(!state.exists());
     }
 
     #[test]
     fn explicit_cursor_uses_passed_value() {
-        let ctx = ctx_with_config(PathBuf::from("/tmp/x/.taskfast/config.json"));
-        let intake = EventIntake::from_ctx(&ctx, Some("abc"));
+        let dir = crate::state_store::private_tempdir();
+        let ctx = ctx_with_config(dir.path().join(".taskfast/config.json"));
+        let intake = open(&ctx, Some("abc"));
         assert_eq!(intake.effective_cursor(), Some("abc"));
         assert!(intake.persistence_enabled());
     }
@@ -100,7 +111,7 @@ mod tests {
     #[test]
     fn explicit_cursor_still_sent_when_persistence_unavailable() {
         let ctx = ctx_with_config(PathBuf::from("/dev/null"));
-        let intake = EventIntake::from_ctx(&ctx, Some("abc"));
+        let intake = open(&ctx, Some("abc"));
         assert_eq!(intake.effective_cursor(), Some("abc"));
         assert!(!intake.persistence_enabled());
     }
@@ -108,7 +119,7 @@ mod tests {
     #[test]
     fn dev_null_config_disables_persistence() {
         let ctx = ctx_with_config(PathBuf::from("/dev/null"));
-        let intake = EventIntake::from_ctx(&ctx, None);
+        let intake = open(&ctx, None);
         assert_eq!(intake.effective_cursor(), None);
         assert!(!intake.persistence_enabled());
     }
@@ -118,7 +129,7 @@ mod tests {
         let dir = crate::state_store::private_tempdir();
         let cfg = dir.path().join("config.json");
         let ctx = ctx_with_config(cfg);
-        let mut intake = EventIntake::from_ctx(&ctx, None);
+        let mut intake = open(&ctx, None);
         assert!(intake.persistence_enabled());
         let _ = intake.ingest_batch(
             Vec::new(),
@@ -130,7 +141,7 @@ mod tests {
             },
         );
         intake.commit().unwrap();
-        let intake2 = EventIntake::from_ctx(&ctx, None);
+        let intake2 = open(&ctx, None);
         assert_eq!(intake2.effective_cursor(), Some("xyz"));
     }
 
@@ -139,7 +150,7 @@ mod tests {
         let dir = crate::state_store::private_tempdir();
         let cfg = dir.path().join("config.json");
         let ctx = ctx_with_config(cfg);
-        let mut intake = EventIntake::from_ctx(&ctx, None);
+        let mut intake = open(&ctx, None);
         let _ = intake.ingest_batch(
             Vec::new(),
             Vec::new(),
@@ -151,7 +162,7 @@ mod tests {
         );
         intake.commit().unwrap();
 
-        let mut intake2 = EventIntake::from_ctx(&ctx, None);
+        let mut intake2 = open(&ctx, None);
         let _ = intake2.ingest_batch(
             Vec::new(),
             Vec::new(),
@@ -163,7 +174,7 @@ mod tests {
         );
         intake2.commit().unwrap();
 
-        let intake3 = EventIntake::from_ctx(&ctx, None);
+        let intake3 = open(&ctx, None);
         assert_eq!(intake3.effective_cursor(), Some("abc"));
     }
 }

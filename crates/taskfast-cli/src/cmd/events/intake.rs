@@ -1055,6 +1055,23 @@ mod tests {
     const ID_A: &str = "00000000-0000-0000-0000-0000000000a1";
     const ID_B: &str = "00000000-0000-0000-0000-0000000000b2";
 
+    /// The lines of the ack file, as bytes on disk.
+    fn ack_lines(store: &StateStore) -> Vec<String> {
+        std::fs::read_to_string(store.root_dir().unwrap().join(ACK_FILE))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn write_ack_file(store: &StateStore, body: &str) {
+        let path = store.root_dir().unwrap().join(ACK_FILE);
+        std::fs::write(&path, body).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+    }
+
     fn stream_payload(id: &str) -> Value {
         json!({
             "event_id": id,
@@ -1087,7 +1104,7 @@ mod tests {
         let tmp = crate::state_store::private_tempdir();
         let store = StateStore::from_config_path(&tmp.path().join("config.json"));
         store.append_seen_line(ID_A).unwrap();
-        store.append_ack_line(ACK_FILE, ID_A).unwrap();
+        write_ack_file(&store, &format!("{ID_A}\n"));
         let before = tree(tmp.path());
 
         for defer in [false, true] {
@@ -1159,10 +1176,7 @@ mod tests {
 
         intake.stream_acked(ID_A);
         assert_eq!(store.load_seen_lines().unwrap(), vec![ID_A.to_string()]);
-        assert_eq!(
-            store.load_ack_lines(ACK_FILE).unwrap(),
-            vec![ID_A.to_string()]
-        );
+        assert_eq!(ack_lines(&store), vec![ID_A.to_string()]);
         assert!(matches!(
             intake.classify_stream_payload(&p),
             StreamClass::Item(StreamItemOutcome::Duplicate { .. })
@@ -1292,24 +1306,24 @@ mod tests {
         let odd = "not-a-uuid";
         intake.ingest_stream_payload(&stream_payload(odd));
         intake.stream_acked(odd);
-        assert_eq!(
-            store.load_ack_lines(ACK_FILE).unwrap(),
-            Vec::<String>::new()
-        );
+        assert_eq!(ack_lines(&store), Vec::<String>::new());
         assert!(matches!(
             intake.classify_stream_payload(&stream_payload(odd)),
             StreamClass::Item(StreamItemOutcome::Duplicate { .. })
         ));
 
-        let path = store.root_dir().unwrap().join(ACK_FILE);
-        std::fs::write(&path, format!("{odd}\n{ID_B}\n")).unwrap();
-        #[cfg(unix)]
-        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
-            .unwrap();
-        assert_eq!(
-            store.load_ack_lines(ACK_FILE).unwrap(),
-            vec![ID_B.to_string()]
-        );
+        // A reopened intake drops a line that is not an id and keeps the rest.
+        write_ack_file(&store, &format!("{odd}\n{ID_B}\n"));
+        let mut reopened =
+            EventIntake::build(store, None, true, false, Some(true), ACK_FILE.to_string());
+        assert!(matches!(
+            reopened.classify_stream_payload(&stream_payload(odd)),
+            StreamClass::Item(StreamItemOutcome::Accepted { .. })
+        ));
+        assert!(matches!(
+            reopened.classify_stream_payload(&stream_payload(ID_B)),
+            StreamClass::Item(StreamItemOutcome::Duplicate { .. })
+        ));
     }
 
     #[test]
@@ -1329,27 +1343,10 @@ mod tests {
 
         assert_eq!(intake.awaiting_ack(), Some(ID_B));
         intake.stream_acked(ID_A);
-        assert_eq!(
-            store.load_ack_lines(ACK_FILE).unwrap(),
-            Vec::<String>::new()
-        );
+        assert_eq!(ack_lines(&store), Vec::<String>::new());
         assert!(matches!(
             intake.classify_stream_payload(&stream_payload(ID_A)),
             StreamClass::Item(StreamItemOutcome::Accepted { .. })
         ));
-    }
-
-    #[test]
-    fn compaction_writes_only_valid_ids_to_the_ack_file() {
-        let tmp = crate::state_store::private_tempdir();
-        let store = StateStore::from_config_path(&tmp.path().join("config.json"));
-        let rows: std::collections::VecDeque<String> = ["odd".to_string(), ID_A.to_string()].into();
-        store.rewrite_ack_lines(ACK_FILE, &rows).unwrap();
-        assert_eq!(
-            store.load_ack_lines(ACK_FILE).unwrap(),
-            vec![ID_A.to_string()]
-        );
-        let raw = std::fs::read_to_string(store.root_dir().unwrap().join(ACK_FILE)).unwrap();
-        assert!(!raw.contains("odd"));
     }
 }
