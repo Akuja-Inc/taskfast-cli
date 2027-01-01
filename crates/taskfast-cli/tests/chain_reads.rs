@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use alloy_primitives::{keccak256, Address, B256, U256};
 use alloy_signer_local::PrivateKeySigner;
 use serde_json::{json, Value};
-use wiremock::matchers::{method, path, path_regex};
+use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use alloy_sol_types::SolCall;
@@ -104,13 +104,6 @@ fn hex0x(bytes: &[u8]) -> String {
 
 impl wiremock::Respond for Node {
     fn respond(&self, req: &Request) -> ResponseTemplate {
-        let locked = self.held();
-        if req.method.as_str() != "POST" || req.url.path() != "/rpc" {
-            let call = format!("{} {}", req.method, req.url.path());
-            let stray = node_call_with(&call, Value::Null);
-            self.script.lock().unwrap().log.push(stray);
-            return ResponseTemplate::new(404);
-        }
         let body: Value = serde_json::from_slice(&req.body).unwrap();
         let method = body["method"].as_str().unwrap().to_string();
         let params = &body["params"];
@@ -126,6 +119,7 @@ impl wiremock::Respond for Node {
             ResponseTemplate::new(200)
                 .set_body_json(json!({"jsonrpc": "2.0", "id": 1, "error": error}))
         };
+        let locked = self.held();
         let mut s = self.script.lock().unwrap();
         let mut seen = Seen {
             call: method.clone(),
@@ -267,8 +261,18 @@ impl Rig {
             script: Arc::default(),
             lock: dir.path().join(".taskfast-wallet.lock"),
         };
-        Mock::given(path_regex("^/rpc"))
+        Mock::given(method("POST"))
+            .and(path("/rpc"))
+            .and(|r: &Request| {
+                serde_json::from_slice::<Value>(&r.body).is_ok_and(|b| b["method"].is_string())
+            })
             .respond_with(node.clone())
+            .mount(&api)
+            .await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(404))
+            .with_priority(u8::MAX)
+            .expect(0)
             .mount(&api)
             .await;
         let rig = Self {
