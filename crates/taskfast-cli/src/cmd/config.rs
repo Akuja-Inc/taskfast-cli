@@ -239,7 +239,6 @@ pub fn migrate_with(ctx: &Ctx, input: Option<crate::config::RawConfig>) -> CmdRe
             }),
         ));
     };
-    let baseline = Some(bytes.clone());
     let mut removed: Vec<String> = Vec::new();
     if let Some(obj) = raw.as_object_mut() {
         for k in ["api_base", "network"] {
@@ -260,25 +259,9 @@ pub fn migrate_with(ctx: &Ctx, input: Option<crate::config::RawConfig>) -> CmdRe
     }
     let written = if ctx.dry_run {
         false
-    } else if let Ok(mut fields) = serde_json::from_slice::<
-        std::collections::BTreeMap<String, Box<serde_json::value::RawValue>>,
-    >(&bytes)
-    {
-        fields.remove("api_base");
-        fields.remove("network");
-        fields.insert(
-            "schema_version".to_string(),
-            serde_json::value::RawValue::from_string(
-                crate::config::CURRENT_SCHEMA_VERSION.to_string(),
-            )
-            .map_err(|e| CmdError::Usage(format!("migrated config: {e}")))?,
-        );
-        let body = serde_json::to_vec_pretty(&fields)
-            .map_err(|e| CmdError::Usage(format!("migrated config: {e}")))?;
-        Config::save_body_reporting(&body, path, baseline)?
     } else {
         cfg.schema_version = crate::config::CURRENT_SCHEMA_VERSION;
-        cfg.save_reporting(path, baseline)?
+        cfg.save_reporting(path, Some(bytes))?
     };
     Ok(Envelope::success(
         ctx.environment,

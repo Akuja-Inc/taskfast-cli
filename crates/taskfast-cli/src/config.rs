@@ -414,16 +414,6 @@ impl Config {
         Self::commit_body(stage, &body)
     }
 
-    /// Save `body` as the file's exact JSON text through the same guarded
-    /// write as [`Self::save_reporting`].
-    pub(crate) fn save_body_reporting(
-        body: &[u8],
-        path: &Path,
-        baseline: ConfigBaseline,
-    ) -> Result<bool, ConfigError> {
-        Self::commit_body(Self::stage(path)?.with_baseline(baseline), body)
-    }
-
     fn commit_body(stage: ConfigStage, body: &[u8]) -> Result<bool, ConfigError> {
         let ConfigStage {
             path,

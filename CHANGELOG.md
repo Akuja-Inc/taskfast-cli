@@ -21,6 +21,10 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 
 - `taskfast-cli` supports macOS and Linux only. A build for another system, FreeBSD included, fails with `taskfast-cli supports macOS and Linux only`. The unused code for other systems is removed.
 
+### Fixed
+
+- `config set` and `init` keep the fields of an existing config that this CLI does not know, large numbers digit for digit. Before, both dropped them. A save now writes the keys of an existing config in alphabetical order. (#512)
+
 ## [6.1.1] - 2026-12-29
 
 ### Fixed
