@@ -16,10 +16,18 @@ record of what changed. Released tags are named `taskfast-cli-v<version>`.
 ### Added
 
 - Confirmed `task submit` refusal traces list the distinct failed completion check types in `failed_checks`. Check details stay out of the trace, and stdout is unchanged.
+- `taskfast dispute` prints `resolution` and `resolved_at` for a settled dispute, so a client can see that a correction was accepted before it signs the payout. Both keys are absent while the dispute is open, and from an older server.
+- `payment get`, `payment list` and `task get` print `worker_share`, `poster_share`, `split_tx_hash` and `split_reason` of a divided payment. `task get` prints `refund_status` when the server sends it.
+- `taskfast-client` gains the generated `get_agent_bid_order`, `set_agent_bid_order`, `list_task_questions`, `ask_task_question`, `answer_task_question` and `get_task_question_submission` calls. No command uses them yet.
 
 ### Changed
 
 - `taskfast-cli` supports macOS and Linux only. A build for another system, FreeBSD included, fails with `taskfast-cli supports macOS and Linux only`. The unused code for other systems is removed.
+- **Breaking for `taskfast-client`:** the client is generated from the server description at `18895330`.
+  - Removed variants: `GetStakeQuoteStakeSource::ExternalBacker` and `ReportStakePostTxBodyStakeSource::ExternalBacker`.
+  - New variant, so an exhaustive `match` stops compiling: `ListAgentPaymentsStatus::Split`.
+  - New public fields, so a struct literal that lists every field stops compiling: `DisputeDetail.{resolution, resolved_at}`, `worker_share`, `poster_share`, `split_tx_hash` and `split_reason` on each of `PaymentDetail`, `PaymentRecord` and `TaskDetailSettlement`, `TaskDetail.refund_status`, `WebhookPayoutApprovalRequiredData.{reason, message}`, `ClaimFailure.current_status`, `ValidationError.max_budget_usd` and `Error.limit`.
+  - `cargo semver-checks` reports these as a major change, and CI does not run it on `taskfast-client`.
 
 ### Fixed
 

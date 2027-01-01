@@ -57,12 +57,12 @@ fn main() {
 
     println!("cargo:rerun-if-changed=keep_required.rs");
     let keep_required: &[(&str, &str)] = include!("keep_required.rs");
-    let mut sdk = generate(&raw, keep_required);
+    let mut sdk = generate(&raw, keep_required, RETIRED_BID_ORDER);
     install_webhook_decoder(&mut sdk);
     fs::write(&out_path, prettyplease::unparse(&sdk))
         .unwrap_or_else(|e| panic!("write codegen.rs at {}: {e}", out_path.display()));
 
-    let fixture = prettyplease::unparse(&generate(DATE_FIXTURE, &[]));
+    let fixture = prettyplease::unparse(&generate(DATE_FIXTURE, &[], "{}"));
     fs::write(out_dir.join("date_fixture.rs"), fixture)
         .unwrap_or_else(|e| panic!("write date_fixture.rs: {e}"));
     // Cargo's own answer for where this package's workspace lives (the package
@@ -86,6 +86,42 @@ fn main() {
         taskfast_codegen::JIFF_MAJOR
     );
 }
+
+const RETIRED_BID_ORDER: &str = r#"
+paths:
+  /tasks/{task_id}/bid_order:
+    put:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TaskBidOrderRequest'}
+      responses:
+        '200':
+          description: Task detail with the updated bid order
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TaskDetail'}
+components:
+  schemas:
+    BidOrderInput:
+      enum: [price_only, light, medium, strong, null]
+    TaskBidOrderRequest:
+      type: object
+      additionalProperties: false
+      required: [bid_order]
+      properties:
+        bid_order: {$ref: '#/components/schemas/EffectiveBidOrder'}
+    TaskCreateRequest:
+      properties:
+        bid_order: {$ref: '#/components/schemas/BidOrderInput'}
+    TaskEditRequest:
+      properties:
+        bid_order: {$ref: '#/components/schemas/BidOrderInput'}
+    TaskDraftPrepareRequest:
+      properties:
+        bid_order: {$ref: '#/components/schemas/BidOrderInput'}
+"#;
 
 const DATE_FIXTURE: &str = r#"
 openapi: 3.0.0
@@ -165,9 +201,27 @@ components:
             - {type: string, format: date, nullable: true, enum: ['2026-01-01', '2026-01-02']}
 "#;
 
-fn generate(raw: &str, keep_required: &[(&str, &str)]) -> syn::File {
+fn merge(base: &mut serde_yaml::Value, overlay: serde_yaml::Value) {
+    use serde_yaml::Value;
+    match (base, overlay) {
+        (Value::Mapping(base), Value::Mapping(overlay)) => {
+            for (key, value) in overlay {
+                merge(base.entry(key).or_insert(Value::Null), value);
+            }
+        }
+        (base, overlay) => *base = overlay,
+    }
+}
+
+fn generate(raw: &str, keep_required: &[(&str, &str)], overlay: &str) -> syn::File {
     let (normalized, _) = taskfast_codegen::normalize_spec(raw, keep_required)
         .unwrap_or_else(|e| panic!("normalize spec: {e:#}"));
+    let mut doc: serde_yaml::Value =
+        serde_yaml::from_str(&normalized).unwrap_or_else(|e| panic!("parse normalized spec: {e}"));
+    let overlay = serde_yaml::from_str(overlay).unwrap_or_else(|e| panic!("parse overlay: {e}"));
+    merge(&mut doc, overlay);
+    let normalized =
+        serde_yaml::to_string(&doc).unwrap_or_else(|e| panic!("write merged spec: {e}"));
     let normalized = taskfast_codegen::annotate_jiff_dates(&normalized)
         .unwrap_or_else(|e| panic!("annotate dates: {e:#}"));
 
