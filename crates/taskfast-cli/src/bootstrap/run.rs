@@ -360,7 +360,7 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
     if let AgentOutcome::Minted(MintedAgent::Live { id, .. }) = &agent_outcome {
         cfg.agent_id.clone_from(id);
     }
-    match &agent_outcome {
+    let claim_replaced = match &agent_outcome {
         // gh#238: the claim link is the only way a person can take the
         // agent over, so it lives next to the key that needs claiming.
         AgentOutcome::Minted(MintedAgent::Live {
@@ -369,23 +369,34 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
         }) => {
             cfg.claim_url = unclaimed.claim_url.clone();
             cfg.claim_expires_at = unclaimed.expires_at.map(|t| t.to_string());
+            true
         }
         // Any other fresh agent makes the previous link stale.
         AgentOutcome::Minted(_) => {
             cfg.claim_url = None;
             cfg.claim_expires_at = None;
+            true
         }
         // gh#238 review: a key from a flag or env var can be a different
         // agent than the one whose link the config carries. The field's
         // promise is "`None` for every other agent", so the link goes
         // unless the key in use is the one that was on disk.
         AgentOutcome::PreExisting => {
-            if config_api_key_on_start.as_deref() != Some(api_key.as_str()) {
+            let replaced = config_api_key_on_start.as_deref() != Some(api_key.as_str());
+            if replaced {
                 cfg.claim_url = None;
                 cfg.claim_expires_at = None;
             }
+            replaced
         }
-    }
+    };
+    // A claim field set to `None` above must also leave a file that has it as `null`.
+    let cleared: Vec<String> = claim_replaced
+        .then_some(["claim_url", "claim_expires_at"])
+        .into_iter()
+        .flatten()
+        .map(String::from)
+        .collect();
     if let Some(url) = args.webhook_url.as_deref().filter(|s| !s.trim().is_empty()) {
         cfg.webhook_url = Some(url.to_string());
     }
@@ -397,7 +408,7 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
         false
     } else {
         let body = cfg
-            .body(&cfg_path, baseline.as_deref(), None)
+            .body(&cfg_path, baseline.as_deref(), &cleared)
             .map_err(|e| wallet_outcome.report_on(e))?;
         let saved = match resume.attempt.take() {
             Some(attempt) => Ok(()).and_then(|()| {
@@ -416,7 +427,8 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
                 {
                     Ok(persisted)
                 } else {
-                    cfg.commit_staged(Config::stage(&cfg_path)?.with_baseline(baseline.clone()))
+                    let stage = Config::stage(&cfg_path)?.with_baseline(baseline.clone());
+                    cfg.commit_staged(stage.clearing(&cleared))
                 }
             }),
             None => {
@@ -424,7 +436,7 @@ async fn run_steps<P: crate::cmd::init_tui::Prompter>(
                     Some(stage) => stage,
                     None => Config::stage(&cfg_path)?.with_baseline(baseline.clone()),
                 };
-                cfg.commit_staged(stage)
+                cfg.commit_staged(stage.clearing(&cleared))
             }
         };
         saved.map_err(|e| wallet_outcome.report_on(e))?

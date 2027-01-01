@@ -150,9 +150,9 @@ fn set(ctx: &Ctx, args: SetArgs) -> CmdResult {
         Vec::new()
     };
     let paths: Vec<String> = retired.iter().map(|r| r.path().to_string()).collect();
-    let cleared = value.is_none().then_some(args.key.as_str());
+    let cleared = Vec::from_iter(value.is_none().then(|| args.key.clone()));
     let saved = Config::stage(&ctx.config_path)
-        .and_then(|stage| cfg.commit_staged(stage.with_baseline(baseline).clearing(cleared)));
+        .and_then(|stage| cfg.commit_staged(stage.with_baseline(baseline).clearing(&cleared)));
     let written = match saved {
         Ok(written) => written,
         Err(e) => {

@@ -115,7 +115,7 @@ pub(crate) struct ConfigStage {
     path: PathBuf,
     staged: Option<crate::state_store::StagedWrite>,
     baseline: Option<ConfigBaseline>,
-    cleared: Option<String>,
+    cleared: Vec<String>,
 }
 
 impl ConfigStage {
@@ -128,10 +128,10 @@ impl ConfigStage {
         self
     }
 
-    /// A key the command unsets. It leaves the file even where the file has it
+    /// Keys the command unsets. Each leaves the file even where the file has it
     /// as `null`, which the typed config cannot tell from absent.
-    pub(crate) fn clearing(mut self, key: Option<&str>) -> Self {
-        self.cleared = key.map(str::to_string);
+    pub(crate) fn clearing(mut self, keys: &[String]) -> Self {
+        self.cleared = keys.to_vec();
         self
     }
 }
@@ -357,14 +357,15 @@ impl Config {
 
     /// The text to write: this config merged into the JSON object in
     /// `baseline`, the bytes it was loaded from. A key is rewritten only when
-    /// its value changed, dropped when it was removed at this schema, cleared
-    /// here or named by `cleared`, and otherwise kept as it was. Without an object to merge into (no
+    /// its value changed, dropped when it was removed at this schema or has no
+    /// value and either had one or is named by `cleared`, and otherwise kept as
+    /// it was. Without an object to merge into (no
     /// file, or an array) the typed config is the whole file.
     pub(crate) fn body(
         &self,
         path: &Path,
         baseline: Option<&[u8]>,
-        cleared: Option<&str>,
+        cleared: &[String],
     ) -> Result<Vec<u8>, ConfigError> {
         self.ensure_writable(path)?;
         let mut to_write = self.clone();
@@ -388,8 +389,7 @@ impl Config {
         let after = to_write.known_fields().map_err(parse)?;
         fields.retain(|key, _| {
             !LEGACY_REMOVED_KEYS.contains(&key.as_str())
-                && cleared != Some(key.as_str())
-                && (after.contains_key(key) || !before.contains_key(key))
+                && (after.contains_key(key) || !(before.contains_key(key) || cleared.contains(key)))
         });
         for (key, value) in after {
             if before.get(&key).map(|old| old.get()) != Some(value.get()) {
@@ -414,7 +414,7 @@ impl Config {
                 path: path.to_path_buf(),
                 staged: None,
                 baseline: None,
-                cleared: None,
+                cleared: Vec::new(),
             });
         }
         let staged = Some(crate::state_store::StateStore::stage_config(path).map_err(io)?);
@@ -422,7 +422,7 @@ impl Config {
             path: path.to_path_buf(),
             staged,
             baseline: None,
-            cleared: None,
+            cleared: Vec::new(),
         })
     }
 
@@ -430,7 +430,7 @@ impl Config {
         let body = self.body(
             &stage.path,
             stage.baseline.as_ref().and_then(Option::as_deref),
-            stage.cleared.as_deref(),
+            &stage.cleared,
         )?;
         Self::commit_body(stage, &body)
     }

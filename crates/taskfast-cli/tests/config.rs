@@ -780,6 +780,7 @@ async fn init_over(config: &str, extra: &[&str], key: &str, mints: usize) -> Str
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/new"))
+        .and(header("content-type", "application/json"))
         .and(body_partial_json(serde_json::json!({
             "name": "taskfast-agent",
             "description": "Headless agent registered via taskfast init",
