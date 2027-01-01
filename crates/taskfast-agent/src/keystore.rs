@@ -683,10 +683,17 @@ mod tests {
     #[test]
     fn an_unopenable_or_non_directory_wallet_folder_is_refused_and_no_mode_changes() {
         use std::os::unix::fs::PermissionsExt;
+        struct Unlock<'a>(&'a Path);
+        impl Drop for Unlock<'_> {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o700));
+            }
+        }
         let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
         let tmp = TempDir::new().unwrap();
         let (dir, file) = (tmp.path().join("keys"), tmp.path().join("file"));
         fs::create_dir(&dir).unwrap();
+        let _unlock = Unlock(&dir);
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
         fs::write(&file, b"file").unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();

@@ -14,11 +14,13 @@ use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
+use alloy_sol_types::SolCall;
 use taskfast_agent::chain::{
     compute_bond_id_v4, compute_escrow_id_v4, dispute_timeout_calldata, disputed_at_calldata,
-    get_bond_calldata, get_escrow_calldata, obligation_escrow_calldata,
-    refund_requested_at_calldata, review_window_of_calldata, submitted_at_of_calldata,
-    EscrowIdV4Params,
+    execute_refund_calldata, get_bond_calldata, get_escrow_calldata, obligation_escrow_calldata,
+    open_calldata_v4, post_calldata_v4, refund_calldata, refund_requested_at_calldata,
+    review_window_of_calldata, submit_work_calldata, submitted_at_of_calldata, EscrowIdV4Params,
+    IERC20,
 };
 use taskfast_cli::cmd::bond::{self, BondStakeSource, PostArgs};
 use taskfast_cli::cmd::task::{CancelArgs, Command as TaskCommand};
@@ -72,9 +74,7 @@ enum Reply {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Seen {
     call: String,
-    to: String,
-    data: String,
-    tag: String,
+    params: Value,
     locked: bool,
 }
 
@@ -107,7 +107,6 @@ impl wiremock::Respond for Node {
         let body: Value = serde_json::from_slice(&req.body).unwrap();
         let method = body["method"].as_str().unwrap().to_string();
         let params = &body["params"];
-        let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
         let ok = |r: Value| {
             ResponseTemplate::new(200)
                 .set_body_json(json!({"jsonrpc": "2.0", "id": 1, "result": r}))
@@ -124,16 +123,11 @@ impl wiremock::Respond for Node {
         let mut s = self.script.lock().unwrap();
         let mut seen = Seen {
             call: method.clone(),
-            to: String::new(),
-            data: String::new(),
-            tag: String::new(),
+            params: params.clone(),
             locked,
         };
         if method == "eth_call" {
-            seen.to = text(&params[0]["to"]);
-            seen.data = text(&params[0]["data"]);
-            seen.tag = text(&params[1]);
-            let selector = seen.data[..10].to_string();
+            let selector = params[0]["data"].as_str().unwrap()[..10].to_string();
             seen.call = name_of(&selector).to_string();
             s.log.push(seen);
             let queue = s
@@ -162,9 +156,9 @@ impl wiremock::Respond for Node {
             "eth_sendRawTransaction" => {
                 s.sent += 1;
                 let raw = params[0].as_str().unwrap().trim_start_matches("0x");
-                ok(json!(hex0x(
-                    keccak256(hex::decode(raw).unwrap()).as_slice()
-                )))
+                let hash = json!(hex0x(keccak256(hex::decode(raw).unwrap()).as_slice()));
+                s.log.last_mut().unwrap().params = json!([hash]);
+                ok(hash)
             }
             "eth_getTransactionReceipt" => {
                 ok(json!({"transactionHash": params[0], "status": "0x1"}))
@@ -269,7 +263,16 @@ impl Rig {
         };
         Mock::given(method("POST"))
             .and(path("/rpc"))
+            .and(|r: &Request| {
+                serde_json::from_slice::<Value>(&r.body).is_ok_and(|b| b["method"].is_string())
+            })
             .respond_with(node.clone())
+            .mount(&api)
+            .await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(404))
+            .with_priority(u8::MAX)
+            .expect(0)
             .mount(&api)
             .await;
         let rig = Self {
@@ -336,15 +339,59 @@ impl Rig {
         self.node.script.lock().unwrap().log.clone()
     }
 
-    fn calls(&self) -> Vec<(String, bool)> {
-        self.log().into_iter().map(|s| (s.call, s.locked)).collect()
+    fn token_read(&self, call: &str, parties: &[Address]) -> Seen {
+        let signature = SIGNATURES.iter().find(|s| s.starts_with(call)).unwrap();
+        let args: String = parties.iter().map(|a| hex::encode(a.into_word())).collect();
+        let data = format!("{}{args}", selector_of(signature));
+        let from = format!("{:#x}", self.address);
+        let params = json!([{"from": from, "to": TOKEN, "data": data}, "latest"]);
+        node_call_with(call, params)
     }
 
-    fn reads(&self) -> Vec<(String, bool)> {
-        self.calls()
-            .into_iter()
-            .filter(|(c, _)| !c.starts_with("eth_") && c != "balanceOf" && c != "allowance")
-            .collect()
+    fn prepared(&self, to: &str, calldata: &[u8]) -> Vec<Seen> {
+        let from = format!("{:#x}", self.address);
+        vec![
+            node_call_with("eth_getTransactionCount", json!([from, "pending"])),
+            node_call("eth_gasPrice"),
+            node_call_with(
+                "eth_estimateGas",
+                json!([{"from": from, "to": to, "data": hex0x(calldata)}]),
+            ),
+        ]
+    }
+
+    fn sent_as(&self, to: &str, calldata: &[u8], tx_hash: &Value) -> Vec<Seen> {
+        let mut calls = self.prepared(to, calldata);
+        calls.push(node_call_with("eth_sendRawTransaction", json!([tx_hash])));
+        calls.push(node_call_with(
+            "eth_getTransactionReceipt",
+            json!([tx_hash]),
+        ));
+        calls
+    }
+
+    fn bond_read(&self) -> Seen {
+        eth_call("getBond", BOND, get_bond_calldata(self.bond_id()))
+    }
+
+    fn bond_reads(&self) -> Vec<Seen> {
+        let balance = self.token_read("balanceOf", &[self.address]);
+        vec![node_call("eth_chainId"), self.bond_read(), balance]
+    }
+
+    fn allowance_read(&self) -> Seen {
+        self.token_read("allowance", &[self.address, BOND.parse().unwrap()])
+    }
+
+    fn bond_send(&self, to: &str, calldata: &[u8], tx_hash: &Value) -> Vec<Seen> {
+        let sent = self.sent_as(to, calldata, tx_hash);
+        in_lock(&[vec![self.bond_read()], sent].concat())
+    }
+
+    fn bond_post_send(&self, tx_hash: &Value) -> Vec<Seen> {
+        let amount = U256::from(REQUIRED);
+        let calldata = post_calldata_v4(TOKEN.parse().unwrap(), amount, TASK_REF.parse().unwrap());
+        self.bond_send(BOND, &calldata, tx_hash)
     }
 
     fn sent(&self) -> usize {
@@ -605,32 +652,64 @@ fn validation(result: Result<Envelope, CmdError>) -> (String, String) {
 fn eth_call(call: &str, to: &str, calldata: Vec<u8>) -> Seen {
     Seen {
         call: call.into(),
-        to: to.into(),
-        data: hex0x(&calldata),
-        tag: "latest".into(),
+        params: json!([{"to": to, "data": hex0x(&calldata)}, "latest"]),
         locked: false,
     }
 }
 
 fn node_call(call: &str) -> Seen {
+    let params = match call {
+        "eth_getBlockByNumber" => json!(["latest", false]),
+        _ => json!([]),
+    };
+    node_call_with(call, params)
+}
+
+fn node_call_with(call: &str, params: Value) -> Seen {
     Seen {
         call: call.into(),
-        to: String::new(),
-        data: String::new(),
-        tag: String::new(),
+        params,
         locked: false,
     }
 }
 
-fn free(calls: &[&str]) -> Vec<(String, bool)> {
-    calls.iter().map(|c| ((*c).to_string(), false)).collect()
+fn in_lock(calls: &[Seen]) -> Vec<Seen> {
+    let lock = |s: &Seen| Seen {
+        locked: true,
+        ..s.clone()
+    };
+    calls.iter().map(lock).collect()
 }
 
-fn pairs(calls: &[(&str, bool)]) -> Vec<(String, bool)> {
-    calls
-        .iter()
-        .map(|(c, locked)| ((*c).to_string(), *locked))
-        .collect()
+fn escrow_read() -> Seen {
+    eth_call("getEscrow", CONTRACT, get_escrow_calldata(id()))
+}
+
+fn refund_time_read() -> Seen {
+    let calldata = refund_requested_at_calldata(id());
+    eth_call("refundRequestedAt", CONTRACT, calldata)
+}
+
+fn submit_reads() -> Vec<Seen> {
+    let window = review_window_of_calldata(id());
+    let submitted = submitted_at_of_calldata(id());
+    vec![
+        node_call("eth_chainId"),
+        eth_call("reviewWindowOf", CONTRACT, window),
+        escrow_read(),
+        eth_call("submittedAtOf", CONTRACT, submitted),
+    ]
+}
+
+fn dispute_reads() -> Vec<Seen> {
+    let disputed = disputed_at_calldata(id());
+    let timeout = dispute_timeout_calldata();
+    vec![
+        node_call("eth_chainId"),
+        escrow_read(),
+        eth_call("disputedAt", CONTRACT, disputed),
+        eth_call("DISPUTE_TIMEOUT", CONTRACT, timeout),
+    ]
 }
 
 async fn submit_rig() -> Rig {
@@ -697,24 +776,15 @@ fn zero_key() -> Reply {
 async fn escrow_submit_work_reads_the_same_calls_before_the_unlock() {
     let rig = submit_rig().await;
     assert_keystore_error(rig.submit_work(false).await);
-    let reads = [
-        node_call("eth_chainId"),
-        eth_call("reviewWindowOf", CONTRACT, review_window_of_calldata(id())),
-        eth_call("getEscrow", CONTRACT, get_escrow_calldata(id())),
-        eth_call("submittedAtOf", CONTRACT, submitted_at_of_calldata(id())),
-    ];
-    assert_eq!(rig.log(), reads);
+    assert_eq!(rig.log(), submit_reads());
     assert_eq!(rig.sent(), 0);
 
     let rig = submit_rig().await;
-    assert_eq!(
-        data(rig.submit_work(true).await)["action"],
-        "submit_work_submitted"
-    );
-    assert_eq!(
-        rig.reads(),
-        free(&["reviewWindowOf", "getEscrow", "submittedAtOf"])
-    );
+    let submitted = data(rig.submit_work(true).await);
+    assert_eq!(submitted["action"], "submit_work_submitted");
+    let submit = submit_work_calldata(id());
+    let sent = in_lock(&rig.sent_as(CONTRACT, &submit, &submitted["tx_hash"]));
+    assert_eq!(rig.log(), [submit_reads(), sent].concat());
 }
 
 #[tokio::test]
@@ -722,12 +792,8 @@ async fn escrow_refund_sends_the_same_calls_before_the_unlock_and_inside_the_loc
     let due = NOW - DELAY;
     let before = [
         node_call("eth_chainId"),
-        eth_call("getEscrow", CONTRACT, get_escrow_calldata(id())),
-        eth_call(
-            "refundRequestedAt",
-            CONTRACT,
-            refund_requested_at_calldata(id()),
-        ),
+        escrow_read(),
+        refund_time_read(),
         node_call("eth_getBlockByNumber"),
     ];
 
@@ -736,63 +802,28 @@ async fn escrow_refund_sends_the_same_calls_before_the_unlock_and_inside_the_loc
     assert_eq!(rig.log(), before);
 
     let rig = refund_rig(&[PENDING_REFUND], [uint(due)]).await;
-    assert_eq!(
-        data(rig.refund(true).await)["action"],
-        "execute_refund_submitted"
-    );
-    let log = rig.log();
-    assert_eq!(log[..4], before);
-    let guard: Vec<Seen> = before[1..3]
-        .iter()
-        .map(|s| Seen {
-            locked: true,
-            ..s.clone()
-        })
-        .collect();
-    assert_eq!(log[4..6], guard);
-    assert_eq!(log[6].call, "eth_getTransactionCount");
-    assert_eq!(
-        rig.reads(),
-        pairs(&[
-            ("getEscrow", false),
-            ("refundRequestedAt", false),
-            ("getEscrow", true),
-            ("refundRequestedAt", true),
-        ])
-    );
+    let executed = data(rig.refund(true).await);
+    assert_eq!(executed["action"], "execute_refund_submitted");
+    let execute = execute_refund_calldata(id());
+    let sent = rig.sent_as(CONTRACT, &execute, &executed["tx_hash"]);
+    let in_send = in_lock(&[before[1..3].to_vec(), sent].concat());
+    assert_eq!(rig.log(), [before.to_vec(), in_send].concat());
 
     let rig = refund_rig(&[OPEN], [uint(NOW)]).await;
-    assert_eq!(data(rig.refund(true).await)["action"], "refund_submitted");
-    assert_eq!(
-        rig.reads(),
-        pairs(&[
-            ("getEscrow", false),
-            ("getEscrow", true),
-            ("refundRequestedAt", false),
-        ])
-    );
-    let calls = rig.calls();
-    let receipt = calls
-        .iter()
-        .position(|(c, _)| c == "eth_getTransactionReceipt")
-        .unwrap();
-    assert_eq!(calls[receipt + 1], ("refundRequestedAt".to_string(), false));
+    let requested = data(rig.refund(true).await);
+    assert_eq!(requested["action"], "refund_submitted");
+    let sent = rig.sent_as(CONTRACT, &refund_calldata(id()), &requested["tx_hash"]);
+    let in_send = in_lock(&[vec![escrow_read()], sent].concat());
+    let after = vec![refund_time_read()];
+    assert_eq!(rig.log(), [before[..2].to_vec(), in_send, after].concat());
 }
 
 #[tokio::test]
 async fn escalate_timeout_resolve_reads_the_same_calls_before_the_unlock() {
     let rig = dispute_rig().await;
     assert_keystore_error(rig.timeout_resolve(false).await);
-    assert_eq!(
-        rig.log(),
-        [
-            node_call("eth_chainId"),
-            eth_call("getEscrow", CONTRACT, get_escrow_calldata(id())),
-            eth_call("disputedAt", CONTRACT, disputed_at_calldata(id())),
-            eth_call("DISPUTE_TIMEOUT", CONTRACT, dispute_timeout_calldata()),
-            node_call("eth_getBlockByNumber"),
-        ]
-    );
+    let block = vec![node_call("eth_getBlockByNumber")];
+    assert_eq!(rig.log(), [dispute_reads(), block].concat());
 
     let rig = dispute_rig().await;
     rig.script(
@@ -803,7 +834,7 @@ async fn escalate_timeout_resolve_reads_the_same_calls_before_the_unlock() {
         validation(rig.timeout_resolve(true).await).0,
         "escrow_not_disputed"
     );
-    assert_eq!(rig.calls(), free(&["eth_chainId", "getEscrow"]));
+    assert_eq!(rig.log(), dispute_reads()[..2]);
 }
 
 #[tokio::test]
@@ -822,10 +853,29 @@ async fn escrow_sign_reads_the_funding_key_before_the_unlock_and_after_a_failed_
         let err = error(result).to_string();
         assert!(err.contains("open broadcast failed"), "{err}");
     };
-    for second in [zero_key(), Reply::Status(504)] {
+    let until_reread = |rig: &Rig| {
+        let terms = rig.terms();
+        let key = obligation_escrow_calldata(terms.poster, terms.task_ref);
+        let read = eth_call("obligationEscrow", CONTRACT, key);
+        let block = node_call("eth_getBlockByNumber");
+        let open = open_calldata_v4(&terms, NOW + 900, None);
+        let before = vec![
+            node_call("eth_chainId"),
+            read.clone(),
+            block.clone(),
+            rig.token_read("balanceOf", &[rig.address]),
+            rig.token_read("allowance", &[rig.address, terms.contract]),
+        ];
+        let in_send = in_lock(&[vec![block], rig.prepared(CONTRACT, &open)].concat());
+        [before, in_send, vec![read]].concat()
+    };
+    for (second, after) in [
+        (zero_key(), vec![node_call("eth_getBlockByNumber")]),
+        (Reply::Status(504), vec![]),
+    ] {
         let rig = sign_rig([zero_key(), second]).await;
         open_error(rig.sign(true).await);
-        assert_eq!(rig.reads(), free(&["obligationEscrow", "obligationEscrow"]));
+        assert_eq!(rig.log(), [until_reread(&rig), after].concat());
         assert_eq!(rig.sent(), 0);
     }
 
@@ -836,7 +886,7 @@ async fn escrow_sign_reads_the_funding_key_before_the_unlock_and_after_a_failed_
         [zero_key(), Reply::Bytes(expected.to_vec())],
     );
     assert_eq!(data(rig.sign(true).await)["action"], "already_funded");
-    assert_eq!(rig.reads(), free(&["obligationEscrow", "obligationEscrow"]));
+    assert_eq!(rig.log(), until_reread(&rig));
     assert_eq!(rig.sent(), 0);
 }
 
@@ -844,32 +894,30 @@ async fn escrow_sign_reads_the_funding_key_before_the_unlock_and_after_a_failed_
 async fn bond_post_reads_the_bond_after_the_unlock_and_inside_the_lock() {
     let rig = bond_rig([not_found()], &[0, RICH]).await;
     assert_keystore_error(rig.bond_post(false, false).await);
-    assert_eq!(rig.calls(), free(&["eth_chainId"]));
+    assert_eq!(rig.log(), [node_call("eth_chainId")]);
 
     let rig = bond_rig([not_found()], &[0, RICH]).await;
     assert_eq!(
         data(rig.bond_post(true, true).await)["action"],
         "would_post_bond"
     );
-    assert_eq!(rig.calls(), free(&["eth_chainId"]));
+    assert_eq!(rig.log(), [node_call("eth_chainId")]);
 
     let rig = bond_rig([not_found()], &[0, RICH]).await;
-    rig.bond_post(true, false).await.expect("posted");
+    let posted = data(rig.bond_post(true, false).await);
     assert_eq!(rig.sent(), 2);
-    assert_eq!(
-        rig.reads(),
-        pairs(&[("getBond", false), ("getBond", true), ("getBond", true)])
-    );
-    let read = eth_call("getBond", BOND, get_bond_calldata(rig.bond_id()));
-    for seen in rig.log().into_iter().filter(|s| s.call == "getBond") {
-        assert_eq!(
-            Seen {
-                locked: false,
-                ..seen
-            },
-            read
-        );
-    }
+    let approve = IERC20::approveCall {
+        spender: BOND.parse().unwrap(),
+        amount: U256::from(REQUIRED),
+    };
+    let log = [
+        rig.bond_reads(),
+        vec![rig.allowance_read()],
+        rig.bond_send(TOKEN, &approve.abi_encode(), &posted["approval_tx_hash"]),
+        vec![rig.allowance_read()],
+        rig.bond_post_send(&posted["post_tx_hash"]),
+    ];
+    assert_eq!(rig.log(), log.concat());
 }
 
 #[tokio::test]
@@ -923,7 +971,7 @@ async fn review_window_is_absent_only_for_zero_an_empty_return_or_a_revert() {
             } else {
                 rig.submit_work(true).await
             };
-            assert_eq!(rig.calls(), free(&["eth_chainId", "reviewWindowOf"]));
+            assert_eq!(rig.log(), submit_reads()[..2]);
             assert_eq!(rig.posts_to("/payout-approval").await, 0);
             result
         };
@@ -938,20 +986,26 @@ async fn review_window_is_absent_only_for_zero_an_empty_return_or_a_revert() {
 
 #[tokio::test]
 async fn every_strict_read_keeps_its_exact_error_and_sends_nothing() {
+    let opened = [node_call("eth_chainId"), escrow_read()];
+    let timed = [refund_time_read(), node_call("eth_getBlockByNumber")];
+    let pending = [opened.to_vec(), vec![refund_time_read()]].concat();
     for (reply, cause) in strict_failures(SHORT_ESCROW) {
         let rig = submit_rig().await;
         rig.script("getEscrow(bytes32)", [reply.clone()]);
         assert_read_error(rig.submit_work(true).await, "getEscrow", &cause);
+        assert_eq!(rig.log(), submit_reads()[..3]);
         assert_eq!(rig.sent(), 0);
 
         let rig = refund_rig(&[OPEN], [uint(0)]).await;
         rig.script("getEscrow(bytes32)", [reply.clone()]);
         assert_read_error(rig.refund(true).await, "getEscrow", &cause);
+        assert_eq!(rig.log(), opened);
         assert_eq!(rig.sent(), 0);
 
         let rig = dispute_rig().await;
         rig.script("getEscrow(bytes32)", [reply.clone()]);
         assert_read_error(rig.timeout_resolve(true).await, "getEscrow", &cause);
+        assert_eq!(rig.log(), opened);
         assert_eq!(rig.sent(), 0);
 
         let rig = refund_rig(&[OPEN], [uint(0)]).await;
@@ -960,6 +1014,8 @@ async fn every_strict_read_keeps_its_exact_error_and_sends_nothing() {
             [escrow_of(rig.address, Address::ZERO, OPEN), reply],
         );
         assert_read_error(rig.refund(true).await, "getEscrow", &cause);
+        let guard = in_lock(&[escrow_read()]);
+        assert_eq!(rig.log(), [opened.to_vec(), guard].concat());
         assert_eq!(rig.sent(), 0);
     }
 
@@ -967,30 +1023,41 @@ async fn every_strict_read_keeps_its_exact_error_and_sends_nothing() {
         let rig = submit_rig().await;
         rig.script("submittedAtOf(bytes32)", [reply.clone()]);
         assert_read_error(rig.submit_work(true).await, "submittedAtOf", &cause);
+        assert_eq!(rig.log(), submit_reads());
         assert_eq!(rig.sent(), 0);
 
         let rig = refund_rig(&[PENDING_REFUND], [reply.clone()]).await;
         assert_read_error(rig.refund(true).await, "refundRequestedAt", &cause);
+        assert_eq!(rig.log(), pending);
         assert_eq!(rig.sent(), 0);
 
         let rig = refund_rig(&[PENDING_REFUND], [uint(0), reply.clone()]).await;
         assert_read_error(rig.refund(true).await, "refundRequestedAt", &cause);
+        let guard = in_lock(&[escrow_read(), refund_time_read()]);
+        let log = [opened.to_vec(), timed.to_vec(), guard].concat();
+        assert_eq!(rig.log(), log);
         assert_eq!(rig.sent(), 0);
 
         let rig = dispute_rig().await;
         rig.script("disputedAt(bytes32)", [reply.clone()]);
         assert_read_error(rig.timeout_resolve(true).await, "disputedAt", &cause);
+        assert_eq!(rig.log(), dispute_reads()[..3]);
         assert_eq!(rig.sent(), 0);
 
         let rig = dispute_rig().await;
         rig.script("DISPUTE_TIMEOUT()", [reply]);
         assert_read_error(rig.timeout_resolve(true).await, "DISPUTE_TIMEOUT", &cause);
+        assert_eq!(rig.log(), dispute_reads());
         assert_eq!(rig.sent(), 0);
     }
 
     for (reply, cause) in strict_failures(SHORT_B32) {
         let rig = sign_rig([reply]).await;
         assert_read_error(rig.sign(true).await, "obligationEscrow", &cause);
+        let terms = rig.terms();
+        let key = obligation_escrow_calldata(terms.poster, terms.task_ref);
+        let read = eth_call("obligationEscrow", CONTRACT, key);
+        assert_eq!(rig.log(), [node_call("eth_chainId"), read]);
         assert_eq!(rig.sent(), 0);
     }
 }
@@ -1003,6 +1070,9 @@ fn assert_unknown_time(data: &Value, warning: &str) {
 
 #[tokio::test]
 async fn a_zero_or_unreadable_refund_time_keeps_its_rule_at_each_use() {
+    let opened = vec![node_call("eth_chainId"), escrow_read()];
+    let timed = vec![refund_time_read(), node_call("eth_getBlockByNumber")];
+    let guard = in_lock(&[escrow_read()]);
     for reply in [
         uint(0),
         reverted(),
@@ -1015,20 +1085,15 @@ async fn a_zero_or_unreadable_refund_time_keeps_its_rule_at_each_use() {
         let report = &cancelled["refund"];
         assert_eq!(report["action"], "refund_already_requested", "{cancelled}");
         assert_unknown_time(report, UNKNOWN_TIME);
+        assert_eq!(rig.log(), [opened.clone(), timed.clone()].concat());
         assert_eq!(rig.sent(), 0);
 
         let rig = refund_rig(&[OPEN, PENDING_REFUND], [reply.clone()]).await;
         let lost = data(rig.refund(true).await);
         assert_eq!(lost["action"], "refund_already_requested");
         assert_unknown_time(&lost, UNKNOWN_TIME);
-        assert_eq!(
-            rig.reads(),
-            pairs(&[
-                ("getEscrow", false),
-                ("getEscrow", true),
-                ("refundRequestedAt", false),
-            ])
-        );
+        let log = [opened.clone(), guard.clone(), timed.clone()].concat();
+        assert_eq!(rig.log(), log);
         assert_eq!(rig.sent(), 0);
 
         let rig = refund_rig(&[OPEN], [reply]).await;
@@ -1036,18 +1101,26 @@ async fn a_zero_or_unreadable_refund_time_keeps_its_rule_at_each_use() {
         assert_eq!(confirmed["action"], "refund_submitted");
         assert!(confirmed["tx_hash"].is_string());
         assert_unknown_time(&confirmed, UNREAD_AFTER_SEND);
+        let refund = refund_calldata(id());
+        let sent = in_lock(&rig.sent_as(CONTRACT, &refund, &confirmed["tx_hash"]));
+        let after = vec![refund_time_read()];
+        let log = [opened.clone(), guard.clone(), sent, after].concat();
+        assert_eq!(rig.log(), log);
         assert_eq!(rig.sent(), 1);
     }
 
     let rig = refund_rig(&[PENDING_REFUND], [uint(0)]).await;
-    assert_eq!(
-        data(rig.refund(true).await)["action"],
-        "execute_refund_submitted"
-    );
+    let executed = data(rig.refund(true).await);
+    assert_eq!(executed["action"], "execute_refund_submitted");
+    let execute = execute_refund_calldata(id());
+    let sent = rig.sent_as(CONTRACT, &execute, &executed["tx_hash"]);
+    let in_send = in_lock(&[vec![escrow_read(), refund_time_read()], sent].concat());
+    assert_eq!(rig.log(), [opened.clone(), timed.clone(), in_send].concat());
     assert_eq!(rig.sent(), 1);
 
     let rig = refund_rig(&[PENDING_REFUND, REFUNDED], [uint(0)]).await;
     assert_eq!(data(rig.refund(true).await)["action"], "already_refunded");
+    assert_eq!(rig.log(), [opened, timed, guard].concat());
     assert_eq!(rig.sent(), 0);
 }
 
@@ -1059,16 +1132,14 @@ async fn dispute_clock_and_bond_keep_their_rules_for_an_absent_value() {
         error(rig.timeout_resolve(true).await).to_string(),
         "decode: escrow is Disputed but disputedAt is 0; refusing to send"
     );
-    assert_eq!(
-        rig.calls(),
-        free(&["eth_chainId", "getEscrow", "disputedAt", "DISPUTE_TIMEOUT"])
-    );
+    assert_eq!(rig.log(), dispute_reads());
     rig.script("DISPUTE_TIMEOUT()", [unreadable()]);
     assert_read_error(
         rig.timeout_resolve(true).await,
         "DISPUTE_TIMEOUT",
         "rpc error -32000: header not found",
     );
+    assert_eq!(rig.log(), [dispute_reads(), dispute_reads()].concat());
 
     let padded = format!("{}00", selector_of("BondNotFound()"));
     let not_the_error = "reverted with something other than BondNotFound";
@@ -1094,16 +1165,29 @@ async fn dispute_clock_and_bond_keep_their_rules_for_an_absent_value() {
         (Reply::Status(504), "rpc returned non-2xx 504"),
     ];
     for (reply, cause) in failures {
-        for bonds in [vec![reply.clone()], vec![not_found(), reply.clone()]] {
+        for (bonds, rechecked) in [
+            (vec![reply.clone()], false),
+            (vec![not_found(), reply.clone()], true),
+        ] {
             let rig = bond_rig(bonds, &[RICH]).await;
             assert_read_error(rig.bond_post(true, false).await, "getBond", cause);
+            let log = if rechecked {
+                let guard = in_lock(&[rig.bond_read()]);
+                [rig.bond_reads(), vec![rig.allowance_read()], guard].concat()
+            } else {
+                vec![node_call("eth_chainId"), rig.bond_read()]
+            };
+            assert_eq!(rig.log(), log);
             assert_eq!(rig.sent(), 0);
             assert_eq!(rig.posts_to("/stake/report").await, 0);
         }
     }
 
     let rig = bond_rig([not_found()], &[RICH]).await;
-    rig.bond_post(true, false).await.expect("posted");
+    let posted = data(rig.bond_post(true, false).await);
+    let send = rig.bond_post_send(&posted["post_tx_hash"]);
+    let log = [rig.bond_reads(), vec![rig.allowance_read()], send];
+    assert_eq!(rig.log(), log.concat());
     assert_eq!(rig.sent(), 1);
 
     let rig = bond_rig([not_found(), Reply::Status(504)], &[RICH]).await;
@@ -1112,6 +1196,10 @@ async fn dispute_clock_and_bond_keep_their_rules_for_an_absent_value() {
     assert_eq!(
         err,
         format!("usage: poster balance 1 < required bond {REQUIRED} on token {TOKEN}")
+    );
+    assert_eq!(
+        rig.log(),
+        [rig.bond_reads(), vec![rig.bond_read()]].concat()
     );
     assert_eq!(rig.sent(), 0);
 }

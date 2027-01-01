@@ -280,6 +280,9 @@ async fn every_route_sends_one_request_and_maps_every_reply() {
             let (verb, target) = line.split_once(' ').unwrap();
             Mock::given(method(verb))
                 .and(path(target.split('?').next().unwrap()))
+                .and(move |sent: &wiremock::Request| {
+                    std::panic::catch_unwind(|| check_request(route, sent)).is_ok()
+                })
                 .respond_with(
                     ResponseTemplate::new(status)
                         .insert_header("x-request-id", at.as_str())
